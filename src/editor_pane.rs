@@ -9,7 +9,7 @@ use std::sync::Arc;
 use eframe::egui::text::{CCursor, LayoutJob, TextFormat};
 use eframe::egui::{
     self, vec2, Align2, Color32, CursorIcon, Event, EventFilter, FontId, Galley, Id, Key,
-    Modifiers, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui,
+    Modifiers, PointerButton, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui,
 };
 
 use crate::syntax::{SyntaxCache, SyntaxRow};
@@ -266,6 +266,13 @@ impl EditorPane {
         self.set_scroll_y(target_y.clamp(0.0, max_y));
     }
 
+    pub fn move_cursor_to_line(&mut self, line: usize) {
+        self.cursor = self.buf.clamp_pos(Pos { line, col: 0 });
+        self.anchor = None;
+        self.desired_col = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -273,6 +280,7 @@ impl EditorPane {
         font_id: &FontId,
         palette: &Palette,
         rect: Rect,
+        request_focus: bool,
         mut decorate: impl FnMut(usize) -> RowDecoration,
     ) -> PaneRenderOutput {
         self.syntax.set_dark_mode(palette.dark);
@@ -324,9 +332,12 @@ impl EditorPane {
             self.scroll_dirty_x = false;
         }
         let scroll_out = scroll_area.show_viewport(&mut child_ui, |ui, viewport| {
-            let (_, response) =
-                ui.allocate_exact_size(vec2(self.max_line_px, total_height), Sense::click_and_drag());
-            let response = response.on_hover_cursor(CursorIcon::Text);
+            let was_focused = ui.memory(|m| m.has_focus(id));
+            // Register the interaction strictly under `id` so egui retains keyboard focus across passes.
+            let (_, content_rect) = ui.allocate_space(vec2(self.max_line_px, total_height));
+            let response = ui
+                .interact(content_rect, id, Sense::click_and_drag())
+                .on_hover_cursor(CursorIcon::Text);
             let clip_rect = ui.clip_rect();
             let cur_scroll_x = viewport.min.x.max(0.0);
             let cur_scroll_y = viewport.min.y.max(0.0);
@@ -337,11 +348,38 @@ impl EditorPane {
             let mut decorations: Vec<RowDecoration> = (first_row..end_row).map(&mut decorate).collect();
             self.refresh_visible_galleys(ui, font_id, palette, first_row..end_row, &decorations);
 
-            if response.clicked() || response.drag_started() {
-                ui.memory_mut(|m| m.request_focus(id));
-                out.focused = true;
+            let primary_just_pressed = ui.input(|i| i.pointer.button_pressed(PointerButton::Primary));
+            let primary_down_started = response.is_pointer_button_down_on() && primary_just_pressed;
+            let primary_clicked_same_frame =
+                response.clicked_by(PointerButton::Primary) && primary_just_pressed;
+            let primary_place_caret = primary_down_started || primary_clicked_same_frame;
+            let pointer_activated = primary_place_caret
+                || response.clicked_by(PointerButton::Primary)
+                || response.drag_started_by(PointerButton::Primary);
+            if ui.is_enabled() && !was_focused && (request_focus || pointer_activated) {
+                response.request_focus();
             }
-            if out.focused && ui.is_enabled() {
+            out.focused = response.has_focus();
+            let gained_focus_now = (!was_focused && out.focused) || response.gained_focus();
+            if gained_focus_now {
+                // Schedule a follow-up pass because egui only applies set_focus_lock_filter once had_focus_last_frame is true.
+                ui.ctx().request_repaint();
+            }
+
+            if ui.is_enabled() {
+                self.handle_pointer(
+                    ui,
+                    &response,
+                    primary_place_caret,
+                    clip_rect,
+                    cur_scroll_x,
+                    cur_scroll_y,
+                    row_height,
+                    font_id,
+                );
+            }
+            // Skip keyboard events on the frame focus arrives via Tab or UI activation so that key is not inserted into the buffer.
+            if out.focused && ui.is_enabled() && (!gained_focus_now || pointer_activated) {
                 ui.memory_mut(|m| {
                     m.set_focus_lock_filter(
                         id,
@@ -353,11 +391,9 @@ impl EditorPane {
                         },
                     );
                 });
-                let page_lines = (viewport.height() / row_height).floor().max(1.0) as usize;
-                self.handle_keyboard(ui, page_lines, &mut out);
+                let view_h = viewport.height().max(row_height);
+                self.handle_keyboard(ui, row_height, view_h, cur_scroll_y, &mut out);
             }
-
-            self.handle_pointer(ui, &response, clip_rect, cur_scroll_x, cur_scroll_y, row_height, font_id);
 
             if out.edited {
                 self.search_match = None;
@@ -370,7 +406,7 @@ impl EditorPane {
                 self.refresh_visible_galleys(ui, font_id, palette, first_row..new_end, &decorations);
             }
 
-            if self.pending_scroll_to_cursor {
+            if self.pending_scroll_to_cursor || self.scroll_dirty_x || self.scroll_dirty_y {
                 ui.ctx().request_repaint();
             }
 
@@ -391,13 +427,18 @@ impl EditorPane {
         });
 
         let (inner_clip, used_scroll_y) = scroll_out.inner;
-        self.last_inner_size = inner_clip.size();
-        self.scroll_x = scroll_out.state.offset.x.max(0.0);
-        self.scroll_y = scroll_out.state.offset.y.max(0.0);
+        let inner_size = scroll_out.inner_rect.size();
+        self.last_inner_size = inner_size;
+        if !self.scroll_dirty_x {
+            self.scroll_x = scroll_out.state.offset.x.max(0.0);
+        }
+        if !self.scroll_dirty_y {
+            self.scroll_y = scroll_out.state.offset.y.max(0.0);
+        }
         out.viewport_rect = inner_clip;
         out.used_scroll_y = used_scroll_y;
-        out.max_scroll_y = (total_height - inner_clip.height()).max(0.0);
-        out.max_scroll_x = (self.max_line_px - inner_clip.width()).max(0.0);
+        out.max_scroll_y = (total_height - inner_size.y).max(0.0);
+        out.max_scroll_x = (self.max_line_px - inner_size.x).max(0.0);
 
         let gutter_clip = Rect::from_min_max(gutter_rect.min, Pos2::new(gutter_rect.max.x, inner_clip.max.y));
         self.paint_gutter(ui, gutter_clip, used_scroll_y, row_height, font_id, palette, out.focused);
@@ -635,6 +676,7 @@ impl EditorPane {
         &mut self,
         ui: &Ui,
         response: &egui::Response,
+        primary_pressed: bool,
         clip_rect: Rect,
         scroll_x: f32,
         scroll_y: f32,
@@ -646,32 +688,36 @@ impl EditorPane {
         };
         let pos = self.screen_to_pos(ui, pointer_pos, clip_rect, scroll_x, scroll_y, row_height, font_id);
         let shift = ui.input(|i| i.modifiers.shift);
-        if response.triple_clicked() {
+        // Check explicit primary-button states so Space/Enter do not trigger egui's synthetic click.
+        if response.triple_clicked_by(PointerButton::Primary) {
             self.anchor = Some(Pos { line: pos.line, col: 0 });
             self.cursor = Pos {
                 line: pos.line,
                 col: self.buf.line_len_chars(pos.line),
             };
             self.desired_col = None;
-        } else if response.double_clicked() {
+        } else if response.double_clicked_by(PointerButton::Primary) {
             let (start, end) = self.buf.word_bounds_at(pos);
             self.anchor = Some(start);
             self.cursor = end;
             self.desired_col = None;
-        } else if response.drag_started() {
+        } else if response.drag_started_by(PointerButton::Primary) {
             if shift {
-                if self.anchor.is_none() {
-                    self.anchor = Some(self.cursor);
-                }
+                self.anchor.get_or_insert(self.cursor);
             } else {
-                self.anchor = Some(pos);
+                // Anchor at the original press origin rather than the post-threshold drag position.
+                let origin = ui
+                    .input(|i| i.pointer.press_origin())
+                    .map(|p| self.screen_to_pos(ui, p, clip_rect, scroll_x, scroll_y, row_height, font_id))
+                    .unwrap_or(self.cursor);
+                self.anchor = Some(origin);
             }
             self.cursor = pos;
             self.desired_col = None;
-        } else if response.dragged() {
+        } else if response.dragged_by(PointerButton::Primary) {
             self.cursor = pos;
             self.desired_col = None;
-        } else if response.clicked() {
+        } else if primary_pressed {
             if shift {
                 if self.anchor.is_none() {
                     self.anchor = Some(self.cursor);
@@ -715,8 +761,16 @@ impl EditorPane {
         self.buf.clamp_pos(Pos { line, col })
     }
 
-    fn handle_keyboard(&mut self, ui: &Ui, page_lines: usize, out: &mut PaneRenderOutput) {
+    fn handle_keyboard(
+        &mut self,
+        ui: &Ui,
+        row_height: f32,
+        viewport_height: f32,
+        cur_scroll_y: f32,
+        out: &mut PaneRenderOutput,
+    ) {
         let events = ui.input(|i| i.events.clone());
+        let mut page_base_scroll = cur_scroll_y;
         for event in events {
             match event {
                 Event::Text(text) if !self.read_only => {
@@ -761,7 +815,14 @@ impl EditorPane {
                     pressed: true,
                     modifiers,
                     ..
-                } => self.handle_key_press(key, modifiers, page_lines, out),
+                } => self.handle_key_press(
+                    key,
+                    modifiers,
+                    row_height,
+                    viewport_height,
+                    &mut page_base_scroll,
+                    out,
+                ),
                 _ => {}
             }
         }
@@ -771,22 +832,37 @@ impl EditorPane {
         &mut self,
         key: Key,
         mods: Modifiers,
-        page_lines: usize,
+        row_height: f32,
+        viewport_height: f32,
+        page_base_scroll: &mut f32,
         out: &mut PaneRenderOutput,
     ) {
         let cmd = mods.command;
-        if mods.alt && !cmd {
-            if key == Key::ArrowDown {
-                out.nav_chunk = 1;
-                return;
+        if mods.alt {
+            if !cmd {
+                if key == Key::ArrowDown {
+                    out.nav_chunk = 1;
+                } else if key == Key::ArrowUp {
+                    out.nav_chunk = -1;
+                }
             }
-            if key == Key::ArrowUp {
-                out.nav_chunk = -1;
-                return;
-            }
-        }
-        if cmd && self.handle_command_key(key, mods, out) {
             return;
+        }
+        if cmd {
+            if self.handle_command_key(key, mods, out) {
+                return;
+            }
+            if !matches!(
+                key,
+                Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::Home
+                    | Key::End
+                    | Key::Backspace
+                    | Key::Delete
+            ) {
+                return;
+            }
         }
 
         match key {
@@ -820,8 +896,12 @@ impl EditorPane {
             }
             Key::ArrowUp => self.move_vertical(-1, mods.shift),
             Key::ArrowDown => self.move_vertical(1, mods.shift),
-            Key::PageUp => self.move_vertical(-(page_lines as isize), mods.shift),
-            Key::PageDown => self.move_vertical(page_lines as isize, mods.shift),
+            Key::PageUp => {
+                self.move_page(-1, row_height, viewport_height, page_base_scroll, mods.shift)
+            }
+            Key::PageDown => {
+                self.move_page(1, row_height, viewport_height, page_base_scroll, mods.shift)
+            }
             Key::Home => {
                 let target = if cmd {
                     Pos::default()
@@ -1017,6 +1097,46 @@ impl EditorPane {
         } else {
             self.cursor
         }
+    }
+
+    fn move_page(
+        &mut self,
+        direction: isize,
+        row_height: f32,
+        viewport_height: f32,
+        base_scroll_y: &mut f32,
+        extend_selection: bool,
+    ) {
+        let page_lines = (viewport_height / row_height).floor().max(1.0) as usize;
+        let line_count = self.buf.editor_line_count();
+        let max_line = line_count.saturating_sub(1);
+        let max_y = (line_count as f32 * row_height - viewport_height).max(0.0);
+        let delta_px = direction as f32 * page_lines as f32 * row_height;
+        let prev_scroll = *base_scroll_y;
+        let new_scroll = (prev_scroll + delta_px).clamp(0.0, max_y);
+        *base_scroll_y = new_scroll;
+
+        let cur_first = (prev_scroll / row_height).floor().max(0.0) as usize;
+        let want_col = self.desired_col.unwrap_or(self.cursor.col);
+        let cursor_in_view = self.cursor.line >= cur_first && self.cursor.line <= cur_first + page_lines;
+        let target_line = if cursor_in_view {
+            (self.cursor.line as isize + direction * page_lines as isize).clamp(0, max_line as isize)
+                as usize
+        } else {
+            ((new_scroll / row_height).floor().max(0.0) as usize).min(max_line)
+        };
+        let target_col = want_col.min(self.buf.line_len_chars(target_line));
+        self.move_cursor(
+            Pos {
+                line: target_line,
+                col: target_col,
+            },
+            extend_selection,
+            false,
+        );
+        self.desired_col = Some(want_col);
+        self.set_scroll_y(new_scroll);
+        self.pending_scroll_to_cursor = false;
     }
 
     fn move_vertical(&mut self, delta: isize, extend_selection: bool) {
@@ -1253,4 +1373,173 @@ fn hash_row_decoration(inline: &[(Range<usize>, Color32)], search: Option<&Range
         sr.end.hash(&mut hasher);
     }
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{CentralPanel, PointerButton, RawInput};
+
+    fn run_pane_frame(
+        ctx: &egui::Context,
+        pane: &mut EditorPane,
+        id: Id,
+        raw_input: RawInput,
+        request_focus: bool,
+    ) -> PaneRenderOutput {
+        let mut out = None;
+        let _ = ctx.run(raw_input, |ctx| {
+            let palette = Palette::dark();
+            let font_id = FontId::monospace(13.0);
+            CentralPanel::default().show(ctx, |ui| {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
+                out = Some(pane.show(ui, id, &font_id, &palette, rect, request_focus, |_| {
+                    RowDecoration::default()
+                }));
+            });
+        });
+        out.unwrap()
+    }
+
+    fn key_event(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn click_retains_focus_and_edits_without_space_or_enter_moving_caret() {
+        let ctx = egui::Context::default();
+        let id = Id::new("test_editor_pane");
+        let mut pane = EditorPane::new("test".into(), None, None, false, true);
+        pane.set_buffer(TextBuffer::new(), None);
+
+        // Initial frame to establish layout geometry.
+        run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
+
+        // Primary mouse press inside the text viewport (past the gutter) grants focus.
+        let click_pos = Pos2::new(120.0, 10.0);
+        let press = RawInput {
+            events: vec![
+                Event::PointerMoved(click_pos),
+                Event::PointerButton {
+                    pos: click_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(run_pane_frame(&ctx, &mut pane, id, press, false).focused);
+
+        let release = RawInput {
+            events: vec![Event::PointerButton {
+                pos: click_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        assert!(run_pane_frame(&ctx, &mut pane, id, release, false).focused);
+
+        // Focus persists across an idle frame instead of being dropped by egui's dead-man's-switch.
+        assert!(run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false).focused);
+
+        // Type text including Space and Enter while pointer hovers elsewhere.
+        let typing = RawInput {
+            events: vec![
+                Event::PointerMoved(Pos2::new(45.0, 10.0)),
+                Event::Text("hi".into()),
+                key_event(Key::Space),
+                Event::Text(" ".into()),
+                key_event(Key::Enter),
+                Event::Text("ok".into()),
+            ],
+            ..Default::default()
+        };
+        let out = run_pane_frame(&ctx, &mut pane, id, typing, false);
+        assert!(out.edited);
+        assert_eq!(pane.buf.rope().to_string(), "hi \nok");
+        assert_eq!(pane.cursor, Pos { line: 1, col: 2 });
+    }
+
+    #[test]
+    fn page_down_and_page_up_scroll_full_page() {
+        let ctx = egui::Context::default();
+        let id = Id::new("test_editor_paging");
+        let mut pane = EditorPane::new("test".into(), None, None, false, true);
+        let content: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        pane.set_buffer(TextBuffer::from_str_content(&content), None);
+
+        run_pane_frame(&ctx, &mut pane, id, RawInput::default(), true);
+        let down = RawInput {
+            events: vec![key_event(Key::PageDown)],
+            ..Default::default()
+        };
+        run_pane_frame(&ctx, &mut pane, id, down, false);
+        assert!(pane.cursor.line >= 5);
+        assert!(pane.scroll_y > 0.0);
+
+        let after_down = run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
+        assert!((after_down.used_scroll_y - pane.scroll_y).abs() < 1.0);
+
+        let up = RawInput {
+            events: vec![key_event(Key::PageUp)],
+            ..Default::default()
+        };
+        run_pane_frame(&ctx, &mut pane, id, up, false);
+        assert_eq!(pane.cursor.line, 0);
+        assert_eq!(pane.scroll_y, 0.0);
+    }
+
+    #[test]
+    fn same_frame_tap_moves_caret_and_programmatic_focus_ignores_activation_key() {
+        let ctx = egui::Context::default();
+        let id = Id::new("test_editor_tap");
+        let mut pane = EditorPane::new("test".into(), None, None, false, true);
+        pane.set_buffer(TextBuffer::from_str_content("first line\nsecond line\nthird line\n"), None);
+
+        let first_out = run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
+        let line_two_pos = Pos2::new(100.0, first_out.row_height * 2.5);
+        let tap = RawInput {
+            events: vec![
+                Event::PointerMoved(line_two_pos),
+                Event::PointerButton {
+                    pos: line_two_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: line_two_pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let out = run_pane_frame(&ctx, &mut pane, id, tap, false);
+        assert!(out.focused);
+        assert_eq!(pane.cursor.line, 2);
+
+        let ctx2 = egui::Context::default();
+        let id2 = Id::new("test_editor_focus_key");
+        let mut pane2 = EditorPane::new("test2".into(), None, None, false, true);
+        pane2.set_buffer(TextBuffer::from_str_content("keep"), None);
+        let activate = RawInput {
+            events: vec![key_event(Key::Enter), Event::Text(" ".into())],
+            ..Default::default()
+        };
+        let out2 = run_pane_frame(&ctx2, &mut pane2, id2, activate, true);
+        assert!(out2.focused);
+        assert!(!out2.edited);
+        assert_eq!(pane2.buf.rope().to_string(), "keep");
+    }
 }

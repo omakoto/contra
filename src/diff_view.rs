@@ -175,6 +175,7 @@ pub struct FileDiffTab {
     diff_pending: bool,
     diffmap_cache: [CachedDiffMap; 2],
     focused_pane: usize,
+    needs_focus: bool,
     last_scroll_y: Vec<f32>,
     last_scroll_x: Vec<f32>,
     last_row_height: f32,
@@ -239,6 +240,11 @@ impl FileDiffTab {
             algorithm: prefs.algorithm,
             ignore_whitespace: prefs.ignore_whitespace,
         };
+        let focused_pane = if pane_count == 3 {
+            1
+        } else {
+            panes.iter().position(|p| !p.read_only).unwrap_or(0)
+        };
         let mut tab = Self {
             id: Id::new(("file_diff_tab", id_seed)),
             title,
@@ -263,7 +269,8 @@ impl FileDiffTab {
             diff_elapsed_ms: 0.0,
             diff_pending: false,
             diffmap_cache: [CachedDiffMap::default(), CachedDiffMap::default()],
-            focused_pane: if pane_count == 3 { 1 } else { 0 },
+            focused_pane,
+            needs_focus: true,
             last_scroll_y: vec![0.0; pane_count],
             last_scroll_x: vec![0.0; pane_count],
             last_row_height: 17.0,
@@ -292,6 +299,10 @@ impl FileDiffTab {
 
     pub fn has_unsaved_changes(&self) -> bool {
         self.panes.iter().any(|p| p.buf.is_dirty())
+    }
+
+    pub fn request_focus(&mut self) {
+        self.needs_focus = true;
     }
 
     fn is_loading(&self) -> bool {
@@ -432,40 +443,45 @@ impl FileDiffTab {
         self.jump_to_nav(next);
     }
 
+    fn jump_pane(&mut self, pane_idx: usize, line: usize) {
+        self.panes[pane_idx].move_cursor_to_line(line);
+        self.panes[pane_idx].scroll_line_into_view(line, self.last_row_height, self.last_viewport_h);
+    }
+
+    fn close_find_bar(&mut self) {
+        self.find_open = false;
+        self.find_not_found = false;
+        self.needs_focus = true;
+        for pane in &mut self.panes {
+            pane.search_match = None;
+        }
+    }
+
     fn jump_to_nav(&mut self, nav_idx: usize) {
         let Some(&(pair_idx, chunk_idx)) = self.view.nav_items.get(nav_idx) else {
             return;
         };
-        let Some(chunk) = self.view.pairs.get(pair_idx).and_then(|p| p.get(chunk_idx)) else {
+        let Some((left_line, right_line)) = self
+            .view
+            .pairs
+            .get(pair_idx)
+            .and_then(|p| p.get(chunk_idx))
+            .map(|c| (c.left.start, c.right.start))
+        else {
             return;
         };
         self.view.active_nav = Some(nav_idx);
-        let left_line = chunk.left.start;
-        self.panes[pair_idx].scroll_line_into_view(
-            left_line,
-            self.last_row_height,
-            self.last_viewport_h,
-        );
-        self.panes[pair_idx + 1].scroll_line_into_view(
-            chunk.right.start,
-            self.last_row_height,
-            self.last_viewport_h,
-        );
+        self.jump_pane(pair_idx, left_line);
+        self.jump_pane(pair_idx + 1, right_line);
         if self.panes.len() == 3 {
             if pair_idx == 0 {
-                let mapped = map_line_across_chunks(&self.view.pairs[1], chunk.right.start as f32, true);
-                self.panes[2].scroll_line_into_view(
-                    mapped.round() as usize,
-                    self.last_row_height,
-                    self.last_viewport_h,
-                );
+                let mapped = map_line_across_chunks(&self.view.pairs[1], right_line as f32, true)
+                    .round() as usize;
+                self.jump_pane(2, mapped);
             } else {
-                let mapped = map_line_across_chunks(&self.view.pairs[0], chunk.left.start as f32, false);
-                self.panes[0].scroll_line_into_view(
-                    mapped.round() as usize,
-                    self.last_row_height,
-                    self.last_viewport_h,
-                );
+                let mapped = map_line_across_chunks(&self.view.pairs[0], left_line as f32, false)
+                    .round() as usize;
+                self.jump_pane(0, mapped);
             }
         }
         self.snapshot_scrolls();
@@ -636,6 +652,12 @@ impl FileDiffTab {
         let mut save_all = false;
         let mut nav_delta = 0i32;
 
+        let focus_target = (self.needs_focus && ui.is_enabled() && !self.find_open).then_some(
+            self.focused_pane.min(pane_count.saturating_sub(1)),
+        );
+        if focus_target.is_some() {
+            self.needs_focus = false;
+        }
         for (pane_idx, &area) in pane_rects.iter().enumerate() {
             let editor_rect = show_pane_header(
                 ui,
@@ -647,9 +669,15 @@ impl FileDiffTab {
             let pane_id = self.id.with(("pane", pane_idx));
             let view = &self.view;
             let pane = &mut self.panes[pane_idx];
-            let out = pane.show(ui, pane_id, &font_id, &palette, editor_rect, |row| {
-                view.decorate_row(pane_idx, row, stale, &palette)
-            });
+            let out = pane.show(
+                ui,
+                pane_id,
+                &font_id,
+                &palette,
+                editor_rect,
+                focus_target == Some(pane_idx),
+                |row| view.decorate_row(pane_idx, row, stale, &palette),
+            );
             if out.focused {
                 self.focused_pane = pane_idx;
             }
@@ -771,8 +799,12 @@ impl FileDiffTab {
                 reload = true;
             }
             if ui.selectable_label(self.find_open, "Find").clicked() {
-                self.find_open = !self.find_open;
-                self.find_focus_pending = self.find_open;
+                if self.find_open {
+                    self.close_find_bar();
+                } else {
+                    self.find_open = true;
+                    self.find_focus_pending = true;
+                }
             }
             ui.separator();
 
@@ -835,21 +867,31 @@ impl FileDiffTab {
 
         if step != 0 {
             self.step_nav(step);
+            self.needs_focus = true;
         }
-        if undo && self.panes[focused].undo() {
-            self.schedule_diff(Duration::ZERO);
+        if undo {
+            if self.panes[focused].undo() {
+                self.schedule_diff(Duration::ZERO);
+            }
+            self.needs_focus = true;
         }
-        if redo && self.panes[focused].redo() {
-            self.schedule_diff(Duration::ZERO);
+        if redo {
+            if self.panes[focused].redo() {
+                self.schedule_diff(Duration::ZERO);
+            }
+            self.needs_focus = true;
         }
         if save_one {
             self.save_focused();
+            self.needs_focus = true;
         }
         if save_all {
             self.save_all();
+            self.needs_focus = true;
         }
         if reload {
             self.reload_files(ui.ctx());
+            self.needs_focus = true;
         }
         if options_changed {
             self.schedule_diff(Duration::ZERO);
@@ -895,11 +937,7 @@ impl FileDiffTab {
             self.find_not_found = !self.find_query.is_empty() && !found;
         }
         if close {
-            self.find_open = false;
-            self.find_not_found = false;
-            for pane in &mut self.panes {
-                pane.search_match = None;
-            }
+            self.close_find_bar();
         }
     }
 

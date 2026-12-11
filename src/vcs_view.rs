@@ -29,6 +29,8 @@ pub struct GitVcsTab {
     show_conflicted: bool,
     query: String,
     selected: Option<usize>,
+    scroll_y: f32,
+    viewport_h: f32,
 }
 
 impl GitVcsTab {
@@ -50,6 +52,8 @@ impl GitVcsTab {
             show_conflicted: prefs.show_conflicted,
             query: String::new(),
             selected: None,
+            scroll_y: 0.0,
+            viewport_h: 400.0,
         }
     }
 
@@ -113,9 +117,10 @@ impl GitVcsTab {
         }
     }
 
-    fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) -> (bool, bool) {
+    fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) -> (bool, bool, bool) {
         let mut refresh = false;
         let mut refilter = false;
+        let mut filter_focused = false;
         ui.horizontal_wrapped(|ui| {
             if self.scan_rx.is_some() {
                 ui.spinner();
@@ -128,13 +133,13 @@ impl GitVcsTab {
             refilter |= ui.checkbox(&mut self.show_added, "Added / Untracked").changed();
             refilter |= ui.checkbox(&mut self.show_deleted, "Deleted").changed();
             refilter |= ui.checkbox(&mut self.show_conflicted, "Conflicted").changed();
-            refilter |= ui
-                .add(
-                    TextEdit::singleline(&mut self.query)
-                        .desired_width(180.0)
-                        .hint_text("Filter path..."),
-                )
-                .changed();
+            let filter_resp = ui.add(
+                TextEdit::singleline(&mut self.query)
+                    .desired_width(180.0)
+                    .hint_text("Filter path..."),
+            );
+            filter_focused = filter_resp.has_focus();
+            refilter |= filter_resp.changed();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.scan_rx.is_none() && self.error.is_none() {
                     ui.label(
@@ -149,7 +154,7 @@ impl GitVcsTab {
                 }
             });
         });
-        (refresh, refilter)
+        (refresh, refilter, filter_focused)
     }
 
     fn prefs(&self) -> GitVcsSettings {
@@ -165,7 +170,7 @@ impl GitVcsTab {
         self.poll_scan();
         let palette = Palette::for_visuals(ui.visuals());
         let prefs_before = self.prefs();
-        let (refresh, refilter) = self.show_toolbar(ui, &palette);
+        let (refresh, refilter, filter_focused) = self.show_toolbar(ui, &palette);
         prefs.merge_diff(prefs_before, self.prefs());
 
         ui.label(
@@ -192,10 +197,25 @@ impl GitVcsTab {
 
         let mut open_action = None;
         let row_h = 22.0;
-        ScrollArea::vertical()
+        let row_stride = row_h + ui.spacing().item_spacing.y;
+
+        let pending_scroll_y = crate::handle_list_keyboard_nav(
+            ui,
+            filter_focused,
+            &mut self.selected,
+            self.filtered_indices.len(),
+            self.scroll_y,
+            self.viewport_h,
+            row_stride,
+        );
+
+        let mut scroll_area = ScrollArea::vertical()
             .id_salt(self.id.with("rows"))
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, self.filtered_indices.len(), |ui, range| {
+            .auto_shrink([false, false]);
+        if let Some(target_y) = pending_scroll_y {
+            scroll_area = scroll_area.vertical_scroll_offset(target_y);
+        }
+        let scroll_out = scroll_area.show_rows(ui, row_h, self.filtered_indices.len(), |ui, range| {
                 for row_pos in range {
                     let entry = &self.entries[self.filtered_indices[row_pos]];
                     let selected = self.selected == Some(row_pos);
@@ -237,8 +257,13 @@ impl GitVcsTab {
                     }
                 }
             });
+        self.scroll_y = scroll_out.state.offset.y.max(0.0);
+        self.viewport_h = scroll_out.inner_rect.height().max(row_stride);
 
-        if ui.input(|i| i.key_pressed(Key::Enter)) && !ui.ctx().wants_keyboard_input() {
+        if ui.is_enabled()
+            && !filter_focused
+            && ui.input(|i| !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::Enter))
+        {
             if let Some(&entry_idx) = self.selected.and_then(|i| self.filtered_indices.get(i)) {
                 open_action = Some(GitOpenAction {
                     repo_root: self.repo_root.clone(),

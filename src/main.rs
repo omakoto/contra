@@ -26,6 +26,55 @@ pub fn path_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Applies vertical keyboard navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`)
+/// to a single-select list while its filter input is unfocused, returning the
+/// target scroll offset whenever the resulting selection lies outside the viewport.
+pub fn handle_list_keyboard_nav(
+    ui: &egui::Ui,
+    filter_focused: bool,
+    selected: &mut Option<usize>,
+    len: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+    row_stride: f32,
+) -> Option<f32> {
+    if len == 0 || filter_focused || !ui.is_enabled() {
+        return None;
+    }
+    let page = (viewport_h / row_stride).floor().max(1.0) as usize;
+    let last = len - 1;
+    let next = ui.input(|i| {
+        if i.modifiers.command || i.modifiers.alt {
+            return None;
+        }
+        if i.key_pressed(egui::Key::ArrowDown) {
+            Some(selected.map_or(0, |cur| (cur + 1).min(last)))
+        } else if i.key_pressed(egui::Key::ArrowUp) {
+            Some(selected.map_or(last, |cur| cur.saturating_sub(1)))
+        } else if i.key_pressed(egui::Key::PageDown) {
+            Some(selected.map_or(page.min(last), |cur| (cur + page).min(last)))
+        } else if i.key_pressed(egui::Key::PageUp) {
+            Some(selected.map_or(0, |cur| cur.saturating_sub(page)))
+        } else if i.key_pressed(egui::Key::Home) {
+            Some(0)
+        } else if i.key_pressed(egui::Key::End) {
+            Some(last)
+        } else {
+            None
+        }
+    })?;
+    *selected = Some(next);
+    let top = next as f32 * row_stride;
+    let bottom = top + row_stride;
+    if top < scroll_y {
+        Some(top)
+    } else if bottom > scroll_y + viewport_h {
+        Some((bottom - viewport_h).max(0.0))
+    } else {
+        None
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "meldrs", version, about = "Fast Rust visual diff and merge tool")]
 struct Cli {

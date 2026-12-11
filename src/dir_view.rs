@@ -33,6 +33,8 @@ pub struct DirDiffTab {
     expanded: HashSet<PathBuf>,
     flat_rows: Vec<FlatDirRow>,
     selected_row: Option<usize>,
+    scroll_y: f32,
+    viewport_h: f32,
     scan: Option<DirScanHandle>,
     scan_error: Option<String>,
     cancelled: bool,
@@ -73,6 +75,8 @@ impl DirDiffTab {
             expanded: HashSet::new(),
             flat_rows: Vec::new(),
             selected_row: None,
+            scroll_y: 0.0,
+            viewport_h: 400.0,
             scan: Some(scan),
             scan_error: None,
             cancelled: false,
@@ -127,9 +131,10 @@ impl DirDiffTab {
         }
     }
 
-    fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) -> (bool, bool) {
+    fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) -> (bool, bool, bool) {
         let mut rescan = false;
         let mut refilter = false;
+        let mut filter_focused = false;
         ui.horizontal_wrapped(|ui| {
             if let Some(handle) = &self.scan {
                 if ui.button("Cancel").clicked() {
@@ -160,14 +165,13 @@ impl DirDiffTab {
                 self.expanded.clear();
                 refilter = true;
             }
-            if ui
-                .add(
-                    TextEdit::singleline(&mut self.filter.query)
-                        .desired_width(160.0)
-                        .hint_text("Filter name..."),
-                )
-                .changed()
-            {
+            let filter_resp = ui.add(
+                TextEdit::singleline(&mut self.filter.query)
+                    .desired_width(160.0)
+                    .hint_text("Filter name..."),
+            );
+            filter_focused = filter_resp.has_focus();
+            if filter_resp.changed() {
                 refilter = true;
             }
 
@@ -191,7 +195,7 @@ impl DirDiffTab {
                 }
             });
         });
-        (rescan, refilter)
+        (rescan, refilter, filter_focused)
     }
 
     fn prefs(&self) -> DirDiffSettings {
@@ -209,7 +213,7 @@ impl DirDiffTab {
         self.poll_scan(ui.ctx());
         let palette = Palette::for_visuals(ui.visuals());
         let prefs_before = self.prefs();
-        let (rescan, refilter) = self.show_toolbar(ui, &palette);
+        let (rescan, refilter, filter_focused) = self.show_toolbar(ui, &palette);
         prefs.merge_diff(prefs_before, self.prefs());
         if let Some(err) = &self.scan_error {
             ui.colored_label(palette.status_error, err);
@@ -231,11 +235,36 @@ impl DirDiffTab {
         let mut toggle_dir: Option<PathBuf> = None;
         let mut open_action: Option<DirOpenAction> = None;
         let row_h = 22.0;
+        let row_stride = row_h + ui.spacing().item_spacing.y;
 
-        ScrollArea::vertical()
+        let pending_scroll_y = crate::handle_list_keyboard_nav(
+            ui,
+            filter_focused,
+            &mut self.selected_row,
+            self.flat_rows.len(),
+            self.scroll_y,
+            self.viewport_h,
+            row_stride,
+        );
+        let no_mods = ui.input(|i| !i.modifiers.command && !i.modifiers.alt);
+        if ui.is_enabled() && !filter_focused && no_mods {
+            if let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)) {
+                if row.is_dir
+                    && ((ui.input(|i| i.key_pressed(Key::ArrowRight)) && !row.expanded)
+                        || (ui.input(|i| i.key_pressed(Key::ArrowLeft)) && row.expanded))
+                {
+                    toggle_dir = Some(row.rel_path.clone());
+                }
+            }
+        }
+
+        let mut scroll_area = ScrollArea::vertical()
             .id_salt(self.id.with("rows"))
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, self.flat_rows.len(), |ui, range| {
+            .auto_shrink([false, false]);
+        if let Some(target_y) = pending_scroll_y {
+            scroll_area = scroll_area.vertical_scroll_offset(target_y);
+        }
+        let scroll_out = scroll_area.show_rows(ui, row_h, self.flat_rows.len(), |ui, range| {
                 for idx in range {
                     let row = &self.flat_rows[idx];
                     let selected = self.selected_row == Some(idx);
@@ -298,8 +327,10 @@ impl DirDiffTab {
                     }
                 }
             });
+        self.scroll_y = scroll_out.state.offset.y.max(0.0);
+        self.viewport_h = scroll_out.inner_rect.height().max(row_stride);
 
-        if ui.input(|i| i.key_pressed(Key::Enter)) && !ui.ctx().wants_keyboard_input() {
+        if ui.is_enabled() && !filter_focused && no_mods && ui.input(|i| i.key_pressed(Key::Enter)) {
             if let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)) {
                 if row.is_dir {
                     toggle_dir = Some(row.rel_path.clone());

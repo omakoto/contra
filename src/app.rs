@@ -390,6 +390,14 @@ impl MeldApp {
         }
     }
 
+    fn focus_active_file_tab(&mut self) {
+        if let Some(entry) = self.tabs.get_mut(self.active) {
+            if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                file_tab.request_focus();
+            }
+        }
+    }
+
     fn force_close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
@@ -407,11 +415,13 @@ impl MeldApp {
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
+        self.focus_active_file_tab();
     }
 
     fn show_tab_bar(&mut self, ctx: &egui::Context) {
         let mut close_idx = None;
         let mut add_launcher = false;
+        let mut switched_tab = false;
         let modal_open = self.has_modal_open();
         TopBottomPanel::top("tab_bar").show(ctx, |ui| {
             ui.add_enabled_ui(!modal_open, |ui| {
@@ -420,6 +430,7 @@ impl MeldApp {
                         let selected = i == self.active;
                         if ui.selectable_label(selected, entry.kind.title()).clicked() {
                             self.active = i;
+                            switched_tab = true;
                         }
                         if ui.add(Button::new("×").frame(false)).clicked() {
                             close_idx = Some(i);
@@ -439,6 +450,9 @@ impl MeldApp {
                 });
             });
         });
+        if switched_tab {
+            self.focus_active_file_tab();
+        }
         if let Some(idx) = close_idx {
             self.request_close_tab(idx);
         }
@@ -469,6 +483,7 @@ impl MeldApp {
                         self.force_close_tab(idx);
                     } else {
                         self.active = idx;
+                        self.focus_active_file_tab();
                     }
                     self.pending_close_id = None;
                 }
@@ -476,7 +491,10 @@ impl MeldApp {
                     self.force_close_tab(idx);
                     self.pending_close_id = None;
                 }
-                Some(ConfirmChoice::Cancel) => self.pending_close_id = None,
+                Some(ConfirmChoice::Cancel) => {
+                    self.pending_close_id = None;
+                    self.focus_active_file_tab();
+                }
                 None => {}
             }
         } else if self.pending_quit {
@@ -498,6 +516,7 @@ impl MeldApp {
                     self.pending_quit = false;
                     if let Some(failed_idx) = first_failed {
                         self.active = failed_idx;
+                        self.focus_active_file_tab();
                     } else {
                         self.allow_close = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -508,7 +527,10 @@ impl MeldApp {
                     self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                Some(ConfirmChoice::Cancel) => self.pending_quit = false,
+                Some(ConfirmChoice::Cancel) => {
+                    self.pending_quit = false;
+                    self.focus_active_file_tab();
+                }
                 None => {}
             }
         }

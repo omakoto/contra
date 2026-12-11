@@ -65,7 +65,7 @@ meldrs src/main.rs
 
 - **Tabs**: `Ctrl+N` new comparison tab, `Ctrl+W` close active tab.
 - **Focused editor pane**: `Ctrl+S` save pane, `Ctrl+Shift+S` save all dirty panes, `Ctrl+Z` undo, `Ctrl+Shift+Z` / `Ctrl+Y` redo, `Ctrl+F` find (`Enter` / `Shift+Enter` next/previous match, `Esc` close), `Alt+Up` / `Alt+Down` previous/next diff chunk, `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` select/clipboard actions.
-- **Directory and Git lists**: double-click or `Enter` toggles directories or opens the selected file diff tab.
+- **Directory and Git lists**: `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` navigate rows (`Left`/`Right` collapse/expand directories); double-click or `Enter` toggles directories or opens the selected file diff tab.
 
 ## Syntax Highlighting
 
@@ -104,8 +104,4 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 ## Settings
 
 Preferences (dark/light theme, window size, diff algorithm, ignore-whitespace, inline diff, lock scroll, find case-sensitivity, directory compare/filter options, and Git status filter options) are stored automatically at `$XDG_CONFIG_HOME/meldrs/settings.json` (falling back to `~/.config/meldrs/settings.json`).
-
-## TODOs
-
-- **Fix keyboard input and navigation**: Keyboard editing and navigation keys (such as `PageUp`/`PageDown`) do not work in editor panes.
 
