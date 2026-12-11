@@ -82,6 +82,7 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 - `src/diff_view.rs` — Shared 2- and 3-way diff view, toolbar, find bar, cubic Bezier link map, outer diffmaps, and scroll lock synchronization.
 - `src/dir_diff.rs` / `src/dir_view.rs` — Parallel 2-way directory scanner and virtualized tree UI.
 - `src/git_vcs.rs` / `src/vcs_view.rs` — Async `git` status/blob helpers and virtualized status UI.
+- `src/settings.rs` — XDG JSON settings load/save (`$XDG_CONFIG_HOME/meldrs/settings.json`, fallback `~/.config/meldrs/settings.json`).
 - `src/theme.rs` — Light and dark color palettes.
 
 ## Known Gaps & Limitations
@@ -99,3 +100,12 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 - **Reload confirmation**: Clicking `Reload` in a file diff tab replaces buffers from disk/Git without prompting if a pane has unsaved edits.
 - **Meld CLI parity**: Flags such as `--newtab`, `--auto-compare`, `--auto-merge`, `--comparison-file`, and `--diff` are not implemented.
 - **Runtime GUI verification**: Initial implementation was verified with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release`, and `meldrs --help`; interactive desktop rendering and scrolling should be exercised manually across X11/Wayland setups.
+
+## Settings
+
+Preferences (dark/light theme, window size, diff algorithm, ignore-whitespace, inline diff, lock scroll, find case-sensitivity, directory compare/filter options, and Git status filter options) are stored automatically at `$XDG_CONFIG_HOME/meldrs/settings.json` (falling back to `~/.config/meldrs/settings.json`).
+
+## TODOs
+
+- **Fix keyboard input and navigation**: Keyboard editing and navigation keys (such as `PageUp`/`PageDown`) do not work in editor panes.
+

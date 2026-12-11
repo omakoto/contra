@@ -1,13 +1,16 @@
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Key, Layout, RichText, TextEdit, TopBottomPanel, Ui,
-    Visuals, Window,
+    self, Align, Button, CentralPanel, Key, Layout, RichText, TextEdit, Theme, TopBottomPanel, Ui,
+    Window,
 };
 
 use crate::diff_view::{FileDiffTab, PaneSource, PaneSpec};
 use crate::dir_view::{DirDiffTab, DirOpenAction};
 use crate::git_vcs::{find_repo_root, repo_relative_path, GitEntry, GitStatusKind};
+use crate::settings::{
+    DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings, MIN_WINDOW_SIZE,
+};
 use crate::vcs_view::{GitOpenAction, GitVcsTab};
 
 #[derive(Clone, Debug)]
@@ -152,27 +155,78 @@ pub struct MeldApp {
     next_id: u64,
     tabs: Vec<TabEntry>,
     active: usize,
-    dark_mode: bool,
+    settings: Settings,
+    settings_read_only: bool,
+    window_size_dirty: bool,
     pending_close_id: Option<u64>,
     pending_quit: bool,
     allow_close: bool,
 }
 
 impl MeldApp {
-    pub fn new(ctx: &egui::Context, initial: LaunchTarget) -> Self {
-        let dark_mode = true;
-        ctx.set_visuals(Visuals::dark());
+    pub fn new(ctx: &egui::Context, initial: LaunchTarget, loaded: LoadedSettings) -> Self {
+        apply_theme(ctx, loaded.settings.dark_mode);
         let mut app = Self {
             next_id: 1,
             tabs: Vec::new(),
             active: 0,
-            dark_mode,
+            settings: loaded.settings,
+            settings_read_only: loaded.load_failed,
+            window_size_dirty: false,
             pending_close_id: None,
             pending_quit: false,
             allow_close: false,
         };
         app.open_target(ctx, initial);
         app
+    }
+
+    fn prefs_snapshot(&self) -> (bool, FileDiffSettings, DirDiffSettings, GitVcsSettings) {
+        (
+            self.settings.dark_mode,
+            self.settings.file_diff,
+            self.settings.dir_diff,
+            self.settings.git_vcs,
+        )
+    }
+
+    fn persist_settings(&mut self) {
+        if self.settings_read_only {
+            return;
+        }
+        match self.settings.save() {
+            Ok(()) => self.window_size_dirty = false,
+            Err(err) => eprintln!("meldrs: warning: {err}"),
+        }
+    }
+
+    fn capture_window_size(&mut self, ctx: &egui::Context) {
+        let zoom = ctx.zoom_factor();
+        let size = ctx.input(|i| {
+            let vp = i.viewport();
+            // Preserve the normal unmaximized size and avoid Wayland's missing inner_rect
+            // (where inner_position is unsupported) while factoring out temporary UI zoom.
+            if vp.minimized == Some(true)
+                || vp.maximized == Some(true)
+                || vp.fullscreen == Some(true)
+            {
+                return None;
+            }
+            let rect = vp.inner_rect.unwrap_or_else(|| i.screen_rect());
+            Some(rect.size() * zoom)
+        });
+        if let Some(sz) = size {
+            if sz.x.is_finite()
+                && sz.y.is_finite()
+                && sz.x >= MIN_WINDOW_SIZE[0]
+                && sz.y >= MIN_WINDOW_SIZE[1]
+                && ((sz.x - self.settings.window_size[0]).abs() >= 1.0
+                    || (sz.y - self.settings.window_size[1]).abs() >= 1.0)
+            {
+                self.settings.window_size = [sz.x, sz.y];
+                self.window_size_dirty = true;
+            }
+        }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -235,13 +289,16 @@ impl MeldApp {
                     });
                 }
                 let title = names.join(" | ");
-                self.push_tab(id, Tab::FileDiff(Box::new(FileDiffTab::new(ctx, id, title, specs))));
+                let tab = FileDiffTab::new(ctx, id, title, specs, &self.settings.file_diff);
+                self.push_tab(id, Tab::FileDiff(Box::new(tab)));
             }
             LaunchTarget::Dirs { left, right } => {
-                self.push_tab(id, Tab::DirDiff(DirDiffTab::new(ctx, id, left, right)));
+                let tab = DirDiffTab::new(ctx, id, left, right, &self.settings.dir_diff);
+                self.push_tab(id, Tab::DirDiff(tab));
             }
             LaunchTarget::GitRepo(root) => {
-                self.push_tab(id, Tab::GitVcs(GitVcsTab::new(ctx, id, root)));
+                let tab = GitVcsTab::new(ctx, id, root, &self.settings.git_vcs);
+                self.push_tab(id, Tab::GitVcs(tab));
             }
             LaunchTarget::GitFile {
                 repo_root,
@@ -271,15 +328,14 @@ impl MeldApp {
                         reload_source: None,
                     },
                 ];
-                self.push_tab(
+                let tab = FileDiffTab::new(
+                    ctx,
                     id,
-                    Tab::FileDiff(Box::new(FileDiffTab::new(
-                        ctx,
-                        id,
-                        format!("HEAD <> {rel_path}"),
-                        specs,
-                    ))),
+                    format!("HEAD <> {rel_path}"),
+                    specs,
+                    &self.settings.file_diff,
                 );
+                self.push_tab(id, Tab::FileDiff(Box::new(tab)));
             }
         }
     }
@@ -309,7 +365,8 @@ impl MeldApp {
             }
         };
         let specs = vec![make_spec(action.left, "L"), make_spec(action.right, "R")];
-        self.push_tab(id, Tab::FileDiff(Box::new(FileDiffTab::new(ctx, id, rel, specs))));
+        let tab = FileDiffTab::new(ctx, id, rel, specs, &self.settings.file_diff);
+        self.push_tab(id, Tab::FileDiff(Box::new(tab)));
     }
 
     fn open_git_action(&mut self, ctx: &egui::Context, action: GitOpenAction) {
@@ -318,7 +375,8 @@ impl MeldApp {
         let abs_work = repo_root.join(&entry.rel_path);
         let title = entry.rel_path.clone();
         let specs = git_entry_specs(repo_root, entry, abs_work);
-        self.push_tab(id, Tab::FileDiff(Box::new(FileDiffTab::new(ctx, id, title, specs))));
+        let tab = FileDiffTab::new(ctx, id, title, specs, &self.settings.file_diff);
+        self.push_tab(id, Tab::FileDiff(Box::new(tab)));
     }
 
     fn request_close_tab(&mut self, index: usize) {
@@ -372,14 +430,10 @@ impl MeldApp {
                         add_launcher = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if self.dark_mode { "Light" } else { "Dark" };
+                        let label = if self.settings.dark_mode { "Light" } else { "Dark" };
                         if ui.button(label).clicked() {
-                            self.dark_mode = !self.dark_mode;
-                            ctx.set_visuals(if self.dark_mode {
-                                Visuals::dark()
-                            } else {
-                                Visuals::light()
-                            });
+                            self.settings.dark_mode = !self.settings.dark_mode;
+                            apply_theme(ctx, self.settings.dark_mode);
                         }
                     });
                 });
@@ -524,6 +578,9 @@ impl eframe::App for MeldApp {
             }
         }
 
+        let prefs_before = self.prefs_snapshot();
+        self.capture_window_size(ctx);
+
         self.show_tab_bar(ctx);
 
         let mut dir_action = None;
@@ -535,13 +592,21 @@ impl eframe::App for MeldApp {
                 if let Some(entry) = self.tabs.get_mut(self.active) {
                     match &mut entry.kind {
                         Tab::Launcher(state) => launched = show_launcher(ui, state, !modal_open),
-                        Tab::FileDiff(file_tab) => file_tab.show(ui),
-                        Tab::DirDiff(dir_tab) => dir_action = dir_tab.show(ui),
-                        Tab::GitVcs(vcs_tab) => git_action = vcs_tab.show(ui),
+                        Tab::FileDiff(file_tab) => file_tab.show(ui, &mut self.settings.file_diff),
+                        Tab::DirDiff(dir_tab) => {
+                            dir_action = dir_tab.show(ui, &mut self.settings.dir_diff)
+                        }
+                        Tab::GitVcs(vcs_tab) => {
+                            git_action = vcs_tab.show(ui, &mut self.settings.git_vcs)
+                        }
                     }
                 }
             });
         });
+
+        if self.prefs_snapshot() != prefs_before {
+            self.persist_settings();
+        }
 
         if let Some(target) = launched {
             let replace_idx = self.active;
@@ -560,6 +625,16 @@ impl eframe::App for MeldApp {
 
         self.show_unsaved_dialog(ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.window_size_dirty {
+            self.persist_settings();
+        }
+    }
+}
+
+fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
+    ctx.set_theme(if dark_mode { Theme::Dark } else { Theme::Light });
 }
 
 fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter: bool) -> Option<LaunchTarget> {

@@ -163,29 +163,7 @@ impl TextBuffer {
     }
 
     pub fn save_to_path(&mut self, path: &Path) -> io::Result<()> {
-        let target = match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)?,
-            _ => path.to_path_buf(),
-        };
-        let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
-        let parent = target
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let (tmp_path, file) = create_sibling_temp(parent)?;
-        let write_result = (|| -> io::Result<()> {
-            if let Some(perms) = existing_perms {
-                file.set_permissions(perms)?;
-            }
-            let mut writer = BufWriter::new(file);
-            self.rope.write_to(&mut writer)?;
-            writer.flush()?;
-            fs::rename(&tmp_path, &target)
-        })();
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+        write_file_atomic(path, false, |writer| self.rope.write_to(writer))?;
         self.saved_undo_depth = Some(self.undo.len());
         Ok(())
     }
@@ -824,6 +802,57 @@ fn find_in_line(
         }
     }
     best
+}
+
+/// Atomically writes `path` via a sibling temporary file, resolving symlinks
+/// before choosing the parent directory so targets and permissions are preserved.
+pub fn write_file_atomic(
+    path: &Path,
+    create_parents: bool,
+    write_fn: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
+            Ok(resolved) => resolved,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let link = fs::read_link(path)?;
+                if link.is_absolute() {
+                    link
+                } else {
+                    path.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link)
+                }
+            }
+            Err(err) => return Err(err),
+        },
+        _ => path.to_path_buf(),
+    };
+    let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if create_parents {
+        fs::create_dir_all(parent)?;
+    }
+    let (tmp_path, file) = create_sibling_temp(parent)?;
+    let write_result = (|| -> io::Result<()> {
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms)?;
+        }
+        let mut writer = BufWriter::new(file);
+        write_fn(&mut writer)?;
+        writer.flush()?;
+        writer.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
+        fs::rename(&tmp_path, &target)
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn create_sibling_temp(dir: &Path) -> io::Result<(PathBuf, File)> {

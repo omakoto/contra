@@ -10,13 +10,15 @@ use imara_diff::intern::{InternedInput, TokenSource};
 use imara_diff::{diff, Algorithm};
 use ropey::iter::Lines;
 use ropey::{Rope, RopeSlice};
+use serde::{Deserialize, Serialize};
 
 use crate::text_buf::{diff_line_count_of_rope, rope_slice_stripped};
 
 const MAX_INLINE_CHUNK_LINES: usize = 64;
 const MAX_INLINE_CHUNK_BYTES: usize = 16 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffAlgorithmChoice {
     Histogram,
     Myers,

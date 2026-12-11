@@ -11,6 +11,7 @@ use crate::dir_diff::{
     collect_changed_dir_paths, flatten_tree, populate_one_side_children, spawn_dir_scan,
     DirCompareOptions, DirCounts, DirFilter, DirNode, DirScanHandle, EntryStatus, FlatDirRow,
 };
+use crate::settings::DirDiffSettings;
 use crate::theme::Palette;
 
 pub struct DirOpenAction {
@@ -38,10 +39,26 @@ pub struct DirDiffTab {
 }
 
 impl DirDiffTab {
-    pub fn new(ctx: &egui::Context, id_seed: u64, left_root: PathBuf, right_root: PathBuf) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        id_seed: u64,
+        left_root: PathBuf,
+        right_root: PathBuf,
+        prefs: &DirDiffSettings,
+    ) -> Self {
         let ln = crate::path_display_name(&left_root);
         let rn = crate::path_display_name(&right_root);
-        let options = DirCompareOptions::default();
+        let options = DirCompareOptions {
+            quick_stat: prefs.quick_stat,
+            skip_git_dir: prefs.skip_git_dir,
+        };
+        let filter = DirFilter {
+            show_same: prefs.show_same,
+            show_modified: prefs.show_modified,
+            show_left_only: prefs.show_left_only,
+            show_right_only: prefs.show_right_only,
+            query: String::new(),
+        };
         let scan = spawn_dir_scan(ctx.clone(), left_root.clone(), right_root.clone(), options);
         Self {
             id: Id::new(("dir_diff_tab", id_seed)),
@@ -49,7 +66,7 @@ impl DirDiffTab {
             left_root,
             right_root,
             options,
-            filter: DirFilter::default(),
+            filter,
             nodes: Vec::new(),
             counts: DirCounts::default(),
             elapsed_ms: 0.0,
@@ -177,10 +194,23 @@ impl DirDiffTab {
         (rescan, refilter)
     }
 
-    pub fn show(&mut self, ui: &mut Ui) -> Option<DirOpenAction> {
+    fn prefs(&self) -> DirDiffSettings {
+        DirDiffSettings {
+            quick_stat: self.options.quick_stat,
+            skip_git_dir: self.options.skip_git_dir,
+            show_same: self.filter.show_same,
+            show_modified: self.filter.show_modified,
+            show_left_only: self.filter.show_left_only,
+            show_right_only: self.filter.show_right_only,
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, prefs: &mut DirDiffSettings) -> Option<DirOpenAction> {
         self.poll_scan(ui.ctx());
         let palette = Palette::for_visuals(ui.visuals());
+        let prefs_before = self.prefs();
         let (rescan, refilter) = self.show_toolbar(ui, &palette);
+        prefs.merge_diff(prefs_before, self.prefs());
         if let Some(err) = &self.scan_error {
             ui.colored_label(palette.status_error, err);
         }

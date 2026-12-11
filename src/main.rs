@@ -5,6 +5,7 @@ mod dir_diff;
 mod dir_view;
 mod editor_pane;
 mod git_vcs;
+mod settings;
 mod syntax;
 mod text_buf;
 mod theme;
@@ -17,6 +18,7 @@ use clap::Parser;
 use eframe::egui;
 
 use crate::app::{LaunchTarget, MeldApp};
+use crate::settings::{Settings, MIN_WINDOW_SIZE};
 
 pub fn path_display_name(path: &Path) -> String {
     path.file_name()
@@ -50,18 +52,19 @@ fn main() -> ExitCode {
         }
     };
 
+    let loaded_settings = Settings::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("meldrs")
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([640.0, 400.0]),
+            .with_inner_size(loaded_settings.settings.window_size)
+            .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
     };
 
     match eframe::run_native(
         "meldrs",
         options,
-        Box::new(move |cc| Ok(Box::new(MeldApp::new(&cc.egui_ctx, target)))),
+        Box::new(move |cc| Ok(Box::new(MeldApp::new(&cc.egui_ctx, target, loaded_settings)))),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

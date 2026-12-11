@@ -18,6 +18,7 @@ use crate::diff_engine::{
 };
 use crate::editor_pane::{editor_row_height, EditorPane, PaneRenderOutput, RowDecoration};
 use crate::git_vcs::read_git_blob;
+use crate::settings::FileDiffSettings;
 use crate::text_buf::{LoadOutcome, TextBuffer};
 use crate::theme::{ChunkVisual, Palette};
 
@@ -188,7 +189,13 @@ pub struct FileDiffTab {
 }
 
 impl FileDiffTab {
-    pub fn new(ctx: &egui::Context, id_seed: u64, title: String, specs: Vec<PaneSpec>) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        id_seed: u64,
+        title: String,
+        specs: Vec<PaneSpec>,
+        prefs: &FileDiffSettings,
+    ) -> Self {
         let dark_mode = ctx.style().visuals.dark_mode;
         let pane_count = specs.len();
         let mut panes = Vec::with_capacity(pane_count);
@@ -228,6 +235,10 @@ impl FileDiffTab {
             Some(spawn_file_loader(ctx.clone(), file_jobs))
         };
 
+        let options = DiffOptions {
+            algorithm: prefs.algorithm,
+            ignore_whitespace: prefs.ignore_whitespace,
+        };
         let mut tab = Self {
             id: Id::new(("file_diff_tab", id_seed)),
             title,
@@ -235,20 +246,20 @@ impl FileDiffTab {
             sources,
             loader_rx,
             diff_worker: DiffWorker::new(ctx.clone()),
-            options: DiffOptions::default(),
-            lock_scroll: true,
+            options,
+            lock_scroll: prefs.lock_scroll,
             view: DiffPresentation {
                 pairs: vec![Vec::new(); pane_count.saturating_sub(1)],
                 inline_cache: HashMap::new(),
                 nav_items: Vec::new(),
                 active_nav: None,
-                show_inline: true,
+                show_inline: prefs.show_inline,
                 applied_generation: 0,
             },
             next_generation: 1,
             min_generation: 1,
             diff_revisions: vec![0; pane_count],
-            diff_options_applied: DiffOptions::default(),
+            diff_options_applied: options,
             diff_elapsed_ms: 0.0,
             diff_pending: false,
             diffmap_cache: [CachedDiffMap::default(), CachedDiffMap::default()],
@@ -260,7 +271,7 @@ impl FileDiffTab {
             find_open: false,
             find_focus_pending: false,
             find_query: String::new(),
-            find_case_sensitive: false,
+            find_case_sensitive: prefs.find_case_sensitive,
             find_not_found: false,
             status_message: None,
             pending_jump_first: false,
@@ -571,18 +582,30 @@ impl FileDiffTab {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) {
+    fn prefs(&self) -> FileDiffSettings {
+        FileDiffSettings {
+            algorithm: self.options.algorithm,
+            ignore_whitespace: self.options.ignore_whitespace,
+            show_inline: self.view.show_inline,
+            lock_scroll: self.lock_scroll,
+            find_case_sensitive: self.find_case_sensitive,
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, prefs: &mut FileDiffSettings) {
         let pane_count = self.panes.len();
         if pane_count < 2 {
             return;
         }
         self.poll_background();
         let palette = Palette::for_visuals(ui.visuals());
+        let prefs_before = self.prefs();
 
         self.show_toolbar(ui, &palette);
         if self.find_open {
             self.show_find_bar(ui, &palette);
         }
+        prefs.merge_diff(prefs_before, self.prefs());
         ui.separator();
 
         let font_id = FontId::monospace(13.0);

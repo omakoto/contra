@@ -12,6 +12,8 @@ eframe = { version = "0.31", default-features = false, features = ["default_font
 imara-diff = "0.1.8"
 rayon = "1.10"
 ropey = { version = "1.6", default-features = false, features = ["simd", "cr_lines"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 
 [dev-dependencies]

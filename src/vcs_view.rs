@@ -6,6 +6,7 @@ use eframe::egui::{
 };
 
 use crate::git_vcs::{spawn_status_scan, GitEntry, GitScanResult, GitStatusKind};
+use crate::settings::GitVcsSettings;
 use crate::theme::Palette;
 
 pub struct GitOpenAction {
@@ -31,7 +32,7 @@ pub struct GitVcsTab {
 }
 
 impl GitVcsTab {
-    pub fn new(ctx: &egui::Context, id_seed: u64, repo_root: PathBuf) -> Self {
+    pub fn new(ctx: &egui::Context, id_seed: u64, repo_root: PathBuf, prefs: &GitVcsSettings) -> Self {
         let name = crate::path_display_name(&repo_root);
         let scan_rx = spawn_status_scan(ctx.clone(), repo_root.clone());
         Self {
@@ -43,10 +44,10 @@ impl GitVcsTab {
             error: None,
             elapsed_ms: 0.0,
             scan_rx: Some(scan_rx),
-            show_modified: true,
-            show_added: true,
-            show_deleted: true,
-            show_conflicted: true,
+            show_modified: prefs.show_modified,
+            show_added: prefs.show_added,
+            show_deleted: prefs.show_deleted,
+            show_conflicted: prefs.show_conflicted,
             query: String::new(),
             selected: None,
         }
@@ -151,10 +152,21 @@ impl GitVcsTab {
         (refresh, refilter)
     }
 
-    pub fn show(&mut self, ui: &mut Ui) -> Option<GitOpenAction> {
+    fn prefs(&self) -> GitVcsSettings {
+        GitVcsSettings {
+            show_modified: self.show_modified,
+            show_added: self.show_added,
+            show_deleted: self.show_deleted,
+            show_conflicted: self.show_conflicted,
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, prefs: &mut GitVcsSettings) -> Option<GitOpenAction> {
         self.poll_scan();
         let palette = Palette::for_visuals(ui.visuals());
+        let prefs_before = self.prefs();
         let (refresh, refilter) = self.show_toolbar(ui, &palette);
+        prefs.merge_diff(prefs_before, self.prefs());
 
         ui.label(
             RichText::new(self.repo_root.display().to_string())
