@@ -63,8 +63,12 @@ meldrs src/main.rs
 
 ## Shortcuts
 
-- **Tabs**: `Ctrl+N` new comparison tab, `Ctrl+W` close active tab.
-- **Focused editor pane**: `Ctrl+S` save pane, `Ctrl+Shift+S` save all dirty panes, `Ctrl+Z` undo, `Ctrl+Shift+Z` / `Ctrl+Y` redo, `Ctrl+F` find (`Enter` / `Shift+Enter` next/previous match, `Esc` close), `Alt+Up` / `Alt+Down` previous/next diff chunk, `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` select/clipboard actions.
+Matches Meld's default accelerators for implemented actions:
+
+- **Window / tabs**: `Ctrl+N` new comparison tab, `Ctrl+W` close active tab, `Ctrl+Q` quit, `Ctrl+PageUp` / `Ctrl+PageDown` previous/next tab, `Alt+1`–`Alt+9` and `Alt+0` jump to tabs 1–10.
+- **View actions**: `Ctrl+R` / `F5` reload or refresh, `Escape` close find bar or cancel a running directory scan, `F9` toggle outer diffmap overview strips.
+- **File navigation & search**: `Alt+Up` / `Ctrl+E` previous change, `Alt+Down` / `Ctrl+D` next change, `Ctrl+J` / `Ctrl+K` previous/next conflict (3-way), `Alt+PageUp` / `Alt+PageDown` previous/next pane, `Alt+\` swap panes (2-way), `Ctrl+F` find (`Enter` / `Shift+Enter` inside find bar), `Ctrl+G` / `F3` find next, `Ctrl+Shift+G` / `Shift+F3` find previous.
+- **Editing & chunk actions**: `Ctrl+S` save focused pane, `Ctrl+Shift+L` save all dirty panes, `Ctrl+Z` undo, `Ctrl+Shift+Z` (or `Ctrl+Y`) redo, `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` select/clipboard, `Alt+Left` / `Alt+Right` push chunk left/right, `Alt+Shift+Right` / `Alt+Shift+Left` pull chunk from left/right pane into the focused pane, `Alt+[` / `Alt+]` copy chunk left/right above target, `Alt+;` / `Alt+'` copy chunk left/right below target, `Alt+Delete` delete chunk in focused pane.
 - **Directory and Git lists**: `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` navigate rows (`Left`/`Right` collapse/expand directories); double-click or `Enter` toggles directories or opens the selected file diff tab.
 
 ## Syntax Highlighting

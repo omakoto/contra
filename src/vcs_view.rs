@@ -180,7 +180,7 @@ impl GitVcsTab {
         );
         ui.separator();
 
-        if refresh {
+        if refresh || crate::refresh_shortcut_pressed(ui) {
             self.refresh(ui.ctx());
         } else if refilter {
             self.rebuild_filter();

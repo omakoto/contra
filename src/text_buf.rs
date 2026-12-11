@@ -180,6 +180,10 @@ impl TextBuffer {
         self.line_ending
     }
 
+    pub fn ends_with_eol(&self) -> bool {
+        rope_ends_with_eol(&self.rope)
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.saved_undo_depth != Some(self.undo.len())
     }

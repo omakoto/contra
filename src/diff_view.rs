@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use eframe::egui::epaint::{CubicBezierShape, Mesh, Vertex, WHITE_UV};
 use eframe::egui::{
-    self, vec2, Align, Button, Color32, ComboBox, CursorIcon, FontId, Id, Key, Layout, Pos2, Rect,
-    RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    self, vec2, Align, Button, Color32, ComboBox, CursorIcon, FontId, Id, Key, Layout, Modifiers,
+    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
 use rayon::prelude::*;
 
@@ -58,12 +58,40 @@ struct LoadedPane {
     force_read_only: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HunkAction {
-    CopyLeftToRight { pair: usize, chunk: usize },
-    CopyRightToLeft { pair: usize, chunk: usize },
-    DeleteLeft { pair: usize, chunk: usize },
-    DeleteRight { pair: usize, chunk: usize },
+    Replace { pair: usize, chunk: usize, left_to_right: bool },
+    CopyUp { pair: usize, chunk: usize, left_to_right: bool },
+    CopyDown { pair: usize, chunk: usize, left_to_right: bool },
+    Delete { pair: usize, chunk: usize, left_side: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkShortcut {
+    PushLeft,
+    PushRight,
+    PullLeft,
+    PullRight,
+    CopyLeftUp,
+    CopyRightUp,
+    CopyLeftDown,
+    CopyRightDown,
+    Delete,
+}
+
+#[derive(Clone, Copy)]
+enum TabShortcut {
+    Find,
+    FindNext(bool),
+    Save,
+    SaveAll,
+    Refresh,
+    StepChange(i32),
+    StepConflict(i32),
+    StepPane(isize),
+    Chunk(ChunkShortcut),
+    ToggleOverviewMap,
+    SwapTwoPanes,
 }
 
 #[derive(Default)]
@@ -166,6 +194,7 @@ pub struct FileDiffTab {
     diff_worker: DiffWorker,
     options: DiffOptions,
     lock_scroll: bool,
+    show_overview_map: bool,
     view: DiffPresentation,
     next_generation: u64,
     min_generation: u64,
@@ -182,6 +211,7 @@ pub struct FileDiffTab {
     last_viewport_h: f32,
     find_open: bool,
     find_focus_pending: bool,
+    find_input_focused: bool,
     find_query: String,
     find_case_sensitive: bool,
     find_not_found: bool,
@@ -254,6 +284,7 @@ impl FileDiffTab {
             diff_worker: DiffWorker::new(ctx.clone()),
             options,
             lock_scroll: prefs.lock_scroll,
+            show_overview_map: true,
             view: DiffPresentation {
                 pairs: vec![Vec::new(); pane_count.saturating_sub(1)],
                 inline_cache: HashMap::new(),
@@ -277,6 +308,7 @@ impl FileDiffTab {
             last_viewport_h: 400.0,
             find_open: false,
             find_focus_pending: false,
+            find_input_focused: false,
             find_query: String::new(),
             find_case_sensitive: prefs.find_case_sensitive,
             find_not_found: false,
@@ -338,6 +370,19 @@ impl FileDiffTab {
             .request(generation, ropes, revisions, self.options, debounce);
     }
 
+    fn clear_diff_state(&mut self) {
+        self.min_generation = self.next_generation;
+        self.next_generation += 1;
+        for chunks in &mut self.view.pairs {
+            chunks.clear();
+        }
+        self.view.inline_cache.clear();
+        self.view.nav_items.clear();
+        self.view.active_nav = None;
+        self.view.applied_generation = 0;
+        self.diffmap_cache = [CachedDiffMap::default(), CachedDiffMap::default()];
+    }
+
     fn reload_files(&mut self, ctx: &egui::Context) {
         let jobs: Vec<(usize, PaneSource)> = self
             .sources
@@ -348,15 +393,7 @@ impl FileDiffTab {
         if jobs.is_empty() {
             return;
         }
-        self.min_generation = self.next_generation;
-        self.next_generation += 1;
-        for chunks in &mut self.view.pairs {
-            chunks.clear();
-        }
-        self.view.inline_cache.clear();
-        self.view.nav_items.clear();
-        self.view.active_nav = None;
-        self.view.applied_generation = 0;
+        self.clear_diff_state();
         for (i, _) in &jobs {
             self.panes[*i].loading = true;
         }
@@ -450,6 +487,8 @@ impl FileDiffTab {
 
     fn close_find_bar(&mut self) {
         self.find_open = false;
+        self.find_focus_pending = false;
+        self.find_input_focused = false;
         self.find_not_found = false;
         self.needs_focus = true;
         for pane in &mut self.panes {
@@ -457,17 +496,188 @@ impl FileDiffTab {
         }
     }
 
-    fn jump_to_nav(&mut self, nav_idx: usize) {
-        let Some(&(pair_idx, chunk_idx)) = self.view.nav_items.get(nav_idx) else {
+    fn run_find(&mut self, backwards: bool) {
+        if self.find_query.is_empty() {
+            self.find_open = true;
+            self.find_focus_pending = true;
+            return;
+        }
+        let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
+        let found = self.panes[idx].find(&self.find_query, self.find_case_sensitive, backwards);
+        self.find_not_found = !found;
+    }
+
+    fn step_conflict(&mut self, delta: i32) {
+        let clusters = conflict_nav_clusters(self.panes.len(), &self.view.pairs, &self.view.nav_items);
+        if clusters.is_empty() {
+            return;
+        }
+        let target = match (self.view.active_nav, delta >= 0) {
+            (Some(cur), true) => clusters
+                .iter()
+                .find(|&&(first, _)| first > cur)
+                .unwrap_or(&clusters[0])
+                .0,
+            (Some(cur), false) => clusters
+                .iter()
+                .rev()
+                .find(|&&(_, last)| last < cur)
+                .unwrap_or(clusters.last().unwrap())
+                .0,
+            (None, true) => clusters[0].0,
+            (None, false) => clusters.last().unwrap().0,
+        };
+        self.jump_to_nav(target);
+    }
+
+    fn step_pane(&mut self, delta: isize) {
+        let max_idx = self.panes.len().saturating_sub(1) as isize;
+        let next = (self.focused_pane as isize + delta).clamp(0, max_idx) as usize;
+        if next != self.focused_pane {
+            self.focused_pane = next;
+            self.needs_focus = true;
+        }
+    }
+
+    fn swap_two_panes(&mut self) {
+        if self.panes.len() != 2 || self.is_loading() {
+            return;
+        }
+        self.panes.swap(0, 1);
+        for pane in &mut self.panes {
+            // Re-apply each pane's carried offset because ScrollArea state is keyed by slot index.
+            let (sx, sy) = (pane.scroll_x, pane.scroll_y);
+            pane.set_scroll_x(sx);
+            pane.set_scroll_y(sy);
+        }
+        self.sources.swap(0, 1);
+        self.last_scroll_y.swap(0, 1);
+        self.last_scroll_x.swap(0, 1);
+        self.focused_pane = 1 - self.focused_pane;
+        self.title = format!("{} | {}", self.panes[0].label, self.panes[1].label);
+        self.clear_diff_state();
+        self.needs_focus = true;
+        self.schedule_diff(Duration::ZERO);
+    }
+
+    fn chunk_at_pane_cursor(&self, pair: usize, left_side: bool, pane_idx: usize) -> Option<usize> {
+        let pane = &self.panes[pane_idx];
+        chunk_at_line(
+            &self.view.pairs[pair],
+            left_side,
+            pane.cursor.line,
+            pane.buf.diff_line_count(),
+            pane.buf.ends_with_eol(),
+        )
+    }
+
+    fn resolve_chunk_shortcut(&self, shortcut: ChunkShortcut) -> Option<HunkAction> {
+        let pane_count = self.panes.len();
+        let focused = self.focused_pane.min(pane_count.saturating_sub(1));
+        if shortcut == ChunkShortcut::Delete {
+            let preferred_pair = self.view.active_nav.and_then(|n| self.view.nav_items.get(n)).map(|&(p, _)| p);
+            let candidates: [Option<(usize, bool)>; 2] = if pane_count == 3 && focused == 1 {
+                if preferred_pair == Some(1) {
+                    [Some((1, true)), Some((0, false))]
+                } else {
+                    [Some((0, false)), Some((1, true))]
+                }
+            } else if focused == 0 {
+                [Some((0, true)), None]
+            } else {
+                [Some((focused - 1, false)), None]
+            };
+            for (pair, left_side) in candidates.into_iter().flatten() {
+                if let Some(chunk) = self.chunk_at_pane_cursor(pair, left_side, focused) {
+                    if !self.view.pairs[pair][chunk].side(left_side).is_empty() {
+                        return Some(HunkAction::Delete {
+                            pair,
+                            chunk,
+                            left_side,
+                        });
+                    }
+                }
+            }
+            return None;
+        }
+        let (src, dst) = action_panes_for_chunk_shortcut(pane_count, focused, shortcut)?;
+        let pair = src.min(dst);
+        let left_to_right = src < dst;
+        let focused_is_left = focused == pair;
+        let chunk = self.chunk_at_pane_cursor(pair, focused_is_left, focused)?;
+        Some(match shortcut {
+            ChunkShortcut::PushLeft
+            | ChunkShortcut::PushRight
+            | ChunkShortcut::PullLeft
+            | ChunkShortcut::PullRight => HunkAction::Replace {
+                pair,
+                chunk,
+                left_to_right,
+            },
+            ChunkShortcut::CopyLeftUp | ChunkShortcut::CopyRightUp => HunkAction::CopyUp {
+                pair,
+                chunk,
+                left_to_right,
+            },
+            ChunkShortcut::CopyLeftDown | ChunkShortcut::CopyRightDown => HunkAction::CopyDown {
+                pair,
+                chunk,
+                left_to_right,
+            },
+            ChunkShortcut::Delete => unreachable!(),
+        })
+    }
+
+    fn handle_shortcuts(&mut self, ui: &Ui) {
+        if !ui.is_enabled() {
+            return;
+        }
+        let Some(shortcut) = poll_tab_shortcut(ui, self.find_input_focused) else {
             return;
         };
-        let Some((left_line, right_line)) = self
-            .view
-            .pairs
-            .get(pair_idx)
-            .and_then(|p| p.get(chunk_idx))
-            .map(|c| (c.left.start, c.right.start))
-        else {
+        match shortcut {
+            TabShortcut::Find => {
+                self.find_open = true;
+                self.find_focus_pending = true;
+            }
+            TabShortcut::FindNext(backwards) => self.run_find(backwards),
+            TabShortcut::Save => self.save_focused(),
+            TabShortcut::SaveAll => {
+                self.save_all();
+            }
+            TabShortcut::Refresh => self.reload_files(ui.ctx()),
+            TabShortcut::StepChange(delta) => {
+                self.step_nav(delta);
+                ui.ctx().request_repaint();
+            }
+            TabShortcut::StepConflict(delta) => {
+                self.step_conflict(delta);
+                ui.ctx().request_repaint();
+            }
+            TabShortcut::StepPane(delta) => {
+                self.step_pane(delta);
+                ui.ctx().request_repaint();
+            }
+            TabShortcut::Chunk(chunk_shortcut) => {
+                if let Some(action) = self.resolve_chunk_shortcut(chunk_shortcut) {
+                    self.apply_action(action);
+                }
+            }
+            TabShortcut::ToggleOverviewMap => {
+                self.show_overview_map = !self.show_overview_map;
+            }
+            TabShortcut::SwapTwoPanes => self.swap_two_panes(),
+        }
+    }
+
+    fn nav_chunk_starts(&self, nav_idx: usize) -> Option<(usize, usize, usize)> {
+        let &(pair_idx, chunk_idx) = self.view.nav_items.get(nav_idx)?;
+        let chunk = self.view.pairs.get(pair_idx)?.get(chunk_idx)?;
+        Some((pair_idx, chunk.left.start, chunk.right.start))
+    }
+
+    fn jump_to_nav(&mut self, nav_idx: usize) {
+        let Some((pair_idx, left_line, right_line)) = self.nav_chunk_starts(nav_idx) else {
             return;
         };
         self.view.active_nav = Some(nav_idx);
@@ -496,6 +706,10 @@ impl FileDiffTab {
 
     fn save_focused(&mut self) {
         let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
+        if self.panes[idx].loading {
+            self.status_message = Some("Pane is still loading.".into());
+            return;
+        }
         if !self.panes[idx].can_save() {
             self.status_message = Some("Focused pane is read-only or has no file path.".into());
             return;
@@ -516,7 +730,7 @@ impl FileDiffTab {
         let mut saved = 0usize;
         let mut errors = Vec::new();
         for pane in &mut self.panes {
-            if pane.buf.is_dirty() {
+            if pane.buf.is_dirty() && !pane.loading {
                 if !pane.can_save() {
                     errors.push(format!("{} cannot be saved", pane.label));
                     continue;
@@ -544,23 +758,44 @@ impl FileDiffTab {
             return;
         }
         let changed = match action {
-            HunkAction::CopyLeftToRight { pair, chunk } => {
-                let c = self.view.pairs[pair][chunk].clone();
-                let raw = self.panes[pair].buf.line_range_raw(c.left);
-                self.panes[pair + 1].apply_hunk(c.right, &raw)
+            HunkAction::Replace {
+                pair,
+                chunk,
+                left_to_right,
             }
-            HunkAction::CopyRightToLeft { pair, chunk } => {
-                let c = self.view.pairs[pair][chunk].clone();
-                let raw = self.panes[pair + 1].buf.line_range_raw(c.right);
-                self.panes[pair].apply_hunk(c.left, &raw)
+            | HunkAction::CopyUp {
+                pair,
+                chunk,
+                left_to_right,
             }
-            HunkAction::DeleteLeft { pair, chunk } => {
-                let c = self.view.pairs[pair][chunk].clone();
-                self.panes[pair].apply_hunk(c.left, "")
+            | HunkAction::CopyDown {
+                pair,
+                chunk,
+                left_to_right,
+            } => {
+                let (src, dst) = if left_to_right { (pair, pair + 1) } else { (pair + 1, pair) };
+                let c = &self.view.pairs[pair][chunk];
+                let raw = self.panes[src].buf.line_range_raw(c.side(left_to_right).clone());
+                let dst_range = c.side(!left_to_right);
+                match action {
+                    HunkAction::Replace { .. } => self.panes[dst].apply_hunk(dst_range.clone(), &raw),
+                    HunkAction::CopyUp { .. } => {
+                        !raw.is_empty() && self.panes[dst].apply_hunk(dst_range.start..dst_range.start, &raw)
+                    }
+                    HunkAction::CopyDown { .. } => {
+                        !raw.is_empty() && self.panes[dst].apply_hunk(dst_range.end..dst_range.end, &raw)
+                    }
+                    HunkAction::Delete { .. } => unreachable!(),
+                }
             }
-            HunkAction::DeleteRight { pair, chunk } => {
-                let c = self.view.pairs[pair][chunk].clone();
-                self.panes[pair + 1].apply_hunk(c.right, "")
+            HunkAction::Delete {
+                pair,
+                chunk,
+                left_side,
+            } => {
+                let pane_idx = if left_side { pair } else { pair + 1 };
+                let target = self.view.pairs[pair][chunk].side(left_side).clone();
+                !target.is_empty() && self.panes[pane_idx].apply_hunk(target, "")
             }
         };
         if changed {
@@ -620,7 +855,10 @@ impl FileDiffTab {
         self.show_toolbar(ui, &palette);
         if self.find_open {
             self.show_find_bar(ui, &palette);
+        } else {
+            self.find_input_focused = false;
         }
+        self.handle_shortcuts(ui);
         prefs.merge_diff(prefs_before, self.prefs());
         ui.separator();
 
@@ -641,28 +879,28 @@ impl FileDiffTab {
 
         let full = ui.available_rect_before_wrap();
         let (left_map_rect, right_map_rect, pane_rects, link_rects) =
-            compute_diff_layout(full, pane_count);
+            compute_diff_layout(full, pane_count, self.show_overview_map);
         // Reserve the entire layout block so enclosing panels track bounds accurately.
         ui.allocate_rect(full, Sense::hover());
 
         let stale = self.diff_stale();
         let mut outputs: Vec<PaneRenderOutput> = Vec::with_capacity(pane_count);
         let mut any_edited = false;
-        let mut save_focused = false;
-        let mut save_all = false;
-        let mut nav_delta = 0i32;
 
-        let focus_target = (self.needs_focus && ui.is_enabled() && !self.find_open).then_some(
-            self.focused_pane.min(pane_count.saturating_sub(1)),
-        );
+        let focus_target = (self.needs_focus
+            && ui.is_enabled()
+            && !self.find_input_focused
+            && !self.find_focus_pending)
+            .then_some(self.focused_pane.min(pane_count.saturating_sub(1)));
         if focus_target.is_some() {
             self.needs_focus = false;
         }
+        let header_focused = focus_target.unwrap_or(self.focused_pane);
         for (pane_idx, &area) in pane_rects.iter().enumerate() {
             let editor_rect = show_pane_header(
                 ui,
                 &self.panes[pane_idx],
-                pane_idx == self.focused_pane,
+                pane_idx == header_focused,
                 area,
                 &palette,
             );
@@ -678,19 +916,10 @@ impl FileDiffTab {
                 focus_target == Some(pane_idx),
                 |row| view.decorate_row(pane_idx, row, stale, &palette),
             );
-            if out.focused {
+            if focus_target.is_none() && out.focused {
                 self.focused_pane = pane_idx;
             }
             any_edited |= out.edited;
-            save_focused |= out.save_requested;
-            save_all |= out.save_all_requested;
-            if out.find_requested {
-                self.find_open = true;
-                self.find_focus_pending = true;
-            }
-            if out.nav_chunk != 0 {
-                nav_delta = out.nav_chunk;
-            }
             self.last_viewport_h = out.viewport_rect.height().max(est_row_h);
             self.last_row_height = out.row_height;
             outputs.push(out);
@@ -718,38 +947,35 @@ impl FileDiffTab {
             );
         }
 
-        let left_strip = Rect::from_min_max(
-            Pos2::new(left_map_rect.left(), outputs[0].viewport_rect.top()),
-            Pos2::new(left_map_rect.right(), outputs[0].viewport_rect.bottom()),
-        );
-        self.paint_diffmap(ui, 0, 0, 0, true, left_strip, &outputs[0], &palette);
+        if self.show_overview_map {
+            let left_strip = Rect::from_min_max(
+                Pos2::new(left_map_rect.left(), outputs[0].viewport_rect.top()),
+                Pos2::new(left_map_rect.right(), outputs[0].viewport_rect.bottom()),
+            );
+            self.paint_diffmap(ui, 0, 0, 0, true, left_strip, &outputs[0], &palette);
 
-        let last_pane = pane_count - 1;
-        let last_pair = self.view.pairs.len() - 1;
-        let right_strip = Rect::from_min_max(
-            Pos2::new(right_map_rect.left(), outputs[last_pane].viewport_rect.top()),
-            Pos2::new(right_map_rect.right(), outputs[last_pane].viewport_rect.bottom()),
-        );
-        self.paint_diffmap(ui, 1, last_pane, last_pair, false, right_strip, &outputs[last_pane], &palette);
+            let last_pane = pane_count - 1;
+            let last_pair = self.view.pairs.len() - 1;
+            let right_strip = Rect::from_min_max(
+                Pos2::new(right_map_rect.left(), outputs[last_pane].viewport_rect.top()),
+                Pos2::new(right_map_rect.right(), outputs[last_pane].viewport_rect.bottom()),
+            );
+            self.paint_diffmap(ui, 1, last_pane, last_pair, false, right_strip, &outputs[last_pane], &palette);
+        }
 
         self.sync_scrolls(ui.ctx(), &outputs);
 
         if let Some(nav_idx) = clicked_nav {
             self.view.active_nav = Some(nav_idx);
+            if let Some((pair_idx, left_line, right_line)) = self.nav_chunk_starts(nav_idx) {
+                self.panes[pair_idx].move_cursor_to_line(left_line);
+                self.panes[pair_idx + 1].move_cursor_to_line(right_line);
+            }
         }
         if let Some(action) = pending_action {
             self.apply_action(action);
         } else if any_edited {
             self.schedule_diff(EDIT_DIFF_DEBOUNCE);
-        }
-        if save_all {
-            self.save_all();
-        } else if save_focused {
-            self.save_focused();
-        }
-        if nav_delta != 0 {
-            self.step_nav(nav_delta);
-            ui.ctx().request_repaint();
         }
     }
 
@@ -771,13 +997,15 @@ impl FileDiffTab {
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!self.view.nav_items.is_empty(), Button::new("Prev (Alt+Up)"))
+                .add_enabled(!self.view.nav_items.is_empty(), Button::new("Prev"))
+                .on_hover_text("Previous change (Alt+Up / Ctrl+E)")
                 .clicked()
             {
                 step = -1;
             }
             if ui
-                .add_enabled(!self.view.nav_items.is_empty(), Button::new("Next (Alt+Down)"))
+                .add_enabled(!self.view.nav_items.is_empty(), Button::new("Next"))
+                .on_hover_text("Next change (Alt+Down / Ctrl+D)")
                 .clicked()
             {
                 step = 1;
@@ -913,6 +1141,7 @@ impl FileDiffTab {
                 resp.request_focus();
                 self.find_focus_pending = false;
             }
+            self.find_input_focused = resp.has_focus();
             if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 run_search = Some(ui.input(|i| i.modifiers.shift));
                 resp.request_focus();
@@ -927,14 +1156,18 @@ impl FileDiffTab {
             if self.find_not_found {
                 ui.label(RichText::new("No match").color(palette.status_error));
             }
-            if ui.button("×").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+            if ui.button("×").clicked()
+                || (ui.is_enabled() && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Escape)))
+            {
                 close = true;
             }
         });
         if let Some(backwards) = run_search {
-            let found =
-                self.panes[self.focused_pane].find(&self.find_query, self.find_case_sensitive, backwards);
-            self.find_not_found = !self.find_query.is_empty() && !found;
+            if self.find_query.is_empty() {
+                self.find_not_found = false;
+            } else {
+                self.run_find(backwards);
+            }
         }
         if close {
             self.close_find_bar();
@@ -1174,15 +1407,20 @@ impl FileDiffTab {
     }
 }
 
-fn compute_diff_layout(full: Rect, pane_count: usize) -> (Rect, Rect, Vec<Rect>, Vec<Rect>) {
+fn compute_diff_layout(
+    full: Rect,
+    pane_count: usize,
+    show_overview_map: bool,
+) -> (Rect, Rect, Vec<Rect>, Vec<Rect>) {
     let link_count = pane_count - 1;
-    let pane_w = ((full.width() - DIFFMAP_WIDTH * 2.0 - LINK_MAP_WIDTH * link_count as f32)
+    let map_w = if show_overview_map { DIFFMAP_WIDTH } else { 0.0 };
+    let pane_w = ((full.width() - map_w * 2.0 - LINK_MAP_WIDTH * link_count as f32)
         / pane_count as f32)
         .max(120.0);
-    let left_map = Rect::from_min_size(full.min, vec2(DIFFMAP_WIDTH, full.height()));
+    let left_map = Rect::from_min_size(full.min, vec2(map_w, full.height()));
     let right_map = Rect::from_min_size(
-        Pos2::new(full.max.x - DIFFMAP_WIDTH, full.min.y),
-        vec2(DIFFMAP_WIDTH, full.height()),
+        Pos2::new(full.max.x - map_w, full.min.y),
+        vec2(map_w, full.height()),
     );
     let mut pane_rects = Vec::with_capacity(pane_count);
     let mut link_rects = Vec::with_capacity(link_count);
@@ -1299,13 +1537,17 @@ fn paint_side_hunk_buttons(
 
     if !other_ro {
         let rect = Rect::from_min_size(Pos2::new(primary_x, top_y), btn_size);
-        let (tag, glyph, tip, action) = if is_left {
-            ("push_r", "→", "Copy chunk to right", HunkAction::CopyLeftToRight { pair: pair_idx, chunk: chunk_idx })
+        let (tag, glyph, tip) = if is_left {
+            ("push_r", "→", "Copy chunk to right")
         } else {
-            ("push_l", "←", "Copy chunk to left", HunkAction::CopyRightToLeft { pair: pair_idx, chunk: chunk_idx })
+            ("push_l", "←", "Copy chunk to left")
         };
         if mini_action_button(ui, map_rect, tab_id.with((tag, pair_idx, chunk_idx)), rect, glyph, tip, palette) {
-            return Some(action);
+            return Some(HunkAction::Replace {
+                pair: pair_idx,
+                chunk: chunk_idx,
+                left_to_right: is_left,
+            });
         }
     }
     if other_empty && !self_ro {
@@ -1320,13 +1562,17 @@ fn paint_side_hunk_buttons(
             (primary_x - btn_size.x - 2.0, top_y)
         };
         let rect = Rect::from_min_size(Pos2::new(dx, dy), btn_size);
-        let (tag, tip, action) = if is_left {
-            ("del_l", "Delete left chunk", HunkAction::DeleteLeft { pair: pair_idx, chunk: chunk_idx })
+        let (tag, tip) = if is_left {
+            ("del_l", "Delete left chunk")
         } else {
-            ("del_r", "Delete right chunk", HunkAction::DeleteRight { pair: pair_idx, chunk: chunk_idx })
+            ("del_r", "Delete right chunk")
         };
         if mini_action_button(ui, map_rect, tab_id.with((tag, pair_idx, chunk_idx)), rect, "×", tip, palette) {
-            return Some(action);
+            return Some(HunkAction::Delete {
+                pair: pair_idx,
+                chunk: chunk_idx,
+                left_side: is_left,
+            });
         }
     }
     None
@@ -1579,4 +1825,204 @@ fn mini_action_button(
         fg,
     );
     resp.clicked()
+}
+
+fn poll_tab_shortcut(ui: &Ui, find_input_focused: bool) -> Option<TabShortcut> {
+    if crate::refresh_shortcut_pressed(ui) {
+        return Some(TabShortcut::Refresh);
+    }
+    const NONE: Modifiers = Modifiers::NONE;
+    const SHIFT: Modifiers = Modifiers::SHIFT;
+    const CMD: Modifiers = Modifiers::COMMAND;
+    const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    const ALT: Modifiers = Modifiers::ALT;
+    const ALT_SHIFT: Modifiers = Modifiers::ALT.plus(Modifiers::SHIFT);
+
+    const ALWAYS_BINDINGS: &[(Modifiers, Key, TabShortcut)] = &[
+        (CMD, Key::F, TabShortcut::Find),
+        (CMD, Key::G, TabShortcut::FindNext(false)),
+        (CMD_SHIFT, Key::G, TabShortcut::FindNext(true)),
+        (NONE, Key::F3, TabShortcut::FindNext(false)),
+        (SHIFT, Key::F3, TabShortcut::FindNext(true)),
+        (CMD, Key::S, TabShortcut::Save),
+        (CMD_SHIFT, Key::L, TabShortcut::SaveAll),
+    ];
+    const PANE_BINDINGS: &[(Modifiers, Key, TabShortcut)] = &[
+        (NONE, Key::F9, TabShortcut::ToggleOverviewMap),
+        (CMD, Key::D, TabShortcut::StepChange(1)),
+        (CMD, Key::E, TabShortcut::StepChange(-1)),
+        (CMD, Key::J, TabShortcut::StepConflict(-1)),
+        (CMD, Key::K, TabShortcut::StepConflict(1)),
+        (ALT, Key::ArrowDown, TabShortcut::StepChange(1)),
+        (ALT, Key::ArrowUp, TabShortcut::StepChange(-1)),
+        (ALT, Key::PageDown, TabShortcut::StepPane(1)),
+        (ALT, Key::PageUp, TabShortcut::StepPane(-1)),
+        (ALT, Key::ArrowLeft, TabShortcut::Chunk(ChunkShortcut::PushLeft)),
+        (ALT, Key::ArrowRight, TabShortcut::Chunk(ChunkShortcut::PushRight)),
+        (ALT_SHIFT, Key::ArrowRight, TabShortcut::Chunk(ChunkShortcut::PullLeft)),
+        (ALT_SHIFT, Key::ArrowLeft, TabShortcut::Chunk(ChunkShortcut::PullRight)),
+        (ALT, Key::OpenBracket, TabShortcut::Chunk(ChunkShortcut::CopyLeftUp)),
+        (ALT, Key::CloseBracket, TabShortcut::Chunk(ChunkShortcut::CopyRightUp)),
+        (ALT, Key::Semicolon, TabShortcut::Chunk(ChunkShortcut::CopyLeftDown)),
+        (ALT, Key::Quote, TabShortcut::Chunk(ChunkShortcut::CopyRightDown)),
+        (ALT, Key::Delete, TabShortcut::Chunk(ChunkShortcut::Delete)),
+        (ALT, Key::Backslash, TabShortcut::SwapTwoPanes),
+    ];
+
+    ui.input_mut(|i| {
+        crate::consume_exact_binding(i, ALWAYS_BINDINGS).or_else(|| {
+            (!find_input_focused)
+                .then(|| crate::consume_exact_binding(i, PANE_BINDINGS))
+                .flatten()
+        })
+    })
+}
+
+/// Resolves `(src_pane, dst_pane)` matching Meld's `filediff.py` push/pull/copy rules.
+fn action_panes_for_chunk_shortcut(
+    pane_count: usize,
+    focused: usize,
+    shortcut: ChunkShortcut,
+) -> Option<(usize, usize)> {
+    let (direction, reverse) = match shortcut {
+        ChunkShortcut::PushLeft if pane_count == 2 => return Some((1, 0)),
+        ChunkShortcut::PushRight if pane_count == 2 => return Some((0, 1)),
+        ChunkShortcut::PushLeft | ChunkShortcut::CopyLeftUp | ChunkShortcut::CopyLeftDown => (-1, false),
+        ChunkShortcut::PushRight | ChunkShortcut::CopyRightUp | ChunkShortcut::CopyRightDown => (1, false),
+        ChunkShortcut::PullLeft => (-1, true),
+        ChunkShortcut::PullRight => (1, true),
+        ChunkShortcut::Delete => return None,
+    };
+    let neighbor = focused as isize + direction;
+    if neighbor < 0 || neighbor as usize >= pane_count {
+        return None;
+    }
+    let neighbor = neighbor as usize;
+    Some(if reverse { (neighbor, focused) } else { (focused, neighbor) })
+}
+
+fn chunk_at_line(
+    chunks: &[DiffChunk],
+    left_side: bool,
+    line: usize,
+    diff_line_count: usize,
+    ends_with_eol: bool,
+) -> Option<usize> {
+    let idx = chunks.partition_point(|c| {
+        let r = c.side(left_side);
+        r.end < line || (r.end == line && !r.is_empty())
+    });
+    if let Some(chunk) = chunks.get(idx) {
+        let r = chunk.side(left_side);
+        if r.contains(&line) || (r.is_empty() && r.start == line) {
+            return Some(idx);
+        }
+        // Without a trailing newline the caret clamps to the last content row (`diff_line_count - 1`),
+        // so match an empty insertion anchor positioned immediately after EOF (`diff_line_count..diff_line_count`).
+        if !ends_with_eol
+            && r.is_empty()
+            && r.start == diff_line_count
+            && line + 1 == diff_line_count
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Returns `(first_nav, last_nav)` index spans for each merged middle-pane conflict cluster.
+/// Relies on `nav_items` being sorted by middle-pane chunk start line (via `rebuild_nav_items(true)`).
+fn conflict_nav_clusters(
+    pane_count: usize,
+    pairs: &[Vec<DiffChunk>],
+    nav_items: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    if pane_count != 3 {
+        return Vec::new();
+    }
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut cluster_end: Option<usize> = None;
+    for (nav_idx, &(pair_idx, chunk_idx)) in nav_items.iter().enumerate() {
+        let chunk = &pairs[pair_idx][chunk_idx];
+        if !chunk.conflict {
+            continue;
+        }
+        let mid = chunk.side(pair_idx == 1);
+        if let Some(end) = cluster_end.filter(|&end| mid.start <= end) {
+            cluster_end = Some(end.max(mid.end));
+            out.last_mut().unwrap().1 = nav_idx;
+        } else {
+            cluster_end = Some(mid.end);
+            out.push((nav_idx, nav_idx));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_panes_match_meld_directionality() {
+        assert_eq!(action_panes_for_chunk_shortcut(2, 0, ChunkShortcut::PushLeft), Some((1, 0)));
+        assert_eq!(action_panes_for_chunk_shortcut(2, 1, ChunkShortcut::PushRight), Some((0, 1)));
+        assert_eq!(action_panes_for_chunk_shortcut(2, 1, ChunkShortcut::PullLeft), Some((0, 1)));
+        assert_eq!(action_panes_for_chunk_shortcut(2, 0, ChunkShortcut::PullLeft), None);
+        assert_eq!(action_panes_for_chunk_shortcut(3, 1, ChunkShortcut::PushLeft), Some((1, 0)));
+        assert_eq!(action_panes_for_chunk_shortcut(3, 1, ChunkShortcut::PushRight), Some((1, 2)));
+        assert_eq!(action_panes_for_chunk_shortcut(3, 1, ChunkShortcut::PullLeft), Some((0, 1)));
+        assert_eq!(action_panes_for_chunk_shortcut(3, 1, ChunkShortcut::PullRight), Some((2, 1)));
+    }
+
+    #[test]
+    fn chunk_at_line_matches_ranges_and_empty_anchors() {
+        let chunks = vec![
+            DiffChunk {
+                left: 2..2,
+                right: 2..4,
+                kind: ChunkKind::Insert,
+                conflict: false,
+            },
+            DiffChunk {
+                left: 6..9,
+                right: 8..10,
+                kind: ChunkKind::Replace,
+                conflict: false,
+            },
+        ];
+        assert_eq!(chunk_at_line(&chunks, true, 1, 10, true), None);
+        assert_eq!(chunk_at_line(&chunks, true, 2, 10, true), Some(0));
+        assert_eq!(chunk_at_line(&chunks, true, 6, 10, true), Some(1));
+        assert_eq!(chunk_at_line(&chunks, true, 9, 10, true), None);
+
+        let eof_insert = vec![DiffChunk {
+            left: 2..2,
+            right: 2..3,
+            kind: ChunkKind::Insert,
+            conflict: false,
+        }];
+        assert_eq!(chunk_at_line(&eof_insert, true, 1, 2, false), Some(0));
+        assert_eq!(chunk_at_line(&eof_insert, true, 1, 2, true), None);
+    }
+
+    #[test]
+    fn conflict_nav_clusters_spans_merged_entries() {
+        let pairs = vec![
+            vec![DiffChunk {
+                left: 0..2,
+                right: 1..3,
+                kind: ChunkKind::Replace,
+                conflict: true,
+            }],
+            vec![DiffChunk {
+                left: 2..4,
+                right: 2..4,
+                kind: ChunkKind::Replace,
+                conflict: true,
+            }],
+        ];
+        let nav_items = vec![(0, 0), (1, 0)];
+        assert_eq!(conflict_nav_clusters(3, &pairs, &nav_items), vec![(0, 1)]);
+    }
 }

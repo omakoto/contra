@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Key, Layout, RichText, TextEdit, Theme, TopBottomPanel, Ui,
-    Window,
+    self, Align, Button, CentralPanel, Key, Layout, Modifiers, RichText, TextEdit, Theme,
+    TopBottomPanel, Ui, Window,
 };
 
 use crate::diff_view::{FileDiffTab, PaneSource, PaneSpec};
@@ -398,6 +398,58 @@ impl MeldApp {
         }
     }
 
+    fn handle_window_shortcuts(&mut self, ctx: &egui::Context) {
+        #[derive(Clone, Copy)]
+        enum WinAction {
+            Quit,
+            NewTab,
+            CloseTab,
+            StepTab(isize),
+            SelectTab(usize),
+        }
+        const CMD: Modifiers = Modifiers::COMMAND;
+        const ALT: Modifiers = Modifiers::ALT;
+        const BINDINGS: &[(Modifiers, Key, WinAction)] = &[
+            (CMD, Key::Q, WinAction::Quit),
+            (CMD, Key::N, WinAction::NewTab),
+            (CMD, Key::W, WinAction::CloseTab),
+            (CMD, Key::PageUp, WinAction::StepTab(-1)),
+            (CMD, Key::PageDown, WinAction::StepTab(1)),
+            (ALT, Key::Num1, WinAction::SelectTab(0)),
+            (ALT, Key::Num2, WinAction::SelectTab(1)),
+            (ALT, Key::Num3, WinAction::SelectTab(2)),
+            (ALT, Key::Num4, WinAction::SelectTab(3)),
+            (ALT, Key::Num5, WinAction::SelectTab(4)),
+            (ALT, Key::Num6, WinAction::SelectTab(5)),
+            (ALT, Key::Num7, WinAction::SelectTab(6)),
+            (ALT, Key::Num8, WinAction::SelectTab(7)),
+            (ALT, Key::Num9, WinAction::SelectTab(8)),
+            (ALT, Key::Num0, WinAction::SelectTab(9)),
+        ];
+        let action = ctx.input_mut(|i| crate::consume_exact_binding(i, BINDINGS));
+        match action {
+            Some(WinAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(WinAction::NewTab) => {
+                let id = self.alloc_id();
+                self.push_tab(id, Tab::Launcher(LauncherState::default()));
+            }
+            Some(WinAction::CloseTab) => self.request_close_tab(self.active),
+            Some(WinAction::StepTab(delta)) if !self.tabs.is_empty() => {
+                let max_idx = self.tabs.len().saturating_sub(1) as isize;
+                let next = (self.active as isize + delta).clamp(0, max_idx) as usize;
+                if next != self.active {
+                    self.active = next;
+                    self.focus_active_file_tab();
+                }
+            }
+            Some(WinAction::SelectTab(idx)) if idx < self.tabs.len() && idx != self.active => {
+                self.active = idx;
+                self.focus_active_file_tab();
+            }
+            _ => {}
+        }
+    }
+
     fn force_close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
@@ -586,19 +638,10 @@ impl eframe::App for MeldApp {
             self.pending_quit = true;
         }
 
-        let modal_open = self.has_modal_open();
-        if !modal_open {
-            let (ctrl_n, ctrl_w) = ctx.input(|i| {
-                let cmd = i.modifiers.command;
-                (cmd && i.key_pressed(Key::N), cmd && i.key_pressed(Key::W))
-            });
-            if ctrl_n {
-                let id = self.alloc_id();
-                self.push_tab(id, Tab::Launcher(LauncherState::default()));
-            } else if ctrl_w {
-                self.request_close_tab(self.active);
-            }
+        if !self.has_modal_open() {
+            self.handle_window_shortcuts(ctx);
         }
+        let modal_open = self.has_modal_open();
 
         let prefs_before = self.prefs_snapshot();
         self.capture_window_size(ctx);

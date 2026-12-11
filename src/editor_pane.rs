@@ -42,10 +42,6 @@ pub struct PaneRenderOutput {
     pub row_height: f32,
     pub max_scroll_y: f32,
     pub max_scroll_x: f32,
-    pub save_requested: bool,
-    pub save_all_requested: bool,
-    pub find_requested: bool,
-    pub nav_chunk: i32,
 }
 
 struct TabMap {
@@ -313,10 +309,6 @@ impl EditorPane {
             row_height,
             max_scroll_y: (total_height - est_h).max(0.0),
             max_scroll_x: (self.max_line_px - est_w).max(0.0),
-            save_requested: false,
-            save_all_requested: false,
-            find_requested: false,
-            nav_chunk: 0,
         };
 
         let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(scroll_outer));
@@ -839,13 +831,6 @@ impl EditorPane {
     ) {
         let cmd = mods.command;
         if mods.alt {
-            if !cmd {
-                if key == Key::ArrowDown {
-                    out.nav_chunk = 1;
-                } else if key == Key::ArrowUp {
-                    out.nav_chunk = -1;
-                }
-            }
             return;
         }
         if cmd {
@@ -954,16 +939,6 @@ impl EditorPane {
             }
             Key::Y if !self.read_only => {
                 out.edited |= self.redo();
-            }
-            Key::S => {
-                if mods.shift {
-                    out.save_all_requested = true;
-                } else {
-                    out.save_requested = true;
-                }
-            }
-            Key::F => {
-                out.find_requested = true;
             }
             _ => return false,
         }

@@ -226,7 +226,14 @@ impl DirDiffTab {
         });
         ui.separator();
 
-        if rescan {
+        if ui.is_enabled() && !filter_focused {
+            if let Some(handle) = &self.scan {
+                if ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Escape)) {
+                    handle.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        if rescan || crate::refresh_shortcut_pressed(ui) {
             self.restart_scan(ui.ctx());
         } else if refilter {
             self.rebuild_flat();

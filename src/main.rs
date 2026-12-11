@@ -26,6 +26,43 @@ pub fn path_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Consumes the first matching key-press event whose modifiers match `pattern`
+/// exactly (unlike `InputState::consume_key`, which ignores extra Shift/Alt).
+pub fn consume_exact_binding<T: Copy>(
+    input: &mut egui::InputState,
+    bindings: &[(egui::Modifiers, egui::Key, T)],
+) -> Option<T> {
+    for &(pattern, key, action) in bindings {
+        let mut matched = false;
+        input.events.retain(|event| {
+            let hit = matches!(
+                event,
+                egui::Event::Key {
+                    key: ev_key,
+                    modifiers: ev_mods,
+                    pressed: true,
+                    ..
+                } if *ev_key == key && ev_mods.matches_exact(pattern)
+            );
+            matched |= hit;
+            !hit
+        });
+        if matched {
+            return Some(action);
+        }
+    }
+    None
+}
+
+/// Returns `true` and consumes the event when Meld's refresh shortcut (`Ctrl+R` / `F5`) is pressed.
+pub fn refresh_shortcut_pressed(ui: &egui::Ui) -> bool {
+    const BINDINGS: &[(egui::Modifiers, egui::Key, ())] = &[
+        (egui::Modifiers::COMMAND, egui::Key::R, ()),
+        (egui::Modifiers::NONE, egui::Key::F5, ()),
+    ];
+    ui.is_enabled() && ui.input_mut(|i| consume_exact_binding(i, BINDINGS).is_some())
+}
+
 /// Applies vertical keyboard navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`)
 /// to a single-select list while its filter input is unfocused, returning the
 /// target scroll offset whenever the resulting selection lies outside the viewport.
