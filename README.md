@@ -61,6 +61,56 @@ meldrs .
 meldrs src/main.rs
 ```
 
+## Git Integration
+
+Ensure `meldrs` is installed on your `PATH` (for example via `./01-install.sh` into `~/.cargo/bin/meldrs`), or substitute its full binary path below.
+
+### 1. `git difftool` (recommended)
+
+Keeps plain `git diff` in the terminal and registers `meldrs` for `git difftool`:
+
+```bash
+git config --global diff.tool meldrs
+git config --global difftool.prompt false
+git config --global difftool.meldrs.cmd 'meldrs -L "a/$MERGED" -L "b/$MERGED" "$LOCAL" "$REMOTE"'
+```
+
+Equivalent `~/.gitconfig` snippet (double quotes must be backslash-escaped in INI values):
+
+```ini
+[diff]
+	tool = meldrs
+[difftool]
+	prompt = false
+[difftool "meldrs"]
+	cmd = meldrs -L \"a/$MERGED\" -L \"b/$MERGED\" \"$LOCAL\" \"$REMOTE\"
+```
+
+For directory diff mode, pass `--no-symlinks` (`git difftool -d --no-symlinks`): directory comparison checks entries without following symlinks, so Git's default `--symlinks` layout reports working-tree symlinks paired with temporary regular files as `Type mismatch`.
+
+Optionally, configure `git mergetool` as well:
+
+```bash
+git config --global merge.tool meldrs
+git config --global mergetool.meldrs.cmd 'meldrs -o "$MERGED" -L "LOCAL" -L "BASE" -L "REMOTE" "$LOCAL" "$BASE" "$REMOTE"'
+```
+
+### 2. `git diff` (`GIT_EXTERNAL_DIFF` / `diff.external`)
+
+`meldrs` does not directly parse Git's 7-argument external diff invocation (`path old-file old-hex old-mode new-file new-hex new-mode`), so wrap it with `sh -c`.
+
+One-off invocation:
+
+```bash
+GIT_EXTERNAL_DIFF='sh -c '\''exec meldrs -L "a/$1" -L "b/$1" "$2" "$5"'\'' --' git diff
+```
+
+Global config (overrides terminal `git diff` unless `--no-ext-diff` is passed, and opens changed files sequentially):
+
+```bash
+git config --global diff.external 'sh -c '\''exec meldrs -L "a/$1" -L "b/$1" "$2" "$5"'\'' --'
+```
+
 ## Shortcuts
 
 Matches Meld's default accelerators for implemented actions:
