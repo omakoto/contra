@@ -1,0 +1,101 @@
+# meldrs
+
+A fast, pure-Rust desktop visual diff and merge tool inspired by Meld, built with `eframe`/`egui` (`glow`) and a custom virtualized `ropey`-backed text editor.
+
+## Summary
+
+- **2-way file diff and merge** with side-by-side virtualized editing, curved cubic Bezier link maps, clickable copy (`→`/`←`) and delete (`×`) chunk actions (placed inline for single-line one-sided hunks), lazy token-level inline diff highlighting, cached outer diffmap overview strips, and piecewise-linear scroll locking.
+- **3-way file diff and merge** with concurrent pairwise diffing (`Left ↔ Middle` and `Middle ↔ Right`), overlapping/touching conflict highlighting on the middle pane (ignoring identical 1-to-1 convergent edits, including under whitespace-ignore mode), symmetric conflict cluster counts, and optional `-o`/`--output` save target for the middle pane.
+- **2-way directory comparison** powered by a cancellable parallel `rayon` walker with symlink safety (compares link targets without traversing symlinked dirs), Unix hard-link `(dev, ino)` short-circuiting, thread-local 64 KiB chunked byte comparison, an optional size+mtime fast check, `.git` skip toggle, lazy one-sided subdirectory expansion, status/name filters backed by descendant status bitmasks, and a virtualized tree view.
+- **Git VCS view** backed by the `git` CLI (`git status --porcelain=v1 -z -uall` and `git cat-file blob`). Opening a directory lists changed entries with status/path filters; double-clicking (or pressing `Enter`) opens a 2-way `HEAD` vs. working-tree diff, or a 3-way merge tab (`:2:` ours / working tree / `:3:` theirs) for conflicted files. Opening a single tracked file opens its `HEAD` vs. working-tree diff directly.
+- **Large-file responsiveness**:
+  - Background coalescing, debounced `imara-diff` worker (Histogram or Myers, plus whitespace-ignore toggle) using generation tags so stale or pre-reload diffs are dropped.
+  - O(1) persistent `ropey::Rope` snapshots handed to the worker without copying full buffers on the UI thread.
+  - Viewport-virtualized editor rendering with cached row `Galley`s (re-parsing skipped on repaints when epoch and decorations are unchanged).
+  - Lazy checkpointed `syntect` highlighting (256-line stride, 6 ms per-frame catch-up budget when jumping deep into large files, 4 KiB per-line guard).
+  - Bounded inline token diffing (skipped for chunks over 64 lines or 16 KiB combined).
+- **Editing & file safety**:
+  - Editable panes with LF/CRLF detection, 4-column visual tab expansion, mouse drag and double/triple-click selection, clipboard support, bounded/coalesced undo-redo with accurate dirty tracking, find bar with Unicode-safe wrapping search, dark/light themes, and unsaved-changes confirmation prompts on tab/window close (preserving open tabs/window if saving fails).
+  - Streams binary/UTF-8 probing with prefix chaining so non-seekable paths (such as FIFOs and shell process substitutions) load cleanly; binary (NUL) and invalid-UTF-8 files open read-only with a warning banner.
+  - Atomic saves via a sibling temporary file, preserving permissions and resolving symlink targets before replacing.
+
+## Building
+
+Requires Rust `1.86+` and standard Linux X11/Wayland/OpenGL runtime libraries (`libGL`/`libEGL`, `libxkbcommon`).
+
+```bash
+cargo build --release
+```
+
+The release binary is written to `target/release/meldrs`.
+
+## Usage
+
+```text
+meldrs [OPTIONS] [PATH]...
+
+Options:
+  -L, --label <LABEL>     Custom pane label (repeatable, matched positionally)
+  -o, --output <OUTFILE>  Save target for merged output (middle in 3-way, right in 2-way)
+  -h, --help              Print help
+  -V, --version           Print version
+```
+
+Examples:
+
+```bash
+# Empty launcher window
+meldrs
+
+# 2-way file diff
+meldrs left.rs right.rs
+
+# 3-way file merge writing middle-pane saves to merged.rs
+meldrs local.rs base.rs remote.rs -o merged.rs
+
+# 2-way directory comparison
+meldrs dir_a dir_b
+
+# Git repository status view, or single-file diff against HEAD
+meldrs .
+meldrs src/main.rs
+```
+
+## Shortcuts
+
+- **Tabs**: `Ctrl+N` new comparison tab, `Ctrl+W` close active tab.
+- **Focused editor pane**: `Ctrl+S` save pane, `Ctrl+Shift+S` save all dirty panes, `Ctrl+Z` undo, `Ctrl+Shift+Z` / `Ctrl+Y` redo, `Ctrl+F` find (`Enter` / `Shift+Enter` next/previous match, `Esc` close), `Alt+Up` / `Alt+Down` previous/next diff chunk, `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` select/clipboard actions.
+- **Directory and Git lists**: double-click or `Enter` toggles directories or opens the selected file diff tab.
+
+## Syntax Highlighting
+
+No external syntax files are required. `syntect` is compiled with `default-fancy`, embedding Sublime Text's default grammar set and the `base16-ocean.dark` / `InspiredGitHub` themes directly in the binary.
+
+## Project Layout
+
+- `src/main.rs` — CLI parsing (`clap`) and `eframe` startup.
+- `src/app.rs` — Tab management, launcher tab, theme toggle, and close/quit save confirmation dialogs.
+- `src/text_buf.rs` — `ropey` wrapper (`cr_lines`), probing/loading, atomic saving, undo/redo history, and wrapping text search.
+- `src/diff_engine.rs` — `imara-diff` line diffing, 3-way conflict detection/cluster counting, background worker, scroll mapping, and inline token diffing.
+- `src/syntax.rs` — Lazy checkpointed `syntect` highlighting cache.
+- `src/editor_pane.rs` — Custom virtualized monospace editor widget and gutter.
+- `src/diff_view.rs` — Shared 2- and 3-way diff view, toolbar, find bar, cubic Bezier link map, outer diffmaps, and scroll lock synchronization.
+- `src/dir_diff.rs` / `src/dir_view.rs` — Parallel 2-way directory scanner and virtualized tree UI.
+- `src/git_vcs.rs` / `src/vcs_view.rs` — Async `git` status/blob helpers and virtualized status UI.
+- `src/theme.rs` — Light and dark color palettes.
+
+## Known Gaps & Limitations
+
+- **Basic hand-rolled editing / IME**: Uses a custom `egui` monospace editor rather than a native toolkit text widget (no word wrap, multi-cursor, replace bar, or full platform IME/accessibility integration).
+- **2-way directory comparison only**: 3-way folder comparison and mixed `<file> <dir>` arguments are not supported; directory mode is view/open only (no in-tree file copy or delete actions).
+- **Syntax coverage**: Uses `syntect`'s built-in default grammars, which omit several newer languages (such as TOML, TypeScript, Kotlin, and Protobuf). Supporting them would mean adopting `two-face` or loading `.sublime-syntax` files from a user directory / `build.rs`.
+- **Huge single lines**: Syntax highlighting (4 KiB) and inline diffs (16 KiB) are capped, but multi-megabyte single lines (e.g., minified assets) are still expanded and shaped without horizontal truncation, and double-click word selection materializes the line into `Vec<char>`.
+- **Directory scaling edges**: Clicking to expand a very large single-sided directory loads its direct children synchronously on the UI thread.
+- **Git integration edges**:
+  - `git status --porcelain=v1 -z -uall` expands large untracked directories and is not killed immediately if the tab is closed while running.
+  - `read_git_blob` buffers the full `git cat-file blob` output into memory before running the 8 KiB binary check.
+  - Non-UTF-8 Unix paths in Git output are lossily converted to UTF-8 strings.
+  - Only diffs against `HEAD` (and index stages `:2:`/`:3:` for unmerged files); no staged-only view, staging/reverting actions, or non-Git VCS backends.
+- **Reload confirmation**: Clicking `Reload` in a file diff tab replaces buffers from disk/Git without prompting if a pane has unsaved edits.
+- **Meld CLI parity**: Flags such as `--newtab`, `--auto-compare`, `--auto-merge`, `--comparison-file`, and `--diff` are not implemented.
+- **Runtime GUI verification**: Initial implementation was verified with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release`, and `meldrs --help`; interactive desktop rendering and scrolling should be exercised manually across X11/Wayland setups.

@@ -1,0 +1,732 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{self, File, Metadata};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
+
+use eframe::egui;
+use rayon::prelude::*;
+
+use crate::text_buf::read_chunk_full;
+
+const COMPARE_BUF_BYTES: usize = 64 * 1024;
+const AUTO_EXPAND_LIMIT: usize = 200;
+
+const MASK_SAME: u8 = 1 << 0;
+const MASK_MODIFIED: u8 = 1 << 1;
+const MASK_LEFT_ONLY: u8 = 1 << 2;
+const MASK_RIGHT_ONLY: u8 = 1 << 3;
+
+thread_local! {
+    static COMPARE_BUFS: RefCell<(Vec<u8>, Vec<u8>)> = RefCell::new((
+        vec![0u8; COMPARE_BUF_BYTES],
+        vec![0u8; COMPARE_BUF_BYTES],
+    ));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirCompareOptions {
+    pub quick_stat: bool,
+    pub skip_git_dir: bool,
+}
+
+impl Default for DirCompareOptions {
+    fn default() -> Self {
+        Self {
+            quick_stat: false,
+            skip_git_dir: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryStatus {
+    Same,
+    Modified,
+    LeftOnly,
+    RightOnly,
+    TypeMismatch,
+    Error(String),
+}
+
+impl EntryStatus {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Same => "Same",
+            Self::Modified => "Modified",
+            Self::LeftOnly => "Left only",
+            Self::RightOnly => "Right only",
+            Self::TypeMismatch => "Type mismatch",
+            Self::Error(_) => "Error",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DirNode {
+    pub name: String,
+    pub rel_path: PathBuf,
+    pub is_dir: bool,
+    pub status: EntryStatus,
+    pub left_size: Option<u64>,
+    pub right_size: Option<u64>,
+    pub children: Vec<DirNode>,
+    pub lazy_one_side: bool,
+    descendant_mask: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirCounts {
+    pub same: usize,
+    pub modified: usize,
+    pub left_only: usize,
+    pub right_only: usize,
+    pub errors: usize,
+}
+
+pub struct DirScanResult {
+    pub nodes: Vec<DirNode>,
+    pub counts: DirCounts,
+    pub elapsed_ms: f32,
+    pub cancelled: bool,
+}
+
+pub struct DirScanHandle {
+    pub rx: Receiver<DirScanResult>,
+    pub scanned: Arc<AtomicUsize>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DirFilter {
+    pub show_same: bool,
+    pub show_modified: bool,
+    pub show_left_only: bool,
+    pub show_right_only: bool,
+    pub query: String,
+}
+
+impl Default for DirFilter {
+    fn default() -> Self {
+        Self {
+            show_same: false,
+            show_modified: true,
+            show_left_only: true,
+            show_right_only: true,
+            query: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FlatDirRow {
+    pub rel_path: PathBuf,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub expanded: bool,
+    pub status: EntryStatus,
+    pub left_size: Option<u64>,
+    pub right_size: Option<u64>,
+}
+
+pub fn spawn_dir_scan(
+    ctx: egui::Context,
+    left_root: PathBuf,
+    right_root: PathBuf,
+    options: DirCompareOptions,
+) -> DirScanHandle {
+    let (tx, rx) = mpsc::channel();
+    let scanned = Arc::new(AtomicUsize::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let scanned_bg = Arc::clone(&scanned);
+    let cancel_bg = Arc::clone(&cancel);
+
+    thread::Builder::new()
+        .name("meldrs-dir-scan".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let nodes = match scan_pair(
+                &left_root,
+                &right_root,
+                Path::new(""),
+                options,
+                &scanned_bg,
+                &cancel_bg,
+            ) {
+                Ok(nodes) => nodes,
+                Err(msg) => vec![DirNode {
+                    name: crate::path_display_name(&left_root),
+                    rel_path: PathBuf::new(),
+                    is_dir: false,
+                    status: EntryStatus::Error(msg),
+                    left_size: None,
+                    right_size: None,
+                    children: Vec::new(),
+                    lazy_one_side: false,
+                    descendant_mask: 0,
+                }],
+            };
+            let mut counts = DirCounts::default();
+            tally_counts(&nodes, &mut counts);
+            let result = DirScanResult {
+                nodes,
+                counts,
+                elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                cancelled: cancel_bg.load(Ordering::Relaxed),
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        })
+        .expect("failed to spawn directory scan thread");
+
+    DirScanHandle { rx, scanned, cancel }
+}
+
+#[cfg(test)]
+pub fn compare_dirs_sync(
+    left_root: &Path,
+    right_root: &Path,
+    options: DirCompareOptions,
+) -> Vec<DirNode> {
+    let scanned = AtomicUsize::new(0);
+    let cancel = AtomicBool::new(false);
+    scan_pair(left_root, right_root, Path::new(""), options, &scanned, &cancel).unwrap()
+}
+
+/// Populates one directory level for an unmatched subtree on demand so scanning
+/// does not traverse massive single-sided directories (such as build outputs).
+pub fn populate_one_side_children(
+    nodes: &mut [DirNode],
+    target_rel: &Path,
+    left_root: &Path,
+    right_root: &Path,
+    skip_git_dir: bool,
+) -> bool {
+    for node in nodes {
+        if node.rel_path == target_rel {
+            if !node.lazy_one_side {
+                return false;
+            }
+            let is_left = node.status == EntryStatus::LeftOnly;
+            let dir_path = if is_left {
+                left_root.join(&node.rel_path)
+            } else {
+                right_root.join(&node.rel_path)
+            };
+            node.lazy_one_side = false;
+            match read_dir_names(&dir_path, skip_git_dir) {
+                Ok((names, item_errors)) => {
+                    let mut children: Vec<DirNode> = names
+                        .into_iter()
+                        .map(|os_name| {
+                            let name = os_name.to_string_lossy().into_owned();
+                            let rel_path = node.rel_path.join(&os_name);
+                            single_side_node(name, rel_path, &dir_path.join(&os_name), is_left)
+                        })
+                        .chain(item_errors.into_iter().enumerate().map(|(i, err)| {
+                            item_error_node(if is_left { "left" } else { "right" }, &node.rel_path, i, err)
+                        }))
+                        .collect();
+                    sort_nodes(&mut children);
+                    node.descendant_mask = children_mask(&children);
+                    node.children = children;
+                }
+                Err(err) => {
+                    node.status = EntryStatus::Error(err.to_string());
+                }
+            }
+            return true;
+        }
+        if target_rel.starts_with(&node.rel_path)
+            && populate_one_side_children(
+                &mut node.children,
+                target_rel,
+                left_root,
+                right_root,
+                skip_git_dir,
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn collect_changed_dir_paths(nodes: &[DirNode], out: &mut HashSet<PathBuf>) {
+    for node in nodes {
+        if out.len() >= AUTO_EXPAND_LIMIT {
+            return;
+        }
+        if node.is_dir && matches!(node.status, EntryStatus::Modified | EntryStatus::Error(_)) {
+            out.insert(node.rel_path.clone());
+            collect_changed_dir_paths(&node.children, out);
+        }
+    }
+}
+
+pub fn flatten_tree(
+    nodes: &[DirNode],
+    expanded: &HashSet<PathBuf>,
+    filter: &DirFilter,
+) -> Vec<FlatDirRow> {
+    let query = filter.query.trim().to_lowercase();
+    let mut rows = Vec::new();
+    flatten_slice(nodes, 0, expanded, filter, &query, &mut rows);
+    rows
+}
+
+fn flatten_slice(
+    nodes: &[DirNode],
+    depth: usize,
+    expanded: &HashSet<PathBuf>,
+    filter: &DirFilter,
+    query: &str,
+    out: &mut Vec<FlatDirRow>,
+) -> bool {
+    let mut any_added = false;
+    for node in nodes {
+        let name_matches = query.is_empty() || node.name.to_lowercase().contains(query);
+        let status_matches = matches_status(&node.status, filter);
+        let is_expanded = node.is_dir && expanded.contains(&node.rel_path);
+
+        if node.is_dir && !node.lazy_one_side {
+            let insert_pos = out.len();
+            // Push the parent slot ahead of recursing and drop it on miss to avoid O(N^2) vector shifts.
+            out.push(FlatDirRow {
+                rel_path: node.rel_path.clone(),
+                name: node.name.clone(),
+                depth,
+                is_dir: true,
+                expanded: is_expanded,
+                status: node.status.clone(),
+                left_size: None,
+                right_size: None,
+            });
+            let child_visible = if is_expanded || !query.is_empty() {
+                flatten_slice(&node.children, depth + 1, expanded, filter, query, out)
+            } else {
+                has_matching_descendant(node, filter, query)
+            };
+            if child_visible || (status_matches && name_matches) {
+                out[insert_pos].expanded = is_expanded || (!query.is_empty() && child_visible);
+                any_added = true;
+            } else {
+                out.pop();
+            }
+        } else if status_matches && name_matches {
+            out.push(FlatDirRow {
+                rel_path: node.rel_path.clone(),
+                name: node.name.clone(),
+                depth,
+                is_dir: node.is_dir,
+                expanded: is_expanded,
+                status: node.status.clone(),
+                left_size: node.left_size,
+                right_size: node.right_size,
+            });
+            any_added = true;
+        }
+    }
+    any_added
+}
+
+fn status_bit(status: &EntryStatus) -> u8 {
+    match status {
+        EntryStatus::Same => MASK_SAME,
+        EntryStatus::Modified | EntryStatus::TypeMismatch | EntryStatus::Error(_) => MASK_MODIFIED,
+        EntryStatus::LeftOnly => MASK_LEFT_ONLY,
+        EntryStatus::RightOnly => MASK_RIGHT_ONLY,
+    }
+}
+
+fn filter_mask(filter: &DirFilter) -> u8 {
+    let mut mask = 0u8;
+    if filter.show_same {
+        mask |= MASK_SAME;
+    }
+    if filter.show_modified {
+        mask |= MASK_MODIFIED;
+    }
+    if filter.show_left_only {
+        mask |= MASK_LEFT_ONLY;
+    }
+    if filter.show_right_only {
+        mask |= MASK_RIGHT_ONLY;
+    }
+    mask
+}
+
+fn children_mask(children: &[DirNode]) -> u8 {
+    children
+        .iter()
+        .fold(0u8, |acc, c| acc | status_bit(&c.status) | c.descendant_mask)
+}
+
+fn has_matching_descendant(node: &DirNode, filter: &DirFilter, query: &str) -> bool {
+    let fmask = filter_mask(filter);
+    if node.descendant_mask & fmask == 0 {
+        return false;
+    }
+    if query.is_empty() {
+        return true;
+    }
+    node.children.iter().any(|child| {
+        (matches_status(&child.status, filter) && child.name.to_lowercase().contains(query))
+            || has_matching_descendant(child, filter, query)
+    })
+}
+
+fn matches_status(status: &EntryStatus, filter: &DirFilter) -> bool {
+    status_bit(status) & filter_mask(filter) != 0
+}
+
+fn scan_pair(
+    left_dir: &Path,
+    right_dir: &Path,
+    rel_prefix: &Path,
+    options: DirCompareOptions,
+    scanned: &AtomicUsize,
+    cancel: &AtomicBool,
+) -> Result<Vec<DirNode>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let (left_names, left_errs) =
+        read_dir_names(left_dir, options.skip_git_dir).map_err(|err| format!("left: {err}"))?;
+    let (right_names, right_errs) =
+        read_dir_names(right_dir, options.skip_git_dir).map_err(|err| format!("right: {err}"))?;
+
+    let mut presence: HashMap<OsString, (bool, bool)> =
+        HashMap::with_capacity(left_names.len().max(right_names.len()));
+    for name in left_names {
+        presence.entry(name).or_default().0 = true;
+    }
+    for name in right_names {
+        presence.entry(name).or_default().1 = true;
+    }
+
+    let entries: Vec<_> = presence.into_iter().collect();
+    let mut nodes: Vec<DirNode> = entries
+        .into_par_iter()
+        .filter_map(|(os_name, (in_left, in_right))| {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            scanned.fetch_add(1, Ordering::Relaxed);
+            let name = os_name.to_string_lossy().into_owned();
+            let rel_path = rel_prefix.join(&os_name);
+            let left_opt = in_left.then(|| left_dir.join(&os_name));
+            let right_opt = in_right.then(|| right_dir.join(&os_name));
+            compare_entry(name, rel_path, left_opt, right_opt, options, scanned, cancel)
+        })
+        .collect();
+    for (i, err) in left_errs.into_iter().enumerate() {
+        nodes.push(item_error_node("left", rel_prefix, i, err));
+    }
+    for (i, err) in right_errs.into_iter().enumerate() {
+        nodes.push(item_error_node("right", rel_prefix, i, err));
+    }
+    sort_nodes(&mut nodes);
+    Ok(nodes)
+}
+
+fn compare_entry(
+    name: String,
+    rel_path: PathBuf,
+    left_opt: Option<PathBuf>,
+    right_opt: Option<PathBuf>,
+    options: DirCompareOptions,
+    scanned: &AtomicUsize,
+    cancel: &AtomicBool,
+) -> Option<DirNode> {
+    match (left_opt, right_opt) {
+        (Some(lp), None) => Some(single_side_node(name, rel_path, &lp, true)),
+        (None, Some(rp)) => Some(single_side_node(name, rel_path, &rp, false)),
+        (Some(lp), Some(rp)) => {
+            let (lm, rm) = match (fs::symlink_metadata(&lp), fs::symlink_metadata(&rp)) {
+                (Ok(l), Ok(r)) => (l, r),
+                (Err(e), _) | (_, Err(e)) => {
+                    return Some(DirNode {
+                        name,
+                        rel_path,
+                        is_dir: false,
+                        status: EntryStatus::Error(e.to_string()),
+                        left_size: None,
+                        right_size: None,
+                        children: Vec::new(),
+                        lazy_one_side: false,
+                        descendant_mask: 0,
+                    });
+                }
+            };
+            let lt = lm.file_type();
+            let rt = rm.file_type();
+            if lt.is_dir() && rt.is_dir() {
+                match scan_pair(&lp, &rp, &rel_path, options, scanned, cancel) {
+                    Ok(children) => {
+                        let mask = children_mask(&children);
+                        let has_diff = children.iter().any(|c| c.status != EntryStatus::Same);
+                        Some(DirNode {
+                            name,
+                            rel_path,
+                            is_dir: true,
+                            status: if has_diff {
+                                EntryStatus::Modified
+                            } else {
+                                EntryStatus::Same
+                            },
+                            left_size: None,
+                            right_size: None,
+                            children,
+                            lazy_one_side: false,
+                            descendant_mask: mask,
+                        })
+                    }
+                    Err(msg) => Some(DirNode {
+                        name,
+                        rel_path,
+                        is_dir: true,
+                        status: EntryStatus::Error(msg),
+                        left_size: None,
+                        right_size: None,
+                        children: Vec::new(),
+                        lazy_one_side: false,
+                        descendant_mask: 0,
+                    }),
+                }
+            } else if lt.is_file() && rt.is_file() {
+                let status = compare_files(&lp, &lm, &rp, &rm, options.quick_stat, cancel)?;
+                Some(DirNode {
+                    name,
+                    rel_path,
+                    is_dir: false,
+                    status,
+                    left_size: Some(lm.len()),
+                    right_size: Some(rm.len()),
+                    children: Vec::new(),
+                    lazy_one_side: false,
+                    descendant_mask: 0,
+                })
+            } else if lt.is_symlink() && rt.is_symlink() {
+                let status = match (fs::read_link(&lp), fs::read_link(&rp)) {
+                    (Ok(a), Ok(b)) if a == b => EntryStatus::Same,
+                    (Ok(_), Ok(_)) => EntryStatus::Modified,
+                    (Err(e), _) | (_, Err(e)) => EntryStatus::Error(e.to_string()),
+                };
+                Some(DirNode {
+                    name,
+                    rel_path,
+                    is_dir: false,
+                    status,
+                    left_size: None,
+                    right_size: None,
+                    children: Vec::new(),
+                    lazy_one_side: false,
+                    descendant_mask: 0,
+                })
+            } else {
+                Some(DirNode {
+                    name,
+                    rel_path,
+                    is_dir: false,
+                    status: EntryStatus::TypeMismatch,
+                    left_size: lt.is_file().then_some(lm.len()),
+                    right_size: rt.is_file().then_some(rm.len()),
+                    children: Vec::new(),
+                    lazy_one_side: false,
+                    descendant_mask: 0,
+                })
+            }
+        }
+        (None, None) => unreachable!(),
+    }
+}
+
+fn single_side_node(name: String, rel_path: PathBuf, path: &Path, is_left: bool) -> DirNode {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let is_dir = meta.file_type().is_dir();
+            let size = meta.file_type().is_file().then_some(meta.len());
+            DirNode {
+                name,
+                rel_path,
+                is_dir,
+                status: if is_left {
+                    EntryStatus::LeftOnly
+                } else {
+                    EntryStatus::RightOnly
+                },
+                left_size: is_left.then_some(size).flatten(),
+                right_size: (!is_left).then_some(size).flatten(),
+                children: Vec::new(),
+                lazy_one_side: is_dir,
+                descendant_mask: 0,
+            }
+        }
+        Err(err) => DirNode {
+            name,
+            rel_path,
+            is_dir: false,
+            status: EntryStatus::Error(err.to_string()),
+            left_size: None,
+            right_size: None,
+            children: Vec::new(),
+            lazy_one_side: false,
+            descendant_mask: 0,
+        },
+    }
+}
+
+fn compare_files(
+    left: &Path,
+    left_meta: &Metadata,
+    right: &Path,
+    right_meta: &Metadata,
+    quick_stat: bool,
+    cancel: &AtomicBool,
+) -> Option<EntryStatus> {
+    if left_meta.len() != right_meta.len() {
+        return Some(EntryStatus::Modified);
+    }
+    if left_meta.len() == 0 || same_inode(left_meta, right_meta) {
+        return Some(EntryStatus::Same);
+    }
+    if quick_stat {
+        if let (Ok(lt), Ok(rt)) = (left_meta.modified(), right_meta.modified()) {
+            if lt == rt {
+                return Some(EntryStatus::Same);
+            }
+        }
+    }
+    match files_equal_bytes(left, right, cancel) {
+        Ok(Some(true)) => Some(EntryStatus::Same),
+        Ok(Some(false)) => Some(EntryStatus::Modified),
+        Ok(None) => None,
+        Err(err) => Some(EntryStatus::Error(err.to_string())),
+    }
+}
+
+#[cfg(unix)]
+fn same_inode(a: &Metadata, b: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode(_a: &Metadata, _b: &Metadata) -> bool {
+    false
+}
+
+fn files_equal_bytes(left: &Path, right: &Path, cancel: &AtomicBool) -> io::Result<Option<bool>> {
+    let mut fl = File::open(left)?;
+    let mut fr = File::open(right)?;
+    COMPARE_BUFS.with(|cell| {
+        let (bl, br) = &mut *cell.borrow_mut();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let nl = read_chunk_full(&mut fl, bl)?;
+            let nr = read_chunk_full(&mut fr, br)?;
+            if nl != nr || bl[..nl] != br[..nr] {
+                return Ok(Some(false));
+            }
+            if nl == 0 {
+                return Ok(Some(true));
+            }
+        }
+    })
+}
+
+fn read_dir_names(dir: &Path, skip_git_dir: bool) -> io::Result<(Vec<OsString>, Vec<io::Error>)> {
+    let mut names = Vec::new();
+    let mut errors = Vec::new();
+    for item in fs::read_dir(dir)? {
+        match item {
+            Ok(entry) => {
+                let name = entry.file_name();
+                if skip_git_dir && name == ".git" {
+                    continue;
+                }
+                names.push(name);
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+    Ok((names, errors))
+}
+
+fn sort_nodes(nodes: &mut [DirNode]) {
+    nodes.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+}
+
+fn item_error_node(side: &str, rel_prefix: &Path, index: usize, err: io::Error) -> DirNode {
+    let label = format!("<{side} read error #{}>", index + 1);
+    DirNode {
+        rel_path: rel_prefix.join(&label),
+        name: label,
+        is_dir: false,
+        status: EntryStatus::Error(err.to_string()),
+        left_size: None,
+        right_size: None,
+        children: Vec::new(),
+        lazy_one_side: false,
+        descendant_mask: 0,
+    }
+}
+
+fn tally_counts(nodes: &[DirNode], counts: &mut DirCounts) {
+    for node in nodes {
+        if node.is_dir && !node.lazy_one_side {
+            tally_counts(&node.children, counts);
+            continue;
+        }
+        match node.status {
+            EntryStatus::Same => counts.same += 1,
+            EntryStatus::Modified | EntryStatus::TypeMismatch => counts.modified += 1,
+            EntryStatus::LeftOnly => counts.left_only += 1,
+            EntryStatus::RightOnly => counts.right_only += 1,
+            EntryStatus::Error(_) => counts.errors += 1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn compares_same_modified_and_one_sided_entries() {
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+
+        fs::write(left.path().join("same.txt"), "hello").unwrap();
+        fs::write(right.path().join("same.txt"), "hello").unwrap();
+        fs::write(left.path().join("diff.txt"), "alpha").unwrap();
+        fs::write(right.path().join("diff.txt"), "omega").unwrap();
+        fs::write(left.path().join("only_l.txt"), "l").unwrap();
+        fs::write(right.path().join("only_r.txt"), "r").unwrap();
+
+        fs::create_dir(left.path().join("sub")).unwrap();
+        fs::create_dir(right.path().join("sub")).unwrap();
+        fs::write(left.path().join("sub/nested.rs"), "fn a() {}").unwrap();
+        fs::write(right.path().join("sub/nested.rs"), "fn b() {}").unwrap();
+
+        let nodes = compare_dirs_sync(left.path(), right.path(), DirCompareOptions::default());
+        let find = |name: &str| nodes.iter().find(|n| n.name == name).unwrap();
+        assert!(find("sub").is_dir);
+        assert_eq!(find("sub").status, EntryStatus::Modified);
+        assert_eq!(find("same.txt").status, EntryStatus::Same);
+        assert_eq!(find("diff.txt").status, EntryStatus::Modified);
+        assert_eq!(find("only_l.txt").status, EntryStatus::LeftOnly);
+        assert_eq!(find("only_r.txt").status, EntryStatus::RightOnly);
+    }
+}

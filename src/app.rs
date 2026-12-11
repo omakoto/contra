@@ -1,0 +1,742 @@
+use std::path::PathBuf;
+
+use eframe::egui::{
+    self, Align, Button, CentralPanel, Key, Layout, RichText, TextEdit, TopBottomPanel, Ui,
+    Visuals, Window,
+};
+
+use crate::diff_view::{FileDiffTab, PaneSource, PaneSpec};
+use crate::dir_view::{DirDiffTab, DirOpenAction};
+use crate::git_vcs::{find_repo_root, repo_relative_path, GitEntry, GitStatusKind};
+use crate::vcs_view::{GitOpenAction, GitVcsTab};
+
+#[derive(Clone, Debug)]
+pub enum LaunchTarget {
+    Empty,
+    Files {
+        paths: Vec<PathBuf>,
+        labels: Vec<String>,
+        output: Option<PathBuf>,
+    },
+    Dirs {
+        left: PathBuf,
+        right: PathBuf,
+    },
+    GitRepo(PathBuf),
+    GitFile {
+        repo_root: PathBuf,
+        rel_path: String,
+        abs_path: PathBuf,
+        label: Option<String>,
+    },
+}
+
+impl LaunchTarget {
+    pub fn from_cli(
+        paths: Vec<PathBuf>,
+        labels: Vec<String>,
+        output: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        if paths.iter().any(|p| p.as_os_str().is_empty()) {
+            return Err("File and folder paths must not be empty.".into());
+        }
+        match paths.len() {
+            0 => Ok(Self::Empty),
+            1 => {
+                let p = paths.into_iter().next().unwrap();
+                if !p.exists() {
+                    return Err(format!("Path does not exist: {}", p.display()));
+                }
+                let repo_root = find_repo_root(&p)?;
+                if p.is_dir() {
+                    Ok(Self::GitRepo(repo_root))
+                } else {
+                    let rel_path = repo_relative_path(&repo_root, &p)?;
+                    Ok(Self::GitFile {
+                        repo_root,
+                        rel_path,
+                        abs_path: p,
+                        label: labels.into_iter().next(),
+                    })
+                }
+            }
+            2 => {
+                let a = &paths[0];
+                let b = &paths[1];
+                match (a.is_dir(), b.is_dir()) {
+                    (true, true) => Ok(Self::Dirs {
+                        left: paths[0].clone(),
+                        right: paths[1].clone(),
+                    }),
+                    (false, false) => Ok(Self::Files {
+                        paths,
+                        labels,
+                        output,
+                    }),
+                    _ => Err("Cannot compare a directory with a regular file.".into()),
+                }
+            }
+            3 => {
+                if paths.iter().any(|p| p.is_dir()) {
+                    return Err("3-way comparison is supported for files only.".into());
+                }
+                Ok(Self::Files {
+                    paths,
+                    labels,
+                    output,
+                })
+            }
+            _ => Err("Expected 0 to 3 paths.".into()),
+        }
+    }
+}
+
+struct TabEntry {
+    id: u64,
+    kind: Tab,
+}
+
+enum Tab {
+    Launcher(LauncherState),
+    FileDiff(Box<FileDiffTab>),
+    DirDiff(DirDiffTab),
+    GitVcs(GitVcsTab),
+}
+
+impl Tab {
+    fn title(&self) -> String {
+        match self {
+            Self::Launcher(_) => "New Comparison".into(),
+            Self::FileDiff(tab) => tab.title(),
+            Self::DirDiff(tab) => tab.title().to_owned(),
+            Self::GitVcs(tab) => tab.title().to_owned(),
+        }
+    }
+
+    fn has_unsaved(&self) -> bool {
+        matches!(self, Self::FileDiff(tab) if tab.has_unsaved_changes())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LauncherMode {
+    TwoWayFile,
+    ThreeWayFile,
+    TwoWayDir,
+    GitRepo,
+}
+
+struct LauncherState {
+    mode: LauncherMode,
+    path_a: String,
+    path_b: String,
+    path_c: String,
+    output: String,
+    error: Option<String>,
+}
+
+impl Default for LauncherState {
+    fn default() -> Self {
+        Self {
+            mode: LauncherMode::TwoWayFile,
+            path_a: String::new(),
+            path_b: String::new(),
+            path_c: String::new(),
+            output: String::new(),
+            error: None,
+        }
+    }
+}
+
+pub struct MeldApp {
+    next_id: u64,
+    tabs: Vec<TabEntry>,
+    active: usize,
+    dark_mode: bool,
+    pending_close_id: Option<u64>,
+    pending_quit: bool,
+    allow_close: bool,
+}
+
+impl MeldApp {
+    pub fn new(ctx: &egui::Context, initial: LaunchTarget) -> Self {
+        let dark_mode = true;
+        ctx.set_visuals(Visuals::dark());
+        let mut app = Self {
+            next_id: 1,
+            tabs: Vec::new(),
+            active: 0,
+            dark_mode,
+            pending_close_id: None,
+            pending_quit: false,
+            allow_close: false,
+        };
+        app.open_target(ctx, initial);
+        app
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn push_tab(&mut self, id: u64, kind: Tab) {
+        self.tabs.push(TabEntry { id, kind });
+        self.active = self.tabs.len() - 1;
+    }
+
+    fn has_modal_open(&self) -> bool {
+        self.pending_close_id.is_some() || self.pending_quit
+    }
+
+    fn open_target(&mut self, ctx: &egui::Context, target: LaunchTarget) {
+        let id = self.alloc_id();
+        match target {
+            LaunchTarget::Empty => self.push_tab(id, Tab::Launcher(LauncherState::default())),
+            LaunchTarget::Files {
+                paths,
+                labels,
+                output,
+            } => {
+                let count = paths.len();
+                let mut specs = Vec::with_capacity(count);
+                let mut names = Vec::with_capacity(count);
+                for (i, path) in paths.into_iter().enumerate() {
+                    let label = labels
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| crate::path_display_name(&path));
+                    names.push(label.clone());
+                    let save_path = if count == 3 && i == 1 {
+                        output.clone().or_else(|| Some(path.clone()))
+                    } else if count == 2 && i == 1 && output.is_some() {
+                        output.clone()
+                    } else {
+                        Some(path.clone())
+                    };
+                    let (source, reload_source) = if path.exists() {
+                        (PaneSource::File(path.clone()), None)
+                    } else {
+                        (
+                            PaneSource::Empty {
+                                notice: Some(format!("New file (does not exist yet): {}", path.display())),
+                                read_only: false,
+                            },
+                            Some(PaneSource::File(path.clone())),
+                        )
+                    };
+                    specs.push(PaneSpec {
+                        label,
+                        path: Some(path),
+                        save_path,
+                        source,
+                        reload_source,
+                    });
+                }
+                let title = names.join(" | ");
+                self.push_tab(id, Tab::FileDiff(Box::new(FileDiffTab::new(ctx, id, title, specs))));
+            }
+            LaunchTarget::Dirs { left, right } => {
+                self.push_tab(id, Tab::DirDiff(DirDiffTab::new(ctx, id, left, right)));
+            }
+            LaunchTarget::GitRepo(root) => {
+                self.push_tab(id, Tab::GitVcs(GitVcsTab::new(ctx, id, root)));
+            }
+            LaunchTarget::GitFile {
+                repo_root,
+                rel_path,
+                abs_path,
+                label,
+            } => {
+                let right_label = label.unwrap_or_else(|| rel_path.clone());
+                let specs = vec![
+                    PaneSpec {
+                        label: format!("HEAD:{rel_path}"),
+                        path: None,
+                        save_path: None,
+                        source: PaneSource::GitBlob {
+                            repo_root,
+                            spec: format!("HEAD:{rel_path}"),
+                            syntax_hint: abs_path.clone(),
+                            missing_notice: "File does not exist in HEAD.".into(),
+                        },
+                        reload_source: None,
+                    },
+                    PaneSpec {
+                        label: right_label,
+                        path: Some(abs_path.clone()),
+                        save_path: Some(abs_path.clone()),
+                        source: PaneSource::File(abs_path),
+                        reload_source: None,
+                    },
+                ];
+                self.push_tab(
+                    id,
+                    Tab::FileDiff(Box::new(FileDiffTab::new(
+                        ctx,
+                        id,
+                        format!("HEAD <> {rel_path}"),
+                        specs,
+                    ))),
+                );
+            }
+        }
+    }
+
+    fn open_dir_action(&mut self, ctx: &egui::Context, action: DirOpenAction) {
+        let id = self.alloc_id();
+        let rel = action.rel_path.display().to_string();
+        let make_spec = |opt: Option<PathBuf>, side_tag: &str| -> PaneSpec {
+            match opt {
+                Some(path) => PaneSpec {
+                    label: format!("{side_tag}: {rel}"),
+                    path: Some(path.clone()),
+                    save_path: Some(path.clone()),
+                    source: PaneSource::File(path),
+                    reload_source: None,
+                },
+                None => PaneSpec {
+                    label: format!("{side_tag}: {rel} (absent)"),
+                    path: None,
+                    save_path: None,
+                    source: PaneSource::Empty {
+                        notice: Some("File only exists on the other side.".into()),
+                        read_only: true,
+                    },
+                    reload_source: None,
+                },
+            }
+        };
+        let specs = vec![make_spec(action.left, "L"), make_spec(action.right, "R")];
+        self.push_tab(id, Tab::FileDiff(Box::new(FileDiffTab::new(ctx, id, rel, specs))));
+    }
+
+    fn open_git_action(&mut self, ctx: &egui::Context, action: GitOpenAction) {
+        let id = self.alloc_id();
+        let GitOpenAction { repo_root, entry } = action;
+        let abs_work = repo_root.join(&entry.rel_path);
+        let title = entry.rel_path.clone();
+        let specs = git_entry_specs(repo_root, entry, abs_work);
+        self.push_tab(id, Tab::FileDiff(Box::new(FileDiffTab::new(ctx, id, title, specs))));
+    }
+
+    fn request_close_tab(&mut self, index: usize) {
+        let Some(entry) = self.tabs.get(index) else {
+            return;
+        };
+        if entry.kind.has_unsaved() {
+            self.pending_close_id = Some(entry.id);
+        } else {
+            self.force_close_tab(index);
+        }
+    }
+
+    fn force_close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            let id = self.alloc_id();
+            self.tabs.push(TabEntry {
+                id,
+                kind: Tab::Launcher(LauncherState::default()),
+            });
+            self.active = 0;
+        } else if index < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+    }
+
+    fn show_tab_bar(&mut self, ctx: &egui::Context) {
+        let mut close_idx = None;
+        let mut add_launcher = false;
+        let modal_open = self.has_modal_open();
+        TopBottomPanel::top("tab_bar").show(ctx, |ui| {
+            ui.add_enabled_ui(!modal_open, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, entry) in self.tabs.iter().enumerate() {
+                        let selected = i == self.active;
+                        if ui.selectable_label(selected, entry.kind.title()).clicked() {
+                            self.active = i;
+                        }
+                        if ui.add(Button::new("×").frame(false)).clicked() {
+                            close_idx = Some(i);
+                        }
+                        ui.separator();
+                    }
+                    if ui.button("+").on_hover_text("New comparison (Ctrl+N)").clicked() {
+                        add_launcher = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if self.dark_mode { "Light" } else { "Dark" };
+                        if ui.button(label).clicked() {
+                            self.dark_mode = !self.dark_mode;
+                            ctx.set_visuals(if self.dark_mode {
+                                Visuals::dark()
+                            } else {
+                                Visuals::light()
+                            });
+                        }
+                    });
+                });
+            });
+        });
+        if let Some(idx) = close_idx {
+            self.request_close_tab(idx);
+        }
+        if add_launcher {
+            let id = self.alloc_id();
+            self.push_tab(id, Tab::Launcher(LauncherState::default()));
+        }
+    }
+
+    fn show_unsaved_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(tab_id) = self.pending_close_id {
+            let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                self.pending_close_id = None;
+                return;
+            };
+            match show_confirm_dialog(
+                ctx,
+                "This comparison tab has unsaved edits.",
+                "Save & Close",
+                "Discard",
+            ) {
+                Some(ConfirmChoice::Save) => {
+                    let saved = match &mut self.tabs[idx].kind {
+                        Tab::FileDiff(tab) => tab.save_all(),
+                        _ => true,
+                    };
+                    if saved {
+                        self.force_close_tab(idx);
+                    } else {
+                        self.active = idx;
+                    }
+                    self.pending_close_id = None;
+                }
+                Some(ConfirmChoice::Discard) => {
+                    self.force_close_tab(idx);
+                    self.pending_close_id = None;
+                }
+                Some(ConfirmChoice::Cancel) => self.pending_close_id = None,
+                None => {}
+            }
+        } else if self.pending_quit {
+            match show_confirm_dialog(
+                ctx,
+                "One or more tabs have unsaved edits. Quit anyway?",
+                "Save All & Quit",
+                "Discard & Quit",
+            ) {
+                Some(ConfirmChoice::Save) => {
+                    let mut first_failed = None;
+                    for (idx, entry) in self.tabs.iter_mut().enumerate() {
+                        if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                            if !file_tab.save_all() && first_failed.is_none() {
+                                first_failed = Some(idx);
+                            }
+                        }
+                    }
+                    self.pending_quit = false;
+                    if let Some(failed_idx) = first_failed {
+                        self.active = failed_idx;
+                    } else {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                Some(ConfirmChoice::Discard) => {
+                    self.pending_quit = false;
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(ConfirmChoice::Cancel) => self.pending_quit = false,
+                None => {}
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConfirmChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+fn show_confirm_dialog(
+    ctx: &egui::Context,
+    prompt: &str,
+    save_label: &str,
+    discard_label: &str,
+) -> Option<ConfirmChoice> {
+    let mut choice = None;
+    let mut open = true;
+    Window::new("Unsaved changes")
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label(prompt);
+            ui.horizontal(|ui| {
+                if ui.button(save_label).clicked() {
+                    choice = Some(ConfirmChoice::Save);
+                }
+                if ui.button(discard_label).clicked() {
+                    choice = Some(ConfirmChoice::Discard);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(ConfirmChoice::Cancel);
+                }
+            });
+        });
+    if !open && choice.is_none() {
+        return Some(ConfirmChoice::Cancel);
+    }
+    choice
+}
+
+impl eframe::App for MeldApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.tabs.iter().any(|t| t.kind.has_unsaved())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_quit = true;
+        }
+
+        let modal_open = self.has_modal_open();
+        if !modal_open {
+            let (ctrl_n, ctrl_w) = ctx.input(|i| {
+                let cmd = i.modifiers.command;
+                (cmd && i.key_pressed(Key::N), cmd && i.key_pressed(Key::W))
+            });
+            if ctrl_n {
+                let id = self.alloc_id();
+                self.push_tab(id, Tab::Launcher(LauncherState::default()));
+            } else if ctrl_w {
+                self.request_close_tab(self.active);
+            }
+        }
+
+        self.show_tab_bar(ctx);
+
+        let mut dir_action = None;
+        let mut git_action = None;
+        let mut launched = None;
+
+        CentralPanel::default().show(ctx, |ui| {
+            ui.add_enabled_ui(!modal_open, |ui| {
+                if let Some(entry) = self.tabs.get_mut(self.active) {
+                    match &mut entry.kind {
+                        Tab::Launcher(state) => launched = show_launcher(ui, state, !modal_open),
+                        Tab::FileDiff(file_tab) => file_tab.show(ui),
+                        Tab::DirDiff(dir_tab) => dir_action = dir_tab.show(ui),
+                        Tab::GitVcs(vcs_tab) => git_action = vcs_tab.show(ui),
+                    }
+                }
+            });
+        });
+
+        if let Some(target) = launched {
+            let replace_idx = self.active;
+            self.open_target(ctx, target);
+            if matches!(self.tabs.get(replace_idx).map(|e| &e.kind), Some(Tab::Launcher(_))) {
+                self.tabs.remove(replace_idx);
+                self.active = self.tabs.len() - 1;
+            }
+        }
+        if let Some(action) = dir_action {
+            self.open_dir_action(ctx, action);
+        }
+        if let Some(action) = git_action {
+            self.open_git_action(ctx, action);
+        }
+
+        self.show_unsaved_dialog(ctx);
+    }
+}
+
+fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter: bool) -> Option<LaunchTarget> {
+    let mut launch = None;
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(560.0);
+        ui.heading("meldrs — New Comparison");
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut state.mode, LauncherMode::TwoWayFile, "2-way File");
+            ui.selectable_value(&mut state.mode, LauncherMode::ThreeWayFile, "3-way File");
+            ui.selectable_value(&mut state.mode, LauncherMode::TwoWayDir, "Directory Diff");
+            ui.selectable_value(&mut state.mode, LauncherMode::GitRepo, "Git Repository");
+        });
+        ui.add_space(12.0);
+
+        match state.mode {
+            LauncherMode::TwoWayFile => {
+                path_row(ui, "Left file:", &mut state.path_a);
+                path_row(ui, "Right file:", &mut state.path_b);
+            }
+            LauncherMode::ThreeWayFile => {
+                path_row(ui, "Left file:", &mut state.path_a);
+                path_row(ui, "Middle / Base:", &mut state.path_b);
+                path_row(ui, "Right file:", &mut state.path_c);
+                path_row(ui, "Output (optional):", &mut state.output);
+            }
+            LauncherMode::TwoWayDir => {
+                path_row(ui, "Left folder:", &mut state.path_a);
+                path_row(ui, "Right folder:", &mut state.path_b);
+            }
+            LauncherMode::GitRepo => {
+                path_row(ui, "Repo path:", &mut state.path_a);
+            }
+        }
+
+        ui.add_space(12.0);
+        let submit =
+            ui.button("Compare").clicked() || (allow_enter && ui.input(|i| i.key_pressed(Key::Enter)));
+        if submit {
+            let trimmed = |s: &str| PathBuf::from(s.trim());
+            let result = match state.mode {
+                LauncherMode::TwoWayFile => {
+                    LaunchTarget::from_cli(vec![trimmed(&state.path_a), trimmed(&state.path_b)], vec![], None)
+                }
+                LauncherMode::ThreeWayFile => {
+                    let out = (!state.output.trim().is_empty()).then(|| trimmed(&state.output));
+                    LaunchTarget::from_cli(
+                        vec![trimmed(&state.path_a), trimmed(&state.path_b), trimmed(&state.path_c)],
+                        vec![],
+                        out,
+                    )
+                }
+                LauncherMode::TwoWayDir => {
+                    let l = trimmed(&state.path_a);
+                    let r = trimmed(&state.path_b);
+                    if !l.is_dir() || !r.is_dir() {
+                        Err("Both paths must be existing directories.".into())
+                    } else {
+                        Ok(LaunchTarget::Dirs { left: l, right: r })
+                    }
+                }
+                LauncherMode::GitRepo => {
+                    let p = if state.path_a.trim().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        trimmed(&state.path_a)
+                    };
+                    LaunchTarget::from_cli(vec![p], vec![], None)
+                }
+            };
+            match result {
+                Ok(target) => {
+                    state.error = None;
+                    launch = Some(target);
+                }
+                Err(err) => state.error = Some(err),
+            }
+        }
+        if let Some(err) = &state.error {
+            ui.add_space(8.0);
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        }
+    });
+    launch
+}
+
+fn path_row(ui: &mut Ui, label: &str, value: &mut String) {
+    ui.horizontal(|ui| {
+        ui.add_sized([120.0, 22.0], egui::Label::new(RichText::new(label)));
+        ui.add(TextEdit::singleline(value).desired_width(420.0));
+    });
+    ui.add_space(4.0);
+}
+
+fn git_entry_specs(repo_root: PathBuf, entry: GitEntry, abs_work: PathBuf) -> Vec<PaneSpec> {
+    let work_spec = |label: String| -> PaneSpec {
+        let (source, reload_source) = if abs_work.exists() {
+            (PaneSource::File(abs_work.clone()), None)
+        } else {
+            (
+                PaneSource::Empty {
+                    notice: Some("Deleted in working tree.".into()),
+                    read_only: false,
+                },
+                Some(PaneSource::File(abs_work.clone())),
+            )
+        };
+        PaneSpec {
+            label,
+            path: Some(abs_work.clone()),
+            save_path: Some(abs_work.clone()),
+            source,
+            reload_source,
+        }
+    };
+    if entry.kind == GitStatusKind::Conflicted {
+        let rel = entry.rel_path;
+        return vec![
+            PaneSpec {
+                label: format!("OURS (:2:{rel})"),
+                path: None,
+                save_path: None,
+                source: PaneSource::GitBlob {
+                    repo_root: repo_root.clone(),
+                    spec: format!(":2:{rel}"),
+                    syntax_hint: abs_work.clone(),
+                    missing_notice: "No 'ours' stage (:2:) blob.".into(),
+                },
+                reload_source: None,
+            },
+            work_spec(format!("MERGED ({rel})")),
+            PaneSpec {
+                label: format!("THEIRS (:3:{rel})"),
+                path: None,
+                save_path: None,
+                source: PaneSource::GitBlob {
+                    repo_root,
+                    spec: format!(":3:{rel}"),
+                    syntax_hint: abs_work.clone(),
+                    missing_notice: "No 'theirs' stage (:3:) blob.".into(),
+                },
+                reload_source: None,
+            },
+        ];
+    }
+    let head_path = entry.head_path().to_owned();
+    let head_spec = if matches!(entry.kind, GitStatusKind::Untracked) {
+        PaneSpec {
+            label: format!("HEAD:{head_path} (untracked)"),
+            path: None,
+            save_path: None,
+            source: PaneSource::Empty {
+                notice: Some("Untracked file (not in HEAD).".into()),
+                read_only: true,
+            },
+            reload_source: Some(PaneSource::GitBlob {
+                repo_root,
+                spec: format!("HEAD:{head_path}"),
+                syntax_hint: abs_work.clone(),
+                missing_notice: "Untracked file (not in HEAD).".into(),
+            }),
+        }
+    } else {
+        PaneSpec {
+            label: format!("HEAD:{head_path}"),
+            path: None,
+            save_path: None,
+            source: PaneSource::GitBlob {
+                repo_root,
+                spec: format!("HEAD:{head_path}"),
+                syntax_hint: abs_work.clone(),
+                missing_notice: "File does not exist in HEAD.".into(),
+            },
+            reload_source: None,
+        }
+    };
+    vec![head_spec, work_spec(entry.rel_path)]
+}
