@@ -4,8 +4,10 @@ mod diff_view;
 mod dir_diff;
 mod dir_view;
 mod editor_pane;
+mod fonts;
 mod git_vcs;
 mod settings;
+mod settings_view;
 mod syntax;
 mod text_buf;
 mod theme;
@@ -61,6 +63,27 @@ pub fn refresh_shortcut_pressed(ui: &egui::Ui) -> bool {
         (egui::Modifiers::NONE, egui::Key::F5, ()),
     ];
     ui.is_enabled() && ui.input_mut(|i| consume_exact_binding(i, BINDINGS).is_some())
+}
+
+/// Keeps the top visible row anchored when a virtualized list's row stride changes.
+pub fn rescale_list_scroll(
+    scroll_y: &mut f32,
+    last_row_stride: &mut Option<f32>,
+    row_stride: f32,
+    item_spacing_y: f32,
+    row_count: usize,
+    viewport_h: f32,
+) -> Option<f32> {
+    let prev = last_row_stride.replace(row_stride)?;
+    if (row_stride - prev).abs() <= 0.01 || prev <= 0.0 || *scroll_y <= 0.0 {
+        return None;
+    }
+    let top_row = *scroll_y / prev;
+    let total_h = (row_count as f32 * row_stride - item_spacing_y).max(0.0);
+    let max_scroll = (total_h - viewport_h).max(0.0);
+    let next_y = (top_row * row_stride).clamp(0.0, max_scroll);
+    *scroll_y = next_y;
+    Some(next_y)
 }
 
 /// Applies vertical keyboard navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`)

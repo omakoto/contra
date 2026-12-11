@@ -8,15 +8,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::diff_engine::{DiffAlgorithmChoice, DiffOptions};
 use crate::dir_diff::{DirCompareOptions, DirFilter};
+use crate::fonts::FontSlot;
 use crate::text_buf::write_file_atomic;
+use crate::theme::ThemeId;
 
 pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1360.0, 860.0];
 pub const MIN_WINDOW_SIZE: [f32; 2] = [640.0, 400.0];
+pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+pub const DEFAULT_UI_FONT_SIZE: f32 = 12.5;
+pub const MIN_FONT_SIZE: f32 = 8.0;
+pub const MAX_FONT_SIZE: f32 = 32.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub dark_mode: bool,
+    pub theme: ThemeId,
+    pub font_family: Option<String>,
+    pub font_size: f32,
+    pub tree_font_family: Option<String>,
+    pub tree_font_size: f32,
+    pub ui_font_family: Option<String>,
+    pub ui_font_size: f32,
     pub window_size: [f32; 2],
     pub file_diff: FileDiffSettings,
     pub dir_diff: DirDiffSettings,
@@ -26,7 +38,13 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            dark_mode: true,
+            theme: ThemeId::default(),
+            font_family: None,
+            font_size: DEFAULT_FONT_SIZE,
+            tree_font_family: None,
+            tree_font_size: DEFAULT_FONT_SIZE,
+            ui_font_family: None,
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
             window_size: DEFAULT_WINDOW_SIZE,
             file_diff: FileDiffSettings::default(),
             dir_diff: DirDiffSettings::default(),
@@ -176,6 +194,22 @@ impl GitVcsSettings {
 }
 
 impl Settings {
+    pub fn font_family(&self, slot: FontSlot) -> &Option<String> {
+        match slot {
+            FontSlot::Editor => &self.font_family,
+            FontSlot::Tree => &self.tree_font_family,
+            FontSlot::Ui => &self.ui_font_family,
+        }
+    }
+
+    pub fn font_family_mut(&mut self, slot: FontSlot) -> &mut Option<String> {
+        match slot {
+            FontSlot::Editor => &mut self.font_family,
+            FontSlot::Tree => &mut self.tree_font_family,
+            FontSlot::Ui => &mut self.ui_font_family,
+        }
+    }
+
     pub fn load() -> LoadedSettings {
         let Some(path) = settings_path() else {
             return LoadedSettings {
@@ -208,6 +242,12 @@ impl Settings {
         };
         let mut settings: Self = serde_json::from_str(&content)
             .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
+        settings.font_family = sanitize_font_family(settings.font_family);
+        settings.font_size = sanitize_font_size(settings.font_size, DEFAULT_FONT_SIZE);
+        settings.tree_font_family = sanitize_font_family(settings.tree_font_family);
+        settings.tree_font_size = sanitize_font_size(settings.tree_font_size, DEFAULT_FONT_SIZE);
+        settings.ui_font_family = sanitize_font_family(settings.ui_font_family);
+        settings.ui_font_size = sanitize_font_size(settings.ui_font_size, DEFAULT_UI_FONT_SIZE);
         settings.window_size = [
             sanitize_dim(settings.window_size[0], MIN_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[0]),
             sanitize_dim(settings.window_size[1], MIN_WINDOW_SIZE[1], DEFAULT_WINDOW_SIZE[1]),
@@ -242,7 +282,19 @@ fn sanitize_dim(value: f32, min: f32, fallback: f32) -> f32 {
     }
 }
 
-fn settings_path() -> Option<PathBuf> {
+fn sanitize_font_family(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn sanitize_font_size(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+    } else {
+        fallback
+    }
+}
+
+pub fn settings_path() -> Option<PathBuf> {
     settings_path_from(env::var_os("XDG_CONFIG_HOME").as_deref(), env::var_os("HOME").as_deref())
 }
 
@@ -268,7 +320,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("nested").join("settings.json");
         let original = Settings {
-            dark_mode: false,
+            theme: ThemeId::SolarizedDark,
+            font_family: Some("DejaVu Sans Mono".into()),
+            font_size: 15.5,
+            tree_font_family: Some("Noto Sans".into()),
+            tree_font_size: 14.0,
+            ui_font_family: Some("Inter".into()),
+            ui_font_size: 13.5,
             window_size: [1600.0, 950.0],
             file_diff: FileDiffSettings {
                 algorithm: DiffAlgorithmChoice::Myers,
@@ -306,11 +364,16 @@ mod tests {
         let partial = dir.path().join("partial.json");
         fs::write(
             &partial,
-            r#"{"dark_mode": false, "window_size": [-50.0, 100.0], "file_diff": {"ignore_whitespace": true}}"#,
+            r#"{"theme": "mocha_dark", "font_size": 99.0, "tree_font_family": "   ", "tree_font_size": 2.0, "ui_font_size": -1.0, "window_size": [-50.0, 100.0], "file_diff": {"ignore_whitespace": true}}"#,
         )
         .unwrap();
         let loaded = Settings::load_from_path(&partial).unwrap();
-        assert!(!loaded.dark_mode);
+        assert_eq!(loaded.theme, ThemeId::MochaDark);
+        assert_eq!(loaded.font_size, MAX_FONT_SIZE);
+        assert_eq!(loaded.tree_font_family, None);
+        assert_eq!(loaded.tree_font_size, MIN_FONT_SIZE);
+        assert_eq!(loaded.ui_font_family, None);
+        assert_eq!(loaded.ui_font_size, DEFAULT_UI_FONT_SIZE);
         assert_eq!(loaded.window_size, [DEFAULT_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]]);
         assert!(loaded.file_diff.ignore_whitespace);
         assert!(loaded.file_diff.show_inline);

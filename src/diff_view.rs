@@ -20,7 +20,7 @@ use crate::editor_pane::{editor_row_height, EditorPane, PaneRenderOutput, RowDec
 use crate::git_vcs::read_git_blob;
 use crate::settings::FileDiffSettings;
 use crate::text_buf::{LoadOutcome, TextBuffer};
-use crate::theme::{ChunkVisual, Palette};
+use crate::theme::{ChunkVisual, Palette, ThemeId};
 
 const LINK_MAP_WIDTH: f32 = 46.0;
 const DIFFMAP_WIDTH: f32 = 12.0;
@@ -226,8 +226,8 @@ impl FileDiffTab {
         title: String,
         specs: Vec<PaneSpec>,
         prefs: &FileDiffSettings,
+        theme_id: ThemeId,
     ) -> Self {
-        let dark_mode = ctx.style().visuals.dark_mode;
         let pane_count = specs.len();
         let mut panes = Vec::with_capacity(pane_count);
         let mut sources = Vec::with_capacity(pane_count);
@@ -243,7 +243,7 @@ impl FileDiffTab {
                 spec.path.clone(),
                 spec.save_path,
                 initial_ro,
-                dark_mode,
+                theme_id,
             );
             match spec.source {
                 src @ (PaneSource::File(_) | PaneSource::GitBlob { .. }) => {
@@ -843,27 +843,68 @@ impl FileDiffTab {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, prefs: &mut FileDiffSettings) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        prefs: &mut FileDiffSettings,
+        palette: &Palette,
+        font_size: f32,
+        font_generation: u64,
+        shortcuts_enabled: bool,
+    ) {
         let pane_count = self.panes.len();
         if pane_count < 2 {
             return;
         }
         self.poll_background();
-        let palette = Palette::for_visuals(ui.visuals());
         let prefs_before = self.prefs();
 
-        self.show_toolbar(ui, &palette);
+        self.show_toolbar(ui, palette);
         if self.find_open {
-            self.show_find_bar(ui, &palette);
+            self.show_find_bar(ui, palette, shortcuts_enabled);
         } else {
             self.find_input_focused = false;
         }
-        self.handle_shortcuts(ui);
+        if shortcuts_enabled {
+            self.handle_shortcuts(ui);
+        }
         prefs.merge_diff(prefs_before, self.prefs());
         ui.separator();
 
-        let font_id = FontId::monospace(13.0);
+        let font_id = FontId::monospace(font_size);
         let est_row_h = editor_row_height(ui, &font_id);
+        if (est_row_h - self.last_row_height).abs() > 0.01 && self.last_row_height > 0.0 {
+            let old_h = self.last_row_height;
+            let bias = self.last_viewport_h * 0.35;
+            if self.lock_scroll {
+                let src = self.focused_pane.min(pane_count.saturating_sub(1));
+                let src_anchor = (self.panes[src].scroll_y + bias) / old_h;
+                let set_anchor = |pane: &mut EditorPane, anchor: f32, view_h: f32| {
+                    let max_y = (pane.buf.editor_line_count() as f32 * est_row_h - view_h).max(0.0);
+                    pane.set_scroll_y((anchor * est_row_h - bias).clamp(0.0, max_y));
+                };
+                set_anchor(&mut self.panes[src], src_anchor, self.last_viewport_h);
+                let mut anchor = src_anchor;
+                for i in (src + 1)..pane_count {
+                    anchor = map_line_across_chunks(&self.view.pairs[i - 1], anchor, true);
+                    set_anchor(&mut self.panes[i], anchor, self.last_viewport_h);
+                }
+                anchor = src_anchor;
+                for i in (0..src).rev() {
+                    anchor = map_line_across_chunks(&self.view.pairs[i], anchor, false);
+                    set_anchor(&mut self.panes[i], anchor, self.last_viewport_h);
+                }
+            } else {
+                for pane in &mut self.panes {
+                    let anchor = (pane.scroll_y + bias) / old_h;
+                    let max_y =
+                        (pane.buf.editor_line_count() as f32 * est_row_h - self.last_viewport_h)
+                            .max(0.0);
+                    pane.set_scroll_y((anchor * est_row_h - bias).clamp(0.0, max_y));
+                }
+            }
+            self.snapshot_scrolls();
+        }
         self.last_row_height = est_row_h;
 
         let visible_ranges: Vec<Range<usize>> = self
@@ -889,6 +930,7 @@ impl FileDiffTab {
 
         let focus_target = (self.needs_focus
             && ui.is_enabled()
+            && shortcuts_enabled
             && !self.find_input_focused
             && !self.find_focus_pending)
             .then_some(self.focused_pane.min(pane_count.saturating_sub(1)));
@@ -902,7 +944,7 @@ impl FileDiffTab {
                 &self.panes[pane_idx],
                 pane_idx == header_focused,
                 area,
-                &palette,
+                palette,
             );
             let pane_id = self.id.with(("pane", pane_idx));
             let view = &self.view;
@@ -911,10 +953,11 @@ impl FileDiffTab {
                 ui,
                 pane_id,
                 &font_id,
-                &palette,
+                font_generation,
+                palette,
                 editor_rect,
                 focus_target == Some(pane_idx),
-                |row| view.decorate_row(pane_idx, row, stale, &palette),
+                |row| view.decorate_row(pane_idx, row, stale, palette),
             );
             if focus_target.is_none() && out.focused {
                 self.focused_pane = pane_idx;
@@ -940,7 +983,7 @@ impl FileDiffTab {
                 rect,
                 &outputs[pair_idx],
                 &outputs[pair_idx + 1],
-                &palette,
+                palette,
                 stale,
                 &mut pending_action,
                 &mut clicked_nav,
@@ -952,7 +995,7 @@ impl FileDiffTab {
                 Pos2::new(left_map_rect.left(), outputs[0].viewport_rect.top()),
                 Pos2::new(left_map_rect.right(), outputs[0].viewport_rect.bottom()),
             );
-            self.paint_diffmap(ui, 0, 0, 0, true, left_strip, &outputs[0], &palette);
+            self.paint_diffmap(ui, 0, 0, 0, true, left_strip, &outputs[0], palette);
 
             let last_pane = pane_count - 1;
             let last_pair = self.view.pairs.len() - 1;
@@ -960,7 +1003,7 @@ impl FileDiffTab {
                 Pos2::new(right_map_rect.left(), outputs[last_pane].viewport_rect.top()),
                 Pos2::new(right_map_rect.right(), outputs[last_pane].viewport_rect.bottom()),
             );
-            self.paint_diffmap(ui, 1, last_pane, last_pair, false, right_strip, &outputs[last_pane], &palette);
+            self.paint_diffmap(ui, 1, last_pane, last_pair, false, right_strip, &outputs[last_pane], palette);
         }
 
         self.sync_scrolls(ui.ctx(), &outputs);
@@ -1126,7 +1169,7 @@ impl FileDiffTab {
         }
     }
 
-    fn show_find_bar(&mut self, ui: &mut Ui, palette: &Palette) {
+    fn show_find_bar(&mut self, ui: &mut Ui, palette: &Palette, shortcuts_enabled: bool) {
         let mut run_search = None;
         let mut close = false;
         ui.horizontal(|ui| {
@@ -1157,7 +1200,9 @@ impl FileDiffTab {
                 ui.label(RichText::new("No match").color(palette.status_error));
             }
             if ui.button("×").clicked()
-                || (ui.is_enabled() && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Escape)))
+                || (ui.is_enabled()
+                    && shortcuts_enabled
+                    && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Escape)))
             {
                 close = true;
             }

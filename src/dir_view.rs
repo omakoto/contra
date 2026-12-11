@@ -11,6 +11,7 @@ use crate::dir_diff::{
     collect_changed_dir_paths, flatten_tree, populate_one_side_children, spawn_dir_scan,
     DirCompareOptions, DirCounts, DirFilter, DirNode, DirScanHandle, EntryStatus, FlatDirRow,
 };
+use crate::fonts::{tree_arrow_width, tree_font_metrics};
 use crate::settings::DirDiffSettings;
 use crate::theme::Palette;
 
@@ -35,6 +36,7 @@ pub struct DirDiffTab {
     selected_row: Option<usize>,
     scroll_y: f32,
     viewport_h: f32,
+    last_row_stride: Option<f32>,
     scan: Option<DirScanHandle>,
     scan_error: Option<String>,
     cancelled: bool,
@@ -77,6 +79,7 @@ impl DirDiffTab {
             selected_row: None,
             scroll_y: 0.0,
             viewport_h: 400.0,
+            last_row_stride: None,
             scan: Some(scan),
             scan_error: None,
             cancelled: false,
@@ -209,11 +212,17 @@ impl DirDiffTab {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, prefs: &mut DirDiffSettings) -> Option<DirOpenAction> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        prefs: &mut DirDiffSettings,
+        palette: &Palette,
+        tree_font_size: f32,
+        shortcuts_enabled: bool,
+    ) -> Option<DirOpenAction> {
         self.poll_scan(ui.ctx());
-        let palette = Palette::for_visuals(ui.visuals());
         let prefs_before = self.prefs();
-        let (rescan, refilter, filter_focused) = self.show_toolbar(ui, &palette);
+        let (rescan, refilter, filter_focused) = self.show_toolbar(ui, palette);
         prefs.merge_diff(prefs_before, self.prefs());
         if let Some(err) = &self.scan_error {
             ui.colored_label(palette.status_error, err);
@@ -226,14 +235,14 @@ impl DirDiffTab {
         });
         ui.separator();
 
-        if ui.is_enabled() && !filter_focused {
+        if ui.is_enabled() && shortcuts_enabled && !filter_focused {
             if let Some(handle) = &self.scan {
                 if ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Escape)) {
                     handle.cancel.store(true, Ordering::Relaxed);
                 }
             }
         }
-        if rescan || crate::refresh_shortcut_pressed(ui) {
+        if rescan || (shortcuts_enabled && crate::refresh_shortcut_pressed(ui)) {
             self.restart_scan(ui.ctx());
         } else if refilter {
             self.rebuild_flat();
@@ -241,20 +250,33 @@ impl DirDiffTab {
 
         let mut toggle_dir: Option<PathBuf> = None;
         let mut open_action: Option<DirOpenAction> = None;
-        let row_h = 22.0;
-        let row_stride = row_h + ui.spacing().item_spacing.y;
+        let tree_font = tree_font_metrics(ui, tree_font_size);
+        let arrow_w = tree_arrow_width(ui, &tree_font.primary);
+        let row_h = tree_font.row_height;
+        let item_spacing_y = ui.spacing().item_spacing.y;
+        let row_stride = row_h + item_spacing_y;
+        let rescaled_scroll_y = crate::rescale_list_scroll(
+            &mut self.scroll_y,
+            &mut self.last_row_stride,
+            row_stride,
+            item_spacing_y,
+            self.flat_rows.len(),
+            self.viewport_h,
+        );
 
+        let keys_active = ui.is_enabled() && shortcuts_enabled && !filter_focused;
         let pending_scroll_y = crate::handle_list_keyboard_nav(
             ui,
-            filter_focused,
+            !keys_active,
             &mut self.selected_row,
             self.flat_rows.len(),
             self.scroll_y,
             self.viewport_h,
             row_stride,
-        );
+        )
+        .or(rescaled_scroll_y);
         let no_mods = ui.input(|i| !i.modifiers.command && !i.modifiers.alt);
-        if ui.is_enabled() && !filter_focused && no_mods {
+        if keys_active && no_mods {
             if let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)) {
                 if row.is_dir
                     && ((ui.input(|i| i.key_pressed(Key::ArrowRight)) && !row.expanded)
@@ -282,44 +304,71 @@ impl DirDiffTab {
                     } else if resp.hovered() {
                         ui.painter().rect_filled(rect, 0.0, palette.active_line_tint);
                     }
-                    let color = status_color(&row.status, &palette);
-                    let indent = row.depth as f32 * 16.0 + 8.0;
+                    let color = status_color(&row.status, palette);
+                    let indent = row.depth as f32 * arrow_w + 8.0;
                     let mut row_ui = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(rect)
-                            .layout(Layout::left_to_right(Align::Center)),
+                            .layout(Layout::right_to_left(Align::Center)),
                     );
-                    row_ui.add_space(indent);
-                    if row.is_dir {
-                        let arrow = if row.expanded { "v" } else { ">" };
-                        if row_ui.add(Button::new(arrow).frame(false)).clicked() {
-                            toggle_dir = Some(row.rel_path.clone());
+                    row_ui.add_space(8.0);
+                    let status_text = match &row.status {
+                        EntryStatus::Error(msg) => format!("Error: {msg}"),
+                        other => other.label().to_owned(),
+                    };
+                    row_ui.label(
+                        RichText::new(status_text)
+                            .font(tree_font.secondary.clone())
+                            .color(color),
+                    );
+                    row_ui.add_space(12.0);
+                    row_ui.label(
+                        RichText::new(format_size(row.right_size))
+                            .font(tree_font.mono_small.clone())
+                            .color(palette.muted),
+                    );
+                    row_ui.label(
+                        RichText::new(format_size(row.left_size))
+                            .font(tree_font.mono_small.clone())
+                            .color(palette.muted),
+                    );
+                    row_ui.add_space(8.0);
+                    row_ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add_space(indent);
+                        if row.is_dir {
+                            let arrow = if row.expanded { "v" } else { ">" };
+                            if ui
+                                .add_sized(
+                                    [arrow_w, row_h],
+                                    Button::new(
+                                        RichText::new(arrow).font(tree_font.primary.clone()),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                toggle_dir = Some(row.rel_path.clone());
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{}/", row.name))
+                                        .font(tree_font.primary.clone())
+                                        .strong()
+                                        .color(color),
+                                )
+                                .truncate(),
+                            );
+                        } else {
+                            ui.allocate_space(vec2(arrow_w, row_h));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&row.name)
+                                        .font(tree_font.primary.clone())
+                                        .color(color),
+                                )
+                                .truncate(),
+                            );
                         }
-                        row_ui.label(RichText::new(format!("{}/", row.name)).strong().color(color));
-                    } else {
-                        row_ui.add_space(16.0);
-                        row_ui.label(RichText::new(&row.name).color(color));
-                    }
-                    row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(8.0);
-                        let status_text = match &row.status {
-                            EntryStatus::Error(msg) => format!("Error: {msg}"),
-                            other => other.label().to_owned(),
-                        };
-                        ui.label(RichText::new(status_text).small().color(color));
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(format_size(row.right_size))
-                                .small()
-                                .monospace()
-                                .color(palette.muted),
-                        );
-                        ui.label(
-                            RichText::new(format_size(row.left_size))
-                                .small()
-                                .monospace()
-                                .color(palette.muted),
-                        );
                     });
 
                     if resp.clicked() {
@@ -337,7 +386,7 @@ impl DirDiffTab {
         self.scroll_y = scroll_out.state.offset.y.max(0.0);
         self.viewport_h = scroll_out.inner_rect.height().max(row_stride);
 
-        if ui.is_enabled() && !filter_focused && no_mods && ui.input(|i| i.key_pressed(Key::Enter)) {
+        if keys_active && no_mods && ui.input(|i| i.key_pressed(Key::Enter)) {
             if let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)) {
                 if row.is_dir {
                     toggle_dir = Some(row.rel_path.clone());

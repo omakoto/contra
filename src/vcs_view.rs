@@ -5,6 +5,7 @@ use eframe::egui::{
     self, vec2, Align, Color32, Id, Key, Layout, RichText, ScrollArea, Sense, TextEdit, Ui,
 };
 
+use crate::fonts::tree_font_metrics;
 use crate::git_vcs::{spawn_status_scan, GitEntry, GitScanResult, GitStatusKind};
 use crate::settings::GitVcsSettings;
 use crate::theme::Palette;
@@ -31,6 +32,7 @@ pub struct GitVcsTab {
     selected: Option<usize>,
     scroll_y: f32,
     viewport_h: f32,
+    last_row_stride: Option<f32>,
 }
 
 impl GitVcsTab {
@@ -54,6 +56,7 @@ impl GitVcsTab {
             selected: None,
             scroll_y: 0.0,
             viewport_h: 400.0,
+            last_row_stride: None,
         }
     }
 
@@ -166,11 +169,17 @@ impl GitVcsTab {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, prefs: &mut GitVcsSettings) -> Option<GitOpenAction> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        prefs: &mut GitVcsSettings,
+        palette: &Palette,
+        tree_font_size: f32,
+        shortcuts_enabled: bool,
+    ) -> Option<GitOpenAction> {
         self.poll_scan();
-        let palette = Palette::for_visuals(ui.visuals());
         let prefs_before = self.prefs();
-        let (refresh, refilter, filter_focused) = self.show_toolbar(ui, &palette);
+        let (refresh, refilter, filter_focused) = self.show_toolbar(ui, palette);
         prefs.merge_diff(prefs_before, self.prefs());
 
         ui.label(
@@ -180,7 +189,7 @@ impl GitVcsTab {
         );
         ui.separator();
 
-        if refresh || crate::refresh_shortcut_pressed(ui) {
+        if refresh || (shortcuts_enabled && crate::refresh_shortcut_pressed(ui)) {
             self.refresh(ui.ctx());
         } else if refilter {
             self.rebuild_filter();
@@ -196,18 +205,30 @@ impl GitVcsTab {
         }
 
         let mut open_action = None;
-        let row_h = 22.0;
-        let row_stride = row_h + ui.spacing().item_spacing.y;
+        let tree_font = tree_font_metrics(ui, tree_font_size);
+        let row_h = tree_font.row_height;
+        let item_spacing_y = ui.spacing().item_spacing.y;
+        let row_stride = row_h + item_spacing_y;
+        let rescaled_scroll_y = crate::rescale_list_scroll(
+            &mut self.scroll_y,
+            &mut self.last_row_stride,
+            row_stride,
+            item_spacing_y,
+            self.filtered_indices.len(),
+            self.viewport_h,
+        );
 
+        let keys_active = ui.is_enabled() && shortcuts_enabled && !filter_focused;
         let pending_scroll_y = crate::handle_list_keyboard_nav(
             ui,
-            filter_focused,
+            !keys_active,
             &mut self.selected,
             self.filtered_indices.len(),
             self.scroll_y,
             self.viewport_h,
             row_stride,
-        );
+        )
+        .or(rescaled_scroll_y);
 
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(self.id.with("rows"))
@@ -226,24 +247,36 @@ impl GitVcsTab {
                     } else if resp.hovered() {
                         ui.painter().rect_filled(rect, 0.0, palette.active_line_tint);
                     }
-                    let color = kind_color(&entry.kind, &palette);
+                    let color = kind_color(&entry.kind, palette);
                     let mut row_ui = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(rect)
-                            .layout(Layout::left_to_right(Align::Center)),
+                            .layout(Layout::right_to_left(Align::Center)),
                     );
                     row_ui.add_space(8.0);
                     row_ui.label(
-                        RichText::new(format!("{}{}", entry.index_code, entry.worktree_code))
-                            .monospace()
-                            .strong()
+                        RichText::new(entry.kind.label())
+                            .font(tree_font.secondary.clone())
                             .color(color),
                     );
-                    row_ui.add_space(10.0);
-                    row_ui.label(RichText::new(entry.display_path()).color(color));
-                    row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    row_ui.add_space(8.0);
+                    row_ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(entry.kind.label()).small().color(color));
+                        ui.label(
+                            RichText::new(format!("{}{}", entry.index_code, entry.worktree_code))
+                                .font(tree_font.mono.clone())
+                                .strong()
+                                .color(color),
+                        );
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(entry.display_path())
+                                    .font(tree_font.primary.clone())
+                                    .color(color),
+                            )
+                            .truncate(),
+                        );
                     });
 
                     if resp.clicked() {
@@ -260,8 +293,7 @@ impl GitVcsTab {
         self.scroll_y = scroll_out.state.offset.y.max(0.0);
         self.viewport_h = scroll_out.inner_rect.height().max(row_stride);
 
-        if ui.is_enabled()
-            && !filter_focused
+        if keys_active
             && ui.input(|i| !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::Enter))
         {
             if let Some(&entry_idx) = self.selected.and_then(|i| self.filtered_indices.get(i)) {

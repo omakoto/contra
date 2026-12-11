@@ -14,7 +14,7 @@ use eframe::egui::{
 
 use crate::syntax::{SyntaxCache, SyntaxRow};
 use crate::text_buf::{char_to_byte_idx, floor_char_boundary, EditGroup, Pos, TextBuffer};
-use crate::theme::Palette;
+use crate::theme::{Palette, ThemeId};
 
 const TAB_WIDTH: usize = 4;
 const TEXT_LEFT_PAD: f32 = 6.0;
@@ -75,7 +75,8 @@ struct CachedGalley {
 struct CacheEpoch {
     revision: u64,
     syntax_epoch: u64,
-    dark_mode: bool,
+    theme_id: ThemeId,
+    font_generation: u64,
     font_bits: u32,
 }
 
@@ -110,9 +111,9 @@ impl EditorPane {
         path: Option<PathBuf>,
         save_path: Option<PathBuf>,
         read_only: bool,
-        dark_mode: bool,
+        theme_id: ThemeId,
     ) -> Self {
-        let syntax = SyntaxCache::new(path.as_deref(), None, dark_mode);
+        let syntax = SyntaxCache::new(path.as_deref(), None, theme_id);
         Self {
             buf: TextBuffer::new(),
             syntax,
@@ -135,7 +136,8 @@ impl EditorPane {
             cache_epoch: CacheEpoch {
                 revision: 0,
                 syntax_epoch: 0,
-                dark_mode,
+                theme_id,
+                font_generation: 0,
                 font_bits: 0,
             },
             galley_cache: HashMap::new(),
@@ -274,12 +276,19 @@ impl EditorPane {
         ui: &mut Ui,
         id: Id,
         font_id: &FontId,
+        font_generation: u64,
         palette: &Palette,
         rect: Rect,
         request_focus: bool,
         mut decorate: impl FnMut(usize) -> RowDecoration,
     ) -> PaneRenderOutput {
-        self.syntax.set_dark_mode(palette.dark);
+        self.syntax.set_theme(palette.id);
+        let font_bits = font_id.size.to_bits();
+        if self.cache_epoch.font_generation != font_generation
+            || self.cache_epoch.font_bits != font_bits
+        {
+            self.max_line_px = 0.0;
+        }
 
         let row_height = editor_row_height(ui, font_id);
         let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
@@ -338,7 +347,7 @@ impl EditorPane {
             let visible_rows = ((viewport.height() / row_height).ceil() as usize) + 2;
             let end_row = (first_row + visible_rows).min(line_count);
             let mut decorations: Vec<RowDecoration> = (first_row..end_row).map(&mut decorate).collect();
-            self.refresh_visible_galleys(ui, font_id, palette, first_row..end_row, &decorations);
+            self.refresh_visible_galleys(ui, font_id, font_generation, palette, first_row..end_row, &decorations);
 
             let primary_just_pressed = ui.input(|i| i.pointer.button_pressed(PointerButton::Primary));
             let primary_down_started = response.is_pointer_button_down_on() && primary_just_pressed;
@@ -395,7 +404,7 @@ impl EditorPane {
                 }
                 let new_end = (first_row + visible_rows).min(self.buf.editor_line_count());
                 decorations.resize_with(new_end.saturating_sub(first_row), RowDecoration::default);
-                self.refresh_visible_galleys(ui, font_id, palette, first_row..new_end, &decorations);
+                self.refresh_visible_galleys(ui, font_id, font_generation, palette, first_row..new_end, &decorations);
             }
 
             if self.pending_scroll_to_cursor || self.scroll_dirty_x || self.scroll_dirty_y {
@@ -461,6 +470,7 @@ impl EditorPane {
         &mut self,
         ui: &Ui,
         font_id: &FontId,
+        font_generation: u64,
         palette: &Palette,
         visible: Range<usize>,
         decorations: &[RowDecoration],
@@ -471,7 +481,8 @@ impl EditorPane {
         let base_epoch = CacheEpoch {
             revision: self.buf.revision(),
             syntax_epoch: self.syntax.epoch(),
-            dark_mode: palette.dark,
+            theme_id: palette.id,
+            font_generation,
             font_bits: font_id.size.to_bits(),
         };
         let all_cached = base_epoch == self.cache_epoch
@@ -537,6 +548,7 @@ impl EditorPane {
             let needed_w = galley.size().x + TEXT_LEFT_PAD + TEXT_RIGHT_PAD;
             if needed_w > self.max_line_px {
                 self.max_line_px = needed_w;
+                ui.ctx().request_repaint();
             }
             self.galley_cache.insert(
                 row,
@@ -1368,7 +1380,7 @@ mod tests {
             let font_id = FontId::monospace(13.0);
             CentralPanel::default().show(ctx, |ui| {
                 let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
-                out = Some(pane.show(ui, id, &font_id, &palette, rect, request_focus, |_| {
+                out = Some(pane.show(ui, id, &font_id, 0, &palette, rect, request_focus, |_| {
                     RowDecoration::default()
                 }));
             });
@@ -1390,7 +1402,7 @@ mod tests {
     fn click_retains_focus_and_edits_without_space_or_enter_moving_caret() {
         let ctx = egui::Context::default();
         let id = Id::new("test_editor_pane");
-        let mut pane = EditorPane::new("test".into(), None, None, false, true);
+        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
         pane.set_buffer(TextBuffer::new(), None);
 
         // Initial frame to establish layout geometry.
@@ -1448,7 +1460,7 @@ mod tests {
     fn page_down_and_page_up_scroll_full_page() {
         let ctx = egui::Context::default();
         let id = Id::new("test_editor_paging");
-        let mut pane = EditorPane::new("test".into(), None, None, false, true);
+        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
         let content: String = (0..200).map(|i| format!("line {i}\n")).collect();
         pane.set_buffer(TextBuffer::from_str_content(&content), None);
 
@@ -1477,7 +1489,7 @@ mod tests {
     fn same_frame_tap_moves_caret_and_programmatic_focus_ignores_activation_key() {
         let ctx = egui::Context::default();
         let id = Id::new("test_editor_tap");
-        let mut pane = EditorPane::new("test".into(), None, None, false, true);
+        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
         pane.set_buffer(TextBuffer::from_str_content("first line\nsecond line\nthird line\n"), None);
 
         let first_out = run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
@@ -1506,7 +1518,7 @@ mod tests {
 
         let ctx2 = egui::Context::default();
         let id2 = Id::new("test_editor_focus_key");
-        let mut pane2 = EditorPane::new("test2".into(), None, None, false, true);
+        let mut pane2 = EditorPane::new("test2".into(), None, None, false, ThemeId::Dark);
         pane2.set_buffer(TextBuffer::from_str_content("keep"), None);
         let activate = RawInput {
             events: vec![key_event(Key::Enter), Event::Text(" ".into())],

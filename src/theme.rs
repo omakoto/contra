@@ -1,4 +1,98 @@
-use eframe::egui::{Color32, Visuals};
+use eframe::egui::{self, Color32, Theme, Visuals};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeId {
+    #[default]
+    Dark,
+    Light,
+    OceanLight,
+    SolarizedDark,
+    SolarizedLight,
+    EightiesDark,
+    MochaDark,
+    HighContrastDark,
+}
+
+impl ThemeId {
+    pub const ALL: &'static [Self] = &[
+        Self::Dark,
+        Self::Light,
+        Self::OceanLight,
+        Self::SolarizedDark,
+        Self::SolarizedLight,
+        Self::EightiesDark,
+        Self::MochaDark,
+        Self::HighContrastDark,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::OceanLight => "Ocean Light",
+            Self::SolarizedDark => "Solarized Dark",
+            Self::SolarizedLight => "Solarized Light",
+            Self::EightiesDark => "Eighties Dark",
+            Self::MochaDark => "Mocha Dark",
+            Self::HighContrastDark => "High Contrast Dark",
+        }
+    }
+
+    pub fn is_dark(self) -> bool {
+        !matches!(self, Self::Light | Self::OceanLight | Self::SolarizedLight)
+    }
+
+    pub fn syntect_theme(self) -> &'static str {
+        match self {
+            Self::Dark | Self::HighContrastDark => "base16-ocean.dark",
+            Self::Light => "InspiredGitHub",
+            Self::OceanLight => "base16-ocean.light",
+            Self::SolarizedDark => "Solarized (dark)",
+            Self::SolarizedLight => "Solarized (light)",
+            Self::EightiesDark => "base16-eighties.dark",
+            Self::MochaDark => "base16-mocha.dark",
+        }
+    }
+
+    pub fn apply_to_ctx(self, ctx: &egui::Context) {
+        let palette = Palette::for_theme(self);
+        let base = if self.is_dark() {
+            Theme::Dark
+        } else {
+            Theme::Light
+        };
+        let mut visuals = if self.is_dark() {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        };
+        visuals.panel_fill = palette.gutter_bg;
+        visuals.window_fill = palette.gutter_bg;
+        visuals.extreme_bg_color = palette.editor_bg;
+        visuals.faint_bg_color = palette.link_map_bg;
+        visuals.window_stroke = egui::Stroke::new(1.0, palette.gutter_border);
+        visuals.selection.bg_fill = palette.selection_bg;
+        visuals.selection.stroke = egui::Stroke::new(1.0, palette.editor_text);
+        visuals.text_cursor.stroke.color = palette.cursor;
+        visuals.error_fg_color = palette.status_error;
+        visuals.widgets.noninteractive.bg_fill = palette.gutter_bg;
+        visuals.widgets.noninteractive.weak_bg_fill = palette.gutter_bg;
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, palette.gutter_border);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, palette.editor_text);
+        visuals.widgets.inactive.bg_fill = palette.link_map_bg;
+        visuals.widgets.inactive.weak_bg_fill = palette.link_map_bg;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, palette.gutter_border);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, palette.editor_text);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, palette.status_modified);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, palette.editor_text);
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, palette.status_modified);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, palette.editor_text);
+        ctx.set_visuals_of(base, visuals);
+        ctx.set_theme(base);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkVisual {
@@ -10,7 +104,9 @@ pub enum ChunkVisual {
 
 #[derive(Clone, Debug)]
 pub struct Palette {
+    pub id: ThemeId,
     pub dark: bool,
+    pub high_contrast: bool,
     pub editor_bg: Color32,
     pub editor_text: Color32,
     pub gutter_bg: Color32,
@@ -28,20 +124,31 @@ pub struct Palette {
     pub status_conflict: Color32,
     pub status_error: Color32,
     pub muted: Color32,
+    chunk_insert: (u8, u8, u8),
+    chunk_delete: (u8, u8, u8),
+    chunk_replace: (u8, u8, u8),
+    chunk_conflict: (u8, u8, u8),
 }
 
 impl Palette {
-    pub fn for_visuals(visuals: &Visuals) -> Self {
-        if visuals.dark_mode {
-            Self::dark()
-        } else {
-            Self::light()
+    pub fn for_theme(id: ThemeId) -> Self {
+        match id {
+            ThemeId::Dark => Self::dark(),
+            ThemeId::Light => Self::light(),
+            ThemeId::OceanLight => Self::ocean_light(),
+            ThemeId::SolarizedDark => Self::solarized_dark(),
+            ThemeId::SolarizedLight => Self::solarized_light(),
+            ThemeId::EightiesDark => Self::eighties_dark(),
+            ThemeId::MochaDark => Self::mocha_dark(),
+            ThemeId::HighContrastDark => Self::high_contrast_dark(),
         }
     }
 
     pub fn dark() -> Self {
         Self {
+            id: ThemeId::Dark,
             dark: true,
+            high_contrast: false,
             editor_bg: Color32::from_rgb(28, 31, 36),
             editor_text: Color32::from_rgb(218, 224, 232),
             gutter_bg: Color32::from_rgb(23, 26, 31),
@@ -59,12 +166,18 @@ impl Palette {
             status_conflict: Color32::from_rgb(255, 118, 118),
             status_error: Color32::from_rgb(255, 178, 92),
             muted: Color32::from_rgb(130, 140, 155),
+            chunk_insert: (72, 184, 96),
+            chunk_delete: (196, 96, 96),
+            chunk_replace: (76, 142, 232),
+            chunk_conflict: (232, 76, 86),
         }
     }
 
-    pub fn light() -> Self {
+    fn light() -> Self {
         Self {
+            id: ThemeId::Light,
             dark: false,
+            high_contrast: false,
             editor_bg: Color32::from_rgb(252, 252, 253),
             editor_text: Color32::from_rgb(32, 36, 42),
             gutter_bg: Color32::from_rgb(241, 243, 246),
@@ -82,58 +195,193 @@ impl Palette {
             status_conflict: Color32::from_rgb(196, 32, 32),
             status_error: Color32::from_rgb(176, 102, 16),
             muted: Color32::from_rgb(112, 120, 132),
+            chunk_insert: (116, 214, 128),
+            chunk_delete: (224, 138, 138),
+            chunk_replace: (116, 174, 244),
+            chunk_conflict: (240, 106, 106),
+        }
+    }
+
+    fn ocean_light() -> Self {
+        Self {
+            id: ThemeId::OceanLight,
+            editor_bg: Color32::from_rgb(239, 241, 245),
+            editor_text: Color32::from_rgb(38, 45, 54),
+            gutter_bg: Color32::from_rgb(223, 226, 233),
+            gutter_text: Color32::from_rgb(76, 84, 96),
+            gutter_border: Color32::from_rgb(176, 182, 194),
+            link_map_bg: Color32::from_rgb(214, 218, 227),
+            cursor: Color32::from_rgb(30, 35, 42),
+            status_same: Color32::from_rgb(76, 84, 96),
+            status_added: Color32::from_rgb(22, 108, 42),
+            status_error: Color32::from_rgb(146, 78, 8),
+            muted: Color32::from_rgb(76, 84, 96),
+            ..Self::light()
+        }
+    }
+
+    fn solarized_dark() -> Self {
+        Self {
+            id: ThemeId::SolarizedDark,
+            editor_bg: Color32::from_rgb(0, 43, 54),
+            editor_text: Color32::from_rgb(172, 188, 190),
+            gutter_bg: Color32::from_rgb(7, 54, 66),
+            gutter_text: Color32::from_rgb(126, 148, 154),
+            gutter_border: Color32::from_rgb(36, 86, 98),
+            link_map_bg: Color32::from_rgb(4, 48, 60),
+            selection_bg: Color32::from_rgba_unmultiplied(38, 139, 210, 88),
+            search_match_bg: Color32::from_rgba_unmultiplied(181, 137, 0, 96),
+            cursor: Color32::from_rgb(212, 224, 224),
+            status_same: Color32::from_rgb(138, 158, 164),
+            status_modified: Color32::from_rgb(92, 174, 232),
+            status_added: Color32::from_rgb(154, 178, 24),
+            status_deleted: Color32::from_rgb(242, 108, 104),
+            status_conflict: Color32::from_rgb(246, 114, 166),
+            status_error: Color32::from_rgb(236, 132, 78),
+            muted: Color32::from_rgb(126, 148, 154),
+            chunk_insert: (112, 136, 16),
+            chunk_delete: (196, 56, 52),
+            chunk_replace: (34, 122, 186),
+            chunk_conflict: (184, 52, 116),
+            ..Self::dark()
+        }
+    }
+
+    fn solarized_light() -> Self {
+        Self {
+            id: ThemeId::SolarizedLight,
+            editor_bg: Color32::from_rgb(253, 246, 227),
+            editor_text: Color32::from_rgb(56, 72, 78),
+            gutter_bg: Color32::from_rgb(238, 232, 213),
+            gutter_text: Color32::from_rgb(90, 106, 112),
+            gutter_border: Color32::from_rgb(194, 185, 164),
+            link_map_bg: Color32::from_rgb(230, 223, 202),
+            selection_bg: Color32::from_rgba_unmultiplied(38, 139, 210, 68),
+            search_match_bg: Color32::from_rgba_unmultiplied(181, 137, 0, 88),
+            cursor: Color32::from_rgb(40, 52, 56),
+            status_same: Color32::from_rgb(86, 102, 108),
+            status_modified: Color32::from_rgb(18, 96, 162),
+            status_added: Color32::from_rgb(76, 98, 0),
+            status_deleted: Color32::from_rgb(176, 34, 32),
+            status_conflict: Color32::from_rgb(168, 24, 96),
+            status_error: Color32::from_rgb(162, 56, 12),
+            muted: Color32::from_rgb(86, 102, 108),
+            chunk_insert: (146, 174, 48),
+            chunk_delete: (224, 106, 102),
+            chunk_replace: (96, 166, 222),
+            chunk_conflict: (218, 108, 160),
+            ..Self::light()
+        }
+    }
+
+    fn eighties_dark() -> Self {
+        Self {
+            id: ThemeId::EightiesDark,
+            editor_bg: Color32::from_rgb(45, 45, 45),
+            editor_text: Color32::from_rgb(211, 208, 200),
+            gutter_bg: Color32::from_rgb(36, 36, 36),
+            gutter_text: Color32::from_rgb(122, 118, 114),
+            gutter_border: Color32::from_rgb(68, 68, 68),
+            link_map_bg: Color32::from_rgb(33, 33, 33),
+            cursor: Color32::from_rgb(242, 240, 236),
+            chunk_insert: (153, 204, 153),
+            chunk_delete: (242, 119, 122),
+            chunk_replace: (102, 153, 204),
+            chunk_conflict: (249, 145, 87),
+            ..Self::dark()
+        }
+    }
+
+    fn mocha_dark() -> Self {
+        Self {
+            id: ThemeId::MochaDark,
+            editor_bg: Color32::from_rgb(59, 50, 40),
+            editor_text: Color32::from_rgb(208, 200, 198),
+            gutter_bg: Color32::from_rgb(48, 40, 32),
+            gutter_text: Color32::from_rgb(138, 124, 114),
+            gutter_border: Color32::from_rgb(84, 71, 58),
+            link_map_bg: Color32::from_rgb(44, 36, 29),
+            cursor: Color32::from_rgb(245, 238, 235),
+            muted: Color32::from_rgb(148, 134, 124),
+            chunk_insert: (190, 181, 91),
+            chunk_delete: (203, 96, 119),
+            chunk_replace: (138, 179, 181),
+            chunk_conflict: (210, 138, 113),
+            ..Self::dark()
+        }
+    }
+
+    fn high_contrast_dark() -> Self {
+        Self {
+            id: ThemeId::HighContrastDark,
+            high_contrast: true,
+            editor_bg: Color32::from_rgb(14, 16, 20),
+            editor_text: Color32::from_rgb(245, 247, 250),
+            gutter_bg: Color32::from_rgb(10, 12, 15),
+            gutter_text: Color32::from_rgb(156, 166, 180),
+            gutter_border: Color32::from_rgb(92, 102, 118),
+            link_map_bg: Color32::from_rgb(8, 10, 13),
+            active_line_tint: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            selection_bg: Color32::from_rgba_unmultiplied(96, 165, 255, 128),
+            cursor: Color32::WHITE,
+            chunk_insert: (56, 217, 102),
+            chunk_delete: (244, 88, 88),
+            chunk_replace: (74, 164, 255),
+            chunk_conflict: (255, 68, 96),
+            ..Self::dark()
         }
     }
 
     fn base_rgb(&self, kind: ChunkVisual) -> (u8, u8, u8) {
-        if self.dark {
-            match kind {
-                ChunkVisual::Insert => (72, 184, 96),
-                ChunkVisual::Delete => (196, 96, 96),
-                ChunkVisual::Replace => (76, 142, 232),
-                ChunkVisual::Conflict => (232, 76, 86),
-            }
-        } else {
-            match kind {
-                ChunkVisual::Insert => (116, 214, 128),
-                ChunkVisual::Delete => (224, 138, 138),
-                ChunkVisual::Replace => (116, 174, 244),
-                ChunkVisual::Conflict => (240, 106, 106),
-            }
+        match kind {
+            ChunkVisual::Insert => self.chunk_insert,
+            ChunkVisual::Delete => self.chunk_delete,
+            ChunkVisual::Replace => self.chunk_replace,
+            ChunkVisual::Conflict => self.chunk_conflict,
         }
     }
 
     pub fn line_bg(&self, kind: ChunkVisual, active: bool) -> Color32 {
         let (r, g, b) = self.base_rgb(kind);
-        let alpha = match (self.dark, active) {
-            (true, false) => 40,
-            (true, true) => 70,
-            (false, false) => 56,
-            (false, true) => 96,
+        let alpha = match (self.dark, self.high_contrast, active) {
+            (true, true, false) => 48,
+            (true, true, true) => 76,
+            (true, false, false) => 36,
+            (true, false, true) => 60,
+            (false, _, false) => 42,
+            (false, _, true) => 70,
         };
         Color32::from_rgba_unmultiplied(r, g, b, alpha)
     }
 
     pub fn inline_bg(&self, kind: ChunkVisual) -> Color32 {
         let (r, g, b) = self.base_rgb(kind);
-        let alpha = if self.dark { 108 } else { 132 };
+        let alpha = if self.high_contrast {
+            92
+        } else if self.dark {
+            76
+        } else {
+            88
+        };
         Color32::from_rgba_unmultiplied(r, g, b, alpha)
     }
 
     pub fn link_fill(&self, kind: ChunkVisual, active: bool) -> Color32 {
         let (r, g, b) = self.base_rgb(kind);
-        let alpha = match (self.dark, active) {
-            (true, false) => 62,
-            (true, true) => 112,
-            (false, false) => 84,
-            (false, true) => 136,
+        let alpha = match (self.dark, self.high_contrast, active) {
+            (true, true, false) => 88,
+            (true, true, true) => 144,
+            (true, false, false) => 62,
+            (true, false, true) => 112,
+            (false, _, false) => 84,
+            (false, _, true) => 136,
         };
         Color32::from_rgba_unmultiplied(r, g, b, alpha)
     }
 
     pub fn link_stroke(&self, kind: ChunkVisual, active: bool) -> Color32 {
         let (r, g, b) = self.base_rgb(kind);
-        let alpha = if active { 235 } else { 145 };
+        let alpha = if active || self.high_contrast { 240 } else { 145 };
         Color32::from_rgba_unmultiplied(r, g, b, alpha)
     }
 

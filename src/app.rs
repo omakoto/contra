@@ -1,16 +1,19 @@
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Key, Layout, Modifiers, RichText, TextEdit, Theme,
-    TopBottomPanel, Ui, Window,
+    self, Align, Button, CentralPanel, Key, Layout, Modifiers, RichText, TextEdit, TopBottomPanel,
+    Ui, Window,
 };
 
 use crate::diff_view::{FileDiffTab, PaneSource, PaneSpec};
 use crate::dir_view::{DirDiffTab, DirOpenAction};
+use crate::fonts::{apply_ui_font_size, FontSlot, FontState};
 use crate::git_vcs::{find_repo_root, repo_relative_path, GitEntry, GitStatusKind};
 use crate::settings::{
     DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings, MIN_WINDOW_SIZE,
 };
+use crate::settings_view::SettingsDialog;
+use crate::theme::{Palette, ThemeId};
 use crate::vcs_view::{GitOpenAction, GitVcsTab};
 
 #[derive(Clone, Debug)]
@@ -151,12 +154,30 @@ impl Default for LauncherState {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct PrefsSnapshot {
+    theme: ThemeId,
+    font_family: Option<String>,
+    font_size_bits: u32,
+    tree_font_family: Option<String>,
+    tree_font_size_bits: u32,
+    ui_font_family: Option<String>,
+    ui_font_size_bits: u32,
+    file_diff: FileDiffSettings,
+    dir_diff: DirDiffSettings,
+    git_vcs: GitVcsSettings,
+}
+
 pub struct MeldApp {
     next_id: u64,
     tabs: Vec<TabEntry>,
     active: usize,
     settings: Settings,
     settings_read_only: bool,
+    settings_dialog: SettingsDialog,
+    font_state: FontState,
+    font_generation: u64,
+    prefs_dirty: bool,
     window_size_dirty: bool,
     pending_close_id: Option<u64>,
     pending_quit: bool,
@@ -165,13 +186,29 @@ pub struct MeldApp {
 
 impl MeldApp {
     pub fn new(ctx: &egui::Context, initial: LaunchTarget, loaded: LoadedSettings) -> Self {
-        apply_theme(ctx, loaded.settings.dark_mode);
+        loaded.settings.theme.apply_to_ctx(ctx);
+        apply_ui_font_size(ctx, loaded.settings.ui_font_size);
+        let mut settings_dialog = SettingsDialog::default();
+        let mut font_state = FontState::default();
+        for slot in FontSlot::ALL {
+            if let Some(family) = loaded.settings.font_family(slot).as_deref() {
+                if let Err(err) = font_state.load_slot(slot, Some(family), None) {
+                    eprintln!("meldrs: warning: {err}");
+                    settings_dialog.set_font_error(slot, Some(err));
+                }
+            }
+        }
+        font_state.install(ctx);
         let mut app = Self {
             next_id: 1,
             tabs: Vec::new(),
             active: 0,
             settings: loaded.settings,
             settings_read_only: loaded.load_failed,
+            settings_dialog,
+            font_state,
+            font_generation: 0,
+            prefs_dirty: false,
             window_size_dirty: false,
             pending_close_id: None,
             pending_quit: false,
@@ -181,16 +218,47 @@ impl MeldApp {
         app
     }
 
-    fn prefs_snapshot(&self) -> (bool, FileDiffSettings, DirDiffSettings, GitVcsSettings) {
-        (
-            self.settings.dark_mode,
-            self.settings.file_diff,
-            self.settings.dir_diff,
-            self.settings.git_vcs,
-        )
+    fn prefs_snapshot(&self) -> PrefsSnapshot {
+        PrefsSnapshot {
+            theme: self.settings.theme,
+            font_family: self.settings.font_family.clone(),
+            font_size_bits: self.settings.font_size.to_bits(),
+            tree_font_family: self.settings.tree_font_family.clone(),
+            tree_font_size_bits: self.settings.tree_font_size.to_bits(),
+            ui_font_family: self.settings.ui_font_family.clone(),
+            ui_font_size_bits: self.settings.ui_font_size.to_bits(),
+            file_diff: self.settings.file_diff,
+            dir_diff: self.settings.dir_diff,
+            git_vcs: self.settings.git_vcs,
+        }
+    }
+
+    fn sync_font_slot(&mut self, ctx: &egui::Context, slot: FontSlot, previous: &Option<String>) {
+        let current = self.settings.font_family(slot).clone();
+        if current == *previous {
+            return;
+        }
+        match self.font_state.set_slot(
+            ctx,
+            slot,
+            current.as_deref(),
+            self.settings_dialog.known_fonts(slot),
+        ) {
+            Ok(()) => {
+                // Re-installing font definitions rebuilds egui's font atlas for every family.
+                self.font_generation = self.font_generation.wrapping_add(1);
+                self.settings_dialog.set_font_error(slot, None);
+            }
+            Err(err) => {
+                *self.settings.font_family_mut(slot) = previous.clone();
+                self.settings_dialog.set_font_error(slot, Some(err));
+                ctx.request_repaint();
+            }
+        }
     }
 
     fn persist_settings(&mut self) {
+        self.prefs_dirty = false;
         if self.settings_read_only {
             return;
         }
@@ -289,7 +357,14 @@ impl MeldApp {
                     });
                 }
                 let title = names.join(" | ");
-                let tab = FileDiffTab::new(ctx, id, title, specs, &self.settings.file_diff);
+                let tab = FileDiffTab::new(
+                    ctx,
+                    id,
+                    title,
+                    specs,
+                    &self.settings.file_diff,
+                    self.settings.theme,
+                );
                 self.push_tab(id, Tab::FileDiff(Box::new(tab)));
             }
             LaunchTarget::Dirs { left, right } => {
@@ -334,6 +409,7 @@ impl MeldApp {
                     format!("HEAD <> {rel_path}"),
                     specs,
                     &self.settings.file_diff,
+                    self.settings.theme,
                 );
                 self.push_tab(id, Tab::FileDiff(Box::new(tab)));
             }
@@ -365,7 +441,14 @@ impl MeldApp {
             }
         };
         let specs = vec![make_spec(action.left, "L"), make_spec(action.right, "R")];
-        let tab = FileDiffTab::new(ctx, id, rel, specs, &self.settings.file_diff);
+        let tab = FileDiffTab::new(
+            ctx,
+            id,
+            rel,
+            specs,
+            &self.settings.file_diff,
+            self.settings.theme,
+        );
         self.push_tab(id, Tab::FileDiff(Box::new(tab)));
     }
 
@@ -375,7 +458,14 @@ impl MeldApp {
         let abs_work = repo_root.join(&entry.rel_path);
         let title = entry.rel_path.clone();
         let specs = git_entry_specs(repo_root, entry, abs_work);
-        let tab = FileDiffTab::new(ctx, id, title, specs, &self.settings.file_diff);
+        let tab = FileDiffTab::new(
+            ctx,
+            id,
+            title,
+            specs,
+            &self.settings.file_diff,
+            self.settings.theme,
+        );
         self.push_tab(id, Tab::FileDiff(Box::new(tab)));
     }
 
@@ -493,10 +583,16 @@ impl MeldApp {
                         add_launcher = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if self.settings.dark_mode { "Light" } else { "Dark" };
-                        if ui.button(label).clicked() {
-                            self.settings.dark_mode = !self.settings.dark_mode;
-                            apply_theme(ctx, self.settings.dark_mode);
+                        if ui
+                            .selectable_label(self.settings_dialog.open, "Settings")
+                            .clicked()
+                        {
+                            if self.settings_dialog.open {
+                                self.settings_dialog.open = false;
+                                switched_tab = true;
+                            } else {
+                                self.settings_dialog.open(ctx);
+                            }
                         }
                     });
                 });
@@ -641,13 +737,18 @@ impl eframe::App for MeldApp {
         if !self.has_modal_open() {
             self.handle_window_shortcuts(ctx);
         }
-        let modal_open = self.has_modal_open();
 
         let prefs_before = self.prefs_snapshot();
         self.capture_window_size(ctx);
 
         self.show_tab_bar(ctx);
+        // Re-evaluate after the tab bar so clicking a dirty tab's close button hides
+        // the Settings dialog in the same frame the confirmation window opens.
+        let modal_open = self.has_modal_open();
 
+        let palette = Palette::for_theme(self.settings.theme);
+        let settings_was_open = self.settings_dialog.open;
+        let tab_shortcuts_enabled = !modal_open && !settings_was_open;
         let mut dir_action = None;
         let mut git_action = None;
         let mut launched = None;
@@ -656,20 +757,64 @@ impl eframe::App for MeldApp {
             ui.add_enabled_ui(!modal_open, |ui| {
                 if let Some(entry) = self.tabs.get_mut(self.active) {
                     match &mut entry.kind {
-                        Tab::Launcher(state) => launched = show_launcher(ui, state, !modal_open),
-                        Tab::FileDiff(file_tab) => file_tab.show(ui, &mut self.settings.file_diff),
+                        Tab::Launcher(state) => {
+                            launched = show_launcher(ui, state, tab_shortcuts_enabled)
+                        }
+                        Tab::FileDiff(file_tab) => file_tab.show(
+                            ui,
+                            &mut self.settings.file_diff,
+                            &palette,
+                            self.settings.font_size,
+                            self.font_generation,
+                            tab_shortcuts_enabled,
+                        ),
                         Tab::DirDiff(dir_tab) => {
-                            dir_action = dir_tab.show(ui, &mut self.settings.dir_diff)
+                            dir_action = dir_tab.show(
+                                ui,
+                                &mut self.settings.dir_diff,
+                                &palette,
+                                self.settings.tree_font_size,
+                                tab_shortcuts_enabled,
+                            )
                         }
                         Tab::GitVcs(vcs_tab) => {
-                            git_action = vcs_tab.show(ui, &mut self.settings.git_vcs)
+                            git_action = vcs_tab.show(
+                                ui,
+                                &mut self.settings.git_vcs,
+                                &palette,
+                                self.settings.tree_font_size,
+                                tab_shortcuts_enabled,
+                            )
                         }
                     }
                 }
             });
         });
 
+        let slider_dragging = if !modal_open {
+            let dragging = self.settings_dialog.show(ctx, &mut self.settings, &palette);
+            if settings_was_open && !self.settings_dialog.open {
+                self.focus_active_file_tab();
+            }
+            dragging
+        } else {
+            false
+        };
+
+        if self.settings.theme != prefs_before.theme {
+            self.settings.theme.apply_to_ctx(ctx);
+        }
+        self.sync_font_slot(ctx, FontSlot::Editor, &prefs_before.font_family);
+        self.sync_font_slot(ctx, FontSlot::Tree, &prefs_before.tree_font_family);
+        self.sync_font_slot(ctx, FontSlot::Ui, &prefs_before.ui_font_family);
+        if self.settings.ui_font_size.to_bits() != prefs_before.ui_font_size_bits {
+            apply_ui_font_size(ctx, self.settings.ui_font_size);
+        }
         if self.prefs_snapshot() != prefs_before {
+            self.prefs_dirty = true;
+            ctx.request_repaint();
+        }
+        if self.prefs_dirty && !slider_dragging {
             self.persist_settings();
         }
 
@@ -692,14 +837,10 @@ impl eframe::App for MeldApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.window_size_dirty {
+        if self.prefs_dirty || self.window_size_dirty {
             self.persist_settings();
         }
     }
-}
-
-fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
-    ctx.set_theme(if dark_mode { Theme::Dark } else { Theme::Light });
 }
 
 fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter: bool) -> Option<LaunchTarget> {

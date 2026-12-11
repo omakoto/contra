@@ -8,6 +8,7 @@ use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter, Them
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::text_buf::TextBuffer;
+use crate::theme::ThemeId;
 
 const CHECKPOINT_STRIDE: usize = 256;
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
@@ -32,17 +33,17 @@ fn assets() -> &'static SyntaxAssets {
 /// into large files stays responsive.
 pub struct SyntaxCache {
     syntax_index: Option<usize>,
-    dark_mode: bool,
+    theme_id: ThemeId,
     checkpoints: Vec<(ParseState, HighlightState)>,
     epoch: u64,
 }
 
 impl SyntaxCache {
-    pub fn new(path: Option<&Path>, first_line: Option<&str>, dark_mode: bool) -> Self {
+    pub fn new(path: Option<&Path>, first_line: Option<&str>, theme_id: ThemeId) -> Self {
         let syntax_index = detect_syntax_index(path, first_line);
         Self {
             syntax_index,
-            dark_mode,
+            theme_id,
             checkpoints: Vec::new(),
             epoch: 0,
         }
@@ -56,9 +57,9 @@ impl SyntaxCache {
         }
     }
 
-    pub fn set_dark_mode(&mut self, dark_mode: bool) {
-        if self.dark_mode != dark_mode {
-            self.dark_mode = dark_mode;
+    pub fn set_theme(&mut self, theme_id: ThemeId) {
+        if self.theme_id != theme_id {
+            self.theme_id = theme_id;
             self.reset();
         }
     }
@@ -99,7 +100,7 @@ impl SyntaxCache {
             return (vec![Vec::new(); count], false);
         };
         let assets = assets();
-        let theme = &assets.theme_set.themes[theme_key(self.dark_mode)];
+        let theme = &assets.theme_set.themes[self.theme_id.syntect_theme()];
         let highlighter = Highlighter::new(theme);
 
         if self.checkpoints.is_empty() {
@@ -245,10 +246,20 @@ fn detect_syntax_index(path: Option<&Path>, first_line: Option<&str>) -> Option<
     ss.syntaxes().iter().position(|s| s.name == found.name)
 }
 
-fn theme_key(dark_mode: bool) -> &'static str {
-    if dark_mode {
-        "base16-ocean.dark"
-    } else {
-        "InspiredGitHub"
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_theme_maps_to_a_bundled_syntect_theme() {
+        let themes = &assets().theme_set.themes;
+        for &id in ThemeId::ALL {
+            assert!(
+                themes.contains_key(id.syntect_theme()),
+                "missing bundled syntect theme '{}' for {:?}",
+                id.syntect_theme(),
+                id
+            );
+        }
     }
 }

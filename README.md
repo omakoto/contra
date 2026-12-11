@@ -73,7 +73,7 @@ Matches Meld's default accelerators for implemented actions:
 
 ## Syntax Highlighting
 
-No external syntax files are required. `syntect` is compiled with `default-fancy`, embedding Sublime Text's default grammar set and the `base16-ocean.dark` / `InspiredGitHub` themes directly in the binary.
+No external syntax files are required. `syntect` is compiled with `default-fancy`, embedding Sublime Text's default grammar set and built-in syntax themes paired with each pre-made `meldrs` theme directly in the binary.
 
 ## Project Layout
 
@@ -83,11 +83,12 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 - `src/diff_engine.rs` — `imara-diff` line diffing, 3-way conflict detection/cluster counting, background worker, scroll mapping, and inline token diffing.
 - `src/syntax.rs` — Lazy checkpointed `syntect` highlighting cache.
 - `src/editor_pane.rs` — Custom virtualized monospace editor widget and gutter.
+- `src/fonts.rs` — System font discovery (`fc-list`), `egui` font family installation for editor, tree views, and UI chrome with bundled glyph fallback, and UI text-style scaling.
 - `src/diff_view.rs` — Shared 2- and 3-way diff view, toolbar, find bar, cubic Bezier link map, outer diffmaps, and scroll lock synchronization.
 - `src/dir_diff.rs` / `src/dir_view.rs` — Parallel 2-way directory scanner and virtualized tree UI.
 - `src/git_vcs.rs` / `src/vcs_view.rs` — Async `git` status/blob helpers and virtualized status UI.
-- `src/settings.rs` — XDG JSON settings load/save (`$XDG_CONFIG_HOME/meldrs/settings.json`, fallback `~/.config/meldrs/settings.json`).
-- `src/theme.rs` — Light and dark color palettes.
+- `src/settings.rs` / `src/settings_view.rs` — XDG JSON settings load/save (`$XDG_CONFIG_HOME/meldrs/settings.json`, fallback `~/.config/meldrs/settings.json`) and live Settings dialog.
+- `src/theme.rs` — Pre-made color themes and harmonized `egui` visuals.
 
 ## Known Gaps & Limitations
 
@@ -107,5 +108,7 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 
 ## Settings
 
-Preferences (dark/light theme, window size, diff algorithm, ignore-whitespace, inline diff, lock scroll, find case-sensitivity, directory compare/filter options, and Git status filter options) are stored automatically at `$XDG_CONFIG_HOME/meldrs/settings.json` (falling back to `~/.config/meldrs/settings.json`).
+Open the **Settings** dialog from the top-right tab bar to pick a pre-made theme (`Dark`, `Light`, `Ocean Light`, `Solarized Dark`, `Solarized Light`, `Eighties Dark`, `Mocha Dark`, `High Contrast Dark`) and separate font families and sizes (`8–32 pt`) for the **Editor** (monospace), **Tree view** (directory diff and Git status lists), and **UI** (tabs, toolbars, buttons, dialogs) with live previews.
+
+Preferences (theme, editor/tree/UI font families and sizes, window size, diff algorithm, ignore-whitespace, inline diff, lock scroll, find case-sensitivity, directory compare/filter options, and Git status filter options) are stored automatically at `$XDG_CONFIG_HOME/meldrs/settings.json` (falling back to `~/.config/meldrs/settings.json`).
 
