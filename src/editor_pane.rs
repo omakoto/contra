@@ -520,6 +520,103 @@ impl EditorPane {
             .map_err(|err| format!("Failed to save {}: {err}", target.display()))
     }
 
+    /// Saves the pane buffer to `target`. For writable panes this rebinds the
+    /// pane's path, label, and syntax highlighter; for read-only panes it writes
+    /// a copy without mutating the pane's read-only state.
+    pub fn save_as(&mut self, target: PathBuf) -> Result<bool, String> {
+        if self.read_only {
+            self.buf
+                .write_copy_to_path(&target)
+                .map_err(|err| format!("Failed to save {}: {err}", target.display()))?;
+            return Ok(false);
+        }
+        self.buf
+            .save_to_path(&target)
+            .map_err(|err| format!("Failed to save {}: {err}", target.display()))?;
+        self.label = crate::path_display_name(&target);
+        self.path = Some(target.clone());
+        self.save_path = Some(target.clone());
+        let first_line = (self.buf.editor_line_count() > 0).then(|| self.buf.line_text(0).into_owned());
+        self.syntax
+            .set_target(Some(target.as_path()), first_line.as_deref());
+        self.syntax.invalidate_from(0);
+        self.galley_cache.clear();
+        Ok(true)
+    }
+
+    /// Replaces the active selection when it matches `query`, returning `true`
+    /// if the buffer was modified.
+    pub fn replace_selection_if_matches(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some((start, end)) = self.selection() else {
+            return false;
+        };
+        let selected = self.buf.slice_range(start, end);
+        if !crate::text_buf::text_matches_query(&selected, query, case_sensitive) {
+            return false;
+        }
+        let start_char = self.buf.pos_to_char(start);
+        let end_char = self.buf.pos_to_char(end);
+        let normalized = self.buf.normalize_text_eols(replacement);
+        let prev_rev = self.buf.revision();
+        let after = self.buf.replace_chars(
+            start_char..end_char,
+            &normalized,
+            self.cursor,
+            self.anchor,
+            EditGroup::Discrete,
+        );
+        if self.buf.revision() == prev_rev {
+            return false;
+        }
+        self.wrap_layout.sync_current(&self.buf);
+        self.cursor = after;
+        self.anchor = None;
+        self.desired_col = None;
+        self.search_match = None;
+        self.pending_scroll_to_cursor = true;
+        true
+    }
+
+    /// Replaces all occurrences of `query` in this pane in one undoable edit,
+    /// returning the number of replacements made.
+    pub fn replace_all_matches(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> usize {
+        if self.read_only {
+            return 0;
+        }
+        let prev_rev = self.buf.revision();
+        let (count, after) = self.buf.replace_all(
+            query,
+            replacement,
+            case_sensitive,
+            self.cursor,
+            self.anchor,
+        );
+        if count > 0 && self.buf.revision() != prev_rev {
+            self.wrap_layout.sync_current(&self.buf);
+            self.cursor = after;
+            self.anchor = None;
+            self.desired_col = None;
+            self.search_match = None;
+            self.pending_scroll_to_cursor = true;
+            count
+        } else {
+            0
+        }
+    }
+
     pub fn selection(&self) -> Option<(Pos, Pos)> {
         let anchor = self.anchor?;
         match anchor.cmp(&self.cursor) {

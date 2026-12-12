@@ -170,6 +170,10 @@ impl TextBuffer {
         Ok(())
     }
 
+    pub fn write_copy_to_path(&self, path: &Path) -> io::Result<()> {
+        write_file_atomic(path, false, |writer| self.rope.write_to(writer))
+    }
+
     pub fn rope(&self) -> &Rope {
         &self.rope
     }
@@ -575,6 +579,73 @@ impl TextBuffer {
         None
     }
 
+    /// Replaces every non-overlapping match of `query` in the buffer with
+    /// `replacement` as a single discrete undoable edit, returning `(count, cursor_after)`.
+    pub fn replace_all(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        case_sensitive: bool,
+        cursor_before: Pos,
+        anchor_before: Option<Pos>,
+    ) -> (usize, Pos) {
+        if query.is_empty() {
+            return (0, cursor_before);
+        }
+        let line_count = self.editor_line_count();
+        let needle_lower = (!case_sensitive && !query.is_ascii()).then(|| query.to_lowercase());
+        let mut matches: Vec<Range<usize>> = Vec::new();
+        let mut line_matches: Vec<(usize, usize)> = Vec::new();
+        for line in 0..line_count {
+            let raw = self.line_text(line);
+            if raw.is_empty() {
+                continue;
+            }
+            line_matches.clear();
+            find_all_in_line(&raw, query, needle_lower.as_deref(), case_sensitive, &mut line_matches);
+            if !line_matches.is_empty() {
+                let line_char_start = self.rope.line_to_char(line);
+                for &(col_start, col_end) in &line_matches {
+                    matches.push((line_char_start + col_start)..(line_char_start + col_end));
+                }
+            }
+        }
+        if matches.is_empty() {
+            return (0, cursor_before);
+        }
+        let normalized_repl = normalize_eols(replacement, self.line_ending);
+        let first_start = matches.first().unwrap().start;
+        let last_end = matches.last().unwrap().end;
+        let mut spliced = String::new();
+        let mut cursor_char = first_start;
+        for m in &matches {
+            if m.start > cursor_char {
+                for chunk in self.rope.slice(cursor_char..m.start).chunks() {
+                    spliced.push_str(chunk);
+                }
+            }
+            spliced.push_str(&normalized_repl);
+            cursor_char = m.end;
+        }
+        let count = matches.len();
+        let prev_rev = self.revision;
+        let after = self.replace_chars(
+            first_start..last_end,
+            &spliced,
+            cursor_before,
+            anchor_before,
+            EditGroup::Discrete,
+        );
+        if self.revision == prev_rev {
+            return (0, cursor_before);
+        }
+        (count, after)
+    }
+
+    pub fn normalize_text_eols(&self, text: &str) -> String {
+        normalize_eols(text, self.line_ending)
+    }
+
     pub fn estimate_max_line_cols(&self, sample_lines: usize) -> usize {
         let limit = self.editor_line_count().min(sample_lines);
         let mut max_cols = 0usize;
@@ -756,6 +827,117 @@ impl StartBound {
             Self::Any => true,
             Self::AtOrAfter(limit) => col >= limit,
             Self::Before(limit) => col < limit,
+        }
+    }
+}
+
+/// Returns `true` when `text` matches `query` in full using the same case-folding
+/// rules as `TextBuffer::find_next`.
+pub fn text_matches_query(text: &str, query: &str, case_sensitive: bool) -> bool {
+    if query.is_empty() {
+        return false;
+    }
+    let needle_lower = (!case_sensitive && !query.is_ascii()).then(|| query.to_lowercase());
+    find_in_line(
+        text,
+        query,
+        needle_lower.as_deref(),
+        StartBound::AtOrAfter(0),
+        case_sensitive,
+        false,
+    ) == Some((0, text.chars().count()))
+}
+
+fn normalize_eols(text: &str, line_ending: LineEnding) -> String {
+    if !text.contains('\r') && !text.contains('\n') {
+        return text.to_owned();
+    }
+    let eol = line_ending.as_str();
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push_str(eol);
+        } else if ch == '\n' {
+            out.push_str(eol);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn find_all_in_line(
+    raw: &str,
+    query: &str,
+    needle_lower: Option<&str>,
+    case_sensitive: bool,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if query.is_empty() || raw.is_empty() {
+        return;
+    }
+    if case_sensitive {
+        let q_chars = query.chars().count();
+        let mut prev_byte = 0usize;
+        let mut prev_col = 0usize;
+        for (byte_start, _) in raw.match_indices(query) {
+            prev_col += raw[prev_byte..byte_start].chars().count();
+            prev_byte = byte_start;
+            out.push((prev_col, prev_col + q_chars));
+        }
+        return;
+    }
+    if raw.is_ascii() && query.is_ascii() {
+        let rb = raw.as_bytes();
+        let qb = query.as_bytes();
+        let mut i = 0usize;
+        while i + qb.len() <= rb.len() {
+            if rb[i..i + qb.len()].eq_ignore_ascii_case(qb) {
+                out.push((i, i + qb.len()));
+                i += qb.len();
+            } else {
+                i += 1;
+            }
+        }
+        return;
+    }
+    let needle_owned;
+    let needle = match needle_lower {
+        Some(n) => n,
+        None => {
+            needle_owned = query.to_lowercase();
+            &needle_owned
+        }
+    };
+    let mut lower = String::with_capacity(raw.len());
+    let mut byte_to_raw_char: Vec<Option<usize>> = Vec::with_capacity(raw.len() + 1);
+    let mut raw_char_count = 0usize;
+    for ch in raw.chars() {
+        let start_len = lower.len();
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+        }
+        byte_to_raw_char.resize(lower.len(), None);
+        byte_to_raw_char[start_len] = Some(raw_char_count);
+        raw_char_count += 1;
+    }
+    byte_to_raw_char.push(Some(raw_char_count));
+
+    let mut min_col = 0usize;
+    for (byte_start, matched) in lower.match_indices(needle) {
+        let byte_end = byte_start + matched.len();
+        let (Some(col_start), Some(col_end)) =
+            (byte_to_raw_char[byte_start], byte_to_raw_char[byte_end])
+        else {
+            continue;
+        };
+        if col_start >= min_col && col_end > col_start {
+            out.push((col_start, col_end));
+            min_col = col_end;
         }
     }
 }
@@ -1013,5 +1195,34 @@ mod tests {
         let buf = TextBuffer::from_str_content("a\x0cb\n");
         assert_eq!(buf.diff_line_count(), 1);
         assert_eq!(buf.line_len_chars(0), 3);
+    }
+
+    #[test]
+    fn replace_all_is_non_overlapping_single_undo_and_matches_query() {
+        let mut buf = TextBuffer::from_str_content("aaa\r\nAA b\r\n");
+        let (count, _) = buf.replace_all("aa", "x\ny", false, Pos::default(), None);
+        assert_eq!(count, 2);
+        assert_eq!(buf.rope().to_string(), "x\r\nya\r\nx\r\ny b\r\n");
+        assert!(buf.undo().is_some());
+        assert_eq!(buf.rope().to_string(), "aaa\r\nAA b\r\n");
+        assert!(!buf.can_undo());
+
+        assert!(text_matches_query("Hello", "hello", false));
+        assert!(!text_matches_query("Hello", "hello", true));
+        assert!(!text_matches_query("Hello world", "hello", false));
+
+        // No-op replace leaves buffer untouched and produces no undo record.
+        let mut noop = TextBuffer::from_str_content("foo foo\n");
+        let (noop_count, _) = noop.replace_all("foo", "foo", true, Pos::default(), None);
+        assert_eq!(noop_count, 0);
+        assert!(!noop.can_undo());
+
+        // Unicode case-insensitive replace_all and text_matches_query (including 'İ' expansion).
+        let mut uni = TextBuffer::from_str_content("İabc CAFÉ café\n");
+        let (u_count, _) = uni.replace_all("café", "tea", false, Pos::default(), None);
+        assert_eq!(u_count, 2);
+        assert_eq!(uni.rope().to_string(), "İabc tea tea\n");
+        assert!(text_matches_query("CAFÉ", "café", false));
+        assert!(text_matches_query("İabc", "i\u{307}ABC", false));
     }
 }

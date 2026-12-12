@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui::{
-    self, vec2, Align, Button, ComboBox, FontId, Id, Key, Layout, RichText, ScrollArea, Slider,
-    Stroke, StrokeKind, TextEdit, TextStyle, Ui, Window,
+    self, vec2, Align, Button, ComboBox, FontId, Id, Layout, RichText, ScrollArea, Slider, Stroke,
+    StrokeKind, TextEdit, TextStyle, Ui, Window,
 };
 
 use crate::diff_engine::WhitespaceMode;
@@ -261,11 +261,10 @@ impl SettingsDialog {
                 });
             });
 
-        const ESC: &[(egui::Modifiers, Key, ())] = &[(egui::Modifiers::NONE, Key::Escape, ())];
         let close_via_esc = !popup_was_open
             && !interaction.input_active
             && ctx.memory(|m| m.focused()).is_none()
-            && ctx.input_mut(|i| crate::consume_exact_binding(i, ESC).is_some());
+            && ctx.input_mut(crate::escape_shortcut_pressed);
         if !keep_open || close_via_esc {
             self.open = false;
         }

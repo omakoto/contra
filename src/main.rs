@@ -59,6 +59,12 @@ pub fn consume_exact_binding<T: Copy>(
     None
 }
 
+/// Consumes a bare `Escape` key press (no modifiers) from `input`.
+pub fn escape_shortcut_pressed(input: &mut egui::InputState) -> bool {
+    const ESC: &[(egui::Modifiers, egui::Key, ())] = &[(egui::Modifiers::NONE, egui::Key::Escape, ())];
+    consume_exact_binding(input, ESC).is_some()
+}
+
 /// Returns `true` and consumes the event when Meld's refresh shortcut (`Ctrl+R` / `F5`) is pressed.
 pub fn refresh_shortcut_pressed(ui: &egui::Ui) -> bool {
     const BINDINGS: &[(egui::Modifiers, egui::Key, ())] = &[
@@ -127,7 +133,18 @@ pub fn handle_list_keyboard_nav(
         }
     })?;
     *selected = Some(next);
-    let top = next as f32 * row_stride;
+    scroll_row_into_view(next, scroll_y, viewport_h, row_stride)
+}
+
+/// Returns the target vertical scroll offset needed to bring row `index` into
+/// view, or `None` when it is already fully visible.
+pub fn scroll_row_into_view(
+    index: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+    row_stride: f32,
+) -> Option<f32> {
+    let top = index as f32 * row_stride;
     let bottom = top + row_stride;
     if top < scroll_y {
         Some(top)

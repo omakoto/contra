@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -723,6 +723,185 @@ fn tally_counts(nodes: &[DirNode], counts: &mut DirCounts) {
     }
 }
 
+/// Resolves `rel_path` strictly inside `root`, rejecting empty paths or
+/// parent/root traversal components so folder operations can never escape `root`.
+pub fn checked_child_path(root: &Path, rel_path: &Path) -> Result<PathBuf, String> {
+    let mut has_component = false;
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(_) => has_component = true,
+            _ => {
+                return Err(format!(
+                    "Refusing unsafe relative path '{}'",
+                    rel_path.display()
+                ));
+            }
+        }
+    }
+    if !has_component {
+        return Err("Refusing operation on empty relative path".into());
+    }
+    Ok(root.join(rel_path))
+}
+
+/// Deletes a file, symlink, or directory tree at `path`. Symlinks are unlinked
+/// without touching their targets.
+pub fn delete_entry(path: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("Failed to inspect {}: {err}", path.display())),
+    };
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(path)
+            .map_err(|err| format!("Failed to delete directory {}: {err}", path.display()))
+    } else {
+        fs::remove_file(path).map_err(|err| format!("Failed to delete {}: {err}", path.display()))
+    }
+}
+
+/// Returns the canonicalized parent directory joined with the leaf entry name
+/// (without dereferencing a leaf symlink) so symlink self-overwrite checks work
+/// even for dangling symlinks and never confuse distinct symlinks sharing a target.
+fn canonical_entry_identity(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Some(fs::canonicalize(parent).ok()?.join(name))
+}
+
+/// Walks up `path`'s parents and returns the canonicalized path of the nearest
+/// existing ancestor directory.
+fn nearest_existing_canonical_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.parent();
+    while let Some(p) = cur {
+        let probe = if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        };
+        if let Ok(canon) = fs::canonicalize(probe) {
+            return Some(canon);
+        }
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+/// Copies a file, symlink, or directory tree from `src` to `dst`, replacing any
+/// existing entry at `dst`. Rejects self-overwrite, unsupported special files,
+/// and copying a directory into its own descendant (existing or not).
+pub fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_meta = fs::symlink_metadata(src)
+        .map_err(|err| format!("Failed to inspect source {}: {err}", src.display()))?;
+    let ft = src_meta.file_type();
+    if !(ft.is_file() || ft.is_dir() || ft.is_symlink()) {
+        return Err(format!(
+            "Cannot copy special file type at {}",
+            src.display()
+        ));
+    }
+    // Validate source readability before touching or deleting an existing `dst`.
+    if ft.is_file() {
+        File::open(src)
+            .map_err(|err| format!("Failed to open source {}: {err}", src.display()))?;
+    } else if ft.is_dir() {
+        fs::read_dir(src)
+            .map_err(|err| format!("Failed to read source directory {}: {err}", src.display()))?;
+    }
+    if let (Some(src_id), Some(dst_id)) =
+        (canonical_entry_identity(src), canonical_entry_identity(dst))
+    {
+        if src_id == dst_id {
+            return Err("Source and destination refer to the same path.".into());
+        }
+    }
+    if ft.is_dir() {
+        if let (Ok(src_canon), Some(ancestor_canon)) = (
+            fs::canonicalize(src),
+            nearest_existing_canonical_ancestor(dst),
+        ) {
+            if ancestor_canon.starts_with(&src_canon) {
+                return Err(format!(
+                    "Cannot copy directory {} inside itself ({})",
+                    src.display(),
+                    dst.display()
+                ));
+            }
+        }
+    }
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "Failed to create parent directory {}: {err}",
+                parent.display()
+            )
+        })?;
+    }
+    if fs::symlink_metadata(dst).is_ok() {
+        delete_entry(dst)?;
+    }
+    copy_entry_inner(src, dst, &src_meta)
+}
+
+fn copy_entry_inner(src: &Path, dst: &Path, src_meta: &Metadata) -> Result<(), String> {
+    let ft = src_meta.file_type();
+    if ft.is_symlink() {
+        #[cfg(unix)]
+        {
+            let link_target = fs::read_link(src)
+                .map_err(|err| format!("Failed to read symlink {}: {err}", src.display()))?;
+            return std::os::unix::fs::symlink(&link_target, dst).map_err(|err| {
+                format!(
+                    "Failed to create symlink {} -> {}: {err}",
+                    dst.display(),
+                    link_target.display()
+                )
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            fs::copy(src, dst).map_err(|err| {
+                format!("Failed to copy {} to {}: {err}", src.display(), dst.display())
+            })?;
+            return Ok(());
+        }
+    }
+    if ft.is_dir() {
+        fs::create_dir_all(dst)
+            .map_err(|err| format!("Failed to create directory {}: {err}", dst.display()))?;
+        let entries = fs::read_dir(src)
+            .map_err(|err| format!("Failed to read directory {}: {err}", src.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                format!("Failed to read entry in {}: {err}", src.display())
+            })?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            let child_meta = fs::symlink_metadata(&child_src).map_err(|err| {
+                format!("Failed to inspect {}: {err}", child_src.display())
+            })?;
+            copy_entry_inner(&child_src, &child_dst, &child_meta)?;
+        }
+        return Ok(());
+    }
+    if ft.is_file() {
+        fs::copy(src, dst).map_err(|err| {
+            format!("Failed to copy {} to {}: {err}", src.display(), dst.display())
+        })?;
+        return Ok(());
+    }
+    Err(format!(
+        "Cannot copy special file type at {}",
+        src.display()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,5 +1001,91 @@ mod tests {
         assert_eq!(find("dir_or_link").status, EntryStatus::TypeMismatch);
         assert_eq!(find("dangling_same").status, EntryStatus::Same);
         assert_eq!(find("dangling_diff").status, EntryStatus::Modified);
+    }
+
+    #[test]
+    fn copy_and_delete_entries_handle_files_dirs_and_path_safety() {
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+
+        assert!(checked_child_path(left.path(), Path::new("")).is_err());
+        assert!(checked_child_path(left.path(), Path::new("../escape")).is_err());
+        assert!(checked_child_path(left.path(), Path::new("/abs")).is_err());
+
+        let src_dir = left.path().join("pkg");
+        fs::create_dir_all(src_dir.join("sub")).unwrap();
+        fs::write(src_dir.join("sub/a.txt"), "hello").unwrap();
+
+        let dst_dir = checked_child_path(right.path(), Path::new("pkg")).unwrap();
+        copy_entry(&src_dir, &dst_dir).unwrap();
+        assert_eq!(fs::read_to_string(dst_dir.join("sub/a.txt")).unwrap(), "hello");
+
+        // Overwriting an existing file replaces it cleanly.
+        let src_file = left.path().join("f.txt");
+        let dst_file = right.path().join("f.txt");
+        fs::write(&src_file, "v2").unwrap();
+        fs::write(&dst_file, "v1").unwrap();
+        copy_entry(&src_file, &dst_file).unwrap();
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "v2");
+
+        // Self-overwrite is rejected without destroying the source.
+        assert!(copy_entry(&src_file, &src_file).is_err());
+        assert_eq!(fs::read_to_string(&src_file).unwrap(), "v2");
+
+        // Copying a directory into an existing or non-existent descendant is rejected.
+        assert!(copy_entry(&src_dir, &src_dir.join("sub/copy")).is_err());
+        assert!(copy_entry(&src_dir, &src_dir.join("new_nested/a/b")).is_err());
+        assert!(!src_dir.join("new_nested").exists());
+
+        // Type-mismatch overwrite: file over directory and directory over file.
+        copy_entry(&src_file, &dst_dir).unwrap();
+        assert!(dst_dir.is_file());
+        assert_eq!(fs::read_to_string(&dst_dir).unwrap(), "v2");
+        copy_entry(&src_dir, &dst_dir).unwrap();
+        assert!(dst_dir.is_dir());
+        assert_eq!(fs::read_to_string(dst_dir.join("sub/a.txt")).unwrap(), "hello");
+
+        // Delete removes files and directories cleanly.
+        delete_entry(&dst_file).unwrap();
+        assert!(!dst_file.exists());
+        delete_entry(&dst_dir).unwrap();
+        assert!(!dst_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_and_delete_preserve_symlinks_without_deleting_targets() {
+        use std::os::unix::fs::symlink;
+
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        let target_dir = tempdir().unwrap();
+        fs::write(target_dir.path().join("keep.txt"), "important").unwrap();
+
+        let link_l = left.path().join("link_dir");
+        let link_r = right.path().join("link_dir");
+        symlink(target_dir.path(), &link_l).unwrap();
+
+        copy_entry(&link_l, &link_r).unwrap();
+        assert!(fs::symlink_metadata(&link_r).unwrap().file_type().is_symlink());
+
+        // Two distinct symlinks pointing to the same target can still overwrite each other.
+        let alt_target = target_dir.path().join("keep.txt");
+        let link_a = left.path().join("same_target");
+        let link_b = right.path().join("same_target");
+        symlink(&alt_target, &link_a).unwrap();
+        symlink(target_dir.path().join(".").join("keep.txt"), &link_b).unwrap();
+        copy_entry(&link_a, &link_b).unwrap();
+        assert_eq!(fs::read_link(&link_b).unwrap(), alt_target);
+
+        // Dangling symlink self-overwrite must error without deleting the symlink.
+        let dangling = left.path().join("dangling");
+        symlink(left.path().join("nonexistent"), &dangling).unwrap();
+        assert!(copy_entry(&dangling, &dangling).is_err());
+        assert!(fs::symlink_metadata(&dangling).is_ok());
+
+        delete_entry(&link_r).unwrap();
+        assert!(fs::symlink_metadata(&link_r).is_err());
+        assert!(target_dir.path().join("keep.txt").exists());
     }
 }

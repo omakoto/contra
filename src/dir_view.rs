@@ -1,17 +1,21 @@
 use std::collections::HashSet;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, vec2, Align, Button, Color32, Id, Key, Layout, RichText, ScrollArea, Sense, TextEdit, Ui,
+    self, vec2, Align, Button, Color32, Id, Key, Layout, Modifiers, RichText, ScrollArea, Sense,
+    TextEdit, Ui, Window,
 };
 
 use crate::dir_diff::{
-    collect_changed_dir_paths, flatten_tree, populate_one_side_children, spawn_dir_scan,
-    DirCompareOptions, DirCounts, DirFilter, DirNode, DirScanHandle, EntryStatus, FlatDirRow,
+    checked_child_path, collect_changed_dir_paths, copy_entry, delete_entry, flatten_tree,
+    populate_one_side_children, spawn_dir_scan, DirCompareOptions, DirCounts, DirFilter, DirNode,
+    DirScanHandle, EntryStatus, FlatDirRow,
 };
+use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledFileFilters, FileFilterRule};
 use crate::fonts::{tree_arrow_width, tree_font_metrics};
 use crate::settings::DirDiffSettings;
@@ -21,6 +25,45 @@ pub struct DirOpenAction {
     pub left: Option<PathBuf>,
     pub right: Option<PathBuf>,
     pub rel_path: PathBuf,
+}
+
+enum DirConfirmAction {
+    CopyOverwrite {
+        rel_path: PathBuf,
+        to_right: bool,
+        src: PathBuf,
+        dst: PathBuf,
+        src_is_dir: bool,
+        dst_is_dir: bool,
+    },
+    Delete {
+        rel_path: PathBuf,
+        left: Option<PathBuf>,
+        right: Option<PathBuf>,
+        is_dir: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum DirShortcut {
+    CopyToLeft,
+    CopyToRight,
+    Delete,
+    StepChange(i32),
+    OpenExternal,
+    SwapPanes,
+    StopAction,
+}
+
+#[derive(Default)]
+struct ToolbarOutcome {
+    rescan: bool,
+    filters_changed: bool,
+    refilter: bool,
+    filter_focused: bool,
+    copy_to_left: bool,
+    copy_to_right: bool,
+    delete_selected: bool,
 }
 
 pub struct DirDiffTab {
@@ -41,6 +84,8 @@ pub struct DirDiffTab {
     last_row_stride: Option<f32>,
     scan: Option<DirScanHandle>,
     scan_error: Option<String>,
+    status_message: Option<String>,
+    pending_confirm: Option<DirConfirmAction>,
     cancelled: bool,
 }
 
@@ -90,6 +135,8 @@ impl DirDiffTab {
             last_row_stride: None,
             scan: Some(scan),
             scan_error: None,
+            status_message: None,
+            pending_confirm: None,
             cancelled: false,
         }
     }
@@ -98,9 +145,435 @@ impl DirDiffTab {
         &self.title
     }
 
+    pub fn has_modal_open(&self) -> bool {
+        self.pending_confirm.is_some()
+    }
+
     pub fn set_file_filters(&mut self, ctx: &egui::Context, rules: &[FileFilterRule]) {
         self.options.file_filters = Arc::new(CompiledFileFilters::compile(rules));
         self.restart_scan(ctx);
+    }
+
+    fn swap_roots(&mut self, ctx: &egui::Context) {
+        std::mem::swap(&mut self.left_root, &mut self.right_root);
+        let ln = crate::path_display_name(&self.left_root);
+        let rn = crate::path_display_name(&self.right_root);
+        self.title = format!("{ln} <> {rn}");
+        // Clear pre-swap rows immediately so copy/delete shortcuts cannot act on
+        // stale left/right orientation while the rescan is in flight.
+        self.nodes.clear();
+        self.flat_rows.clear();
+        self.selected_row = None;
+        self.pending_confirm = None;
+        self.status_message = Some("Swapped left and right directories.".into());
+        self.restart_scan(ctx);
+    }
+
+    fn request_copy(&mut self, ctx: &egui::Context, to_right: bool) {
+        let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)).cloned() else {
+            return;
+        };
+        let (src_root, dst_root) = if to_right {
+            (&self.left_root, &self.right_root)
+        } else {
+            (&self.right_root, &self.left_root)
+        };
+        let (src, dst) = match (
+            checked_child_path(src_root, &row.rel_path),
+            checked_child_path(dst_root, &row.rel_path),
+        ) {
+            (Ok(s), Ok(d)) => (s, d),
+            (Err(err), _) | (_, Err(err)) => {
+                self.status_message = Some(err);
+                return;
+            }
+        };
+        let Ok(src_meta) = fs::symlink_metadata(&src) else {
+            self.status_message = Some(if to_right {
+                "Nothing on left side to copy.".into()
+            } else {
+                "Nothing on right side to copy.".into()
+            });
+            return;
+        };
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+            self.pending_confirm = Some(DirConfirmAction::CopyOverwrite {
+                rel_path: row.rel_path,
+                to_right,
+                src,
+                dst,
+                src_is_dir: src_meta.file_type().is_dir(),
+                dst_is_dir: dst_meta.file_type().is_dir(),
+            });
+        } else {
+            self.execute_copy(ctx, &row.rel_path, to_right, &src, &dst);
+        }
+    }
+
+    fn execute_copy(
+        &mut self,
+        ctx: &egui::Context,
+        rel_path: &std::path::Path,
+        to_right: bool,
+        src: &std::path::Path,
+        dst: &std::path::Path,
+    ) {
+        match copy_entry(src, dst) {
+            Ok(()) => {
+                let side = if to_right { "right" } else { "left" };
+                self.status_message = Some(format!("Copied {} to {side}.", rel_path.display()));
+                self.restart_scan(ctx);
+            }
+            Err(err) => {
+                self.status_message = Some(err);
+            }
+        }
+    }
+
+    fn request_delete(&mut self) {
+        let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)).cloned() else {
+            return;
+        };
+        let left = checked_child_path(&self.left_root, &row.rel_path)
+            .ok()
+            .filter(|p| fs::symlink_metadata(p).is_ok());
+        let right = checked_child_path(&self.right_root, &row.rel_path)
+            .ok()
+            .filter(|p| fs::symlink_metadata(p).is_ok());
+        if left.is_none() && right.is_none() {
+            self.status_message = Some("Selected entry does not exist on disk.".into());
+            return;
+        }
+        let is_dir = left
+            .as_deref()
+            .and_then(|p| fs::symlink_metadata(p).ok())
+            .is_some_and(|m| m.file_type().is_dir())
+            || right
+                .as_deref()
+                .and_then(|p| fs::symlink_metadata(p).ok())
+                .is_some_and(|m| m.file_type().is_dir());
+        self.pending_confirm = Some(DirConfirmAction::Delete {
+            rel_path: row.rel_path,
+            left,
+            right,
+            is_dir,
+        });
+    }
+
+    fn open_selected_external(&mut self, external_editor: &ExternalEditorConfig) {
+        let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)).cloned() else {
+            return;
+        };
+        let mut targets = Vec::new();
+        if let Ok(lp) = checked_child_path(&self.left_root, &row.rel_path) {
+            if lp.exists() {
+                targets.push(lp);
+            }
+        }
+        if let Ok(rp) = checked_child_path(&self.right_root, &row.rel_path) {
+            if rp.exists() {
+                targets.push(rp);
+            }
+        }
+        if targets.is_empty() {
+            self.status_message =
+                Some("Selected entry does not exist on disk (or is a dangling symlink).".into());
+            return;
+        }
+        let mut opened = 0usize;
+        let mut errors = Vec::new();
+        for path in targets {
+            match external_editor.open_file(&path, 1) {
+                Ok(()) => opened += 1,
+                Err(err) => errors.push(err),
+            }
+        }
+        if !errors.is_empty() {
+            self.status_message = Some(errors.join("; "));
+        } else {
+            self.status_message = Some(format!(
+                "Opened {} ({opened} side(s)) in external editor.",
+                row.rel_path.display()
+            ));
+        }
+    }
+
+    fn step_change(&mut self, delta: i32, row_stride: f32) -> Option<f32> {
+        let changed: Vec<usize> = self
+            .flat_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !matches!(r.status, EntryStatus::Same))
+            .map(|(i, _)| i)
+            .collect();
+        if changed.is_empty() {
+            return None;
+        }
+        let target = match (self.selected_row, delta >= 0) {
+            (Some(cur), true) => *changed.iter().find(|&&i| i > cur).unwrap_or(&changed[0]),
+            (Some(cur), false) => *changed
+                .iter()
+                .rev()
+                .find(|&&i| i < cur)
+                .unwrap_or(changed.last().unwrap()),
+            (None, true) => changed[0],
+            (None, false) => *changed.last().unwrap(),
+        };
+        self.selected_row = Some(target);
+        crate::scroll_row_into_view(target, self.scroll_y, self.viewport_h, row_stride)
+    }
+
+    pub fn show_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(action) = self.pending_confirm.take() else {
+            return;
+        };
+        let esc_pressed = ctx.input_mut(crate::escape_shortcut_pressed);
+        let dismissed = match &action {
+            DirConfirmAction::CopyOverwrite {
+                rel_path,
+                to_right,
+                src,
+                dst,
+                src_is_dir,
+                dst_is_dir,
+            } => {
+                let (confirmed, closed) = self.show_copy_overwrite_modal(
+                    ctx,
+                    palette,
+                    rel_path,
+                    src,
+                    dst,
+                    *src_is_dir,
+                    *dst_is_dir,
+                );
+                if confirmed {
+                    self.execute_copy(ctx, rel_path, *to_right, src, dst);
+                    ctx.request_repaint();
+                    return;
+                }
+                closed || esc_pressed
+            }
+            DirConfirmAction::Delete {
+                rel_path,
+                left,
+                right,
+                is_dir,
+            } => {
+                let (del_left, del_right, closed) = self.show_delete_modal(
+                    ctx,
+                    palette,
+                    rel_path,
+                    left.as_deref(),
+                    right.as_deref(),
+                    *is_dir,
+                );
+                if del_left || del_right {
+                    self.execute_delete(
+                        ctx,
+                        rel_path,
+                        del_left.then_some(left.as_deref()).flatten(),
+                        del_right.then_some(right.as_deref()).flatten(),
+                    );
+                    ctx.request_repaint();
+                    return;
+                }
+                closed || esc_pressed
+            }
+        };
+        if dismissed {
+            ctx.request_repaint();
+        } else {
+            self.pending_confirm = Some(action);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_copy_overwrite_modal(
+        &self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        rel_path: &std::path::Path,
+        src: &std::path::Path,
+        dst: &std::path::Path,
+        src_is_dir: bool,
+        dst_is_dir: bool,
+    ) -> (bool, bool) {
+        let mut confirmed = false;
+        let mut closed = false;
+        let mut open = true;
+        let prompt = match (dst_is_dir, src_is_dir) {
+            (true, true) => format!("Overwrite existing directory {}?", rel_path.display()),
+            (true, false) => format!(
+                "Overwrite existing directory {} (and its contents) with file?",
+                rel_path.display()
+            ),
+            (false, true) => format!(
+                "Overwrite existing file {} with directory?",
+                rel_path.display()
+            ),
+            (false, false) => format!("Overwrite existing {}?", rel_path.display()),
+        };
+        Window::new("Confirm Overwrite")
+            .id(self.id.with("confirm_copy"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(prompt);
+                ui.label(
+                    RichText::new(format!("From: {}", src.display()))
+                        .small()
+                        .color(palette.muted),
+                );
+                ui.label(
+                    RichText::new(format!("To:   {}", dst.display()))
+                        .small()
+                        .color(palette.muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Overwrite").clicked() {
+                        confirmed = true;
+                        closed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        closed = true;
+                    }
+                });
+            });
+        (confirmed, closed || !open)
+    }
+
+    fn show_delete_modal(
+        &self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        rel_path: &std::path::Path,
+        left: Option<&std::path::Path>,
+        right: Option<&std::path::Path>,
+        is_dir: bool,
+    ) -> (bool, bool, bool) {
+        let mut delete_left = false;
+        let mut delete_right = false;
+        let mut closed = false;
+        let mut open = true;
+        let dir_note = if is_dir { " (directory)" } else { "" };
+        Window::new("Confirm Delete")
+            .id(self.id.with("confirm_delete"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Permanently delete {}{}?",
+                    rel_path.display(),
+                    dir_note
+                ));
+                if let Some(lp) = left {
+                    ui.label(
+                        RichText::new(format!("Left:  {}", lp.display()))
+                            .small()
+                            .color(palette.muted),
+                    );
+                }
+                if let Some(rp) = right {
+                    ui.label(
+                        RichText::new(format!("Right: {}", rp.display()))
+                            .small()
+                            .color(palette.muted),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if left.is_some() && ui.button("Delete Left").clicked() {
+                        delete_left = true;
+                        closed = true;
+                    }
+                    if right.is_some() && ui.button("Delete Right").clicked() {
+                        delete_right = true;
+                        closed = true;
+                    }
+                    if left.is_some() && right.is_some() && ui.button("Delete Both").clicked() {
+                        delete_left = true;
+                        delete_right = true;
+                        closed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        closed = true;
+                    }
+                });
+            });
+        (delete_left, delete_right, closed || !open)
+    }
+
+    fn execute_delete(
+        &mut self,
+        ctx: &egui::Context,
+        rel_path: &std::path::Path,
+        left: Option<&std::path::Path>,
+        right: Option<&std::path::Path>,
+    ) {
+        let mut errors = Vec::new();
+        let mut deleted = 0usize;
+        for target in [left, right].into_iter().flatten() {
+            match delete_entry(target) {
+                Ok(()) => deleted += 1,
+                Err(err) => errors.push(err),
+            }
+        }
+        if !errors.is_empty() {
+            self.status_message = Some(errors.join("; "));
+        } else if deleted > 0 {
+            self.status_message = Some(format!(
+                "Deleted {} ({deleted} side(s)).",
+                rel_path.display()
+            ));
+        }
+        if deleted > 0 {
+            self.restart_scan(ctx);
+        }
+    }
+
+    fn handle_shortcuts(
+        &mut self,
+        ui: &Ui,
+        row_stride: f32,
+        external_editor: &ExternalEditorConfig,
+    ) -> Option<f32> {
+        const NONE: Modifiers = Modifiers::NONE;
+        const ALT: Modifiers = Modifiers::ALT;
+        const CMD: Modifiers = Modifiers::COMMAND;
+        const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        const DIR_BINDINGS: &[(Modifiers, Key, DirShortcut)] = &[
+            (NONE, Key::Escape, DirShortcut::StopAction),
+            (ALT, Key::ArrowLeft, DirShortcut::CopyToLeft),
+            (ALT, Key::ArrowRight, DirShortcut::CopyToRight),
+            (NONE, Key::Delete, DirShortcut::Delete),
+            (ALT, Key::Delete, DirShortcut::Delete),
+            (ALT, Key::ArrowUp, DirShortcut::StepChange(-1)),
+            (ALT, Key::ArrowDown, DirShortcut::StepChange(1)),
+            (CMD, Key::E, DirShortcut::StepChange(-1)),
+            (CMD, Key::D, DirShortcut::StepChange(1)),
+            (CMD_SHIFT, Key::O, DirShortcut::OpenExternal),
+            (ALT, Key::Backslash, DirShortcut::SwapPanes),
+        ];
+        let action = ui.input_mut(|i| crate::consume_exact_binding(i, DIR_BINDINGS))?;
+        match action {
+            DirShortcut::StopAction => {
+                if let Some(handle) = &self.scan {
+                    handle.cancel.store(true, Ordering::Relaxed);
+                } else {
+                    self.status_message = None;
+                }
+            }
+            DirShortcut::CopyToLeft => self.request_copy(ui.ctx(), false),
+            DirShortcut::CopyToRight => self.request_copy(ui.ctx(), true),
+            DirShortcut::Delete => self.request_delete(),
+            DirShortcut::StepChange(delta) => return self.step_change(delta, row_stride),
+            DirShortcut::OpenExternal => self.open_selected_external(external_editor),
+            DirShortcut::SwapPanes => self.swap_roots(ui.ctx()),
+        }
+        None
     }
 
     fn restart_scan(&mut self, ctx: &egui::Context) {
@@ -152,11 +625,15 @@ impl DirDiffTab {
         ui: &mut Ui,
         palette: &Palette,
         file_filters: &mut [FileFilterRule],
-    ) -> (bool, bool, bool, bool) {
-        let mut rescan = false;
-        let mut filters_changed = false;
-        let mut refilter = false;
-        let mut filter_focused = false;
+    ) -> ToolbarOutcome {
+        let mut out = ToolbarOutcome::default();
+        let selected_row = self.selected_row.and_then(|i| self.flat_rows.get(i));
+        let can_copy_left = selected_row
+            .is_some_and(|r| !matches!(r.status, EntryStatus::LeftOnly | EntryStatus::Error(_)));
+        let can_copy_right = selected_row
+            .is_some_and(|r| !matches!(r.status, EntryStatus::RightOnly | EntryStatus::Error(_)));
+        let can_delete = selected_row.is_some_and(|r| !matches!(r.status, EntryStatus::Error(_)));
+
         ui.horizontal_wrapped(|ui| {
             if let Some(handle) = &self.scan {
                 if ui.button("Cancel").clicked() {
@@ -166,15 +643,37 @@ impl DirDiffTab {
                 let count = handle.scanned.load(Ordering::Relaxed);
                 ui.label(RichText::new(format!("Scanning ({count} entries)...")).color(palette.muted));
             } else if ui.button("Refresh").clicked() {
-                rescan = true;
+                out.rescan = true;
             }
             ui.separator();
-            refilter |= ui.checkbox(&mut self.filter.show_modified, "Modified").changed();
-            refilter |= ui.checkbox(&mut self.filter.show_left_only, "Left only").changed();
-            refilter |= ui.checkbox(&mut self.filter.show_right_only, "Right only").changed();
-            refilter |= ui.checkbox(&mut self.filter.show_same, "Same").changed();
+            if ui
+                .add_enabled(can_copy_left, Button::new("Copy <-"))
+                .on_hover_text("Copy selected entry to left (Alt+Left)")
+                .clicked()
+            {
+                out.copy_to_left = true;
+            }
+            if ui
+                .add_enabled(can_copy_right, Button::new("Copy ->"))
+                .on_hover_text("Copy selected entry to right (Alt+Right)")
+                .clicked()
+            {
+                out.copy_to_right = true;
+            }
+            if ui
+                .add_enabled(can_delete, Button::new("Delete"))
+                .on_hover_text("Delete selected entry (Delete)")
+                .clicked()
+            {
+                out.delete_selected = true;
+            }
             ui.separator();
-            rescan |= ui
+            out.refilter |= ui.checkbox(&mut self.filter.show_modified, "Modified").changed();
+            out.refilter |= ui.checkbox(&mut self.filter.show_left_only, "Left only").changed();
+            out.refilter |= ui.checkbox(&mut self.filter.show_right_only, "Right only").changed();
+            out.refilter |= ui.checkbox(&mut self.filter.show_same, "Same").changed();
+            ui.separator();
+            out.rescan |= ui
                 .checkbox(&mut self.options.quick_stat, "Fast size+mtime")
                 .on_hover_text("Skip byte comparison when regular file sizes and modification times match")
                 .changed();
@@ -201,27 +700,27 @@ impl DirDiffTab {
                             .on_hover_text(&rule.pattern)
                             .changed()
                         {
-                            filters_changed = true;
+                            out.filters_changed = true;
                         }
                     }
                 }
             });
             if ui.button("Expand changed").clicked() {
                 collect_changed_dir_paths(&self.nodes, &mut self.expanded);
-                refilter = true;
+                out.refilter = true;
             }
             if ui.button("Collapse all").clicked() {
                 self.expanded.clear();
-                refilter = true;
+                out.refilter = true;
             }
             let filter_resp = ui.add(
                 TextEdit::singleline(&mut self.filter.query)
                     .desired_width(160.0)
                     .hint_text("Filter name..."),
             );
-            filter_focused = filter_resp.has_focus();
+            out.filter_focused = filter_resp.has_focus();
             if filter_resp.changed() {
-                refilter = true;
+                out.refilter = true;
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -242,9 +741,13 @@ impl DirDiffTab {
                     );
                     ui.label(RichText::new(summary).color(palette.muted));
                 }
+                if let Some(msg) = &self.status_message {
+                    ui.separator();
+                    ui.label(RichText::new(msg).color(palette.status_modified));
+                }
             });
         });
-        (rescan, filters_changed, refilter, filter_focused)
+        out
     }
 
     fn prefs(&self) -> DirDiffSettings {
@@ -257,6 +760,7 @@ impl DirDiffTab {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -264,12 +768,12 @@ impl DirDiffTab {
         file_filters: &mut [FileFilterRule],
         palette: &Palette,
         tree_font_size: f32,
+        external_editor: &ExternalEditorConfig,
         shortcuts_enabled: bool,
     ) -> Option<DirOpenAction> {
         self.poll_scan(ui.ctx());
         let prefs_before = self.prefs();
-        let (rescan, filters_changed, refilter, filter_focused) =
-            self.show_toolbar(ui, palette, file_filters);
+        let toolbar = self.show_toolbar(ui, palette, file_filters);
         prefs.merge_diff(prefs_before, self.prefs());
         if let Some(err) = &self.scan_error {
             ui.colored_label(palette.status_error, err);
@@ -282,20 +786,20 @@ impl DirDiffTab {
         });
         ui.separator();
 
-        if ui.is_enabled() && shortcuts_enabled && !filter_focused {
-            if let Some(handle) = &self.scan {
-                if ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Escape)) {
-                    handle.cancel.store(true, Ordering::Relaxed);
-                }
-            }
-        }
-        if filters_changed {
+        if toolbar.filters_changed {
             self.options.file_filters = Arc::new(CompiledFileFilters::compile(file_filters));
             self.restart_scan(ui.ctx());
-        } else if rescan || (shortcuts_enabled && crate::refresh_shortcut_pressed(ui)) {
+        } else if toolbar.rescan || (shortcuts_enabled && crate::refresh_shortcut_pressed(ui)) {
             self.restart_scan(ui.ctx());
-        } else if refilter {
+        } else if toolbar.refilter {
             self.rebuild_flat();
+        }
+        if toolbar.copy_to_left {
+            self.request_copy(ui.ctx(), false);
+        } else if toolbar.copy_to_right {
+            self.request_copy(ui.ctx(), true);
+        } else if toolbar.delete_selected {
+            self.request_delete();
         }
 
         let mut toggle_dir: Option<PathBuf> = None;
@@ -314,17 +818,27 @@ impl DirDiffTab {
             self.viewport_h,
         );
 
-        let keys_active = ui.is_enabled() && shortcuts_enabled && !filter_focused;
-        let pending_scroll_y = crate::handle_list_keyboard_nav(
-            ui,
-            !keys_active,
-            &mut self.selected_row,
-            self.flat_rows.len(),
-            self.scroll_y,
-            self.viewport_h,
-            row_stride,
-        )
-        .or(rescaled_scroll_y);
+        let keys_active =
+            ui.is_enabled() && shortcuts_enabled && !toolbar.filter_focused && !self.has_modal_open();
+        let change_scroll_y = if keys_active {
+            self.handle_shortcuts(ui, row_stride, external_editor)
+        } else {
+            None
+        };
+
+        let pending_scroll_y = change_scroll_y
+            .or_else(|| {
+                crate::handle_list_keyboard_nav(
+                    ui,
+                    !keys_active,
+                    &mut self.selected_row,
+                    self.flat_rows.len(),
+                    self.scroll_y,
+                    self.viewport_h,
+                    row_stride,
+                )
+            })
+            .or(rescaled_scroll_y);
         let no_mods = ui.input(|i| !i.modifiers.command && !i.modifiers.alt);
         if keys_active && no_mods {
             if let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)) {
@@ -513,5 +1027,139 @@ fn format_size(size: Option<u64>) -> String {
         format!("{bytes:>7} B")
     } else {
         format!("{val:>5.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_for_scan(ctx: &egui::Context, tab: &mut DirDiffTab) {
+        for _ in 0..80 {
+            tab.poll_scan(ctx);
+            if tab.scan.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("dir scan did not finish in time");
+    }
+
+    #[test]
+    fn dir_view_copy_delete_modals_step_change_and_swap_roots() {
+        let ctx = egui::Context::default();
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+
+        fs::write(left.path().join("a_same.txt"), "same").unwrap();
+        fs::write(right.path().join("a_same.txt"), "same").unwrap();
+        fs::write(left.path().join("b_left_only.txt"), "only_l").unwrap();
+        fs::write(left.path().join("c_mod.txt"), "left_v").unwrap();
+        fs::write(right.path().join("c_mod.txt"), "right_v").unwrap();
+        fs::write(left.path().join("d_type"), "file_content").unwrap();
+        fs::create_dir(right.path().join("d_type")).unwrap();
+
+        let prefs = DirDiffSettings {
+            show_same: true,
+            ..DirDiffSettings::default()
+        };
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            1,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &prefs,
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        // step_change skips EntryStatus::Same and wraps around changed rows.
+        tab.step_change(1, 20.0);
+        let first = tab.selected_row.unwrap();
+        assert!(!matches!(tab.flat_rows[first].status, EntryStatus::Same));
+        tab.step_change(-1, 20.0);
+        let last = tab.selected_row.unwrap();
+        assert!(!matches!(tab.flat_rows[last].status, EntryStatus::Same));
+        assert!(last > first);
+
+        // Copying a LeftOnly file to right executes immediately without a modal.
+        let left_only_idx = tab
+            .flat_rows
+            .iter()
+            .position(|r| r.name == "b_left_only.txt")
+            .unwrap();
+        tab.selected_row = Some(left_only_idx);
+        tab.request_copy(&ctx, true);
+        assert!(!tab.has_modal_open());
+        assert_eq!(
+            fs::read_to_string(right.path().join("b_left_only.txt")).unwrap(),
+            "only_l"
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        // Copying a file over an existing directory opens CopyOverwrite with dst_is_dir = true.
+        let type_idx = tab
+            .flat_rows
+            .iter()
+            .position(|r| r.name == "d_type")
+            .unwrap();
+        tab.selected_row = Some(type_idx);
+        tab.request_copy(&ctx, true);
+        assert!(tab.has_modal_open());
+        match &tab.pending_confirm {
+            Some(DirConfirmAction::CopyOverwrite {
+                src_is_dir,
+                dst_is_dir,
+                ..
+            }) => {
+                assert!(!*src_is_dir);
+                assert!(*dst_is_dir);
+            }
+            _ => panic!("expected CopyOverwrite confirmation"),
+        }
+
+        // Escape dismisses the modal cleanly.
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let esc = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc, |ctx| {
+            tab.show_modal(ctx, &palette);
+        });
+        assert!(!tab.has_modal_open());
+
+        // Delete on a Modified row offers both Left and Right paths.
+        let mod_idx = tab
+            .flat_rows
+            .iter()
+            .position(|r| r.name == "c_mod.txt")
+            .unwrap();
+        tab.selected_row = Some(mod_idx);
+        tab.request_delete();
+        match &tab.pending_confirm {
+            Some(DirConfirmAction::Delete { left, right, .. }) => {
+                assert!(left.is_some());
+                assert!(right.is_some());
+            }
+            _ => panic!("expected Delete confirmation"),
+        }
+
+        // swap_roots clears stale rows and pending confirmation before rescanning.
+        let orig_left = tab.left_root.clone();
+        let orig_right = tab.right_root.clone();
+        tab.swap_roots(&ctx);
+        assert_eq!(tab.left_root, orig_right);
+        assert_eq!(tab.right_root, orig_left);
+        assert!(tab.flat_rows.is_empty());
+        assert!(!tab.has_modal_open());
+        wait_for_scan(&ctx, &mut tab);
+        assert!(!tab.flat_rows.is_empty());
     }
 }

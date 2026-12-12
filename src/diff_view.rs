@@ -86,16 +86,20 @@ enum ChunkShortcut {
 #[derive(Clone, Copy)]
 enum TabShortcut {
     Find,
+    Replace,
     FindNext(bool),
     Save,
+    SaveAs,
     SaveAll,
+    OpenExternal,
+    StopAction,
     Refresh,
     StepChange(i32),
     StepConflict(i32),
     StepPane(isize),
     Chunk(ChunkShortcut),
     ToggleOverviewMap,
-    SwapTwoPanes,
+    SwapPanes,
 }
 
 #[derive(Default)]
@@ -197,6 +201,7 @@ pub struct FileDiffTab {
     panes: Vec<EditorPane>,
     sources: Vec<Option<PaneSource>>,
     loader_rx: Option<Receiver<Vec<LoadedPane>>>,
+    save_as_rx: Option<(usize, Receiver<Option<PathBuf>>)>,
     diff_worker: DiffWorker,
     options: DiffOptions,
     compiled_text_filters: CompiledTextFilters,
@@ -221,9 +226,12 @@ pub struct FileDiffTab {
     last_wrap_width: Option<usize>,
     layout_initialized: bool,
     find_open: bool,
+    find_replace_mode: bool,
     find_focus_pending: bool,
+    replace_focus_pending: bool,
     find_input_focused: bool,
     find_query: String,
+    replace_query: String,
     find_case_sensitive: bool,
     find_not_found: bool,
     status_message: Option<String>,
@@ -298,6 +306,7 @@ impl FileDiffTab {
             panes,
             sources,
             loader_rx,
+            save_as_rx: None,
             diff_worker: DiffWorker::new(ctx.clone()),
             options: options.clone(),
             compiled_text_filters,
@@ -329,9 +338,12 @@ impl FileDiffTab {
             last_wrap_width: None,
             layout_initialized: false,
             find_open: false,
+            find_replace_mode: false,
             find_focus_pending: false,
+            replace_focus_pending: false,
             find_input_focused: false,
             find_query: String::new(),
+            replace_query: String::new(),
             find_case_sensitive: prefs.find_case_sensitive,
             find_not_found: false,
             status_message: None,
@@ -432,6 +444,10 @@ impl FileDiffTab {
     }
 
     fn reload_files(&mut self, ctx: &egui::Context) {
+        if self.save_as_rx.is_some() {
+            self.status_message = Some("Close the Save As dialog before reloading.".into());
+            return;
+        }
         let jobs: Vec<(usize, PaneSource)> = self
             .sources
             .iter()
@@ -487,6 +503,22 @@ impl FileDiffTab {
             }
         }
 
+        if let Some((pane_idx, rx)) = &self.save_as_rx {
+            let pane_idx = *pane_idx;
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.save_as_rx = None;
+                    if let Some(target) = picked {
+                        self.apply_save_as(pane_idx, target);
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.save_as_rx = None;
+                }
+            }
+        }
+
         if let Some(result) = self.diff_worker.poll_latest() {
             if result.generation < self.min_generation {
                 return;
@@ -537,7 +569,9 @@ impl FileDiffTab {
 
     fn close_find_bar(&mut self) {
         self.find_open = false;
+        self.find_replace_mode = false;
         self.find_focus_pending = false;
+        self.replace_focus_pending = false;
         self.find_input_focused = false;
         self.find_not_found = false;
         self.needs_focus = true;
@@ -555,6 +589,77 @@ impl FileDiffTab {
         let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
         let found = self.panes[idx].find(&self.find_query, self.find_case_sensitive, backwards);
         self.find_not_found = !found;
+    }
+
+    fn replace_one(&mut self) {
+        if self.find_query.is_empty() {
+            self.find_not_found = false;
+            return;
+        }
+        let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
+        if self.panes[idx].read_only {
+            self.status_message = Some(format!("{} is read-only.", self.panes[idx].label));
+            return;
+        }
+        let prev_seq = self.panes[idx].buf.undo_seq();
+        if self.panes[idx].replace_selection_if_matches(
+            &self.find_query,
+            &self.replace_query,
+            self.find_case_sensitive,
+        ) {
+            self.record_pane_edit(idx, prev_seq);
+            self.schedule_diff(EDIT_DIFF_DEBOUNCE);
+        }
+        self.run_find(false);
+    }
+
+    fn replace_all(&mut self) {
+        if self.find_query.is_empty() {
+            self.find_not_found = false;
+            return;
+        }
+        let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
+        if self.panes[idx].read_only {
+            self.status_message = Some(format!("{} is read-only.", self.panes[idx].label));
+            return;
+        }
+        let prev_seq = self.panes[idx].buf.undo_seq();
+        let count = self.panes[idx].replace_all_matches(
+            &self.find_query,
+            &self.replace_query,
+            self.find_case_sensitive,
+        );
+        self.find_not_found = count == 0;
+        if count > 0 {
+            self.record_pane_edit(idx, prev_seq);
+            self.schedule_diff(EDIT_DIFF_DEBOUNCE);
+            self.status_message = Some(format!(
+                "Replaced {count} occurrence(s) in {}",
+                self.panes[idx].label
+            ));
+        } else {
+            self.status_message = Some("No matches to replace.".into());
+        }
+    }
+
+    fn stop_current_action(&mut self) {
+        if self.find_open {
+            self.close_find_bar();
+            return;
+        }
+        if self.loader_rx.take().is_some() {
+            for pane in &mut self.panes {
+                pane.loading = false;
+            }
+            self.status_message = Some("Cancelled file reload.".into());
+            // Recompute diffs for the existing buffers because `reload_files`
+            // cleared diff state before spawning the loader.
+            self.schedule_diff(Duration::ZERO);
+            return;
+        }
+        for pane in &mut self.panes {
+            pane.search_match = None;
+        }
     }
 
     fn step_conflict(&mut self, delta: i32) {
@@ -589,31 +694,53 @@ impl FileDiffTab {
         }
     }
 
-    fn swap_two_panes(&mut self) {
-        if self.panes.len() != 2 || self.is_loading() {
+    fn swap_left_and_right_panes(&mut self) {
+        if self.panes.len() < 2 || self.is_loading() {
             return;
         }
-        self.panes.swap(0, 1);
+        let right = self.panes.len() - 1;
+        let remap = |idx: usize| -> usize {
+            if idx == 0 {
+                right
+            } else if idx == right {
+                0
+            } else {
+                idx
+            }
+        };
+        self.panes.swap(0, right);
         for pane in &mut self.panes {
             // Re-apply each pane's carried offset because ScrollArea state is keyed by slot index.
             let (sx, sy) = (pane.scroll_x, pane.scroll_y);
             pane.set_scroll_x(sx);
             pane.set_scroll_y(sy);
         }
-        self.sources.swap(0, 1);
-        self.last_scroll_y.swap(0, 1);
-        self.last_scroll_x.swap(0, 1);
+        self.sources.swap(0, right);
+        self.last_scroll_y.swap(0, right);
+        self.last_scroll_x.swap(0, right);
         for idx in &mut self.undo_history {
-            *idx = 1 - *idx;
+            *idx = remap(*idx);
         }
         for idx in &mut self.redo_history {
-            *idx = 1 - *idx;
+            *idx = remap(*idx);
         }
-        self.focused_pane = 1 - self.focused_pane;
-        self.title = format!("{} | {}", self.panes[0].label, self.panes[1].label);
+        self.focused_pane = remap(self.focused_pane);
+        if let Some((pane_idx, _)) = &mut self.save_as_rx {
+            *pane_idx = remap(*pane_idx);
+        }
+        self.rebuild_title();
         self.clear_diff_state();
         self.needs_focus = true;
         self.schedule_diff(Duration::ZERO);
+    }
+
+    fn rebuild_title(&mut self) {
+        self.title = self
+            .panes
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
     }
 
     fn chunk_at_pane_cursor(&self, pair: usize, left_side: bool, pane_idx: usize) -> Option<usize> {
@@ -684,7 +811,7 @@ impl FileDiffTab {
         })
     }
 
-    fn handle_shortcuts(&mut self, ui: &Ui) {
+    fn handle_shortcuts(&mut self, ui: &Ui, external_editor: &ExternalEditorConfig) {
         if !ui.is_enabled() {
             return;
         }
@@ -708,12 +835,29 @@ impl FileDiffTab {
             TabShortcut::Find => {
                 self.find_open = true;
                 self.find_focus_pending = true;
+                ui.ctx().request_repaint();
+            }
+            TabShortcut::Replace => {
+                self.find_open = true;
+                self.find_replace_mode = true;
+                if self.find_query.is_empty() {
+                    self.find_focus_pending = true;
+                } else {
+                    self.replace_focus_pending = true;
+                }
+                ui.ctx().request_repaint();
             }
             TabShortcut::FindNext(backwards) => self.run_find(backwards),
             TabShortcut::Save => self.save_focused(),
+            TabShortcut::SaveAs => self.start_save_as(ui.ctx()),
             TabShortcut::SaveAll => {
                 self.save_all();
             }
+            TabShortcut::OpenExternal => {
+                let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
+                self.open_pane_external(idx, external_editor);
+            }
+            TabShortcut::StopAction => self.stop_current_action(),
             TabShortcut::Refresh => self.reload_files(ui.ctx()),
             TabShortcut::StepChange(delta) => {
                 self.step_nav(delta);
@@ -737,7 +881,7 @@ impl FileDiffTab {
             TabShortcut::ToggleOverviewMap => {
                 self.show_overview_map = !self.show_overview_map;
             }
-            TabShortcut::SwapTwoPanes => self.swap_two_panes(),
+            TabShortcut::SwapPanes => self.swap_left_and_right_panes(),
         }
     }
 
@@ -788,6 +932,87 @@ impl FileDiffTab {
         match self.panes[idx].save() {
             Ok(()) => {
                 self.status_message = Some(format!("Saved {}", self.panes[idx].label));
+            }
+            Err(err) => {
+                self.status_message = Some(err);
+            }
+        }
+    }
+
+    fn start_save_as(&mut self, ctx: &egui::Context) {
+        if self.save_as_rx.is_some() {
+            return;
+        }
+        let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
+        if self.panes[idx].loading {
+            self.status_message = Some("Pane is still loading.".into());
+            return;
+        }
+        let title = format!("Save {} As", self.panes[idx].label);
+        let initial_path = self.panes[idx]
+            .save_path
+            .clone()
+            .or_else(|| self.panes[idx].path.clone());
+        let build_dialog = move || {
+            let mut dialog = rfd::FileDialog::new().set_title(title);
+            if let Some(path) = initial_path {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    dialog = dialog.set_directory(parent);
+                }
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    dialog = dialog.set_file_name(name);
+                }
+            }
+            dialog
+        };
+
+        // AppKit requires `rfd::FileDialog` on the main thread on macOS, while
+        // Wayland/X11/Windows run it on a worker thread to keep the event loop responsive.
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(target) = build_dialog().save_file() {
+                self.apply_save_as(idx, target);
+            }
+            ctx.request_repaint();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (tx, rx) = mpsc::channel();
+            let ctx_clone = ctx.clone();
+            if let Err(err) = thread::Builder::new()
+                .name("meldrs-save-as".into())
+                .spawn(move || {
+                    let _ = tx.send(build_dialog().save_file());
+                    ctx_clone.request_repaint();
+                })
+            {
+                self.status_message = Some(format!("Failed to open Save As dialog: {err}"));
+                return;
+            }
+            self.save_as_rx = Some((idx, rx));
+        }
+    }
+
+    fn apply_save_as(&mut self, pane_idx: usize, target: PathBuf) {
+        let Some(pane) = self.panes.get_mut(pane_idx) else {
+            return;
+        };
+        if pane.loading {
+            self.status_message = Some("Skipped Save As because the pane is reloading.".into());
+            return;
+        }
+        match pane.save_as(target.clone()) {
+            Ok(rebound) => {
+                if rebound {
+                    self.sources[pane_idx] = Some(PaneSource::File(target));
+                    self.rebuild_title();
+                    self.status_message = Some(format!("Saved {}", self.panes[pane_idx].label));
+                } else {
+                    self.status_message = Some(format!(
+                        "Saved copy to {}",
+                        crate::path_display_name(&target)
+                    ));
+                }
             }
             Err(err) => {
                 self.status_message = Some(err);
@@ -1070,7 +1295,7 @@ impl FileDiffTab {
             self.find_input_focused = false;
         }
         if shortcuts_enabled {
-            self.handle_shortcuts(ui);
+            self.handle_shortcuts(ui, external_editor);
         }
         prefs.merge_diff(prefs_before, self.prefs());
         ui.separator();
@@ -1169,7 +1394,8 @@ impl FileDiffTab {
             && ui.is_enabled()
             && shortcuts_enabled
             && !self.find_input_focused
-            && !self.find_focus_pending)
+            && !self.find_focus_pending
+            && !self.replace_focus_pending)
             .then_some(self.focused_pane.min(pane_count.saturating_sub(1)));
         if focus_target.is_some() {
             self.needs_focus = false;
@@ -1286,6 +1512,7 @@ impl FileDiffTab {
         let mut undo = false;
         let mut redo = false;
         let mut save_one = false;
+        let mut save_as = false;
         let mut save_all = false;
         let mut open_external: Option<Option<usize>> = None;
         let mut step = 0i32;
@@ -1329,10 +1556,28 @@ impl FileDiffTab {
             {
                 redo = true;
             }
-            if ui.add_enabled(can_save, Button::new("Save")).clicked() {
+            if ui
+                .add_enabled(can_save, Button::new("Save"))
+                .on_hover_text("Save current file (Ctrl+S)")
+                .clicked()
+            {
                 save_one = true;
             }
-            if ui.add_enabled(any_dirty, Button::new("Save All")).clicked() {
+            if ui
+                .add_enabled(
+                    !self.panes[focused].loading && self.save_as_rx.is_none(),
+                    Button::new("Save As..."),
+                )
+                .on_hover_text("Save current file to new path (Ctrl+Shift+S)")
+                .clicked()
+            {
+                save_as = true;
+            }
+            if ui
+                .add_enabled(any_dirty, Button::new("Save All"))
+                .on_hover_text("Save all files in comparison (Ctrl+Shift+L)")
+                .clicked()
+            {
                 save_all = true;
             }
             if has_files && ui.button("Reload").clicked() {
@@ -1446,6 +1691,9 @@ impl FileDiffTab {
             self.save_focused();
             self.needs_focus = true;
         }
+        if save_as {
+            self.start_save_as(ui.ctx());
+        }
         if save_all {
             self.save_all();
             self.needs_focus = true;
@@ -1467,9 +1715,15 @@ impl FileDiffTab {
 
     fn show_find_bar(&mut self, ui: &mut Ui, palette: &Palette, shortcuts_enabled: bool) {
         let mut run_search = None;
+        let mut do_replace_one = false;
+        let mut do_replace_all = false;
         let mut close = false;
+        let mut any_input_focused = false;
+        let focused_idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
+        let pane_ro = self.panes[focused_idx].read_only;
+
         ui.horizontal(|ui| {
-            ui.label(format!("Find in {}:", self.panes[self.focused_pane].label));
+            ui.label(format!("Find in {}:", self.panes[focused_idx].label));
             let resp = ui.add(
                 TextEdit::singleline(&mut self.find_query)
                     .id(self.id.with("find_input"))
@@ -1479,17 +1733,29 @@ impl FileDiffTab {
             if self.find_focus_pending {
                 resp.request_focus();
                 self.find_focus_pending = false;
+                any_input_focused = true;
             }
-            self.find_input_focused = resp.has_focus();
+            any_input_focused |= resp.has_focus();
             if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 run_search = Some(ui.input(|i| i.modifiers.shift));
                 resp.request_focus();
+                any_input_focused = true;
             }
             if ui.button("Next").clicked() {
                 run_search = Some(false);
             }
             if ui.button("Prev").clicked() {
                 run_search = Some(true);
+            }
+            if ui
+                .selectable_label(self.find_replace_mode, "Replace")
+                .on_hover_text("Toggle Replace controls (Ctrl+H)")
+                .clicked()
+            {
+                self.find_replace_mode = !self.find_replace_mode;
+                if self.find_replace_mode {
+                    self.replace_focus_pending = true;
+                }
             }
             ui.checkbox(&mut self.find_case_sensitive, "Match case");
             if self.find_not_found {
@@ -1498,12 +1764,60 @@ impl FileDiffTab {
             if ui.button("×").clicked()
                 || (ui.is_enabled()
                     && shortcuts_enabled
-                    && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Escape)))
+                    && ui.input_mut(crate::escape_shortcut_pressed))
             {
                 close = true;
             }
         });
-        if let Some(backwards) = run_search {
+        if self.find_replace_mode && !close {
+            ui.horizontal(|ui| {
+                ui.label("Replace with:");
+                let resp = ui.add(
+                    TextEdit::singleline(&mut self.replace_query)
+                        .id(self.id.with("replace_input"))
+                        .desired_width(220.0)
+                        .hint_text("Replacement text..."),
+                );
+                if self.replace_focus_pending {
+                    resp.request_focus();
+                    self.replace_focus_pending = false;
+                    any_input_focused = true;
+                }
+                any_input_focused |= resp.has_focus();
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    do_replace_one = true;
+                    resp.request_focus();
+                    any_input_focused = true;
+                }
+                let can_replace = !pane_ro && !self.find_query.is_empty();
+                let disabled_hint = if pane_ro {
+                    "Focused pane is read-only"
+                } else {
+                    "Enter search text first"
+                };
+                if ui
+                    .add_enabled(can_replace, Button::new("Replace"))
+                    .on_disabled_hover_text(disabled_hint)
+                    .clicked()
+                {
+                    do_replace_one = true;
+                }
+                if ui
+                    .add_enabled(can_replace, Button::new("Replace All"))
+                    .on_disabled_hover_text(disabled_hint)
+                    .clicked()
+                {
+                    do_replace_all = true;
+                }
+            });
+        }
+        self.find_input_focused = any_input_focused;
+
+        if do_replace_all {
+            self.replace_all();
+        } else if do_replace_one {
+            self.replace_one();
+        } else if let Some(backwards) = run_search {
             if self.find_query.is_empty() {
                 self.find_not_found = false;
             } else {
@@ -2272,17 +2586,22 @@ fn poll_tab_shortcut(ui: &Ui, find_input_focused: bool) -> Option<TabShortcut> {
 
     const ALWAYS_BINDINGS: &[(Modifiers, Key, TabShortcut)] = &[
         (CMD, Key::F, TabShortcut::Find),
+        (CMD, Key::H, TabShortcut::Replace),
         (CMD, Key::G, TabShortcut::FindNext(false)),
         (CMD_SHIFT, Key::G, TabShortcut::FindNext(true)),
         (NONE, Key::F3, TabShortcut::FindNext(false)),
         (SHIFT, Key::F3, TabShortcut::FindNext(true)),
         (CMD, Key::S, TabShortcut::Save),
+        (CMD_SHIFT, Key::S, TabShortcut::SaveAs),
         (CMD_SHIFT, Key::L, TabShortcut::SaveAll),
+        (CMD_SHIFT, Key::O, TabShortcut::OpenExternal),
     ];
     const PANE_BINDINGS: &[(Modifiers, Key, TabShortcut)] = &[
+        (NONE, Key::Escape, TabShortcut::StopAction),
         (NONE, Key::F9, TabShortcut::ToggleOverviewMap),
         (CMD, Key::D, TabShortcut::StepChange(1)),
         (CMD, Key::E, TabShortcut::StepChange(-1)),
+        (CMD, Key::I, TabShortcut::StepConflict(-1)),
         (CMD, Key::J, TabShortcut::StepConflict(-1)),
         (CMD, Key::K, TabShortcut::StepConflict(1)),
         (ALT, Key::ArrowDown, TabShortcut::StepChange(1)),
@@ -2291,14 +2610,14 @@ fn poll_tab_shortcut(ui: &Ui, find_input_focused: bool) -> Option<TabShortcut> {
         (ALT, Key::PageUp, TabShortcut::StepPane(-1)),
         (ALT, Key::ArrowLeft, TabShortcut::Chunk(ChunkShortcut::PushLeft)),
         (ALT, Key::ArrowRight, TabShortcut::Chunk(ChunkShortcut::PushRight)),
-        (ALT_SHIFT, Key::ArrowRight, TabShortcut::Chunk(ChunkShortcut::PullLeft)),
-        (ALT_SHIFT, Key::ArrowLeft, TabShortcut::Chunk(ChunkShortcut::PullRight)),
+        (ALT_SHIFT, Key::ArrowLeft, TabShortcut::Chunk(ChunkShortcut::PullLeft)),
+        (ALT_SHIFT, Key::ArrowRight, TabShortcut::Chunk(ChunkShortcut::PullRight)),
         (ALT, Key::OpenBracket, TabShortcut::Chunk(ChunkShortcut::CopyLeftUp)),
         (ALT, Key::CloseBracket, TabShortcut::Chunk(ChunkShortcut::CopyRightUp)),
         (ALT, Key::Semicolon, TabShortcut::Chunk(ChunkShortcut::CopyLeftDown)),
         (ALT, Key::Quote, TabShortcut::Chunk(ChunkShortcut::CopyRightDown)),
         (ALT, Key::Delete, TabShortcut::Chunk(ChunkShortcut::Delete)),
-        (ALT, Key::Backslash, TabShortcut::SwapTwoPanes),
+        (ALT, Key::Backslash, TabShortcut::SwapPanes),
     ];
 
     ui.input_mut(|i| {
@@ -2676,7 +2995,7 @@ mod tests {
         assert_eq!(tab.panes[0].buf.rope().to_string(), "ACone\n");
 
         // Swapping panes remaps undo_history targets cleanly.
-        tab.swap_two_panes();
+        tab.swap_left_and_right_panes();
         assert_eq!(tab.panes[1].buf.rope().to_string(), "ACone\n");
         assert!(tab.undo_last());
         assert_eq!(tab.panes[1].buf.rope().to_string(), "Aone\n");
@@ -2689,5 +3008,204 @@ mod tests {
         assert!(tab.can_redo());
         assert!(!tab.panes[1].apply_hunk(0..1, "one\n"));
         assert!(tab.can_redo());
+    }
+
+    #[test]
+    fn find_replace_save_as_and_meld_shortcuts_work() {
+        let ctx = egui::Context::default();
+        let mut tab = make_two_way_tab(&ctx, "foo bar foo\nbaz FOO\n", "other\n");
+        let palette = Palette::for_theme(ThemeId::Dark);
+        let mut prefs = FileDiffSettings::default();
+        let opts = EditorViewOptions::default();
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+
+        // Ctrl+H opens Find & Replace bar.
+        let send_key = |ctx: &egui::Context, tab: &mut FileDiffTab, prefs: &mut FileDiffSettings, mods: Modifiers, key: Key| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tab.show(ui, prefs, &palette, 13.0, 0, opts, &ext, true);
+                });
+            });
+        };
+
+        send_key(&ctx, &mut tab, &mut prefs, Modifiers::COMMAND, Key::H);
+        assert!(tab.find_open);
+        assert!(tab.find_replace_mode);
+
+        // Single replace selects first match on initial call, then replaces on next call.
+        tab.find_query = "foo".into();
+        tab.replace_query = "qux".into();
+        tab.find_case_sensitive = false;
+        tab.focused_pane = 0;
+        tab.replace_one();
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "foo bar foo\nbaz FOO\n");
+        tab.replace_one();
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "qux bar foo\nbaz FOO\n");
+
+        // Replace All replaces remaining matches in one atomic undoable edit.
+        tab.replace_all();
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "qux bar qux\nbaz qux\n");
+        assert!(tab.undo_last());
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "qux bar foo\nbaz FOO\n");
+        // No-op replace_one / replace_all must preserve redo history across panes.
+        assert!(tab.can_redo());
+        tab.find_query = "qux".into();
+        tab.replace_query = "qux".into();
+        tab.find_case_sensitive = true;
+        tab.replace_one();
+        tab.replace_one();
+        tab.replace_all();
+        assert!(tab.can_redo());
+        assert!(tab.undo_last());
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "foo bar foo\nbaz FOO\n");
+
+        // Escape closes Find/Replace first, then cancels an active loader and reschedules diff.
+        tab.stop_current_action();
+        assert!(!tab.find_open);
+        let (_tx, rx) = mpsc::channel();
+        tab.clear_diff_state();
+        tab.loader_rx = Some(rx);
+        tab.panes[0].loading = true;
+        tab.stop_current_action();
+        assert!(tab.loader_rx.is_none());
+        assert!(!tab.panes[0].loading);
+        for _ in 0..40 {
+            tab.poll_background();
+            if !tab.diff_pending && !tab.diff_stale() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!tab.diff_stale());
+
+        // Save As writes to disk and rebinds writable pane path/label/sources.
+        let dir = tempfile::tempdir().unwrap();
+        let new_path = dir.path().join("saved_copy.rs");
+        tab.apply_save_as(0, new_path.clone());
+        assert_eq!(std::fs::read_to_string(&new_path).unwrap(), "foo bar foo\nbaz FOO\n");
+        assert_eq!(tab.panes[0].path.as_deref(), Some(new_path.as_path()));
+        assert_eq!(tab.panes[0].label, "saved_copy.rs");
+
+        // Save As on read-only pane writes copy without making pane writable.
+        tab.panes[1].read_only = true;
+        let ro_copy = dir.path().join("ro_copy.txt");
+        tab.apply_save_as(1, ro_copy.clone());
+        assert_eq!(std::fs::read_to_string(&ro_copy).unwrap(), "other\n");
+        assert!(tab.panes[1].read_only);
+        assert_ne!(tab.panes[1].path.as_deref(), Some(ro_copy.as_path()));
+
+        // Shift+Alt+Left pulls from left pane; Shift+Alt+Right pulls from right pane.
+        let mut pull_tab = make_two_way_tab(&ctx, "left_line\n", "right_line\n");
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                pull_tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, &ext, true);
+            });
+        });
+        for _ in 0..40 {
+            pull_tab.poll_background();
+            if !pull_tab.diff_pending && !pull_tab.view.pairs[0].is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pull_tab.focused_pane = 1;
+        pull_tab.panes[1].cursor = crate::text_buf::Pos { line: 0, col: 0 };
+        send_key(
+            &ctx,
+            &mut pull_tab,
+            &mut prefs,
+            Modifiers::ALT.plus(Modifiers::SHIFT),
+            Key::ArrowLeft,
+        );
+        assert_eq!(pull_tab.panes[1].buf.rope().to_string(), "left_line\n");
+
+        let mut pull_right_tab = make_two_way_tab(&ctx, "left_v1\n", "right_v2\n");
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                pull_right_tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, &ext, true);
+            });
+        });
+        for _ in 0..40 {
+            pull_right_tab.poll_background();
+            if !pull_right_tab.diff_pending && !pull_right_tab.view.pairs[0].is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pull_right_tab.focused_pane = 0;
+        pull_right_tab.panes[0].cursor = crate::text_buf::Pos { line: 0, col: 0 };
+        send_key(
+            &ctx,
+            &mut pull_right_tab,
+            &mut prefs,
+            Modifiers::ALT.plus(Modifiers::SHIFT),
+            Key::ArrowRight,
+        );
+        assert_eq!(pull_right_tab.panes[0].buf.rope().to_string(), "right_v2\n");
+
+        // 3-way Alt+\ swaps left (0) and right (2) panes while keeping middle (1)
+        // and remapping any pending save_as_rx pane index; Ctrl+I jumps to previous conflict.
+        let specs = ["L", "M", "R"]
+            .into_iter()
+            .map(|lbl| PaneSpec {
+                label: lbl.into(),
+                path: None,
+                save_path: None,
+                source: PaneSource::Empty {
+                    notice: None,
+                    read_only: false,
+                },
+                reload_source: None,
+            })
+            .collect();
+        let mut tab3 = FileDiffTab::new(
+            &ctx,
+            77,
+            "L | M | R".into(),
+            specs,
+            &prefs,
+            false,
+            Vec::new(),
+            ThemeId::Dark,
+        );
+        tab3.panes[0].set_buffer(TextBuffer::from_str_content("left1\nsame\nleft2\n"), None);
+        tab3.panes[1].set_buffer(TextBuffer::from_str_content("mid1\nsame\nmid2\n"), None);
+        tab3.panes[2].set_buffer(TextBuffer::from_str_content("right1\nsame\nright2\n"), None);
+        let (_stx, srx) = mpsc::channel();
+        tab3.save_as_rx = Some((0, srx));
+        tab3.focused_pane = 0;
+        tab3.swap_left_and_right_panes();
+        assert_eq!(tab3.panes[0].buf.rope().to_string(), "right1\nsame\nright2\n");
+        assert_eq!(tab3.panes[1].buf.rope().to_string(), "mid1\nsame\nmid2\n");
+        assert_eq!(tab3.panes[2].buf.rope().to_string(), "left1\nsame\nleft2\n");
+        assert_eq!(tab3.focused_pane, 2);
+        assert_eq!(tab3.save_as_rx.as_ref().map(|(i, _)| *i), Some(2));
+        assert_eq!(tab3.title(), "R | M | L");
+        tab3.save_as_rx = None;
+
+        for _ in 0..40 {
+            tab3.poll_background();
+            if !tab3.diff_pending && tab3.conflict_count() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(tab3.conflict_count(), 2);
+        tab3.view.active_nav = Some(tab3.view.nav_items.len() - 1);
+        send_key(&ctx, &mut tab3, &mut prefs, Modifiers::COMMAND, Key::I);
+        assert_eq!(tab3.view.active_nav, Some(0));
     }
 }

@@ -109,7 +109,7 @@ struct TabEntry {
 enum Tab {
     Launcher(LauncherState),
     FileDiff(Box<FileDiffTab>),
-    DirDiff(DirDiffTab),
+    DirDiff(Box<DirDiffTab>),
     GitVcs(GitVcsTab),
 }
 
@@ -204,6 +204,7 @@ pub struct MeldApp {
     pending_close_id: Option<u64>,
     pending_quit: bool,
     allow_close: bool,
+    is_fullscreen: bool,
 }
 
 impl MeldApp {
@@ -255,6 +256,7 @@ impl MeldApp {
             pending_close_id: None,
             pending_quit: false,
             allow_close: false,
+            is_fullscreen: false,
         };
         app.open_target(ctx, initial);
         app
@@ -382,7 +384,11 @@ impl MeldApp {
     }
 
     fn has_modal_open(&self) -> bool {
-        self.pending_close_id.is_some() || self.pending_quit
+        let dir_modal = self.tabs.get(self.active).is_some_and(|entry| match &entry.kind {
+            Tab::DirDiff(dir_tab) => dir_tab.has_modal_open(),
+            _ => false,
+        });
+        self.pending_close_id.is_some() || self.pending_quit || dir_modal
     }
 
     fn open_target(&mut self, ctx: &egui::Context, target: LaunchTarget) {
@@ -442,7 +448,7 @@ impl MeldApp {
                     &self.settings.dir_diff,
                     &self.settings.file_filters,
                 );
-                self.push_tab(id, Tab::DirDiff(tab));
+                self.push_tab(id, Tab::DirDiff(Box::new(tab)));
             }
             LaunchTarget::GitRepo(root) => {
                 let tab = GitVcsTab::new(ctx, id, root, &self.settings.git_vcs);
@@ -546,17 +552,32 @@ impl MeldApp {
             Quit,
             NewTab,
             CloseTab,
+            ToggleFullscreen,
             StepTab(isize),
+            MoveTab(isize),
             SelectTab(usize),
         }
+        const NONE: Modifiers = Modifiers::NONE;
         const CMD: Modifiers = Modifiers::COMMAND;
         const ALT: Modifiers = Modifiers::ALT;
+        const CMD_ALT: Modifiers = Modifiers::COMMAND.plus(Modifiers::ALT);
+        const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        const CMD_ALT_SHIFT: Modifiers = Modifiers::COMMAND
+            .plus(Modifiers::ALT)
+            .plus(Modifiers::SHIFT);
         const BINDINGS: &[(Modifiers, Key, WinAction)] = &[
             (CMD, Key::Q, WinAction::Quit),
             (CMD, Key::N, WinAction::NewTab),
             (CMD, Key::W, WinAction::CloseTab),
+            (NONE, Key::F11, WinAction::ToggleFullscreen),
+            (CMD_ALT, Key::PageUp, WinAction::StepTab(-1)),
+            (CMD_ALT, Key::PageDown, WinAction::StepTab(1)),
             (CMD, Key::PageUp, WinAction::StepTab(-1)),
             (CMD, Key::PageDown, WinAction::StepTab(1)),
+            (CMD_ALT_SHIFT, Key::PageUp, WinAction::MoveTab(-1)),
+            (CMD_ALT_SHIFT, Key::PageDown, WinAction::MoveTab(1)),
+            (CMD_SHIFT, Key::PageUp, WinAction::MoveTab(-1)),
+            (CMD_SHIFT, Key::PageDown, WinAction::MoveTab(1)),
             (ALT, Key::Num1, WinAction::SelectTab(0)),
             (ALT, Key::Num2, WinAction::SelectTab(1)),
             (ALT, Key::Num3, WinAction::SelectTab(2)),
@@ -576,11 +597,27 @@ impl MeldApp {
                 self.push_tab(id, Tab::Launcher(LauncherState::default()));
             }
             Some(WinAction::CloseTab) => self.request_close_tab(self.active),
+            Some(WinAction::ToggleFullscreen) => {
+                let current = ctx
+                    .input(|i| i.viewport().fullscreen)
+                    .unwrap_or(self.is_fullscreen);
+                self.is_fullscreen = !current;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+            }
             Some(WinAction::StepTab(delta)) if !self.tabs.is_empty() => {
                 let max_idx = self.tabs.len().saturating_sub(1) as isize;
                 let next = (self.active as isize + delta).clamp(0, max_idx) as usize;
                 if next != self.active {
                     self.active = next;
+                    self.focus_active_file_tab();
+                }
+            }
+            Some(WinAction::MoveTab(delta)) if self.tabs.len() > 1 => {
+                let max_idx = self.tabs.len().saturating_sub(1) as isize;
+                let target = (self.active as isize + delta).clamp(0, max_idx) as usize;
+                if target != self.active {
+                    self.tabs.swap(self.active, target);
+                    self.active = target;
                     self.focus_active_file_tab();
                 }
             }
@@ -717,6 +754,7 @@ impl MeldApp {
                 Some(ConfirmChoice::Cancel) => {
                     self.pending_close_id = None;
                     self.focus_active_file_tab();
+                    ctx.request_repaint();
                 }
                 None => {}
             }
@@ -753,6 +791,7 @@ impl MeldApp {
                 Some(ConfirmChoice::Cancel) => {
                     self.pending_quit = false;
                     self.focus_active_file_tab();
+                    ctx.request_repaint();
                 }
                 None => {}
             }
@@ -793,7 +832,7 @@ fn show_confirm_dialog(
                 }
             });
         });
-    if !open && choice.is_none() {
+    if choice.is_none() && (!open || ctx.input_mut(crate::escape_shortcut_pressed)) {
         return Some(ConfirmChoice::Cancel);
     }
     choice
@@ -863,6 +902,7 @@ impl eframe::App for MeldApp {
                                 &mut self.settings.file_filters,
                                 &palette,
                                 self.settings.tree_font_size,
+                                &external_editor,
                                 tab_shortcuts_enabled,
                             )
                         }
@@ -872,6 +912,7 @@ impl eframe::App for MeldApp {
                                 &mut self.settings.git_vcs,
                                 &palette,
                                 self.settings.tree_font_size,
+                                &external_editor,
                                 tab_shortcuts_enabled,
                             )
                         }
@@ -968,6 +1009,13 @@ impl eframe::App for MeldApp {
             self.open_git_action(ctx, action);
         }
 
+        if self.pending_close_id.is_none() && !self.pending_quit {
+            if let Some(entry) = self.tabs.get_mut(self.active) {
+                if let Tab::DirDiff(dir_tab) = &mut entry.kind {
+                    dir_tab.show_modal(ctx, &palette);
+                }
+            }
+        }
         self.show_unsaved_dialog(ctx);
         self.handle_zoom_shortcuts(ctx);
     }
@@ -1245,5 +1293,79 @@ mod tests {
 
         send_ctrl_key(&ctx, &mut app, Key::Num0);
         assert!((ctx.zoom_factor() - 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tab_navigation_move_and_fullscreen_shortcuts_work() {
+        let ctx = egui::Context::default();
+        let loaded = LoadedSettings {
+            settings: Settings::default(),
+            load_failed: false,
+        };
+        let mut app = MeldApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+        let id2 = app.alloc_id();
+        app.push_tab(id2, Tab::Launcher(LauncherState::default()));
+        let id3 = app.alloc_id();
+        app.push_tab(id3, Tab::Launcher(LauncherState::default()));
+        let ids: Vec<u64> = app.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(app.active, 2);
+
+        let send = |ctx: &egui::Context, app: &mut MeldApp, modifiers: Modifiers, key: Key| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.handle_window_shortcuts(ctx);
+            });
+        };
+
+        // Ctrl+Alt+PageUp / PageDown step across tabs.
+        let cmd_alt = Modifiers::COMMAND.plus(Modifiers::ALT);
+        send(&ctx, &mut app, cmd_alt, Key::PageUp);
+        assert_eq!(app.active, 1);
+        send(&ctx, &mut app, cmd_alt, Key::PageDown);
+        assert_eq!(app.active, 2);
+
+        // Shift+Ctrl+Alt+PageUp / PageDown reorder the active tab.
+        let cmd_alt_shift = cmd_alt.plus(Modifiers::SHIFT);
+        send(&ctx, &mut app, cmd_alt_shift, Key::PageUp);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![ids[0], ids[2], ids[1]]);
+        send(&ctx, &mut app, cmd_alt_shift, Key::PageDown);
+        assert_eq!(app.active, 2);
+        assert_eq!(app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), ids);
+
+        // F11 toggles fullscreen state.
+        assert!(!app.is_fullscreen);
+        send(&ctx, &mut app, Modifiers::NONE, Key::F11);
+        assert!(app.is_fullscreen);
+        send(&ctx, &mut app, Modifiers::NONE, Key::F11);
+        assert!(!app.is_fullscreen);
+
+        // Escape dismisses the unsaved-changes confirmation dialog.
+        app.pending_quit = true;
+        assert!(app.has_modal_open());
+        let esc_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc_input, |ctx| {
+            app.show_unsaved_dialog(ctx);
+        });
+        assert!(!app.pending_quit);
+        assert!(!app.has_modal_open());
     }
 }

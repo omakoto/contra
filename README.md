@@ -129,11 +129,11 @@ git config --global diff.external 'sh -c '\''exec meldrs -L "a/$1" -L "b/$1" "$2
 
 Matches Meld's default accelerators for implemented actions:
 
-- **Window / tabs**: `Ctrl+N` new comparison tab, `Ctrl+W` close active tab, `Ctrl+Q` quit, `Ctrl+PageUp` / `Ctrl+PageDown` previous/next tab, `Alt+1`–`Alt+9` and `Alt+0` jump to tabs 1–10.
-- **View actions**: `Ctrl+R` / `F5` reload or refresh, `Escape` close find bar or cancel a running directory scan, `F9` toggle outer diffmap overview strips.
-- **File navigation & search**: `Alt+Up` / `Ctrl+E` previous change, `Alt+Down` / `Ctrl+D` next change, `Ctrl+J` / `Ctrl+K` previous/next conflict (3-way), `Alt+PageUp` / `Alt+PageDown` previous/next pane, `Alt+\` swap panes (2-way), `Ctrl+F` find (`Enter` / `Shift+Enter` inside find bar), `Ctrl+G` / `F3` find next, `Ctrl+Shift+G` / `Shift+F3` find previous.
-- **Editing & chunk actions**: `Ctrl+S` save focused pane, `Ctrl+Shift+L` save all dirty panes, `Ctrl+Z` undo, `Ctrl+Shift+Z` (or `Ctrl+Y`) redo, `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` select/clipboard, `Alt+Left` / `Alt+Right` push chunk left/right, `Alt+Shift+Right` / `Alt+Shift+Left` pull chunk from left/right pane into the focused pane, `Alt+[` / `Alt+]` copy chunk left/right above target, `Alt+;` / `Alt+'` copy chunk left/right below target, `Alt+Delete` delete chunk in focused pane.
-- **Directory and Git lists**: `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` navigate rows (`Left`/`Right` collapse/expand directories); double-click or `Enter` toggles directories or opens the selected file diff tab.
+- **Window / tabs**: `Ctrl+N` new comparison tab, `Ctrl+W` close active tab, `Ctrl+Q` quit, `F11` toggle fullscreen, `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` (or `Ctrl+PageUp` / `Ctrl+PageDown`) previous/next tab, `Shift+Ctrl+Alt+PageUp` / `Shift+Ctrl+Alt+PageDown` (or `Shift+Ctrl+PageUp` / `Shift+Ctrl+PageDown`) move tab left/right, `Alt+1`–`Alt+9` and `Alt+0` jump to tabs 1–10.
+- **View actions**: `Ctrl+R` / `F5` reload or refresh, `Shift+Ctrl+O` open focused/selected file in external editor, `Escape` stop current action (close find/replace bar, cancel modal, or cancel running scan/reload), `Alt+\` swap left and right panes, `F9` toggle outer diffmap overview strips (file diff).
+- **File navigation & search**: `Alt+Up` / `Ctrl+E` previous change, `Alt+Down` / `Ctrl+D` next change, `Ctrl+I` (or `Ctrl+J`) / `Ctrl+K` previous/next conflict (3-way), `Alt+PageUp` / `Alt+PageDown` previous/next pane, `Ctrl+F` find (`Enter` / `Shift+Enter` inside find bar), `Ctrl+H` find & replace, `Ctrl+G` / `F3` find next, `Ctrl+Shift+G` / `Shift+F3` find previous.
+- **Editing & chunk actions**: `Ctrl+S` save focused pane, `Shift+Ctrl+S` save focused pane to new path (native OS file dialog), `Shift+Ctrl+L` save all dirty panes, `Ctrl+Z` undo, `Shift+Ctrl+Z` (or `Ctrl+Y`) redo, `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` select/clipboard, `Alt+Left` / `Alt+Right` push chunk left/right, `Shift+Alt+Left` / `Shift+Alt+Right` pull chunk from left/right pane into the focused pane, `Alt+[` / `Alt+]` copy chunk left/right above target, `Alt+;` / `Alt+'` copy chunk left/right below target, `Alt+Delete` delete chunk in focused pane.
+- **Directory and Git lists**: `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` navigate rows, `Alt+Up` / `Ctrl+E` and `Alt+Down` / `Ctrl+D` step between changes (`Left`/`Right` collapse/expand directories); double-click or `Enter` toggles directories or opens the selected file diff tab; in folder comparisons, `Alt+Left` copies right → left, `Alt+Right` copies left → right (confirming before overwrite), and `Delete` (or `Alt+Delete`) deletes the selected entry (with confirmation for Left / Right / Both).
 
 ## Syntax Highlighting
 
@@ -159,8 +159,8 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 
 ## Known Gaps & Limitations
 
-- **Basic hand-rolled editing / IME**: Uses a custom `egui` monospace editor rather than a native toolkit text widget (no word-boundary soft wrap, multi-cursor, replace bar, or full platform IME/accessibility integration).
-- **2-way directory comparison only**: 3-way folder comparison and mixed `<file> <dir>` arguments are not supported; directory mode is view/open only (no in-tree file copy or delete actions).
+- **Basic hand-rolled editing / IME**: Uses a custom `egui` monospace editor rather than a native toolkit text widget (no word-boundary soft wrap, multi-cursor, or full platform IME/accessibility integration).
+- **2-way directory comparison only**: 3-way folder comparison and mixed `<file> <dir>` arguments are not supported.
 - **Syntax coverage**: Uses `syntect`'s built-in default grammars, which omit several newer languages (such as TOML, TypeScript, Kotlin, and Protobuf). Supporting them would mean adopting `two-face` or loading `.sublime-syntax` files from a user directory / `build.rs`.
 - **Huge single lines**: Syntax highlighting (4 KiB) and inline diffs (16 KiB) are capped, but multi-megabyte single lines (e.g., minified assets) are still expanded and shaped without horizontal truncation, and double-click word selection materializes the line into `Vec<char>`.
 - **Directory scaling edges**: Clicking to expand a very large single-sided directory loads its direct children synchronously on the UI thread.

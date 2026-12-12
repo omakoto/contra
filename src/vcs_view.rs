@@ -2,9 +2,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui::{
-    self, vec2, Align, Color32, Id, Key, Layout, RichText, ScrollArea, Sense, TextEdit, Ui,
+    self, vec2, Align, Color32, Id, Key, Layout, Modifiers, RichText, ScrollArea, Sense, TextEdit,
+    Ui,
 };
 
+use crate::external_editor::ExternalEditorConfig;
 use crate::fonts::tree_font_metrics;
 use crate::git_vcs::{spawn_status_scan, GitEntry, GitScanResult, GitStatusKind};
 use crate::settings::GitVcsSettings;
@@ -22,6 +24,7 @@ pub struct GitVcsTab {
     entries: Vec<GitEntry>,
     filtered_indices: Vec<usize>,
     error: Option<String>,
+    status_message: Option<String>,
     elapsed_ms: f32,
     scan_rx: Option<Receiver<GitScanResult>>,
     show_modified: bool,
@@ -46,6 +49,7 @@ impl GitVcsTab {
             entries: Vec::new(),
             filtered_indices: Vec::new(),
             error: None,
+            status_message: None,
             elapsed_ms: 0.0,
             scan_rx: Some(scan_rx),
             show_modified: prefs.show_modified,
@@ -65,7 +69,47 @@ impl GitVcsTab {
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
+        self.status_message = None;
         self.scan_rx = Some(spawn_status_scan(ctx.clone(), self.repo_root.clone()));
+    }
+
+    fn open_selected_external(&mut self, external_editor: &ExternalEditorConfig) {
+        let Some(&entry_idx) = self.selected.and_then(|i| self.filtered_indices.get(i)) else {
+            return;
+        };
+        let entry = &self.entries[entry_idx];
+        let path = self.repo_root.join(&entry.rel_path);
+        if !path.exists() {
+            self.status_message = Some(format!(
+                "{} does not exist in the working tree.",
+                entry.rel_path
+            ));
+            return;
+        }
+        match external_editor.open_file(&path, 1) {
+            Ok(()) => {
+                self.status_message =
+                    Some(format!("Opened {} in external editor.", entry.rel_path));
+            }
+            Err(err) => {
+                self.status_message = Some(err);
+            }
+        }
+    }
+
+    fn step_change(&mut self, delta: i32, row_stride: f32) -> Option<f32> {
+        let len = self.filtered_indices.len();
+        if len == 0 {
+            return None;
+        }
+        let target = match (self.selected, delta >= 0) {
+            (Some(cur), true) => (cur + 1) % len,
+            (Some(cur), false) => (cur + len - 1) % len,
+            (None, true) => 0,
+            (None, false) => len - 1,
+        };
+        self.selected = Some(target);
+        crate::scroll_row_into_view(target, self.scroll_y, self.viewport_h, row_stride)
     }
 
     fn rebuild_filter(&mut self) {
@@ -155,6 +199,10 @@ impl GitVcsTab {
                         .color(palette.muted),
                     );
                 }
+                if let Some(msg) = &self.status_message {
+                    ui.separator();
+                    ui.label(RichText::new(msg).color(palette.status_modified));
+                }
             });
         });
         (refresh, refilter, filter_focused)
@@ -175,6 +223,7 @@ impl GitVcsTab {
         prefs: &mut GitVcsSettings,
         palette: &Palette,
         tree_font_size: f32,
+        external_editor: &ExternalEditorConfig,
         shortcuts_enabled: bool,
     ) -> Option<GitOpenAction> {
         self.poll_scan();
@@ -188,6 +237,17 @@ impl GitVcsTab {
                 .color(palette.muted),
         );
         ui.separator();
+
+        let keys_active = ui.is_enabled() && shortcuts_enabled && !filter_focused;
+        // Handle Escape before the error / empty-tree early returns so an in-flight
+        // initial `git status` scan can be cancelled at any time.
+        if keys_active && ui.input_mut(crate::escape_shortcut_pressed) {
+            if self.scan_rx.take().is_some() {
+                self.status_message = Some("Cancelled git status.".into());
+            } else {
+                self.status_message = None;
+            }
+        }
 
         if refresh || (shortcuts_enabled && crate::refresh_shortcut_pressed(ui)) {
             self.refresh(ui.ctx());
@@ -218,17 +278,46 @@ impl GitVcsTab {
             self.viewport_h,
         );
 
-        let keys_active = ui.is_enabled() && shortcuts_enabled && !filter_focused;
-        let pending_scroll_y = crate::handle_list_keyboard_nav(
-            ui,
-            !keys_active,
-            &mut self.selected,
-            self.filtered_indices.len(),
-            self.scroll_y,
-            self.viewport_h,
-            row_stride,
-        )
-        .or(rescaled_scroll_y);
+        let mut change_scroll_y = None;
+        if keys_active {
+            #[derive(Clone, Copy)]
+            enum VcsShortcut {
+                StepChange(i32),
+                OpenExternal,
+            }
+            const ALT: Modifiers = Modifiers::ALT;
+            const CMD: Modifiers = Modifiers::COMMAND;
+            const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+            const VCS_BINDINGS: &[(Modifiers, Key, VcsShortcut)] = &[
+                (ALT, Key::ArrowUp, VcsShortcut::StepChange(-1)),
+                (ALT, Key::ArrowDown, VcsShortcut::StepChange(1)),
+                (CMD, Key::E, VcsShortcut::StepChange(-1)),
+                (CMD, Key::D, VcsShortcut::StepChange(1)),
+                (CMD_SHIFT, Key::O, VcsShortcut::OpenExternal),
+            ];
+            if let Some(action) = ui.input_mut(|i| crate::consume_exact_binding(i, VCS_BINDINGS)) {
+                match action {
+                    VcsShortcut::StepChange(delta) => {
+                        change_scroll_y = self.step_change(delta, row_stride);
+                    }
+                    VcsShortcut::OpenExternal => self.open_selected_external(external_editor),
+                }
+            }
+        }
+
+        let pending_scroll_y = change_scroll_y
+            .or_else(|| {
+                crate::handle_list_keyboard_nav(
+                    ui,
+                    !keys_active,
+                    &mut self.selected,
+                    self.filtered_indices.len(),
+                    self.scroll_y,
+                    self.viewport_h,
+                    row_stride,
+                )
+            })
+            .or(rescaled_scroll_y);
 
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(self.id.with("rows"))
@@ -316,5 +405,84 @@ fn kind_color(kind: &GitStatusKind, palette: &Palette) -> Color32 {
         GitStatusKind::Added | GitStatusKind::Untracked => palette.status_added,
         GitStatusKind::Deleted => palette.status_deleted,
         GitStatusKind::Conflicted => palette.status_conflict,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn step_change_wraps_and_escape_cancels_scan_or_clears_status() {
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = GitVcsTab::new(
+            &ctx,
+            1,
+            dir.path().to_path_buf(),
+            &GitVcsSettings::default(),
+        );
+        tab.scan_rx = None;
+        tab.entries = vec![
+            GitEntry {
+                rel_path: "a.rs".into(),
+                orig_path: None,
+                index_code: ' ',
+                worktree_code: 'M',
+                kind: GitStatusKind::Modified,
+            },
+            GitEntry {
+                rel_path: "b.rs".into(),
+                orig_path: None,
+                index_code: '?',
+                worktree_code: '?',
+                kind: GitStatusKind::Untracked,
+            },
+        ];
+        tab.rebuild_filter();
+
+        tab.step_change(1, 20.0);
+        assert_eq!(tab.selected, Some(0));
+        tab.step_change(1, 20.0);
+        assert_eq!(tab.selected, Some(1));
+        tab.step_change(1, 20.0);
+        assert_eq!(tab.selected, Some(0));
+        tab.step_change(-1, 20.0);
+        assert_eq!(tab.selected, Some(1));
+
+        let (_tx, rx) = mpsc::channel();
+        tab.scan_rx = Some(rx);
+        let mut prefs = GitVcsSettings::default();
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let esc_input = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &palette, 13.0, &ext, true);
+            });
+        });
+        assert!(tab.scan_rx.is_none());
+        assert!(tab.status_message.is_some());
+
+        let _ = ctx.run(esc_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &palette, 13.0, &ext, true);
+            });
+        });
+        assert!(tab.status_message.is_none());
     }
 }
