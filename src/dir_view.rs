@@ -683,42 +683,65 @@ impl DirDiffTab {
 
         ui.horizontal_wrapped(|ui| {
             if let Some(handle) = &self.scan {
-                if ui.button("Cancel").clicked() {
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Cancel the running directory scan (Escape)")
+                    .clicked()
+                {
                     handle.cancel.store(true, Ordering::Relaxed);
                 }
                 ui.spinner();
                 let count = handle.scanned.load(Ordering::Relaxed);
                 ui.label(RichText::new(format!("Scanning ({count} entries)...")).color(palette.muted));
-            } else if ui.button("Refresh").clicked() {
+            } else if ui
+                .button("Refresh")
+                .on_hover_text("Rescan left and right directories (Ctrl+R / F5)")
+                .clicked()
+            {
                 out.rescan = true;
             }
             ui.separator();
             if ui
                 .add_enabled(can_copy_left, Button::new("Copy <-"))
-                .on_hover_text("Copy selected entry to left (Alt+Left)")
+                .on_hover_text("Copy selected entry from right to left (Alt+Left)")
+                .on_disabled_hover_text("Select an entry present on the right side to copy left")
                 .clicked()
             {
                 out.copy_to_left = true;
             }
             if ui
                 .add_enabled(can_copy_right, Button::new("Copy ->"))
-                .on_hover_text("Copy selected entry to right (Alt+Right)")
+                .on_hover_text("Copy selected entry from left to right (Alt+Right)")
+                .on_disabled_hover_text("Select an entry present on the left side to copy right")
                 .clicked()
             {
                 out.copy_to_right = true;
             }
             if ui
                 .add_enabled(can_delete, Button::new("Delete"))
-                .on_hover_text("Delete selected entry (Delete)")
+                .on_hover_text("Delete selected entry from disk (Delete)")
+                .on_disabled_hover_text("Select an entry to delete")
                 .clicked()
             {
                 out.delete_selected = true;
             }
             ui.separator();
-            out.refilter |= ui.checkbox(&mut self.filter.show_modified, "Modified").changed();
-            out.refilter |= ui.checkbox(&mut self.filter.show_left_only, "Left only").changed();
-            out.refilter |= ui.checkbox(&mut self.filter.show_right_only, "Right only").changed();
-            out.refilter |= ui.checkbox(&mut self.filter.show_same, "Same").changed();
+            out.refilter |= ui
+                .checkbox(&mut self.filter.show_modified, "Modified")
+                .on_hover_text("Show files and directories that differ between left and right")
+                .changed();
+            out.refilter |= ui
+                .checkbox(&mut self.filter.show_left_only, "Left only")
+                .on_hover_text("Show entries that exist only in the left directory")
+                .changed();
+            out.refilter |= ui
+                .checkbox(&mut self.filter.show_right_only, "Right only")
+                .on_hover_text("Show entries that exist only in the right directory")
+                .changed();
+            out.refilter |= ui
+                .checkbox(&mut self.filter.show_same, "Same")
+                .on_hover_text("Show identical files and directories")
+                .changed();
             ui.separator();
             out.rescan |= ui
                 .checkbox(&mut self.options.quick_stat, "Fast size+mtime")
@@ -751,20 +774,32 @@ impl DirDiffTab {
                         }
                     }
                 }
-            });
-            if ui.button("Expand changed").clicked() {
+            })
+            .response
+            .on_hover_text("Toggle filename ignore filters (configure in Settings -> File Filters)");
+            if ui
+                .button("Expand changed")
+                .on_hover_text("Expand all folders containing differences")
+                .clicked()
+            {
                 collect_changed_dir_paths(&self.nodes, &mut self.expanded);
                 out.refilter = true;
             }
-            if ui.button("Collapse all").clicked() {
+            if ui
+                .button("Collapse all")
+                .on_hover_text("Collapse all expanded folders")
+                .clicked()
+            {
                 self.expanded.clear();
                 out.refilter = true;
             }
-            let filter_resp = ui.add(
-                TextEdit::singleline(&mut self.filter.query)
-                    .desired_width(160.0)
-                    .hint_text("Filter name..."),
-            );
+            let filter_resp = ui
+                .add(
+                    TextEdit::singleline(&mut self.filter.query)
+                        .desired_width(160.0)
+                        .hint_text("Filter name..."),
+                )
+                .on_hover_text("Filter displayed entries by name (case-insensitive substring)");
             out.filter_focused = filter_resp.has_focus();
             if filter_resp.changed() {
                 out.refilter = true;

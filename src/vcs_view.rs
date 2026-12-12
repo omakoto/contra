@@ -174,19 +174,37 @@ impl GitVcsTab {
             if self.scan_rx.is_some() {
                 ui.spinner();
                 ui.label(RichText::new("Running git status...").color(palette.muted));
-            } else if ui.button("Refresh").clicked() {
+            } else if ui
+                .button("Refresh")
+                .on_hover_text("Re-run git status to refresh changed files (Ctrl+R / F5)")
+                .clicked()
+            {
                 refresh = true;
             }
             ui.separator();
-            refilter |= ui.checkbox(&mut self.show_modified, "Modified").changed();
-            refilter |= ui.checkbox(&mut self.show_added, "Added / Untracked").changed();
-            refilter |= ui.checkbox(&mut self.show_deleted, "Deleted").changed();
-            refilter |= ui.checkbox(&mut self.show_conflicted, "Conflicted").changed();
-            let filter_resp = ui.add(
-                TextEdit::singleline(&mut self.query)
-                    .desired_width(180.0)
-                    .hint_text("Filter path..."),
-            );
+            refilter |= ui
+                .checkbox(&mut self.show_modified, "Modified")
+                .on_hover_text("Show modified, renamed, and type-changed files")
+                .changed();
+            refilter |= ui
+                .checkbox(&mut self.show_added, "Added / Untracked")
+                .on_hover_text("Show staged new files and untracked files")
+                .changed();
+            refilter |= ui
+                .checkbox(&mut self.show_deleted, "Deleted")
+                .on_hover_text("Show deleted files")
+                .changed();
+            refilter |= ui
+                .checkbox(&mut self.show_conflicted, "Conflicted")
+                .on_hover_text("Show files with unresolved merge conflicts")
+                .changed();
+            let filter_resp = ui
+                .add(
+                    TextEdit::singleline(&mut self.query)
+                        .desired_width(180.0)
+                        .hint_text("Filter path..."),
+                )
+                .on_hover_text("Filter displayed files by path (case-insensitive substring)");
             filter_focused = filter_resp.has_focus();
             refilter |= filter_resp.changed();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

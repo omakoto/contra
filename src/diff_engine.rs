@@ -61,6 +61,19 @@ impl WhitespaceMode {
             Self::All => "WS: Ignore all",
         }
     }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::None => "Compare all whitespace characters literally",
+            Self::Trailing => "Ignore spaces and tabs at the end of lines",
+            Self::Leading => "Ignore indentation at the start of lines",
+            Self::LeadingAndTrailing => "Ignore leading indentation and trailing spaces/tabs",
+            Self::Changes => {
+                "Ignore leading/trailing whitespace and treat internal runs of whitespace as equivalent"
+            }
+            Self::All => "Ignore all whitespace differences anywhere on a line",
+        }
+    }
 }
 
 /// Deserializes `WhitespaceMode` from either its current snake_case string
@@ -102,6 +115,17 @@ impl DiffAlgorithmChoice {
         match self {
             Self::Histogram => "Histogram",
             Self::Myers => "Myers",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Histogram => {
+                "Anchors on rare common lines first for cleaner, more readable code diffs"
+            }
+            Self::Myers => {
+                "Classic shortest-edit-script algorithm (minimum total line insertions/deletions)"
+            }
         }
     }
 }

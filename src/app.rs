@@ -713,7 +713,11 @@ impl MeldApp {
                             self.active = i;
                             switched_tab = true;
                         }
-                        if ui.add(Button::new("×").frame(false)).clicked() {
+                        if ui
+                            .add(Button::new("×").frame(false))
+                            .on_hover_text("Close tab (Ctrl+W)")
+                            .clicked()
+                        {
                             close_idx = Some(i);
                         }
                         ui.separator();
@@ -724,6 +728,7 @@ impl MeldApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .selectable_label(self.settings_dialog.open, "Settings")
+                            .on_hover_text("Open or close application settings (theme, fonts, editor, filters)")
                             .clicked()
                         {
                             if self.settings_dialog.open {

@@ -1828,6 +1828,15 @@ impl FileDiffTab {
         let can_save = !self.panes[focused].loading
             && self.panes[focused].can_save()
             && self.panes[focused].buf.is_dirty();
+        let save_disabled_hint = if self.panes[focused].loading {
+            "Focused pane is still loading"
+        } else if self.panes[focused].read_only {
+            "Focused pane is read-only"
+        } else if self.panes[focused].save_path.is_none() {
+            "Focused pane has no file path (use Save As...)"
+        } else {
+            "No unsaved edits in focused pane"
+        };
         let any_dirty = self.has_unsaved_changes();
         let has_files = self.sources.iter().any(Option::is_some);
         let any_on_disk = self.panes.iter().any(|p| p.path.is_some());
@@ -1836,14 +1845,16 @@ impl FileDiffTab {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!self.view.nav_items.is_empty(), Button::new("Prev"))
-                .on_hover_text("Previous change (Alt+Up / Ctrl+E)")
+                .on_hover_text("Jump to previous change (Alt+Up / Ctrl+E)")
+                .on_disabled_hover_text("No differences to navigate")
                 .clicked()
             {
                 step = -1;
             }
             if ui
                 .add_enabled(!self.view.nav_items.is_empty(), Button::new("Next"))
-                .on_hover_text("Next change (Alt+Down / Ctrl+D)")
+                .on_hover_text("Jump to next change (Alt+Down / Ctrl+D)")
+                .on_disabled_hover_text("No differences to navigate")
                 .clicked()
             {
                 step = 1;
@@ -1851,21 +1862,24 @@ impl FileDiffTab {
             ui.separator();
             if ui
                 .add_enabled(can_undo, Button::new("Undo"))
-                .on_hover_text("Undo (Ctrl+Z)")
+                .on_hover_text("Undo last edit across panes (Ctrl+Z)")
+                .on_disabled_hover_text("Nothing to undo")
                 .clicked()
             {
                 undo = true;
             }
             if ui
                 .add_enabled(can_redo, Button::new("Redo"))
-                .on_hover_text("Redo (Ctrl+Shift+Z / Ctrl+Y)")
+                .on_hover_text("Redo last undone edit (Ctrl+Shift+Z / Ctrl+Y)")
+                .on_disabled_hover_text("Nothing to redo")
                 .clicked()
             {
                 redo = true;
             }
             if ui
                 .add_enabled(can_save, Button::new("Save"))
-                .on_hover_text("Save current file (Ctrl+S)")
+                .on_hover_text("Save focused file (Ctrl+S)")
+                .on_disabled_hover_text(save_disabled_hint)
                 .clicked()
             {
                 save_one = true;
@@ -1875,19 +1889,26 @@ impl FileDiffTab {
                     !self.panes[focused].loading && self.save_as_rx.is_none(),
                     Button::new("Save As..."),
                 )
-                .on_hover_text("Save current file to new path (Ctrl+Shift+S)")
+                .on_hover_text("Save focused file to a new path (Ctrl+Shift+S)")
+                .on_disabled_hover_text("Unavailable while loading or Save As dialog is open")
                 .clicked()
             {
                 save_as = true;
             }
             if ui
                 .add_enabled(any_dirty, Button::new("Save All"))
-                .on_hover_text("Save all files in comparison (Ctrl+Shift+L)")
+                .on_hover_text("Save all modified files in this tab (Ctrl+Shift+L)")
+                .on_disabled_hover_text("No unsaved edits in this tab")
                 .clicked()
             {
                 save_all = true;
             }
-            if has_files && ui.button("Reload").clicked() {
+            if has_files
+                && ui
+                    .button("Reload")
+                    .on_hover_text("Reload files from disk (Ctrl+R / F5)")
+                    .clicked()
+            {
                 reload = true;
             }
             ui.menu_button("Open External", |ui| {
@@ -1895,7 +1916,9 @@ impl FileDiffTab {
                     let side = pane_side_name(pane_count, idx);
                     let has_path = self.panes[idx].path.is_some();
                     let label = format!("Edit {side} in external editor");
-                    let resp = ui.add_enabled(has_path, Button::new(label));
+                    let resp = ui
+                        .add_enabled(has_path, Button::new(label))
+                        .on_disabled_hover_text("No file on disk to open externally");
                     if resp.clicked() {
                         open_external = Some(Some(idx));
                         ui.close_menu();
@@ -1904,13 +1927,20 @@ impl FileDiffTab {
                 ui.separator();
                 if ui
                     .add_enabled(any_on_disk, Button::new("Edit All in external editor"))
+                    .on_disabled_hover_text("No files on disk to open externally")
                     .clicked()
                 {
                     open_external = Some(None);
                     ui.close_menu();
                 }
-            });
-            if ui.selectable_label(self.find_open, "Find").clicked() {
+            })
+            .response
+            .on_hover_text("Open file(s) in an external editor (Ctrl+Shift+O for focused pane)");
+            if ui
+                .selectable_label(self.find_open, "Find")
+                .on_hover_text("Find and replace text in focused pane (Ctrl+F / Ctrl+H)")
+                .clicked()
+            {
                 if self.find_open {
                     self.close_find_bar();
                 } else {
@@ -1927,12 +1957,17 @@ impl FileDiffTab {
                     for choice in [DiffAlgorithmChoice::Histogram, DiffAlgorithmChoice::Myers] {
                         if ui
                             .selectable_value(&mut self.options.algorithm, choice, choice.label())
+                            .on_hover_text(choice.description())
                             .changed()
                         {
                             options_changed = true;
                         }
                     }
-                });
+                })
+                .response
+                .on_hover_text(
+                    "Diff algorithm: Histogram anchors on rare lines for cleaner code diffs; Myers finds the shortest edit script",
+                );
             ComboBox::from_id_salt(self.id.with("ws_mode"))
                 .selected_text(self.options.whitespace_mode.toolbar_label())
                 .width(136.0)
@@ -1940,14 +1975,19 @@ impl FileDiffTab {
                     for mode in WhitespaceMode::ALL {
                         if ui
                             .selectable_value(&mut self.options.whitespace_mode, mode, mode.label())
+                            .on_hover_text(mode.description())
                             .changed()
                         {
                             options_changed = true;
                         }
                     }
-                });
-            ui.checkbox(&mut self.view.show_inline, "Inline diff");
-            ui.checkbox(&mut self.lock_scroll, "Lock scroll");
+                })
+                .response
+                .on_hover_text("Control how whitespace differences are handled when comparing lines");
+            ui.checkbox(&mut self.view.show_inline, "Inline diff")
+                .on_hover_text("Highlight changed words and tokens within modified lines");
+            ui.checkbox(&mut self.lock_scroll, "Lock scroll")
+                .on_hover_text("Keep panes scrolled in sync across matching lines");
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.is_loading() {
@@ -2041,12 +2081,14 @@ impl FileDiffTab {
 
         ui.horizontal(|ui| {
             ui.label(format!("Find in {}:", self.panes[focused_idx].label));
-            let resp = ui.add(
-                TextEdit::singleline(&mut self.find_query)
-                    .id(self.id.with("find_input"))
-                    .desired_width(220.0)
-                    .hint_text("Search text..."),
-            );
+            let resp = ui
+                .add(
+                    TextEdit::singleline(&mut self.find_query)
+                        .id(self.id.with("find_input"))
+                        .desired_width(220.0)
+                        .hint_text("Search text..."),
+                )
+                .on_hover_text("Text to search for in focused pane (Enter for next, Shift+Enter for previous)");
             if self.find_focus_pending {
                 resp.request_focus();
                 self.find_focus_pending = false;
@@ -2058,10 +2100,18 @@ impl FileDiffTab {
                 resp.request_focus();
                 any_input_focused = true;
             }
-            if ui.button("Next").clicked() {
+            if ui
+                .button("Next")
+                .on_hover_text("Find next match (Enter / Ctrl+G / F3)")
+                .clicked()
+            {
                 run_search = Some(false);
             }
-            if ui.button("Prev").clicked() {
+            if ui
+                .button("Prev")
+                .on_hover_text("Find previous match (Shift+Enter / Ctrl+Shift+G / Shift+F3)")
+                .clicked()
+            {
                 run_search = Some(true);
             }
             if ui
@@ -2074,11 +2124,15 @@ impl FileDiffTab {
                     self.replace_focus_pending = true;
                 }
             }
-            ui.checkbox(&mut self.find_case_sensitive, "Match case");
+            ui.checkbox(&mut self.find_case_sensitive, "Match case")
+                .on_hover_text("Match exact letter casing when searching");
             if self.find_not_found {
                 ui.label(RichText::new("No match").color(palette.status_error));
             }
-            if ui.button("×").clicked()
+            if ui
+                .button("×")
+                .on_hover_text("Close Find bar (Escape)")
+                .clicked()
                 || (ui.is_enabled()
                     && shortcuts_enabled
                     && ui.input_mut(crate::escape_shortcut_pressed))
@@ -2089,12 +2143,14 @@ impl FileDiffTab {
         if self.find_replace_mode && !close {
             ui.horizontal(|ui| {
                 ui.label("Replace with:");
-                let resp = ui.add(
-                    TextEdit::singleline(&mut self.replace_query)
-                        .id(self.id.with("replace_input"))
-                        .desired_width(220.0)
-                        .hint_text("Replacement text..."),
-                );
+                let resp = ui
+                    .add(
+                        TextEdit::singleline(&mut self.replace_query)
+                            .id(self.id.with("replace_input"))
+                            .desired_width(220.0)
+                            .hint_text("Replacement text..."),
+                    )
+                    .on_hover_text("Replacement text (Enter to replace current match)");
                 if self.replace_focus_pending {
                     resp.request_focus();
                     self.replace_focus_pending = false;
@@ -2114,6 +2170,7 @@ impl FileDiffTab {
                 };
                 if ui
                     .add_enabled(can_replace, Button::new("Replace"))
+                    .on_hover_text("Replace current match and advance to next (Enter in Replace box)")
                     .on_disabled_hover_text(disabled_hint)
                     .clicked()
                 {
@@ -2121,6 +2178,7 @@ impl FileDiffTab {
                 }
                 if ui
                     .add_enabled(can_replace, Button::new("Replace All"))
+                    .on_hover_text("Replace all matches in focused pane")
                     .on_disabled_hover_text(disabled_hint)
                     .clicked()
                 {

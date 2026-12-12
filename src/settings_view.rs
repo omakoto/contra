@@ -531,7 +531,8 @@ fn show_text_filters_tab(
                         &mut settings.file_diff.ignore_whitespace,
                         mode,
                         mode.label(),
-                    );
+                    )
+                    .on_hover_text(mode.description());
                 }
             });
     });
