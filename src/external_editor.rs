@@ -9,13 +9,27 @@ pub struct ExternalEditorConfig {
     pub command: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LaunchPlan {
+    SystemDefault,
+    Command(OsString, Vec<OsString>),
+}
+
 impl ExternalEditorConfig {
     pub fn open_file(&self, path: &Path, line_one_based: usize) -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        if self.use_default_system_editor {
-            return open_with_shell_execute(path);
-        }
-        let (program, args) = self.build_command(path, line_one_based)?;
+        let (program, args) = match self.resolve_plan(path, line_one_based)? {
+            LaunchPlan::SystemDefault => {
+                #[cfg(target_os = "windows")]
+                {
+                    return open_with_shell_execute(path);
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    system_default_command(path)
+                }
+            }
+            LaunchPlan::Command(program, args) => (program, args),
+        };
         let mut child = Command::new(&program)
             .args(&args)
             .stdin(Stdio::null())
@@ -33,39 +47,116 @@ impl ExternalEditorConfig {
         Ok(())
     }
 
-    fn build_command(
+    fn resolve_plan(&self, path: &Path, line_one_based: usize) -> Result<LaunchPlan, String> {
+        let visual = env::var("VISUAL").ok();
+        let editor = env::var("EDITOR").ok();
+        self.resolve_plan_with_env(
+            path,
+            line_one_based,
+            visual.as_deref(),
+            editor.as_deref(),
+        )
+    }
+
+    fn resolve_plan_with_env(
         &self,
         path: &Path,
         line_one_based: usize,
-    ) -> Result<(OsString, Vec<OsString>), String> {
-        #[cfg(not(target_os = "windows"))]
+        visual: Option<&str>,
+        editor: Option<&str>,
+    ) -> Result<LaunchPlan, String> {
         if self.use_default_system_editor {
-            return Ok(system_default_command(path));
-        }
-        #[cfg(target_os = "windows")]
-        if self.use_default_system_editor {
-            return Err("Windows default system editor is launched via ShellExecuteW.".into());
+            return Ok(LaunchPlan::SystemDefault);
         }
         let configured = self.command.trim();
-        let fallback_env;
-        let cmd_line = if !configured.is_empty() {
-            configured
-        } else {
-            fallback_env = env::var("EDITOR")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| env::var("VISUAL").ok().filter(|v| !v.trim().is_empty()))
-                .unwrap_or_default();
-            fallback_env.trim()
-        };
-        if cmd_line.is_empty() {
-            return Err(
-                "No external editor command configured (set one in Settings -> Editor or $EDITOR)."
-                    .into(),
-            );
+        if !configured.is_empty() {
+            let (prog, args) = build_custom_command(configured, path, line_one_based)?;
+            if is_terminal_only_command(&prog, &args) {
+                let name = prog.to_string_lossy();
+                return Err(format!(
+                    "'{name}' is a terminal editor and cannot run without a terminal; wrap it in a terminal command (e.g. xterm -e {name} {{file}}) or enable 'Use default system editor'."
+                ));
+            }
+            return Ok(LaunchPlan::Command(prog, args));
         }
-        build_custom_command(cmd_line, path, line_one_based)
+
+        // Check `$VISUAL` before `$EDITOR` per Unix convention. Because commands are
+        // spawned without a controlling TTY, fall back to the desktop system opener
+        // when only terminal-bound editors (such as `vim` or `nano`) are configured.
+        let mut saw_terminal_env = false;
+        for candidate in [visual, editor].into_iter().flatten() {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (prog, args) = build_custom_command(trimmed, path, line_one_based)?;
+            if is_terminal_only_command(&prog, &args) {
+                saw_terminal_env = true;
+                continue;
+            }
+            return Ok(LaunchPlan::Command(prog, args));
+        }
+        if saw_terminal_env {
+            return Ok(LaunchPlan::SystemDefault);
+        }
+        Err(
+            "No external editor command configured (set one in Settings -> Editor, $VISUAL, or $EDITOR)."
+                .into(),
+        )
     }
+}
+
+/// Returns `true` when `program` (with `args`) is a known terminal-bound TUI/line
+/// editor that cannot display a window when spawned with `Stdio::null()`.
+fn is_terminal_only_command(program: &OsString, args: &[OsString]) -> bool {
+    let Some(raw_name) = Path::new(program).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = raw_name.to_ascii_lowercase();
+    let base = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if matches!(
+        base,
+        "vi" | "vim"
+            | "vimx"
+            | "nvim"
+            | "vim.basic"
+            | "vim.tiny"
+            | "vim.nox"
+            | "rvim"
+            | "rview"
+            | "view"
+            | "nano"
+            | "rnano"
+            | "pico"
+            | "joe"
+            | "jmacs"
+            | "jstar"
+            | "rjoe"
+            | "jpico"
+            | "micro"
+            | "hx"
+            | "helix"
+            | "kak"
+            | "ne"
+            | "mg"
+            | "ed"
+            | "red"
+            | "ex"
+            | "jed"
+            | "le"
+            | "tilde"
+            | "amp"
+            | "vis"
+    ) {
+        return true;
+    }
+    if matches!(base, "emacs" | "emacsclient") {
+        return args.iter().any(|a| {
+            a.to_str()
+                .is_some_and(|s| matches!(s, "-nw" | "-t" | "--tty" | "--no-window-system"))
+        });
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -303,5 +394,70 @@ mod tests {
         assert_eq!(args, vec![OsString::from("./-notes.txt")]);
         let (_, abs_args) = system_default_command(Path::new("/tmp/-notes.txt"));
         assert_eq!(abs_args, vec![OsString::from("/tmp/-notes.txt")]);
+    }
+
+    #[test]
+    fn resolve_plan_handles_visual_editor_fallback_and_terminal_commands() {
+        let file = Path::new("/tmp/sample.rs");
+        let auto_cfg = ExternalEditorConfig {
+            use_default_system_editor: false,
+            command: String::new(),
+        };
+
+        assert_eq!(
+            auto_cfg
+                .resolve_plan_with_env(file, 42, Some("code -g {file}:{line}"), Some("vim"))
+                .unwrap(),
+            LaunchPlan::Command(
+                OsString::from("code"),
+                vec![OsString::from("-g"), OsString::from("/tmp/sample.rs:42")],
+            )
+        );
+
+        for term_editor in ["vim", "nvim", "nano", "/usr/bin/vim", "emacs -nw"] {
+            assert_eq!(
+                auto_cfg
+                    .resolve_plan_with_env(file, 42, None, Some(term_editor))
+                    .unwrap(),
+                LaunchPlan::SystemDefault,
+                "expected {term_editor} to fall back to SystemDefault"
+            );
+        }
+
+        assert_eq!(
+            auto_cfg
+                .resolve_plan_with_env(file, 42, Some("vim"), Some("gvim -f"))
+                .unwrap(),
+            LaunchPlan::Command(
+                OsString::from("gvim"),
+                vec![OsString::from("-f"), OsString::from("/tmp/sample.rs")],
+            )
+        );
+
+        assert!(auto_cfg
+            .resolve_plan_with_env(file, 42, None, None)
+            .is_err());
+
+        let term_custom = ExternalEditorConfig {
+            use_default_system_editor: false,
+            command: "vim".into(),
+        };
+        assert!(term_custom
+            .resolve_plan_with_env(file, 42, None, None)
+            .is_err());
+
+        let gui_emacs = ExternalEditorConfig {
+            use_default_system_editor: false,
+            command: "emacs".into(),
+        };
+        assert_eq!(
+            gui_emacs
+                .resolve_plan_with_env(file, 42, None, None)
+                .unwrap(),
+            LaunchPlan::Command(
+                OsString::from("emacs"),
+                vec![OsString::from("/tmp/sample.rs")],
+            )
+        );
     }
 }

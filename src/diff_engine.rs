@@ -568,8 +568,16 @@ impl DiffChunk {
 }
 
 /// Maps a fractional line index across `chunks` using piecewise-linear
-/// interpolation inside diff hunks and exact offsets across matching blocks.
+/// interpolation inside diff hunks and across bounded inter-chunk gaps (so
+/// gaps of unequal length produced by blank-line edge trimming remain continuous),
+/// and a constant line offset after the final hunk.
 pub fn map_line_across_chunks(chunks: &[DiffChunk], line: f32, forward: bool) -> f32 {
+    if chunks.is_empty() {
+        return line.max(0.0);
+    }
+    if line < 0.0 {
+        return 0.0;
+    }
     let idx = chunks.partition_point(|c| (c.side(forward).end as f32) < line);
     if let Some(chunk) = chunks.get(idx) {
         let s = chunk.side(forward);
@@ -583,9 +591,25 @@ pub fn map_line_across_chunks(chunks: &[DiffChunk], line: f32, forward: bool) ->
             let t = (line - s.start as f32) / s_len;
             return (d.start as f32 + t * d_len).max(0.0);
         }
-    }
-    if idx == 0 {
-        return line.max(0.0);
+
+        let (gap_s_start, gap_d_start) = if idx == 0 {
+            (0.0, 0.0)
+        } else {
+            let prev = &chunks[idx - 1];
+            (prev.side(forward).end as f32, prev.side(!forward).end as f32)
+        };
+        let gap_s_end = s.start as f32;
+        let gap_d_end = d.start as f32;
+        let s_len = gap_s_end - gap_s_start;
+        let d_len = gap_d_end - gap_d_start;
+        if (s_len - d_len).abs() <= f32::EPSILON {
+            return (gap_d_start + (line - gap_s_start)).max(0.0);
+        }
+        if s_len <= f32::EPSILON {
+            return gap_d_start.max(0.0);
+        }
+        let t = (line - gap_s_start) / s_len;
+        return (gap_d_start + t * d_len).max(0.0);
     }
     let prev = &chunks[idx - 1];
     let offset = prev.side(!forward).end as f32 - prev.side(forward).end as f32;
@@ -1291,5 +1315,47 @@ mod tests {
         assert_eq!(map_line_across_chunks(&chunks, 3.0, true), 4.0);
         assert_eq!(map_line_across_chunks(&chunks, 10.0, true), 12.0);
         assert_eq!(map_line_across_chunks(&chunks, 12.0, false), 10.0);
+    }
+
+    #[test]
+    fn map_line_interpolates_unequal_pre_and_inter_chunk_gaps_continuously() {
+        let chunks = vec![
+            DiffChunk {
+                left: 2..3,
+                right: 1..2,
+                kind: ChunkKind::Replace,
+                conflict: false,
+            },
+            DiffChunk {
+                left: 7..8,
+                right: 4..5,
+                kind: ChunkKind::Replace,
+                conflict: false,
+            },
+        ];
+
+        assert_eq!(map_line_across_chunks(&chunks, 0.0, true), 0.0);
+        assert_eq!(map_line_across_chunks(&chunks, 1.0, true), 0.5);
+        assert_eq!(map_line_across_chunks(&chunks, 2.0, true), 1.0);
+        assert_eq!(map_line_across_chunks(&chunks, 3.0, true), 2.0);
+        assert_eq!(map_line_across_chunks(&chunks, 5.0, true), 3.0);
+        assert_eq!(map_line_across_chunks(&chunks, 7.0, true), 4.0);
+
+        let mut prev = -1.0_f32;
+        for step in 0..=80 {
+            let x = step as f32 * 0.1;
+            let y = map_line_across_chunks(&chunks, x, true);
+            assert!(y >= prev, "non-monotonic at {x}: {y} < {prev}");
+            prev = y;
+        }
+
+        let offset_start = vec![DiffChunk {
+            left: 0..1,
+            right: 3..4,
+            kind: ChunkKind::Replace,
+            conflict: false,
+        }];
+        assert_eq!(map_line_across_chunks(&offset_start, 0.0, true), 3.0);
+        assert_eq!(map_line_across_chunks(&offset_start, 0.5, true), 3.5);
     }
 }

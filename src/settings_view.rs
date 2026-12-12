@@ -325,10 +325,17 @@ impl Default for SettingsDialog {
         let config_path_label = settings_path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(unavailable: no absolute XDG_CONFIG_HOME or HOME)".into());
-        let editor_env_hint = match std::env::var("EDITOR") {
-            Ok(v) if !v.trim().is_empty() => format!("$EDITOR ({})", v.trim()),
-            _ => "$EDITOR (e.g. code -g {file}:{line})".into(),
-        };
+        let editor_env_hint = std::env::var("VISUAL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| format!("$VISUAL ({})", v.trim()))
+            .or_else(|| {
+                std::env::var("EDITOR")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| format!("$EDITOR ({})", v.trim()))
+            })
+            .unwrap_or_else(|| "$VISUAL / $EDITOR (e.g. code -g {file}:{line})".into());
         Self {
             open: false,
             active_tab: SettingsTab::Ui,
@@ -680,7 +687,7 @@ fn show_editor_tab(
     interaction = interaction.merge(cmd_interaction);
     ui.label(
         RichText::new(
-            "Leave empty to use $EDITOR. Optional {file} and {line} placeholders are substituted; otherwise the file path is appended.",
+            "Leave empty to use $VISUAL / $EDITOR (falls back to system default if only a terminal editor is set). Optional {file} and {line} placeholders are substituted; otherwise the file path is appended.",
         )
         .small()
         .color(palette.muted),
@@ -1245,9 +1252,9 @@ fn show_theme_picker(ui: &mut Ui, selected: &mut ThemeId) {
             let painter = ui.painter();
             painter.rect_filled(rect, 3.0, p.editor_bg);
             let border = if is_selected {
-                Stroke::new(2.0, p.status_modified)
+                Stroke::new(2.0_f32, p.status_modified)
             } else {
-                Stroke::new(1.0, p.gutter_border)
+                Stroke::new(1.0_f32, p.gutter_border)
             };
             painter.rect_stroke(rect, 3.0, border, StrokeKind::Inside);
             for (i, kind) in [
@@ -1449,7 +1456,7 @@ fn show_tree_preview(ui: &mut Ui, font_size: f32, palette: &Palette) {
     ];
     egui::Frame::NONE
         .fill(palette.editor_bg)
-        .stroke(Stroke::new(1.0, palette.gutter_border))
+        .stroke(Stroke::new(1.0_f32, palette.gutter_border))
         .corner_radius(3.0)
         .inner_margin(4.0)
         .show(ui, |ui| {
@@ -1503,7 +1510,7 @@ fn show_tree_preview(ui: &mut Ui, font_size: f32, palette: &Palette) {
 fn show_ui_preview(ui: &mut Ui, palette: &Palette) {
     egui::Frame::NONE
         .fill(palette.gutter_bg)
-        .stroke(Stroke::new(1.0, palette.gutter_border))
+        .stroke(Stroke::new(1.0_f32, palette.gutter_border))
         .corner_radius(3.0)
         .inner_margin(8.0)
         .show(ui, |ui| {

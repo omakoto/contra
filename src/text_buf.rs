@@ -522,6 +522,7 @@ impl TextBuffer {
         let result = (record.cursor_after, record.anchor_after);
         self.undo_bytes += record.byte_len();
         self.undo.push(record);
+        self.trim_undo_history();
         Some(result)
     }
 
@@ -1077,9 +1078,13 @@ fn find_in_line(
 ) -> Option<(usize, usize)> {
     if case_sensitive {
         let q_chars = query.chars().count();
+        let mut prev_byte = 0usize;
+        let mut prev_col = 0usize;
         let mut best = None;
         for (byte_start, _) in raw.match_indices(query) {
-            let col_start = raw[..byte_start].chars().count();
+            prev_col += raw[prev_byte..byte_start].chars().count();
+            prev_byte = byte_start;
+            let col_start = prev_col;
             if bound.accepts(col_start) {
                 best = Some((col_start, col_start + q_chars));
                 if !backwards {
@@ -1421,5 +1426,44 @@ mod tests {
         assert!(outcome.notice.is_some());
         assert_eq!(outcome.disk_stamp, DiskStamp::Untracked);
         assert_eq!(outcome.buffer.rope().to_string(), "alpha\u{FFFD}beta\n");
+    }
+
+    #[test]
+    fn case_sensitive_multibyte_find_next_and_undo_redo_bounds() {
+        let mut buf = TextBuffer::from_str_content("αβγ foo δϵζ foo ηθι");
+        assert_eq!(
+            buf.find_next("foo", Pos { line: 0, col: 0 }, true, false),
+            Some((Pos { line: 0, col: 4 }, Pos { line: 0, col: 7 }))
+        );
+        assert_eq!(
+            buf.find_next("foo", Pos { line: 0, col: 7 }, true, false),
+            Some((Pos { line: 0, col: 12 }, Pos { line: 0, col: 15 }))
+        );
+        assert_eq!(
+            buf.find_next("foo", Pos { line: 0, col: 15 }, true, true),
+            Some((Pos { line: 0, col: 12 }, Pos { line: 0, col: 15 }))
+        );
+        assert_eq!(
+            buf.find_next("foo", Pos { line: 0, col: 12 }, true, true),
+            Some((Pos { line: 0, col: 4 }, Pos { line: 0, col: 7 }))
+        );
+
+        let (count, _) = buf.replace_all("foo", "bar", true, Pos::default(), None);
+        assert_eq!(count, 2);
+        assert_eq!(buf.rope().to_string(), "αβγ bar δϵζ bar ηθι");
+        assert!(buf.can_undo());
+        assert!(!buf.can_redo());
+
+        assert!(buf.undo().is_some());
+        assert_eq!(buf.rope().to_string(), "αβγ foo δϵζ foo ηθι");
+        assert!(!buf.can_undo());
+        assert!(buf.can_redo());
+        assert!(buf.undo().is_none());
+
+        assert!(buf.redo().is_some());
+        assert_eq!(buf.rope().to_string(), "αβγ bar δϵζ bar ηθι");
+        assert!(buf.can_undo());
+        assert!(!buf.can_redo());
+        assert!(buf.redo().is_none());
     }
 }

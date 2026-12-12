@@ -282,13 +282,31 @@ impl Settings {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        match Self::read_existing_from_path(path) {
+            Ok(Some(settings)) => Ok(settings),
+            Ok(None) => Ok(Self::default()),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => Err(err.to_string()),
+            Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+        }
+    }
+
+    fn read_existing_from_path(path: &Path) -> io::Result<Option<Self>> {
         let content = match fs::read_to_string(path) {
             Ok(text) => text,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
         };
-        let mut settings: Self = serde_json::from_str(&content)
-            .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
+        let settings = Self::parse_and_sanitize(&content).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("failed to parse {}: {err}", path.display()),
+            )
+        })?;
+        Ok(Some(settings))
+    }
+
+    fn parse_and_sanitize(content: &str) -> Result<Self, serde_json::Error> {
+        let mut settings: Self = serde_json::from_str(content)?;
         settings.font_family = sanitize_font_family(settings.font_family);
         settings.font_size = sanitize_font_size(settings.font_size, DEFAULT_FONT_SIZE);
         settings.tree_font_family = sanitize_font_family(settings.tree_font_family);
@@ -424,12 +442,14 @@ impl Settings {
     }
 
     pub fn save_merged_to_path(&self, path: &Path, baseline: &Self) -> io::Result<()> {
-        let to_write = match Self::load_from_path(path) {
-            Ok(mut on_disk) => {
+        // Propagate read and parse errors when an on-disk settings file exists so a
+        // transient permission error or syntax error never overwrites user settings.
+        let to_write = match Self::read_existing_from_path(path)? {
+            Some(mut on_disk) => {
                 on_disk.merge_diff(baseline, self);
                 on_disk
             }
-            Err(_) => self.clone(),
+            None => self.clone(),
         };
         to_write.save_to_path(path)
     }
@@ -676,5 +696,29 @@ mod tests {
         assert!(!on_disk.file_diff.lock_scroll);
         assert!(on_disk.wrap_lines);
         assert_eq!(on_disk.window_size, [1500.0, 900.0]);
+    }
+
+    #[test]
+    fn save_merged_preserves_corrupt_file_and_creates_missing_file() {
+        let dir = tempdir().unwrap();
+        let corrupt_path = dir.path().join("settings.json");
+        fs::write(&corrupt_path, "{not valid json").unwrap();
+
+        let err = Settings::default()
+            .save_merged_to_path(&corrupt_path, &Settings::default())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), "{not valid json");
+
+        let new_path = dir.path().join("nested").join("new_settings.json");
+        let custom = Settings {
+            wrap_lines: true,
+            ..Settings::default()
+        };
+        custom
+            .save_merged_to_path(&new_path, &Settings::default())
+            .unwrap();
+        let loaded = Settings::load_from_path(&new_path).unwrap();
+        assert!(loaded.wrap_lines);
     }
 }

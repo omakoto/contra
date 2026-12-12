@@ -264,8 +264,8 @@ impl WrapLayout {
             let (block, mut acc) = fenwick_find_block(&self.block_tree, clamped);
             let start = (block * WRAP_BLOCK_SIZE).min(max_lines - 1);
             let end = ((block + 1) * WRAP_BLOCK_SIZE).min(max_lines);
-            for line in start..end {
-                let rows = self.line_rows[line] as usize;
+            for (line, &row_count) in (start..end).zip(&self.line_rows[start..end]) {
+                let rows = row_count as usize;
                 if acc + rows > clamped {
                     return (line, clamped - acc);
                 }
@@ -1167,7 +1167,7 @@ impl EditorPane {
                 if y >= inner_clip.top() && y <= inner_clip.max.y {
                     ui.painter_at(inner_clip).line_segment(
                         [Pos2::new(inner_clip.left(), y), Pos2::new(inner_clip.right(), y)],
-                        Stroke::new(2.0, color),
+                        Stroke::new(2.0_f32, color),
                     );
                 }
             }
@@ -1405,7 +1405,7 @@ impl EditorPane {
                 if let Some(marker) = deco.top_marker {
                     painter.line_segment(
                         [Pos2::new(row_rect.left(), y), Pos2::new(row_rect.right(), y)],
-                        Stroke::new(2.0, marker),
+                        Stroke::new(2.0_f32, marker),
                     );
                 }
             }
@@ -1508,7 +1508,7 @@ impl EditorPane {
                 gutter_rect.max,
             ),
             0.0,
-            Stroke::new(1.0, palette.gutter_border),
+            Stroke::new(1.0_f32, palette.gutter_border),
             StrokeKind::Inside,
         );
     }

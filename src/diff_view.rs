@@ -2009,9 +2009,9 @@ impl FileDiffTab {
                 reload = true;
             }
             ui.menu_button("Open External", |ui| {
-                for idx in 0..pane_count {
+                for (idx, pane) in self.panes.iter().enumerate().take(pane_count) {
                     let side = pane_side_name(pane_count, idx);
-                    let has_path = self.panes[idx].path.is_some();
+                    let has_path = pane.path.is_some();
                     let label = format!("Edit {side} in external editor");
                     let resp = ui
                         .add_enabled(has_path, Button::new(label))
@@ -2348,11 +2348,11 @@ impl FileDiffTab {
         painter.rect_filled(rect, 0.0, palette.link_map_bg);
         painter.line_segment(
             [rect.left_top(), rect.left_bottom()],
-            Stroke::new(1.0, palette.gutter_border),
+            Stroke::new(1.0_f32, palette.gutter_border),
         );
         painter.line_segment(
             [rect.right_top(), rect.right_bottom()],
-            Stroke::new(1.0, palette.gutter_border),
+            Stroke::new(1.0_f32, palette.gutter_border),
         );
 
         let chunks = &self.view.pairs[pair_idx];
@@ -2394,7 +2394,7 @@ impl FileDiffTab {
                 (ly0, ly1),
                 (ry0, ry1),
                 palette.link_fill(visual, active),
-                Stroke::new(if active { 1.6 } else { 1.0 }, palette.link_stroke(visual, active)),
+                Stroke::new(if active { 1.6_f32 } else { 1.0_f32 }, palette.link_stroke(visual, active)),
             );
 
             let band_rect = Rect::from_min_max(
@@ -2646,7 +2646,7 @@ fn show_pane_header(
     ui.painter().rect_stroke(
         header_rect,
         0.0,
-        Stroke::new(1.0, palette.gutter_border),
+        Stroke::new(1.0_f32, palette.gutter_border),
         StrokeKind::Inside,
     );
     let mut header_ui = ui.new_child(
@@ -3026,7 +3026,7 @@ fn mini_action_button(
     };
     let painter = ui.painter_at(clip_rect);
     painter.rect_filled(rect, 2.0, bg);
-    painter.rect_stroke(rect, 2.0, Stroke::new(1.0, palette.gutter_border), StrokeKind::Inside);
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, palette.gutter_border), StrokeKind::Inside);
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,

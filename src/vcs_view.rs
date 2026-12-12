@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 
 use eframe::egui::{
     self, vec2, Align, Button, Color32, Id, Key, Layout, Modifiers, RichText, ScrollArea, Sense,
@@ -30,6 +31,19 @@ pub struct GitOpenAction {
 enum GitConfirmKind {
     Revert,
     Delete,
+}
+
+impl GitConfirmKind {
+    fn progress_label(self) -> &'static str {
+        match self {
+            Self::Revert => "Reverting...",
+            Self::Delete => "Deleting...",
+        }
+    }
+}
+
+struct GitActionOutcome {
+    status_message: String,
 }
 
 struct GitConfirmDialog {
@@ -74,6 +88,7 @@ pub struct GitVcsTab {
     status_message: Option<String>,
     elapsed_ms: f32,
     scan_rx: Option<Receiver<GitScanResult>>,
+    action_rx: Option<(GitConfirmKind, Receiver<GitActionOutcome>)>,
     show_modified: bool,
     show_added: bool,
     show_deleted: bool,
@@ -110,6 +125,7 @@ impl GitVcsTab {
             status_message: None,
             elapsed_ms: 0.0,
             scan_rx: Some(scan_rx),
+            action_rx: None,
             show_modified: prefs.show_modified,
             show_added: prefs.show_added,
             show_deleted: prefs.show_deleted,
@@ -145,6 +161,9 @@ impl GitVcsTab {
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
+        if self.action_rx.is_some() {
+            return;
+        }
         self.status_message = None;
         self.scan_rx = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
     }
@@ -268,14 +287,18 @@ impl GitVcsTab {
     }
 
     fn row_can_revert(&self, row_idx: usize) -> bool {
-        self.row_has_entry(row_idx, |e| e.can_revert(&self.request.left))
+        self.action_rx.is_none()
+            && self.row_has_entry(row_idx, |e| e.can_revert(&self.request.left))
     }
 
     fn row_can_delete(&self, row_idx: usize) -> bool {
-        self.row_has_entry(row_idx, GitEntry::can_delete)
+        self.action_rx.is_none() && self.row_has_entry(row_idx, GitEntry::can_delete)
     }
 
     fn request_revert_row(&mut self, row_idx: usize) {
+        if self.action_rx.is_some() {
+            return;
+        }
         if !self.is_worktree_right() {
             self.status_message =
                 Some("Revert is only available when comparing against the working tree.".into());
@@ -306,6 +329,9 @@ impl GitVcsTab {
     }
 
     fn request_delete_row(&mut self, row_idx: usize) {
+        if self.action_rx.is_some() {
+            return;
+        }
         if !self.is_worktree_right() {
             self.status_message =
                 Some("Delete is only available when comparing against the working tree.".into());
@@ -335,36 +361,48 @@ impl GitVcsTab {
         });
     }
 
-    fn execute_revert(&mut self, ctx: &egui::Context, entries: &[GitEntry]) {
-        let refs: Vec<&GitEntry> = entries.iter().collect();
-        match revert_entries(&self.request.left, &refs) {
-            Ok(count) => {
-                self.status_message = Some(format!(
-                    "Reverted {count} file(s) to {}.",
-                    self.request.left.label()
-                ));
+    fn spawn_git_action(
+        &mut self,
+        ctx: &egui::Context,
+        kind: GitConfirmKind,
+        entries: Vec<GitEntry>,
+    ) {
+        if self.action_rx.is_some() {
+            return;
+        }
+        let left = self.request.left.clone();
+        let ctx_clone = ctx.clone();
+        let thread_name = match kind {
+            GitConfirmKind::Revert => "meldrs-git-revert",
+            GitConfirmKind::Delete => "meldrs-git-delete",
+        };
+        let (tx, rx) = mpsc::channel();
+        match thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                let refs: Vec<&GitEntry> = entries.iter().collect();
+                let status_message = match kind {
+                    GitConfirmKind::Revert => match revert_entries(&left, &refs) {
+                        Ok(count) => format!("Reverted {count} file(s) to {}.", left.label()),
+                        Err(err) => err,
+                    },
+                    GitConfirmKind::Delete => match delete_worktree_entries(&refs) {
+                        Ok(count) => format!("Deleted {count} file(s) from the working tree."),
+                        Err(err) => err,
+                    },
+                };
+                let _ = tx.send(GitActionOutcome { status_message });
+                ctx_clone.request_repaint();
+            }) {
+            Ok(_) => {
+                // Drop any stale scan in flight; a fresh rescan starts as soon as the action finishes.
+                self.scan_rx = None;
+                self.action_rx = Some((kind, rx));
             }
             Err(err) => {
-                self.status_message = Some(err);
+                self.status_message = Some(format!("Failed to start Git action thread: {err}"));
             }
         }
-        // Always rescan so partial batch mutations stay in sync with disk.
-        self.scan_rx = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
-    }
-
-    fn execute_delete(&mut self, ctx: &egui::Context, entries: &[GitEntry]) {
-        let refs: Vec<&GitEntry> = entries.iter().collect();
-        match delete_worktree_entries(&refs) {
-            Ok(count) => {
-                self.status_message =
-                    Some(format!("Deleted {count} file(s) from the working tree."));
-            }
-            Err(err) => {
-                self.status_message = Some(err);
-            }
-        }
-        // Always rescan so partial batch deletions stay in sync with disk.
-        self.scan_rx = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
     }
 
     pub fn show_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
@@ -402,10 +440,7 @@ impl GitVcsTab {
         );
 
         if confirmed {
-            match dialog.kind {
-                GitConfirmKind::Revert => self.execute_revert(ctx, &dialog.entries),
-                GitConfirmKind::Delete => self.execute_delete(ctx, &dialog.entries),
-            }
+            self.spawn_git_action(ctx, dialog.kind, dialog.entries);
             ctx.request_repaint();
             return;
         }
@@ -416,7 +451,25 @@ impl GitVcsTab {
         }
     }
 
-    fn poll_scan(&mut self) {
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        if let Some((_, rx)) = &self.action_rx {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.action_rx = None;
+                    self.status_message = Some(outcome.status_message);
+                    // Always rescan so partial batch mutations stay in sync with disk.
+                    self.scan_rx = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.action_rx = None;
+                    self.status_message =
+                        Some("Git action thread terminated unexpectedly.".into());
+                    self.scan_rx = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
+                }
+            }
+        }
+
         let Some(rx) = &self.scan_rx else {
             return;
         };
@@ -469,7 +522,10 @@ impl GitVcsTab {
         let right_is_worktree = self.is_worktree_right();
 
         ui.horizontal_wrapped(|ui| {
-            if self.scan_rx.is_some() {
+            if let Some((kind, _)) = &self.action_rx {
+                ui.spinner();
+                ui.label(RichText::new(kind.progress_label()).color(palette.muted));
+            } else if self.scan_rx.is_some() {
                 ui.spinner();
                 ui.label(RichText::new("Running git...").color(palette.muted));
             } else if ui
@@ -482,6 +538,8 @@ impl GitVcsTab {
             ui.separator();
             let revert_disabled_tip = if !right_is_worktree {
                 "Revert is only available when comparing against the working tree".to_owned()
+            } else if self.action_rx.is_some() {
+                "A Git action is already in progress".to_owned()
             } else {
                 format!("Select a file or folder present in {left_label} to revert")
             };
@@ -497,6 +555,8 @@ impl GitVcsTab {
             }
             let delete_disabled_tip = if !right_is_worktree {
                 "Delete is only available when comparing against the working tree"
+            } else if self.action_rx.is_some() {
+                "A Git action is already in progress"
             } else {
                 "Select a file or folder present in the working tree to delete"
             };
@@ -552,7 +612,7 @@ impl GitVcsTab {
             out.filter_focused = filter_resp.has_focus();
             out.refilter |= filter_resp.changed();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.scan_rx.is_none() && self.error.is_none() {
+                if self.action_rx.is_none() && self.scan_rx.is_none() && self.error.is_none() {
                     let visible_files = self.flat_rows.iter().filter(|r| !r.is_dir).count();
                     ui.label(
                         RichText::new(format!(
@@ -866,7 +926,7 @@ impl GitVcsTab {
         external_editor: &ExternalEditorConfig,
         shortcuts_enabled: bool,
     ) -> Option<GitOpenAction> {
-        self.poll_scan();
+        self.poll_scan(ui.ctx());
         let prefs_before = self.prefs();
         let toolbar = self.show_toolbar(ui, palette);
         prefs.merge_diff(prefs_before, self.prefs());
@@ -905,7 +965,7 @@ impl GitVcsTab {
             ui.colored_label(palette.status_error, err);
             return None;
         }
-        if self.scan_rx.is_none() && self.entries.is_empty() {
+        if self.action_rx.is_none() && self.scan_rx.is_none() && self.entries.is_empty() {
             let empty_msg = match self.request.mode {
                 GitDiffMode::Status => "Working tree is clean.",
                 GitDiffMode::Diff { .. } | GitDiffMode::AllSubmodules { .. } => {

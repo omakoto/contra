@@ -21,16 +21,158 @@ const MASK_ADDED: u8 = 1 << 1;
 const MASK_DELETED: u8 = 1 << 2;
 const MASK_CONFLICTED: u8 = 1 << 3;
 
-/// `git diff` options that require a separate following argument token.
+/// `git diff` options that consume a separate following argument token.
 const OPTIONS_WITH_ARGS: &[&str] = &[
     "-S",
     "-G",
     "-O",
+    "-I",
+    "-l",
+    "--ignore-matching-lines",
+    "--diff-algorithm",
+    "--inter-hunk-context",
+    "--anchored",
+    "--find-object",
     "--word-diff-regex",
     "--output",
     "--diff-filter",
     "--ws-error-highlight",
+    "--src-prefix",
+    "--dst-prefix",
+    "--line-prefix",
+    "--skip-to",
+    "--rotate-to",
+    "--max-depth",
 ];
+
+/// Scans a single-dash short option token (such as `-w`, `-C50%`, `-wSfoo`, or `-wS`),
+/// rejecting unsupported format/side-changing flags and returning `Ok(true)` when the
+/// trailing short option requires a separate following CLI token as its argument.
+fn scan_short_flag_cluster(s: &str) -> Result<bool, String> {
+    let mut chars = s[1..].chars();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, 'p' | 'u' | 's' | 'U' | 'X') {
+            let label = if s.len() == 2 {
+                format!("'{s}'")
+            } else {
+                format!("'-{ch}' (in '{s}')")
+            };
+            return Err(format!(
+                "git diff flag {label} changes diff output format and is not supported in meldrs."
+            ));
+        }
+        if matches!(ch, 'R' | 'c' | 'm' | '0' | '1' | '2' | '3') {
+            let label = if s.len() == 2 {
+                format!("'{s}'")
+            } else {
+                format!("'-{ch}' (in '{s}')")
+            };
+            return Err(format!(
+                "git diff flag {label} changes compared diff sides and is not supported in meldrs."
+            ));
+        }
+        if matches!(ch, 'S' | 'G' | 'O' | 'I' | 'l') {
+            // Remaining characters in this token form the attached argument; if none
+            // follow, the next CLI token is consumed as the argument.
+            return Ok(chars.as_str().is_empty());
+        }
+        if matches!(ch, 'M' | 'C' | 'B') {
+            // Optional similarity thresholds are always attached (`-C50%`, `-M90%`).
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+/// Rejects `git diff` flags that alter `--raw -z` framing, redirect output,
+/// strip repository-root prefixes, or change which sides are compared.
+fn validate_git_diff_args(args: &[OsString]) -> Result<(), String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        let lossy = arg.to_string_lossy();
+        let s = lossy.as_ref();
+        if s.starts_with('-') && s != "-" {
+            if s == "--relative" || s.starts_with("--relative=") {
+                return Err(format!(
+                    "git diff flag '{s}' is not supported in meldrs (use '-- <path>' to scope to a subdirectory)."
+                ));
+            }
+            if matches!(
+                s,
+                "--name-only"
+                    | "--name-status"
+                    | "--numstat"
+                    | "--shortstat"
+                    | "--summary"
+                    | "--compact-summary"
+                    | "--check"
+                    | "--patch"
+                    | "--no-patch"
+                    | "--patch-with-raw"
+                    | "--patch-with-stat"
+                    | "--stat"
+                    | "--dirstat"
+                    | "--dirstat-by-file"
+                    | "--cumulative"
+                    | "--unified"
+                    | "--binary"
+                    | "--word-diff"
+                    | "--color-words"
+                    | "--output"
+                    | "--exit-code"
+                    | "--quiet"
+                    | "--ext-diff"
+            ) || s.starts_with("--stat=")
+                || s.starts_with("--stat-width=")
+                || s.starts_with("--stat-name-width=")
+                || s.starts_with("--stat-graph-width=")
+                || s.starts_with("--stat-count=")
+                || s.starts_with("--dirstat=")
+                || s.starts_with("--dirstat-by-file=")
+                || s.starts_with("--unified=")
+                || s.starts_with("--word-diff=")
+                || s.starts_with("--color-words=")
+                || s.starts_with("--output=")
+                || s.starts_with("--output-indicator-")
+            {
+                return Err(format!(
+                    "git diff flag '{s}' changes diff output format and is not supported in meldrs."
+                ));
+            }
+            if matches!(
+                s,
+                "--merge-base"
+                    | "--no-index"
+                    | "--cc"
+                    | "--combined-all-paths"
+                    | "--base"
+                    | "--ours"
+                    | "--theirs"
+                    | "--diff-merges"
+            ) || s.starts_with("--diff-merges=")
+            {
+                return Err(format!(
+                    "git diff flag '{s}' changes compared diff sides and is not supported in meldrs."
+                ));
+            }
+            if !s.starts_with("--") {
+                let takes_next = scan_short_flag_cluster(s)?;
+                i += if takes_next { 2 } else { 1 };
+                continue;
+            }
+            if OPTIONS_WITH_ARGS.contains(&s) {
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitSide {
@@ -106,6 +248,7 @@ impl GitDiffRequest {
         all_submodules: bool,
         no_rename_detection: bool,
     ) -> Result<Self, String> {
+        validate_git_diff_args(&raw_args)?;
         let repo_root = find_repo_root(&work_dir)?;
         let parsed = parse_git_diff_args(&repo_root, &raw_args);
         let no_renames = no_rename_detection || parsed.no_renames;
@@ -212,18 +355,19 @@ fn parse_git_diff_args(repo_root: &Path, args: &[OsString]) -> ParsedDiffArgs {
             continue;
         }
         if let Some(s) = arg.to_str() {
-            if s.starts_with('-') {
+            if s.starts_with('-') && s != "-" {
                 if matches!(s, "--cached" | "--staged") {
                     out.is_cached = true;
                 } else if matches!(s, "--no-renames" | "--no-rename-detection") {
                     out.no_renames = true;
                 }
-                if OPTIONS_WITH_ARGS.contains(&s) {
-                    i += 2;
+                if !s.starts_with("--") {
+                    let takes_next = scan_short_flag_cluster(s).unwrap_or(false);
+                    i += if takes_next { 2 } else { 1 };
                     continue;
                 }
-                if s.starts_with("-S") || s.starts_with("-G") || s.starts_with("-O") {
-                    i += if s.len() == 2 { 2 } else { 1 };
+                if OPTIONS_WITH_ARGS.contains(&s) {
+                    i += 2;
                     continue;
                 }
                 i += 1;
@@ -1010,14 +1154,95 @@ pub fn run_git_scan(request: &GitDiffRequest) -> Result<Vec<GitEntry>, String> {
 
 fn run_git_status(repo_root: &Path) -> Result<Vec<GitEntry>, String> {
     let output = git_command(repo_root)
-        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uall",
+            "--ignore-submodules=all",
+        ])
         .output()
         .map_err(|err| format!("Failed to invoke git status: {err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git status failed: {}", stderr.trim()));
     }
-    Ok(parse_porcelain_z(repo_root, &output.stdout))
+    let mut entries = parse_porcelain_z(repo_root, &output.stdout);
+    let gitlinks = collect_gitlink_paths(repo_root, &entries);
+    if !gitlinks.is_empty() {
+        entries.retain(|e| {
+            !gitlinks.contains(&e.rel_path)
+                && e.orig_path
+                    .as_ref()
+                    .is_none_or(|orig| !gitlinks.contains(orig))
+        });
+    }
+    Ok(entries)
+}
+
+/// Identifies `160000` gitlink (submodule) paths among tracked status entries so
+/// staged or deleted submodules are omitted consistently with `git diff --raw`.
+fn collect_gitlink_paths(repo_root: &Path, entries: &[GitEntry]) -> HashSet<PathBuf> {
+    const PATH_CHUNK_SIZE: usize = 256;
+
+    let mut candidates: Vec<&Path> = Vec::new();
+    for entry in entries {
+        if entry.kind != GitStatusKind::Untracked {
+            candidates.push(entry.rel_path.as_path());
+            if let Some(orig) = entry.orig_path.as_deref() {
+                candidates.push(orig);
+            }
+        }
+    }
+    let mut gitlinks = HashSet::new();
+    if candidates.is_empty() {
+        return gitlinks;
+    }
+
+    // Query in bounded path batches so large dirty trees never exceed OS `ARG_MAX` limits.
+    for chunk in candidates.chunks(PATH_CHUNK_SIZE) {
+        let mut ls_files = git_command(repo_root);
+        ls_files.args(["ls-files", "-z", "--stage", "--"]);
+        for p in chunk {
+            ls_files.arg(p);
+        }
+        if let Ok(out) = ls_files.output() {
+            if out.status.success() {
+                collect_mode_160000_records(&out.stdout, &mut gitlinks);
+            }
+        }
+    }
+
+    // Also inspect `HEAD` so a submodule staged for deletion (`D  submod`) whose
+    // index entry and working directory are already gone is still detected as `160000`.
+    if has_head_commit(repo_root) {
+        for chunk in candidates.chunks(PATH_CHUNK_SIZE) {
+            let mut ls_tree = git_command(repo_root);
+            ls_tree.args(["ls-tree", "-z", "HEAD", "--"]);
+            for p in chunk {
+                ls_tree.arg(p);
+            }
+            if let Ok(out) = ls_tree.output() {
+                if out.status.success() {
+                    collect_mode_160000_records(&out.stdout, &mut gitlinks);
+                }
+            }
+        }
+    }
+    gitlinks
+}
+
+fn collect_mode_160000_records(raw: &[u8], out: &mut HashSet<PathBuf>) {
+    for record in raw.split(|&b| b == 0) {
+        if record.starts_with(b"160000 ") {
+            if let Some(tab_pos) = record.iter().position(|&b| b == b'\t') {
+                let path_bytes = &record[tab_pos + 1..];
+                if !path_bytes.is_empty() {
+                    out.insert(bytes_to_path_buf(path_bytes));
+                }
+            }
+        }
+    }
 }
 
 fn run_git_diff_raw(
@@ -1027,8 +1252,20 @@ fn run_git_diff_raw(
     raw_diff_args: &[OsString],
     no_rename_detection: bool,
 ) -> Result<Vec<GitEntry>, String> {
+    validate_git_diff_args(raw_diff_args)?;
+
+    // Pin `diff.relative=false` and place `--no-color`, `--no-ext-diff`, and
+    // `--no-relative` after user flags so `--raw` output stays uncolored and
+    // repository-root-relative regardless of user config or `--color` flags.
     let mut cmd = git_command(work_dir);
-    cmd.args(["diff", "-z", "--raw", "--ignore-submodules"]);
+    cmd.args([
+        "-c",
+        "diff.relative=false",
+        "diff",
+        "-z",
+        "--raw",
+        "--ignore-submodules",
+    ]);
 
     let has_git_no_renames = raw_diff_args
         .iter()
@@ -1038,17 +1275,22 @@ fn run_git_diff_raw(
         cmd.arg("--no-renames");
     }
 
-    let mut after_double_dash = false;
-    for arg in raw_diff_args {
-        if !after_double_dash {
-            if arg == "--" {
-                after_double_dash = true;
-            } else if arg == "--no-rename-detection" {
-                continue;
-            }
+    let mut split_idx = None;
+    for (idx, arg) in raw_diff_args.iter().enumerate() {
+        if arg == "--" {
+            split_idx = Some(idx);
+            break;
+        }
+        if arg == "--no-rename-detection" {
+            continue;
         }
         cmd.arg(arg);
     }
+    cmd.args(["--no-color", "--no-ext-diff", "--no-relative"]);
+    if let Some(idx) = split_idx {
+        cmd.args(&raw_diff_args[idx..]);
+    }
+
     let output = cmd
         .output()
         .map_err(|err| format!("Failed to invoke git diff: {err}"))?;
@@ -1056,7 +1298,7 @@ fn run_git_diff_raw(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git diff failed: {}", stderr.trim()));
     }
-    Ok(parse_diff_raw_z(repo_root, tree_prefix, &output.stdout))
+    parse_diff_raw_z_checked(repo_root, tree_prefix, &output.stdout)
 }
 
 fn append_untracked_entries(
@@ -1210,7 +1452,7 @@ pub fn read_git_blob(repo_root: &Path, spec: &OsStr) -> Result<Option<Vec<u8>>, 
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let trimmed = stderr.trim();
-    if is_missing_git_object(trimmed) {
+    if is_missing_git_object(trimmed) || spec_targets_unborn_head(repo_root, spec) {
         return Ok(None);
     }
     Err(format!(
@@ -1219,12 +1461,26 @@ pub fn read_git_blob(repo_root: &Path, spec: &OsStr) -> Result<Option<Vec<u8>>, 
     ))
 }
 
+fn spec_targets_unborn_head(repo_root: &Path, spec: &OsStr) -> bool {
+    let starts_with_head = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            spec.as_bytes().starts_with(b"HEAD:")
+        }
+        #[cfg(not(unix))]
+        {
+            spec.to_string_lossy().starts_with("HEAD:")
+        }
+    };
+    starts_with_head && !has_head_commit(repo_root)
+}
+
 fn is_missing_git_object(stderr: &str) -> bool {
     stderr.contains("does not exist in")
         || stderr.contains("does not exist (neither on disk nor in the index)")
         || stderr.contains("exists on disk, but not in")
         || stderr.contains("is in the index, but not at stage")
-        || stderr.contains("Not a valid object name")
 }
 
 /// Removes a single regular file or symlink from the working tree, refusing to
@@ -1383,7 +1639,17 @@ pub fn parse_porcelain_z(repo_root: &Path, raw: &[u8]) -> Vec<GitEntry> {
             (x, y),
             ('D', ' ') | ('D', 'U') | ('D', 'D') | (' ', 'D') | ('M', 'D') | ('A', 'D') | ('R', 'D') | ('C', 'D')
         );
-        let right_present = !is_dir_entry && !missing_in_worktree;
+        // Skip directory entries (such as submodules or untracked nested git repositories),
+        // but preserve deleted tracked files even if an untracked directory now occupies that path.
+        // `symlink_metadata` avoids following tracked symlinks that happen to target a directory.
+        if is_dir_entry
+            || (!missing_in_worktree
+                && fs::symlink_metadata(repo_root.join(&rel_path))
+                    .is_ok_and(|m| m.file_type().is_dir()))
+        {
+            continue;
+        }
+        let right_present = !missing_in_worktree;
         entries.push(GitEntry {
             repo_root: repo_root.to_path_buf(),
             tree_path: rel_path.clone(),
@@ -1399,7 +1665,16 @@ pub fn parse_porcelain_z(repo_root: &Path, raw: &[u8]) -> Vec<GitEntry> {
     entries
 }
 
+#[cfg(test)]
 pub fn parse_diff_raw_z(repo_root: &Path, tree_prefix: &Path, raw: &[u8]) -> Vec<GitEntry> {
+    parse_diff_raw_z_checked(repo_root, tree_prefix, raw).unwrap_or_default()
+}
+
+fn parse_diff_raw_z_checked(
+    repo_root: &Path,
+    tree_prefix: &Path,
+    raw: &[u8],
+) -> Result<Vec<GitEntry>, String> {
     let mut entries: Vec<GitEntry> = Vec::new();
     let mut seen_by_rel: HashMap<PathBuf, usize> = HashMap::new();
     let mut parts: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
@@ -1429,20 +1704,21 @@ pub fn parse_diff_raw_z(repo_root: &Path, tree_prefix: &Path, raw: &[u8]) -> Vec
             continue;
         }
         let meta_str = String::from_utf8_lossy(meta);
-        let mut is_submodule = false;
-        let status = if let Some(rest) = meta_str.strip_prefix(':') {
-            let fields: Vec<&str> = rest.split_whitespace().collect();
-            if fields.len() >= 5 {
-                if fields[0] == "160000" || fields[1] == "160000" {
-                    is_submodule = true;
-                }
-                fields[4]
-            } else {
-                meta_str.as_ref()
-            }
-        } else {
-            meta_str.as_ref()
+        let Some(rest) = meta_str.strip_prefix(':') else {
+            return Err(format!(
+                "Unexpected git diff --raw output record: '{}'",
+                meta_str.trim()
+            ));
         };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.len() < 5 {
+            return Err(format!(
+                "Malformed git diff --raw header: '{}'",
+                meta_str.trim()
+            ));
+        }
+        let is_submodule = fields[0] == "160000" || fields[1] == "160000";
+        let status = fields[4];
 
         let make_tree_path = |rel: &Path| {
             if tree_prefix.as_os_str().is_empty() {
@@ -1454,7 +1730,7 @@ pub fn parse_diff_raw_z(repo_root: &Path, tree_prefix: &Path, raw: &[u8]) -> Vec
 
         if status.starts_with('R') || status.starts_with('C') {
             if i + 2 >= parts.len() {
-                break;
+                return Err("Truncated rename/copy record in git diff --raw output.".into());
             }
             if !is_submodule {
                 let orig_path = bytes_to_path_buf(parts[i + 1]);
@@ -1488,7 +1764,7 @@ pub fn parse_diff_raw_z(repo_root: &Path, tree_prefix: &Path, raw: &[u8]) -> Vec
             i += 3;
         } else {
             if i + 1 >= parts.len() {
-                break;
+                return Err("Truncated file record in git diff --raw output.".into());
             }
             if !is_submodule {
                 let rel_path = bytes_to_path_buf(parts[i + 1]);
@@ -1522,7 +1798,7 @@ pub fn parse_diff_raw_z(repo_root: &Path, tree_prefix: &Path, raw: &[u8]) -> Vec
             i += 2;
         }
     }
-    entries
+    Ok(entries)
 }
 
 fn classify_codes(x: char, y: char) -> GitStatusKind {
@@ -1906,5 +2182,219 @@ mod tests {
         assert!(!entries[0].left_present && !entries[0].right_present);
         assert!(!entries[1].left_present && !entries[1].right_present);
         assert!(entries[2].left_present && entries[2].right_present);
+    }
+
+    #[test]
+    fn diff_ignores_diff_relative_config_and_rejects_relative_flag() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        run_git(root, &["config", "diff.relative", "true"]);
+
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.txt"), "root v1\n").unwrap();
+        fs::write(root.join("sub/a.txt"), "sub v1\n").unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(root.join("sub/a.txt"), "sub v2\n").unwrap();
+
+        let req = GitDiffRequest::from_diff_cli(root.join("sub"), vec![], false, false, false)
+            .unwrap();
+        let entries = run_git_scan(&req).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, Path::new("sub/a.txt"));
+
+        // Modifying root/a.txt too should still scope to `sub/a.txt` with `-- .`,
+        // while keeping `rel_path` relative to repo root (`sub/a.txt`).
+        fs::write(root.join("a.txt"), "root v2\n").unwrap();
+        let scoped_req = GitDiffRequest::from_diff_cli(
+            root.join("sub"),
+            vec![OsString::from("--"), OsString::from(".")],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let scoped_entries = run_git_scan(&scoped_req).unwrap();
+        assert_eq!(scoped_entries.len(), 1);
+        assert_eq!(scoped_entries[0].rel_path, Path::new("sub/a.txt"));
+
+        assert!(GitDiffRequest::from_diff_cli(
+            root.to_path_buf(),
+            vec![OsString::from("--relative")],
+            false,
+            false,
+            false,
+        )
+        .is_err());
+        assert!(GitDiffRequest::from_diff_cli(
+            root.to_path_buf(),
+            vec![OsString::from("--relative=sub")],
+            false,
+            false,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn diff_cli_rejects_incompatible_flags_and_accepts_regex_option_values() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "initial"]);
+
+        let rejected = [
+            vec!["--name-only"],
+            vec!["--name-status"],
+            vec!["--stat"],
+            vec!["--stat=80"],
+            vec!["-p"],
+            vec!["-wp"],
+            vec!["--output=out.patch"],
+            vec!["--quiet"],
+            vec!["--exit-code"],
+            vec!["-s"],
+            vec!["--no-patch"],
+            vec!["-U3"],
+            vec!["-X"],
+            vec!["--ours"],
+            vec!["-2"],
+            vec!["-R"],
+            vec!["-wR"],
+            vec!["--merge-base"],
+            vec!["--no-index"],
+        ];
+        for args in rejected {
+            let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            assert!(
+                GitDiffRequest::from_diff_cli(root.to_path_buf(), os_args, false, false, false)
+                    .is_err(),
+                "expected {args:?} to be rejected"
+            );
+        }
+
+        let accepted = [
+            vec!["-I", "foo.*", "HEAD"],
+            vec!["-Ifoo.*", "HEAD"],
+            vec!["--ignore-matching-lines", "foo.*", "HEAD"],
+            vec!["-S", "-R", "HEAD"],
+            vec!["-wSstruct", "HEAD"],
+            vec!["-wI", "--stat", "HEAD"],
+        ];
+        for args in accepted {
+            let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            assert!(
+                GitDiffRequest::from_diff_cli(root.to_path_buf(), os_args, false, false, false)
+                    .is_ok(),
+                "expected {args:?} to be accepted"
+            );
+        }
+
+        let wi_req = GitDiffRequest::from_diff_cli(
+            root.to_path_buf(),
+            vec![
+                OsString::from("-wI"),
+                OsString::from("--stat"),
+                OsString::from("HEAD"),
+            ],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            wi_req.left,
+            GitSide::Tree {
+                rev: "HEAD".into(),
+                label: "HEAD".into(),
+            }
+        );
+        assert_eq!(wi_req.right, GitSide::Worktree);
+        match wi_req.mode {
+            GitDiffMode::Diff { pathspecs, .. } => assert!(pathspecs.is_empty()),
+            other => panic!("expected Diff mode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_git_blob_distinguishes_invalid_rev_missing_path_and_unborn_head() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "hello\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "initial"]);
+
+        assert!(read_git_blob(root, OsStr::new("nonexistent_rev_xyz:a.txt")).is_err());
+        assert_eq!(
+            read_git_blob(root, OsStr::new("HEAD:never_existed.txt")).unwrap(),
+            None
+        );
+
+        let unborn = init_temp_repo();
+        assert_eq!(
+            read_git_blob(unborn.path(), OsStr::new("HEAD:a.txt")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn status_omits_staged_and_dirty_submodules() {
+        let sub_src = init_temp_repo();
+        fs::write(sub_src.path().join("sub.txt"), "sub v1\n").unwrap();
+        run_git(sub_src.path(), &["add", "sub.txt"]);
+        run_git(sub_src.path(), &["commit", "-q", "-m", "sub init"]);
+
+        let parent = init_temp_repo();
+        let root = parent.path();
+        fs::write(root.join("main.txt"), "main v1\n").unwrap();
+        run_git(root, &["add", "main.txt"]);
+        run_git(root, &["commit", "-q", "-m", "parent init"]);
+
+        let sub_url = sub_src.path().to_str().unwrap().to_owned();
+        run_git(
+            root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &sub_url,
+                "submod",
+            ],
+        );
+        fs::write(root.join("normal_added.txt"), "added\n").unwrap();
+
+        let staged_entries = run_git_status(root).unwrap();
+        assert!(!staged_entries.iter().any(|e| e.rel_path == Path::new("submod")));
+        assert!(staged_entries
+            .iter()
+            .any(|e| e.rel_path == Path::new("normal_added.txt")));
+
+        run_git(root, &["commit", "-q", "-m", "add submod"]);
+
+        // Dirty both the submodule working tree and a normal tracked file.
+        fs::write(root.join("submod/sub.txt"), "sub v2\n").unwrap();
+        fs::write(root.join("main.txt"), "main v2\n").unwrap();
+
+        let dirty_entries = run_git_status(root).unwrap();
+        assert!(!dirty_entries.iter().any(|e| e.rel_path == Path::new("submod")));
+        assert!(dirty_entries
+            .iter()
+            .any(|e| e.rel_path == Path::new("main.txt")));
+    }
+
+    #[test]
+    fn parse_porcelain_z_keeps_deleted_file_replaced_by_untracked_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("gone_file")).unwrap();
+
+        let entries = parse_porcelain_z(root, b" D gone_file\0");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, GitStatusKind::Deleted);
+        assert_eq!(entries[0].rel_path, Path::new("gone_file"));
     }
 }

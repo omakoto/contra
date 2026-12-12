@@ -184,7 +184,7 @@ struct Cli {
     #[arg(long = "no-rename-detection")]
     no_rename_detection: bool,
 
-    /// With `--git-diff`, run Git inside `<DIR>` instead of the current working directory.
+    /// With `--git-diff`, run Git inside `<DIR>` instead of the current working directory (`-C` must appear before `--git-diff`).
     #[arg(short = 'C', long = "repo", value_name = "DIR")]
     repo: Option<PathBuf>,
 
@@ -228,21 +228,25 @@ fn strip_os_prefix(arg: &OsStr, prefix: &[u8]) -> Option<OsString> {
 }
 
 /// Parses `--git-diff` mode directly from raw OS arguments so hyphenated `git diff`
-/// flags (such as `-w`, `--cached`, or `--diff-filter=M`) pass through untouched.
+/// flags (such as `-w`, `-C`, `--cached`, or `--diff-filter=M`) pass through untouched.
+/// Short `-C <DIR>` / `-C<DIR>` is treated as `meldrs`'s repository path flag only when
+/// it appears before `--git-diff` (matching `git -C <dir> diff -C ...`), while `--repo`
+/// is accepted anywhere before `--`.
 fn parse_git_diff_cli(args: &[OsString]) -> Result<GitDiffRequest, String> {
     let mut include_untracked = false;
     let mut all_submodules = false;
     let mut no_rename_detection = false;
     let mut repo_dir: Option<PathBuf> = None;
     let mut raw_diff_args: Vec<OsString> = Vec::new();
+    let mut saw_git_diff = false;
 
     let mut i = 1usize;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
-            // A leading `--` before any git-diff arg acts as the meldrs/git-diff separator;
-            // once git-diff args have started, `--` belongs to `git diff` as a pathspec delimiter.
-            if raw_diff_args.is_empty() {
+            // Preserve `--` as `git diff`'s pathspec delimiter unless a later `--` is
+            // already present (e.g. `meldrs --git-diff -- -w HEAD -- src/`).
+            if raw_diff_args.is_empty() && args[i + 1..].iter().any(|a| a == "--") {
                 raw_diff_args.extend_from_slice(&args[i + 1..]);
             } else {
                 raw_diff_args.extend_from_slice(&args[i..]);
@@ -250,6 +254,7 @@ fn parse_git_diff_cli(args: &[OsString]) -> Result<GitDiffRequest, String> {
             break;
         }
         if arg == "--git-diff" {
+            saw_git_diff = true;
             i += 1;
             continue;
         }
@@ -268,8 +273,11 @@ fn parse_git_diff_cli(args: &[OsString]) -> Result<GitDiffRequest, String> {
             i += 1;
             continue;
         }
-        if arg == "-C" || arg == "--repo" {
-            let Some(dir) = args.get(i + 1).filter(|d| !d.is_empty()) else {
+        if arg == "--repo" || (!saw_git_diff && arg == "-C") {
+            let Some(dir) = args
+                .get(i + 1)
+                .filter(|d| !d.is_empty() && *d != "--git-diff")
+            else {
                 return Err(format!(
                     "{} requires a non-empty directory argument.",
                     arg.to_string_lossy()
@@ -287,11 +295,13 @@ fn parse_git_diff_cli(args: &[OsString]) -> Result<GitDiffRequest, String> {
             i += 1;
             continue;
         }
-        if let Some(dir) = strip_os_prefix(arg, b"-C") {
-            if !dir.is_empty() {
-                repo_dir = Some(PathBuf::from(dir));
-                i += 1;
-                continue;
+        if !saw_git_diff {
+            if let Some(dir) = strip_os_prefix(arg, b"-C") {
+                if !dir.is_empty() {
+                    repo_dir = Some(PathBuf::from(dir));
+                    i += 1;
+                    continue;
+                }
             }
         }
         raw_diff_args.push(arg.clone());
@@ -403,14 +413,15 @@ mod tests {
             .collect();
         assert!(!is_git_diff_invocation(&help_args));
 
-        // Flags in any order before `--` are recognized consistently.
+        // `-C <dir>` before `--git-diff` selects the repository directory, and `-w` before
+        // `--git-diff` is forwarded into `raw_diff_args`.
         let args: Vec<OsString> = vec![
             "meldrs".into(),
+            "-C".into(),
+            dir.path().as_os_str().to_os_string(),
             "-w".into(),
             "--git-diff".into(),
             "--include-untracked".into(),
-            "-C".into(),
-            dir.path().as_os_str().to_os_string(),
             "--".into(),
             "src/".into(),
         ];
@@ -431,19 +442,76 @@ mod tests {
             other => panic!("expected Diff mode, got {other:?}"),
         }
 
-        // Empty `--repo=` and non-existent `-C` fail immediately at CLI parse time.
+        // `--repo <dir>` after `--git-diff` selects the repository directory, while `-C`
+        // and `-C50%` after `--git-diff` are forwarded to `git diff` for copy detection.
+        let copy_args: Vec<OsString> = vec![
+            "meldrs".into(),
+            "--git-diff".into(),
+            "--repo".into(),
+            dir.path().as_os_str().to_os_string(),
+            "-C".into(),
+            "-C50%".into(),
+            "--".into(),
+            "src/".into(),
+        ];
+        assert!(is_git_diff_invocation(&copy_args));
+        let copy_req = parse_git_diff_cli(&copy_args).unwrap();
+        match copy_req.mode {
+            GitDiffMode::Diff { raw_diff_args, .. } => {
+                assert_eq!(
+                    raw_diff_args,
+                    vec![
+                        OsString::from("-C"),
+                        OsString::from("-C50%"),
+                        OsString::from("--"),
+                        OsString::from("src/"),
+                    ]
+                );
+            }
+            other => panic!("expected Diff mode, got {other:?}"),
+        }
+
+        // `meldrs -C <dir> --git-diff -- src/` (no flags before `--`) preserves `["--", "src/"]`.
+        let bare_pathspec_args: Vec<OsString> = vec![
+            "meldrs".into(),
+            "-C".into(),
+            dir.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "--".into(),
+            "src/".into(),
+        ];
+        assert!(is_git_diff_invocation(&bare_pathspec_args));
+        let bare_req = parse_git_diff_cli(&bare_pathspec_args).unwrap();
+        match bare_req.mode {
+            GitDiffMode::Diff { raw_diff_args, .. } => {
+                assert_eq!(
+                    raw_diff_args,
+                    vec![OsString::from("--"), OsString::from("src/")]
+                );
+            }
+            other => panic!("expected Diff mode, got {other:?}"),
+        }
+
+        // Empty `--repo=`, non-existent `-C`, and missing `-C` argument before `--git-diff`
+        // fail at CLI parse time.
         let empty_repo: Vec<OsString> = ["meldrs", "--git-diff", "--repo="]
             .into_iter()
             .map(OsString::from)
             .collect();
         assert!(parse_git_diff_cli(&empty_repo).is_err());
 
+        let missing_c_arg: Vec<OsString> = ["meldrs", "-C", "--git-diff"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(parse_git_diff_cli(&missing_c_arg).is_err());
+
         let bad_dir = dir.path().join("does_not_exist");
         let bad_repo: Vec<OsString> = vec![
             "meldrs".into(),
-            "--git-diff".into(),
             "-C".into(),
             bad_dir.into_os_string(),
+            "--git-diff".into(),
         ];
         assert!(parse_git_diff_cli(&bad_repo).is_err());
     }
