@@ -13,7 +13,9 @@ use eframe::egui::{
 };
 
 use crate::syntax::{SyntaxCache, SyntaxRow};
-use crate::text_buf::{char_to_byte_idx, floor_char_boundary, EditGroup, Pos, TextBuffer};
+use crate::text_buf::{
+    char_to_byte_idx, floor_char_boundary, rope_slice_stripped, EditGroup, Pos, TextBuffer,
+};
 use crate::theme::{Palette, ThemeId};
 
 const TAB_WIDTH: usize = 4;
@@ -21,7 +23,267 @@ const TEXT_LEFT_PAD: f32 = 6.0;
 const TEXT_RIGHT_PAD: f32 = 40.0;
 const ROW_PAD_Y: f32 = 2.0;
 const MAX_GALLEY_CACHE: usize = 256;
+const MAX_LINE_SEGMENTS_CACHE: usize = 256;
 const INITIAL_WIDTH_SAMPLE_LINES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditorViewOptions {
+    pub wrap_lines: bool,
+    pub wrap_width: usize,
+    pub show_line_numbers: bool,
+}
+
+impl Default for EditorViewOptions {
+    fn default() -> Self {
+        Self {
+            wrap_lines: false,
+            wrap_width: 100,
+            show_line_numbers: true,
+        }
+    }
+}
+
+impl EditorViewOptions {
+    pub fn active_wrap_width(self) -> Option<usize> {
+        self.wrap_lines.then_some(self.wrap_width.max(1))
+    }
+}
+
+/// Caches cumulative visual-row offsets per logical line when hard line wrapping
+/// is enabled. When wrapping is disabled, all coordinate mappings run in O(1)
+/// with no allocation.
+#[derive(Default)]
+struct WrapLayout {
+    revision: u64,
+    wrap_width: Option<usize>,
+    line_visual_starts: Vec<usize>,
+}
+
+impl WrapLayout {
+    fn sync(&mut self, buf: &TextBuffer, wrap_width: Option<usize>) {
+        let line_count = buf.editor_line_count();
+        if self.wrap_width == wrap_width
+            && (wrap_width.is_none()
+                || (self.revision == buf.revision()
+                    && self.line_visual_starts.len() == line_count + 1))
+        {
+            return;
+        }
+        self.revision = buf.revision();
+        self.wrap_width = wrap_width;
+        self.line_visual_starts.clear();
+        let Some(width) = wrap_width else {
+            return;
+        };
+        self.line_visual_starts.reserve(line_count + 1);
+        let mut total = 0usize;
+        self.line_visual_starts.push(0);
+        for line in 0..line_count {
+            let vis_len = line_visual_len(buf, line);
+            total += vis_len.max(1).div_ceil(width);
+            self.line_visual_starts.push(total);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.revision = u64::MAX;
+        self.line_visual_starts.clear();
+    }
+
+    fn sync_current(&mut self, buf: &TextBuffer) {
+        self.sync(buf, self.wrap_width);
+    }
+
+    fn visible_segments_for_line(
+        &self,
+        row: usize,
+        visible_vis: &Range<usize>,
+        line_count: usize,
+    ) -> Range<usize> {
+        if self.wrap_width.is_none() {
+            return 0..1;
+        }
+        let row_start = self.line_to_visual_start(row, line_count);
+        let row_end = self.line_to_visual_start(row + 1, line_count);
+        let seg_count = row_end.saturating_sub(row_start).max(1);
+        let s0 = visible_vis.start.saturating_sub(row_start).min(seg_count);
+        let s1 = visible_vis.end.saturating_sub(row_start).min(seg_count);
+        s0..s1.max(s0)
+    }
+
+    fn total_visual_rows(&self, line_count: usize) -> usize {
+        if self.wrap_width.is_some() && !self.line_visual_starts.is_empty() {
+            *self.line_visual_starts.last().unwrap()
+        } else {
+            line_count
+        }
+    }
+
+    fn line_to_visual_start(&self, line: usize, line_count: usize) -> usize {
+        if self.wrap_width.is_some() && !self.line_visual_starts.is_empty() {
+            self.line_visual_starts[line.min(self.line_visual_starts.len() - 1)]
+        } else {
+            line.min(line_count)
+        }
+    }
+
+    fn visual_row_to_line(&self, vis_row: usize, line_count: usize) -> (usize, usize) {
+        if line_count == 0 {
+            return (0, 0);
+        }
+        if self.wrap_width.is_some() && self.line_visual_starts.len() > 1 {
+            let last_line = (self.line_visual_starts.len() - 2).min(line_count - 1);
+            let total = self.line_visual_starts[last_line + 1];
+            let clamped = vis_row.min(total.saturating_sub(1));
+            let line = self.line_visual_starts[..=last_line]
+                .partition_point(|&start| start <= clamped)
+                .saturating_sub(1);
+            (line, clamped - self.line_visual_starts[line])
+        } else {
+            (vis_row.min(line_count - 1), 0)
+        }
+    }
+
+    fn visual_row_to_fractional_line(&self, vis_row_f: f32, line_count: usize) -> f32 {
+        if line_count == 0 {
+            return 0.0;
+        }
+        if self.wrap_width.is_some() && self.line_visual_starts.len() > 1 {
+            let total = *self.line_visual_starts.last().unwrap() as f32;
+            let v = vis_row_f.clamp(0.0, total);
+            if v >= total {
+                return line_count as f32;
+            }
+            let (line, _) = self.visual_row_to_line(v.floor() as usize, line_count);
+            let start = self.line_visual_starts[line] as f32;
+            let rows = (self.line_visual_starts[line + 1] - self.line_visual_starts[line]).max(1) as f32;
+            line as f32 + ((v - start) / rows).clamp(0.0, 1.0)
+        } else {
+            vis_row_f.clamp(0.0, line_count as f32)
+        }
+    }
+
+    fn fractional_line_to_visual_row(&self, line_f: f32, line_count: usize) -> f32 {
+        if line_count == 0 {
+            return 0.0;
+        }
+        if self.wrap_width.is_some() && self.line_visual_starts.len() > 1 {
+            if line_f <= 0.0 {
+                return 0.0;
+            }
+            if line_f >= line_count as f32 {
+                return *self.line_visual_starts.last().unwrap() as f32;
+            }
+            let idx = (line_f.floor() as usize).min(self.line_visual_starts.len() - 2);
+            let frac = (line_f - idx as f32).clamp(0.0, 1.0);
+            let start = self.line_visual_starts[idx] as f32;
+            let rows = (self.line_visual_starts[idx + 1] - self.line_visual_starts[idx]) as f32;
+            start + frac * rows
+        } else {
+            line_f.clamp(0.0, line_count as f32)
+        }
+    }
+
+    fn visible_logical_lines(&self, vis_rows: Range<usize>, line_count: usize) -> Range<usize> {
+        if vis_rows.is_empty() || line_count == 0 {
+            return 0..0;
+        }
+        let start = self.visual_row_to_line(vis_rows.start, line_count).0;
+        let end = (self
+            .visual_row_to_line(vis_rows.end.saturating_sub(1), line_count)
+            .0
+            + 1)
+            .min(line_count);
+        start..end
+    }
+}
+
+fn tab_advance(vis_col: usize) -> usize {
+    TAB_WIDTH - (vis_col % TAB_WIDTH)
+}
+
+fn line_visual_len(buf: &TextBuffer, line: usize) -> usize {
+    let rope = buf.rope();
+    if line >= rope.len_lines() {
+        return 0;
+    }
+    let slice = rope.line(line);
+    let body = rope_slice_stripped(slice);
+    if !body.as_bytes().contains(&b'\t') {
+        return body.chars().count();
+    }
+    let mut vis_col = 0usize;
+    for ch in body.chars() {
+        if ch == '\t' {
+            vis_col += tab_advance(vis_col);
+        } else {
+            vis_col += 1;
+        }
+    }
+    vis_col
+}
+
+fn line_raw_to_vis_col(buf: &TextBuffer, line: usize, raw_col: usize) -> (usize, usize) {
+    let rope = buf.rope();
+    if line >= rope.len_lines() {
+        return (0, 0);
+    }
+    let body = rope_slice_stripped(rope.line(line));
+    if !body.as_bytes().contains(&b'\t') {
+        let len = body.chars().count();
+        return (raw_col.min(len), len);
+    }
+    let mut vis_col = 0usize;
+    let mut target_vis = None;
+    for (idx, ch) in body.chars().enumerate() {
+        if idx == raw_col {
+            target_vis = Some(vis_col);
+        }
+        if ch == '\t' {
+            vis_col += tab_advance(vis_col);
+        } else {
+            vis_col += 1;
+        }
+    }
+    (target_vis.unwrap_or(vis_col), vis_col)
+}
+
+fn line_vis_to_raw_col(buf: &TextBuffer, line: usize, target_vis: usize) -> usize {
+    let rope = buf.rope();
+    if line >= rope.len_lines() {
+        return 0;
+    }
+    let body = rope_slice_stripped(rope.line(line));
+    if !body.as_bytes().contains(&b'\t') {
+        return target_vis.min(body.chars().count());
+    }
+    let mut vis_col = 0usize;
+    let mut raw_col = 0usize;
+    for ch in body.chars() {
+        let next_vis = if ch == '\t' {
+            vis_col + tab_advance(vis_col)
+        } else {
+            vis_col + 1
+        };
+        if target_vis < next_vis {
+            return raw_col;
+        }
+        vis_col = next_vis;
+        raw_col += 1;
+    }
+    raw_col
+}
+
+fn vis_col_to_segment(vis_col: usize, vis_len: usize, wrap_width: Option<usize>) -> (usize, usize) {
+    match wrap_width {
+        None => (0, vis_col),
+        Some(width) => {
+            let num_segs = vis_len.max(1).div_ceil(width);
+            let seg = (vis_col / width).min(num_segs - 1);
+            (seg, vis_col - seg * width)
+        }
+    }
+}
 
 pub fn editor_row_height(ui: &Ui, font_id: &FontId) -> f32 {
     ui.fonts(|f| (f.row_height(font_id) + ROW_PAD_Y).ceil().max(12.0))
@@ -65,10 +327,11 @@ impl TabMap {
     }
 }
 
-struct CachedGalley {
+struct CachedLine {
     deco_hash: u64,
-    galley: Arc<Galley>,
     tab_map: Option<TabMap>,
+    vis_len: usize,
+    segments: HashMap<usize, Arc<Galley>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,6 +342,7 @@ struct CacheEpoch {
     font_generation: u64,
     font_bits: u32,
     ppp_bits: u32,
+    wrap_width: Option<usize>,
 }
 
 pub struct EditorPane {
@@ -100,8 +364,9 @@ pub struct EditorPane {
     last_inner_size: egui::Vec2,
     estimated_max_cols: usize,
     max_line_px: f32,
+    wrap_layout: WrapLayout,
     cache_epoch: CacheEpoch,
-    galley_cache: HashMap<usize, CachedGalley>,
+    galley_cache: HashMap<usize, CachedLine>,
     pending_scroll_to_cursor: bool,
     pub search_match: Option<(Pos, Pos)>,
 }
@@ -134,6 +399,7 @@ impl EditorPane {
             last_inner_size: vec2(400.0, 400.0),
             estimated_max_cols: 80,
             max_line_px: 0.0,
+            wrap_layout: WrapLayout::default(),
             cache_epoch: CacheEpoch {
                 revision: 0,
                 syntax_epoch: 0,
@@ -141,6 +407,7 @@ impl EditorPane {
                 font_generation: 0,
                 font_bits: 0,
                 ppp_bits: 0,
+                wrap_width: None,
             },
             galley_cache: HashMap::new(),
             pending_scroll_to_cursor: false,
@@ -160,7 +427,41 @@ impl EditorPane {
         self.anchor = None;
         self.desired_col = None;
         self.search_match = None;
+        self.wrap_layout.clear();
+        self.wrap_layout.sync_current(&self.buf);
         self.galley_cache.clear();
+    }
+
+    pub fn sync_wrap_layout(&mut self, view_opts: EditorViewOptions) {
+        self.wrap_layout.sync(&self.buf, view_opts.active_wrap_width());
+    }
+
+    pub fn total_visual_rows(&self) -> usize {
+        self.wrap_layout.total_visual_rows(self.buf.editor_line_count())
+    }
+
+    pub fn line_to_visual_start(&self, line: usize) -> usize {
+        self.wrap_layout
+            .line_to_visual_start(line, self.buf.editor_line_count())
+    }
+
+    pub fn visual_row_to_fractional_line(&self, vis_row_f: f32) -> f32 {
+        self.wrap_layout
+            .visual_row_to_fractional_line(vis_row_f, self.buf.editor_line_count())
+    }
+
+    pub fn fractional_line_to_visual_row(&self, line_f: f32) -> f32 {
+        self.wrap_layout
+            .fractional_line_to_visual_row(line_f, self.buf.editor_line_count())
+    }
+
+    pub fn visible_logical_lines(&self, scroll_y: f32, viewport_h: f32, row_h: f32) -> Range<usize> {
+        let total = self.total_visual_rows();
+        let start = (scroll_y / row_h).floor().max(0.0) as usize;
+        let count = ((viewport_h / row_h).ceil() as usize) + 2;
+        let vis_range = start.saturating_sub(1)..(start + count).min(total);
+        self.wrap_layout
+            .visible_logical_lines(vis_range, self.buf.editor_line_count())
     }
 
     pub fn can_save(&self) -> bool {
@@ -208,6 +509,7 @@ impl EditorPane {
         let Some((cursor, anchor)) = step else {
             return false;
         };
+        self.wrap_layout.sync_current(&self.buf);
         self.cursor = self.buf.clamp_pos(cursor);
         self.anchor = anchor.map(|p| self.buf.clamp_pos(p));
         self.desired_col = None;
@@ -233,6 +535,7 @@ impl EditorPane {
         self.cursor = self
             .buf
             .replace_line_range(range, replacement, self.cursor, self.anchor);
+        self.wrap_layout.sync_current(&self.buf);
         self.anchor = None;
         self.desired_col = None;
         self.search_match = None;
@@ -261,8 +564,9 @@ impl EditorPane {
     }
 
     pub fn scroll_line_into_view(&mut self, line: usize, row_height: f32, viewport_height: f32) {
-        let target_y = line as f32 * row_height - viewport_height * 0.35;
-        let max_y = (self.buf.editor_line_count() as f32 * row_height - viewport_height).max(0.0);
+        let vis_start = self.line_to_visual_start(line) as f32;
+        let target_y = vis_start * row_height - viewport_height * 0.35;
+        let max_y = (self.total_visual_rows() as f32 * row_height - viewport_height).max(0.0);
         self.set_scroll_y(target_y.clamp(0.0, max_y));
     }
 
@@ -279,38 +583,53 @@ impl EditorPane {
         id: Id,
         font_id: &FontId,
         font_generation: u64,
+        view_opts: EditorViewOptions,
         palette: &Palette,
         rect: Rect,
         request_focus: bool,
         mut decorate: impl FnMut(usize) -> RowDecoration,
     ) -> PaneRenderOutput {
         self.syntax.set_theme(palette.id);
+        let wrap_width = view_opts.active_wrap_width();
+        self.wrap_layout.sync(&self.buf, wrap_width);
         let font_bits = font_id.size.to_bits();
         let ppp_bits = ui.ctx().pixels_per_point().to_bits();
         if self.cache_epoch.font_generation != font_generation
             || self.cache_epoch.font_bits != font_bits
             || self.cache_epoch.ppp_bits != ppp_bits
+            || self.cache_epoch.wrap_width != wrap_width
         {
             self.max_line_px = 0.0;
+            if self.cache_epoch.wrap_width != wrap_width {
+                self.desired_col = None;
+            }
         }
 
         let row_height = editor_row_height(ui, font_id);
         let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
         let line_count = self.buf.editor_line_count();
-        let digits = line_count.max(1).to_string().len().max(3);
-        let gutter_width = (digits as f32 * char_w + 16.0).ceil();
+        let total_vis_rows = self.total_visual_rows();
+        let gutter_width = if view_opts.show_line_numbers {
+            let digits = line_count.max(1).to_string().len().max(3);
+            (digits as f32 * char_w + 16.0).ceil()
+        } else {
+            0.0
+        };
 
         let gutter_rect = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + gutter_width, rect.max.y));
         let scroll_outer = Rect::from_min_max(Pos2::new(gutter_rect.max.x, rect.min.y), rect.max);
         let est_w = scroll_outer.width().min(self.last_inner_size.x.max(row_height)).max(char_w * 4.0);
         let est_h = scroll_outer.height().min(self.last_inner_size.y.max(row_height)).max(row_height);
 
-        let min_content_w = self.estimated_max_cols as f32 * char_w + TEXT_LEFT_PAD + TEXT_RIGHT_PAD;
+        let min_content_w = match wrap_width {
+            Some(w) => w as f32 * char_w + TEXT_LEFT_PAD + TEXT_RIGHT_PAD,
+            None => self.estimated_max_cols as f32 * char_w + TEXT_LEFT_PAD + TEXT_RIGHT_PAD,
+        };
         self.max_line_px = self.max_line_px.max(min_content_w).max(scroll_outer.width());
-        let total_height = (line_count as f32 * row_height).max(scroll_outer.height());
+        let total_height = (total_vis_rows as f32 * row_height).max(scroll_outer.height());
 
         if self.pending_scroll_to_cursor {
-            self.ensure_cursor_visible(row_height, est_h, est_w, char_w);
+            self.ensure_cursor_visible(row_height, est_h, est_w, char_w, wrap_width);
             self.pending_scroll_to_cursor = false;
         }
 
@@ -347,11 +666,24 @@ impl EditorPane {
             let cur_scroll_x = viewport.min.x.max(0.0);
             let cur_scroll_y = viewport.min.y.max(0.0);
 
-            let first_row = (cur_scroll_y / row_height).floor().max(0.0) as usize;
-            let visible_rows = ((viewport.height() / row_height).ceil() as usize) + 2;
-            let end_row = (first_row + visible_rows).min(line_count);
-            let mut decorations: Vec<RowDecoration> = (first_row..end_row).map(&mut decorate).collect();
-            self.refresh_visible_galleys(ui, font_id, font_generation, palette, first_row..end_row, &decorations);
+            let first_vis = (cur_scroll_y / row_height).floor().max(0.0) as usize;
+            let visible_vis_count = ((viewport.height() / row_height).ceil() as usize) + 2;
+            let mut end_vis = (first_vis + visible_vis_count).min(total_vis_rows);
+            let mut logical_range = self
+                .wrap_layout
+                .visible_logical_lines(first_vis..end_vis, line_count);
+            let mut decorations: Vec<RowDecoration> =
+                logical_range.clone().map(&mut decorate).collect();
+            self.refresh_visible_galleys(
+                ui,
+                font_id,
+                font_generation,
+                wrap_width,
+                palette,
+                first_vis..end_vis,
+                logical_range.clone(),
+                &decorations,
+            );
 
             let primary_just_pressed = ui.input(|i| i.pointer.button_pressed(PointerButton::Primary));
             let primary_down_started = response.is_pointer_button_down_on() && primary_just_pressed;
@@ -381,6 +713,7 @@ impl EditorPane {
                     cur_scroll_y,
                     row_height,
                     font_id,
+                    wrap_width,
                 );
             }
             // Skip keyboard events on the frame focus arrives via Tab or UI activation so that key is not inserted into the buffer.
@@ -402,13 +735,33 @@ impl EditorPane {
 
             if out.edited {
                 self.search_match = None;
+                self.wrap_layout.sync(&self.buf, wrap_width);
+                let new_line_count = self.buf.editor_line_count();
+                let new_total_vis = self.total_visual_rows();
+                end_vis = (first_vis + visible_vis_count).min(new_total_vis);
+                let prev_start = logical_range.start;
+                logical_range = self
+                    .wrap_layout
+                    .visible_logical_lines(first_vis..end_vis, new_line_count);
                 // Drop pre-edit inline diff byte offsets immediately so multi-byte UTF-8 lines cannot slice mid-character before re-diffing finishes.
-                for deco in &mut decorations {
-                    deco.inline_spans.clear();
+                if logical_range.start == prev_start {
+                    for deco in &mut decorations {
+                        deco.inline_spans.clear();
+                    }
+                    decorations.resize_with(logical_range.len(), RowDecoration::default);
+                } else {
+                    decorations = vec![RowDecoration::default(); logical_range.len()];
                 }
-                let new_end = (first_row + visible_rows).min(self.buf.editor_line_count());
-                decorations.resize_with(new_end.saturating_sub(first_row), RowDecoration::default);
-                self.refresh_visible_galleys(ui, font_id, font_generation, palette, first_row..new_end, &decorations);
+                self.refresh_visible_galleys(
+                    ui,
+                    font_id,
+                    font_generation,
+                    wrap_width,
+                    palette,
+                    first_vis..end_vis,
+                    logical_range.clone(),
+                    &decorations,
+                );
             }
 
             if self.pending_scroll_to_cursor || self.scroll_dirty_x || self.scroll_dirty_y {
@@ -423,15 +776,17 @@ impl EditorPane {
                 cur_scroll_x,
                 cur_scroll_y,
                 row_height,
-                first_row,
+                first_vis..end_vis,
+                logical_range.start,
                 &decorations,
+                wrap_width,
                 palette,
                 out.focused,
             );
-            (clip_rect, cur_scroll_y)
+            (clip_rect, cur_scroll_y, logical_range)
         });
 
-        let (inner_clip, used_scroll_y) = scroll_out.inner;
+        let (inner_clip, used_scroll_y, visible_lines) = scroll_out.inner;
         let inner_size = scroll_out.inner_rect.size();
         self.last_inner_size = inner_size;
         if !self.scroll_dirty_x {
@@ -440,18 +795,24 @@ impl EditorPane {
         if !self.scroll_dirty_y {
             self.scroll_y = scroll_out.state.offset.y.max(0.0);
         }
+        let final_total_height =
+            (self.total_visual_rows() as f32 * row_height).max(scroll_outer.height());
         out.viewport_rect = inner_clip;
         out.used_scroll_y = used_scroll_y;
-        out.max_scroll_y = (total_height - inner_size.y).max(0.0);
+        out.max_scroll_y = (final_total_height - inner_size.y).max(0.0);
         out.max_scroll_x = (self.max_line_px - inner_size.x).max(0.0);
 
-        let gutter_clip = Rect::from_min_max(gutter_rect.min, Pos2::new(gutter_rect.max.x, inner_clip.max.y));
-        self.paint_gutter(ui, gutter_clip, used_scroll_y, row_height, font_id, palette, out.focused);
+        if view_opts.show_line_numbers {
+            let gutter_clip =
+                Rect::from_min_max(gutter_rect.min, Pos2::new(gutter_rect.max.x, inner_clip.max.y));
+            self.paint_gutter(ui, gutter_clip, used_scroll_y, row_height, font_id, palette, out.focused);
+        }
 
         let bottom_marker_line = self.buf.diff_line_count();
         if bottom_marker_line >= self.buf.editor_line_count() {
             if let Some(color) = decorate(bottom_marker_line).top_marker {
-                let y = inner_clip.top() + bottom_marker_line as f32 * row_height - used_scroll_y;
+                let bottom_vis = self.line_to_visual_start(bottom_marker_line) as f32;
+                let y = inner_clip.top() + bottom_vis * row_height - used_scroll_y;
                 if y >= inner_clip.top() && y <= inner_clip.max.y {
                     ui.painter_at(inner_clip).line_segment(
                         [Pos2::new(inner_clip.left(), y), Pos2::new(inner_clip.right(), y)],
@@ -462,21 +823,38 @@ impl EditorPane {
         }
 
         if self.galley_cache.len() > MAX_GALLEY_CACHE {
-            let keep_start = (self.scroll_y / row_height).floor().max(0.0) as usize;
-            let keep_end = keep_start + 160;
-            self.galley_cache.retain(|&row, _| row >= keep_start.saturating_sub(40) && row <= keep_end);
+            let keep_start = visible_lines.start.saturating_sub(40);
+            let keep_end = visible_lines.end + 160;
+            self.galley_cache.retain(|&row, _| row >= keep_start && row <= keep_end);
+        }
+        if wrap_width.is_some() {
+            let first_vis = (self.scroll_y / row_height).floor().max(0.0) as usize;
+            let vis_count = ((inner_size.y / row_height).ceil() as usize) + 2;
+            let vis_end = first_vis + vis_count;
+            let line_count = self.buf.editor_line_count();
+            for (&row, entry) in &mut self.galley_cache {
+                if entry.segments.len() > MAX_LINE_SEGMENTS_CACHE {
+                    let row_start = self.wrap_layout.line_to_visual_start(row, line_count);
+                    let keep_s0 = first_vis.saturating_sub(row_start).saturating_sub(40);
+                    let keep_s1 = vis_end.saturating_sub(row_start) + 80;
+                    entry.segments.retain(|&seg, _| seg >= keep_s0 && seg <= keep_s1);
+                }
+            }
         }
 
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_visible_galleys(
         &mut self,
         ui: &Ui,
         font_id: &FontId,
         font_generation: u64,
+        wrap_width: Option<usize>,
         palette: &Palette,
-        visible: Range<usize>,
+        visible_vis: Range<usize>,
+        visible_lines: Range<usize>,
         decorations: &[RowDecoration],
     ) {
         if let Some(dirty_line) = self.buf.take_dirty_syntax_from() {
@@ -489,22 +867,27 @@ impl EditorPane {
             font_generation,
             font_bits: font_id.size.to_bits(),
             ppp_bits: ui.ctx().pixels_per_point().to_bits(),
+            wrap_width,
         };
+        let line_count = self.buf.editor_line_count();
         let all_cached = base_epoch == self.cache_epoch
-            && self.syntax.is_caught_up_to(visible.start)
+            && self.syntax.is_caught_up_to(visible_lines.start)
             && decorations.iter().enumerate().all(|(offset, deco)| {
-                let row = visible.start + offset;
+                let row = visible_lines.start + offset;
                 let hash = hash_row_decoration(&deco.inline_spans, self.search_span_for_row(row).as_ref());
-                self.galley_cache
-                    .get(&row)
-                    .is_some_and(|entry| entry.deco_hash == hash)
+                let segs = self
+                    .wrap_layout
+                    .visible_segments_for_line(row, &visible_vis, line_count);
+                self.galley_cache.get(&row).is_some_and(|entry| {
+                    entry.deco_hash == hash && segs.clone().all(|s| entry.segments.contains_key(&s))
+                })
             });
         if all_cached {
             return;
         }
         let (syntax_rows, needs_more) =
             self.syntax
-                .highlight_visible(&self.buf, visible.clone(), palette.editor_text);
+                .highlight_visible(&self.buf, visible_lines.clone(), palette.editor_text);
         if needs_more {
             ui.ctx().request_repaint();
         }
@@ -516,51 +899,98 @@ impl EditorPane {
             self.galley_cache.clear();
             self.cache_epoch = updated_epoch;
         }
-        self.populate_visible_galleys(ui, font_id, palette, visible.start, &syntax_rows, decorations);
+        self.populate_visible_galleys(
+            ui,
+            font_id,
+            wrap_width,
+            palette,
+            visible_vis,
+            visible_lines.start,
+            &syntax_rows,
+            decorations,
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn populate_visible_galleys(
         &mut self,
         ui: &Ui,
         font_id: &FontId,
+        wrap_width: Option<usize>,
         palette: &Palette,
+        visible_vis: Range<usize>,
         first_row: usize,
         syntax_rows: &[SyntaxRow],
         decorations: &[RowDecoration],
     ) {
+        let line_count = self.buf.editor_line_count();
         for (offset, deco) in decorations.iter().enumerate() {
             let row = first_row + offset;
             let search_span = self.search_span_for_row(row);
             let deco_hash = hash_row_decoration(&deco.inline_spans, search_span.as_ref());
-            let hit = self
+            let seg_range = self
+                .wrap_layout
+                .visible_segments_for_line(row, &visible_vis, line_count);
+            let existing_valid = self
                 .galley_cache
                 .get(&row)
                 .is_some_and(|entry| entry.deco_hash == deco_hash);
-            if hit {
-                continue;
-            }
+            let build_range = if existing_valid {
+                let cached = &self.galley_cache[&row].segments;
+                let mut min_missing = usize::MAX;
+                let mut max_missing = 0usize;
+                for s in seg_range {
+                    if !cached.contains_key(&s) {
+                        min_missing = min_missing.min(s);
+                        max_missing = max_missing.max(s + 1);
+                    }
+                }
+                if min_missing >= max_missing {
+                    continue;
+                }
+                min_missing..max_missing
+            } else {
+                seg_range
+            };
             let raw = self.buf.line_text(row);
             let syntax_spans = syntax_rows.get(offset).map(Vec::as_slice).unwrap_or(&[]);
-            let (job, tab_map) = build_line_layout_job(
+            let (jobs, tab_map, vis_len) = build_line_layout_jobs(
                 &raw,
                 syntax_spans,
                 &deco.inline_spans,
                 search_span.as_ref(),
                 font_id,
                 palette,
+                wrap_width,
+                build_range,
             );
-            let galley = ui.fonts(|f| f.layout_job(job));
-            let needed_w = galley.size().x + TEXT_LEFT_PAD + TEXT_RIGHT_PAD;
-            if needed_w > self.max_line_px {
-                self.max_line_px = needed_w;
-                ui.ctx().request_repaint();
+            let mut segments = if existing_valid {
+                self.galley_cache
+                    .remove(&row)
+                    .map(|e| e.segments)
+                    .unwrap_or_default()
+            } else {
+                HashMap::with_capacity(jobs.len())
+            };
+            for (seg_idx, job) in jobs {
+                if segments.contains_key(&seg_idx) {
+                    continue;
+                }
+                let galley = ui.fonts(|f| f.layout_job(job));
+                let needed_w = galley.size().x + TEXT_LEFT_PAD + TEXT_RIGHT_PAD;
+                if needed_w > self.max_line_px {
+                    self.max_line_px = needed_w;
+                    ui.ctx().request_repaint();
+                }
+                segments.insert(seg_idx, galley);
             }
             self.galley_cache.insert(
                 row,
-                CachedGalley {
+                CachedLine {
                     deco_hash,
-                    galley,
                     tab_map,
+                    vis_len,
+                    segments,
                 },
             );
         }
@@ -574,19 +1004,24 @@ impl EditorPane {
         scroll_x: f32,
         scroll_y: f32,
         row_height: f32,
-        first_row: usize,
+        visible_vis: Range<usize>,
+        first_logical_row: usize,
         decorations: &[RowDecoration],
+        wrap_width: Option<usize>,
         palette: &Palette,
         focused: bool,
     ) {
         let selection = self.selection();
         let line_count = self.buf.editor_line_count();
-        for (offset, deco) in decorations.iter().enumerate() {
-            let row = first_row + offset;
+        for vis_row in visible_vis {
+            let (row, seg_idx) = self.wrap_layout.visual_row_to_line(vis_row, line_count);
             if row >= line_count {
                 break;
             }
-            let y = clip_rect.top() + (row as f64 * row_height as f64 - scroll_y as f64) as f32;
+            let Some(deco) = decorations.get(row.saturating_sub(first_logical_row)) else {
+                continue;
+            };
+            let y = clip_rect.top() + (vis_row as f64 * row_height as f64 - scroll_y as f64) as f32;
             let row_rect = Rect::from_min_size(Pos2::new(clip_rect.left(), y), vec2(clip_rect.width(), row_height));
 
             if let Some(bg) = deco.bg {
@@ -595,15 +1030,24 @@ impl EditorPane {
             if focused && self.cursor.line == row {
                 painter.rect_filled(row_rect, 0.0, palette.active_line_tint);
             }
-            if let Some(marker) = deco.top_marker {
-                painter.line_segment(
-                    [Pos2::new(row_rect.left(), y), Pos2::new(row_rect.right(), y)],
-                    Stroke::new(2.0, marker),
-                );
+            if seg_idx == 0 {
+                if let Some(marker) = deco.top_marker {
+                    painter.line_segment(
+                        [Pos2::new(row_rect.left(), y), Pos2::new(row_rect.right(), y)],
+                        Stroke::new(2.0, marker),
+                    );
+                }
             }
 
             let text_pos = Pos2::new(clip_rect.left() + TEXT_LEFT_PAD - scroll_x, y + ROW_PAD_Y * 0.5);
             if let Some(entry) = self.galley_cache.get(&row) {
+                let Some(galley) = entry.segments.get(&seg_idx) else {
+                    continue;
+                };
+                let seg_start_vis = wrap_width.map_or(0, |w| seg_idx * w);
+                let seg_end_vis = wrap_width.map_or(entry.vis_len, |w| ((seg_idx + 1) * w).min(entry.vis_len));
+                let is_last_seg = wrap_width.is_none_or(|w| seg_idx + 1 >= entry.vis_len.max(1).div_ceil(w));
+
                 if let Some((sel_start, sel_end)) = selection {
                     if row >= sel_start.line && row <= sel_end.line {
                         let start_col = if row == sel_start.line { sel_start.col } else { 0 };
@@ -612,26 +1056,39 @@ impl EditorPane {
                         } else {
                             self.buf.line_len_chars(row)
                         };
-                        let x0 = text_pos.x + col_to_x(entry, start_col);
-                        let mut x1 = text_pos.x + col_to_x(entry, end_col);
-                        if row < sel_end.line {
-                            x1 = (x1 + 8.0).max(x0 + 8.0);
-                        }
-                        if x1 > x0 {
-                            let sel_rect = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + row_height));
-                            painter.rect_filled(sel_rect, 0.0, palette.selection_bg);
+                        let start_vis = entry.raw_to_vis(start_col);
+                        let end_vis = entry.raw_to_vis(end_col);
+                        let seg_sel_start = start_vis.max(seg_start_vis).min(seg_end_vis);
+                        let seg_sel_end = end_vis.max(seg_start_vis).min(seg_end_vis);
+                        let has_seg_selection = seg_sel_end > seg_sel_start
+                            || (row < sel_end.line && is_last_seg && start_vis <= seg_end_vis);
+                        if has_seg_selection {
+                            let x0 = text_pos.x + seg_col_to_x(galley, seg_sel_start - seg_start_vis);
+                            let mut x1 = text_pos.x + seg_col_to_x(galley, seg_sel_end - seg_start_vis);
+                            if row < sel_end.line && is_last_seg {
+                                x1 = (x1 + 8.0).max(x0 + 8.0);
+                            }
+                            if x1 > x0 {
+                                let sel_rect =
+                                    Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + row_height));
+                                painter.rect_filled(sel_rect, 0.0, palette.selection_bg);
+                            }
                         }
                     }
                 }
-                painter.galley(text_pos, Arc::clone(&entry.galley), palette.editor_text);
+                painter.galley(text_pos, Arc::clone(galley), palette.editor_text);
 
                 if focused && self.cursor.line == row {
-                    let cx = text_pos.x + col_to_x(entry, self.cursor.col);
-                    painter.rect_filled(
-                        Rect::from_min_size(Pos2::new(cx, y + 1.0), vec2(1.5, row_height - 2.0)),
-                        0.0,
-                        palette.cursor,
-                    );
+                    let cursor_vis = entry.raw_to_vis(self.cursor.col);
+                    let (cur_seg, col_in_seg) = vis_col_to_segment(cursor_vis, entry.vis_len, wrap_width);
+                    if cur_seg == seg_idx {
+                        let cx = text_pos.x + seg_col_to_x(galley, col_in_seg);
+                        painter.rect_filled(
+                            Rect::from_min_size(Pos2::new(cx, y + 1.0), vec2(1.5, row_height - 2.0)),
+                            0.0,
+                            palette.cursor,
+                        );
+                    }
                 }
             }
         }
@@ -651,11 +1108,16 @@ impl EditorPane {
         let painter = ui.painter_at(gutter_rect);
         painter.rect_filled(gutter_rect, 0.0, palette.gutter_bg);
         let line_count = self.buf.editor_line_count();
-        let first_row = (scroll_y / row_height).floor().max(0.0) as usize;
+        let total_vis = self.total_visual_rows();
+        let first_vis = (scroll_y / row_height).floor().max(0.0) as usize;
         let visible_rows = ((gutter_rect.height() / row_height).ceil() as usize) + 2;
-        let end_row = (first_row + visible_rows).min(line_count);
-        for row in first_row..end_row {
-            let y = gutter_rect.top() + (row as f64 * row_height as f64 - scroll_y as f64) as f32;
+        let end_vis = (first_vis + visible_rows).min(total_vis);
+        for vis_row in first_vis..end_vis {
+            let (row, seg_idx) = self.wrap_layout.visual_row_to_line(vis_row, line_count);
+            if seg_idx != 0 {
+                continue;
+            }
+            let y = gutter_rect.top() + (vis_row as f64 * row_height as f64 - scroll_y as f64) as f32;
             let color = if focused && row == self.cursor.line {
                 palette.editor_text
             } else {
@@ -691,11 +1153,21 @@ impl EditorPane {
         scroll_y: f32,
         row_height: f32,
         font_id: &FontId,
+        wrap_width: Option<usize>,
     ) {
         let Some(pointer_pos) = response.interact_pointer_pos() else {
             return;
         };
-        let pos = self.screen_to_pos(ui, pointer_pos, clip_rect, scroll_x, scroll_y, row_height, font_id);
+        let pos = self.screen_to_pos(
+            ui,
+            pointer_pos,
+            clip_rect,
+            scroll_x,
+            scroll_y,
+            row_height,
+            font_id,
+            wrap_width,
+        );
         let shift = ui.input(|i| i.modifiers.shift);
         // Check explicit primary-button states so Space/Enter do not trigger egui's synthetic click.
         if response.triple_clicked_by(PointerButton::Primary) {
@@ -717,7 +1189,11 @@ impl EditorPane {
                 // Anchor at the original press origin rather than the post-threshold drag position.
                 let origin = ui
                     .input(|i| i.pointer.press_origin())
-                    .map(|p| self.screen_to_pos(ui, p, clip_rect, scroll_x, scroll_y, row_height, font_id))
+                    .map(|p| {
+                        self.screen_to_pos(
+                            ui, p, clip_rect, scroll_x, scroll_y, row_height, font_id, wrap_width,
+                        )
+                    })
                     .unwrap_or(self.cursor);
                 self.anchor = Some(origin);
             }
@@ -749,23 +1225,36 @@ impl EditorPane {
         scroll_y: f32,
         row_height: f32,
         font_id: &FontId,
+        wrap_width: Option<usize>,
     ) -> Pos {
-        let max_line = self.buf.editor_line_count().saturating_sub(1);
-        let line = ((screen_pos.y - clip_rect.top() + scroll_y) / row_height)
+        let line_count = self.buf.editor_line_count();
+        let total_vis = self.total_visual_rows();
+        let vis_row = ((screen_pos.y - clip_rect.top() + scroll_y) / row_height)
             .floor()
             .max(0.0) as usize;
-        let line = line.min(max_line);
+        let vis_row = vis_row.min(total_vis.saturating_sub(1));
+        let (line, seg_idx) = self.wrap_layout.visual_row_to_line(vis_row, line_count);
         let local_x = (screen_pos.x - clip_rect.left() - TEXT_LEFT_PAD + scroll_x).max(0.0);
+        let seg_start_vis = wrap_width.map_or(0, |w| seg_idx * w);
         let col = if let Some(entry) = self.galley_cache.get(&line) {
-            let vis = entry
-                .galley
-                .cursor_from_pos(vec2(local_x, row_height * 0.5))
-                .ccursor
-                .index;
-            entry.tab_map.as_ref().map_or(vis, |m| m.vis_to_raw(vis))
+            if let Some(galley) = entry.segments.get(&seg_idx) {
+                let col_in_seg = galley
+                    .cursor_from_pos(vec2(local_x, row_height * 0.5))
+                    .ccursor
+                    .index;
+                let vis = seg_start_vis + col_in_seg;
+                entry.tab_map.as_ref().map_or(vis, |m| m.vis_to_raw(vis))
+            } else {
+                let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M')).max(4.0);
+                let est = (local_x / char_w).round() as usize;
+                let vis = seg_start_vis + wrap_width.map_or(est, |w| est.min(w));
+                entry.tab_map.as_ref().map_or(vis, |m| m.vis_to_raw(vis))
+            }
         } else {
             let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M')).max(4.0);
-            (local_x / char_w).round() as usize
+            let est = (local_x / char_w).round() as usize;
+            let vis = seg_start_vis + wrap_width.map_or(est, |w| est.min(w));
+            line_vis_to_raw_col(&self.buf, line, vis)
         };
         self.buf.clamp_pos(Pos { line, col })
     }
@@ -973,6 +1462,7 @@ impl EditorPane {
         self.cursor = self
             .buf
             .replace_chars(start..end, text, self.cursor, self.anchor, group);
+        self.wrap_layout.sync_current(&self.buf);
         self.anchor = None;
         self.desired_col = None;
         self.pending_scroll_to_cursor = true;
@@ -984,6 +1474,7 @@ impl EditorPane {
             self.cursor = self
                 .buf
                 .replace_chars(range, "", self.cursor, self.anchor, EditGroup::Discrete);
+            self.wrap_layout.sync_current(&self.buf);
             self.anchor = None;
             self.desired_col = None;
             self.pending_scroll_to_cursor = true;
@@ -1017,6 +1508,7 @@ impl EditorPane {
         self.cursor = self
             .buf
             .replace_chars(start..end, "", self.cursor, self.anchor, group);
+        self.wrap_layout.sync_current(&self.buf);
         self.anchor = None;
         self.desired_col = None;
         self.pending_scroll_to_cursor = true;
@@ -1051,6 +1543,7 @@ impl EditorPane {
         self.cursor = self
             .buf
             .replace_chars(start..end, "", self.cursor, self.anchor, group);
+        self.wrap_layout.sync_current(&self.buf);
         self.anchor = None;
         self.desired_col = None;
         self.pending_scroll_to_cursor = true;
@@ -1091,6 +1584,45 @@ impl EditorPane {
         }
     }
 
+    fn cursor_visual_location(&self, wrap_width: Option<usize>) -> (usize, usize, usize) {
+        let (vis_col, vis_len) = line_raw_to_vis_col(&self.buf, self.cursor.line, self.cursor.col);
+        let (seg_idx, col_in_seg) = vis_col_to_segment(vis_col, vis_len, wrap_width);
+        let vis_row = self.line_to_visual_start(self.cursor.line) + seg_idx;
+        (vis_row, seg_idx, col_in_seg)
+    }
+
+    fn pos_for_visual_row(&self, target_vis_row: usize, want_col_in_seg: usize) -> Pos {
+        let line_count = self.buf.editor_line_count();
+        let (line, seg_idx) = self.wrap_layout.visual_row_to_line(target_vis_row, line_count);
+        match self.wrap_layout.wrap_width {
+            None => Pos {
+                line,
+                col: want_col_in_seg.min(self.buf.line_len_chars(line)),
+            },
+            Some(width) => {
+                let vis_len = line_visual_len(&self.buf, line);
+                let num_segs = vis_len.max(1).div_ceil(width);
+                let seg_start = seg_idx * width;
+                let max_vis = if seg_idx + 1 < num_segs {
+                    seg_start + width - 1
+                } else {
+                    vis_len
+                };
+                let target_vis = (seg_start + want_col_in_seg).min(max_vis);
+                let mut col = line_vis_to_raw_col(&self.buf, line, target_vis);
+                // If a tab straddles a wrap boundary, advance past it so vertical
+                // navigation into a continuation segment stays on that segment.
+                if seg_idx > 0 {
+                    let (actual_vis, _) = line_raw_to_vis_col(&self.buf, line, col);
+                    if actual_vis < seg_start {
+                        col = (col + 1).min(self.buf.line_len_chars(line));
+                    }
+                }
+                Pos { line, col }
+            }
+        }
+    }
+
     fn move_page(
         &mut self,
         direction: isize,
@@ -1099,51 +1631,44 @@ impl EditorPane {
         base_scroll_y: &mut f32,
         extend_selection: bool,
     ) {
-        let page_lines = (viewport_height / row_height).floor().max(1.0) as usize;
-        let line_count = self.buf.editor_line_count();
-        let max_line = line_count.saturating_sub(1);
-        let max_y = (line_count as f32 * row_height - viewport_height).max(0.0);
-        let delta_px = direction as f32 * page_lines as f32 * row_height;
+        let page_rows = (viewport_height / row_height).floor().max(1.0) as usize;
+        let total_vis = self.total_visual_rows();
+        let max_vis = total_vis.saturating_sub(1);
+        let max_y = (total_vis as f32 * row_height - viewport_height).max(0.0);
+        let delta_px = direction as f32 * page_rows as f32 * row_height;
         let prev_scroll = *base_scroll_y;
         let new_scroll = (prev_scroll + delta_px).clamp(0.0, max_y);
         *base_scroll_y = new_scroll;
 
+        let wrap_width = self.wrap_layout.wrap_width;
+        let (cur_vis_row, _, cur_col_in_seg) = self.cursor_visual_location(wrap_width);
         let cur_first = (prev_scroll / row_height).floor().max(0.0) as usize;
-        let want_col = self.desired_col.unwrap_or(self.cursor.col);
-        let cursor_in_view = self.cursor.line >= cur_first && self.cursor.line <= cur_first + page_lines;
-        let target_line = if cursor_in_view {
-            (self.cursor.line as isize + direction * page_lines as isize).clamp(0, max_line as isize)
-                as usize
+        let want_col = self
+            .desired_col
+            .unwrap_or(if wrap_width.is_some() { cur_col_in_seg } else { self.cursor.col });
+        let cursor_in_view = cur_vis_row >= cur_first && cur_vis_row <= cur_first + page_rows;
+        let target_vis_row = if cursor_in_view {
+            (cur_vis_row as isize + direction * page_rows as isize).clamp(0, max_vis as isize) as usize
         } else {
-            ((new_scroll / row_height).floor().max(0.0) as usize).min(max_line)
+            ((new_scroll / row_height).floor().max(0.0) as usize).min(max_vis)
         };
-        let target_col = want_col.min(self.buf.line_len_chars(target_line));
-        self.move_cursor(
-            Pos {
-                line: target_line,
-                col: target_col,
-            },
-            extend_selection,
-            false,
-        );
+        let target = self.pos_for_visual_row(target_vis_row, want_col);
+        self.move_cursor(target, extend_selection, false);
         self.desired_col = Some(want_col);
         self.set_scroll_y(new_scroll);
         self.pending_scroll_to_cursor = false;
     }
 
     fn move_vertical(&mut self, delta: isize, extend_selection: bool) {
-        let want_col = self.desired_col.unwrap_or(self.cursor.col);
-        let max_line = self.buf.editor_line_count().saturating_sub(1) as isize;
-        let next_line = (self.cursor.line as isize + delta).clamp(0, max_line) as usize;
-        let next_col = want_col.min(self.buf.line_len_chars(next_line));
-        self.move_cursor(
-            Pos {
-                line: next_line,
-                col: next_col,
-            },
-            extend_selection,
-            false,
-        );
+        let wrap_width = self.wrap_layout.wrap_width;
+        let (cur_vis_row, _, cur_col_in_seg) = self.cursor_visual_location(wrap_width);
+        let want_col = self
+            .desired_col
+            .unwrap_or(if wrap_width.is_some() { cur_col_in_seg } else { self.cursor.col });
+        let max_vis = self.total_visual_rows().saturating_sub(1) as isize;
+        let next_vis_row = (cur_vis_row as isize + delta).clamp(0, max_vis) as usize;
+        let target = self.pos_for_visual_row(next_vis_row, want_col);
+        self.move_cursor(target, extend_selection, false);
         self.desired_col = Some(want_col);
     }
 
@@ -1168,8 +1693,10 @@ impl EditorPane {
         viewport_height: f32,
         viewport_width: f32,
         char_w: f32,
+        wrap_width: Option<usize>,
     ) {
-        let top = self.cursor.line as f32 * row_height;
+        let (vis_row, seg_idx, col_in_seg) = self.cursor_visual_location(wrap_width);
+        let top = vis_row as f32 * row_height;
         let bottom = top + row_height;
         if top < self.scroll_y {
             self.set_scroll_y(top);
@@ -1179,7 +1706,8 @@ impl EditorPane {
         let cursor_x = self
             .galley_cache
             .get(&self.cursor.line)
-            .map_or(self.cursor.col as f32 * char_w, |entry| col_to_x(entry, self.cursor.col));
+            .and_then(|entry| entry.segments.get(&seg_idx))
+            .map_or(col_in_seg as f32 * char_w, |galley| seg_col_to_x(galley, col_in_seg));
         let margin = char_w * 4.0;
         if cursor_x < self.scroll_x {
             self.set_scroll_x((cursor_x - margin).max(0.0));
@@ -1200,13 +1728,17 @@ impl EditorPane {
     }
 }
 
-fn col_to_x(entry: &CachedGalley, raw_col: usize) -> f32 {
-    let vis_col = entry
-        .tab_map
-        .as_ref()
-        .map_or(raw_col, |map| map.raw_to_vis(raw_col));
-    let cursor = entry.galley.from_ccursor(CCursor::new(vis_col));
-    entry.galley.pos_from_cursor(&cursor).min.x
+impl CachedLine {
+    fn raw_to_vis(&self, raw_col: usize) -> usize {
+        self.tab_map
+            .as_ref()
+            .map_or(raw_col, |map| map.raw_to_vis(raw_col))
+    }
+}
+
+fn seg_col_to_x(galley: &Galley, col_in_seg: usize) -> f32 {
+    let cursor = galley.from_ccursor(CCursor::new(col_in_seg));
+    galley.pos_from_cursor(&cursor).min.x
 }
 
 fn expand_tabs(raw: &str) -> (String, TabMap, Vec<usize>) {
@@ -1221,7 +1753,7 @@ fn expand_tabs(raw: &str) -> (String, TabMap, Vec<usize>) {
         raw_byte_to_vis[byte_idx] = vis.len();
         raw_char_to_vis.push(vis_col);
         if ch == '\t' {
-            let spaces = TAB_WIDTH - (vis_col % TAB_WIDTH);
+            let spaces = tab_advance(vis_col);
             for _ in 0..spaces {
                 vis.push(' ');
                 vis_char_to_raw.push(raw_col);
@@ -1251,20 +1783,26 @@ fn expand_tabs(raw: &str) -> (String, TabMap, Vec<usize>) {
     )
 }
 
-fn build_line_layout_job(
+#[allow(clippy::too_many_arguments)]
+fn build_line_layout_jobs(
     raw: &str,
     syntax_spans: &[(Range<usize>, Color32)],
     inline_spans: &[(Range<usize>, Color32)],
     search_span: Option<&Range<usize>>,
     font_id: &FontId,
     palette: &Palette,
-) -> (LayoutJob, Option<TabMap>) {
+    wrap_width: Option<usize>,
+    seg_range: Range<usize>,
+) -> (Vec<(usize, LayoutJob)>, Option<TabMap>, usize) {
     let (text, tab_map, byte_map) = if raw.contains('\t') {
         let (vis, map, bmap) = expand_tabs(raw);
         (vis, Some(map), Some(bmap))
     } else {
         (raw.to_owned(), None, None)
     };
+    let vis_len = tab_map
+        .as_ref()
+        .map_or_else(|| text.chars().count(), |m| m.vis_char_to_raw.len().saturating_sub(1));
     let map_range = |r: &Range<usize>| -> Range<usize> {
         let s = floor_char_boundary(raw, r.start);
         let e = floor_char_boundary(raw, r.end).max(s);
@@ -1286,18 +1824,107 @@ fn build_line_layout_job(
         .collect();
     let mapped_search = search_span.map(map_range).filter(|r| !r.is_empty());
 
-    let mut cuts = Vec::with_capacity(2 + mapped_syntax.len() * 2 + mapped_inline.len() * 2 + 2);
+    let seg_byte_ranges: Vec<(usize, Range<usize>)> = match wrap_width {
+        None => vec![(0, 0..text.len())],
+        Some(width) => {
+            let num_segs = vis_len.max(1).div_ceil(width);
+            let start_seg = seg_range.start.min(num_segs);
+            let end_seg = seg_range.end.min(num_segs);
+            if start_seg >= end_seg {
+                Vec::new()
+            } else if num_segs == 1 {
+                vec![(0, 0..text.len())]
+            } else {
+                slice_char_segments(&text, width, start_seg..end_seg)
+            }
+        }
+    };
+
+    let jobs = seg_byte_ranges
+        .into_iter()
+        .map(|(seg_idx, byte_range)| {
+            let job = build_segment_layout_job(
+                &text[byte_range.clone()],
+                byte_range.start,
+                &mapped_syntax,
+                &mapped_inline,
+                mapped_search.as_ref(),
+                font_id,
+                palette,
+            );
+            (seg_idx, job)
+        })
+        .collect();
+
+    (jobs, tab_map, vis_len)
+}
+
+fn slice_char_segments(text: &str, width: usize, seg_range: Range<usize>) -> Vec<(usize, Range<usize>)> {
+    let mut out = Vec::with_capacity(seg_range.len());
+    let first_char = seg_range.start * width;
+    let last_char = seg_range.end * width;
+    let mut cur_seg = seg_range.start;
+    let mut cur_start_byte: Option<usize> = (first_char == 0).then_some(0);
+    for (char_idx, (byte_idx, _)) in text.char_indices().enumerate() {
+        if char_idx == first_char && cur_start_byte.is_none() {
+            cur_start_byte = Some(byte_idx);
+        } else if char_idx > first_char && (char_idx - first_char) % width == 0 {
+            if let Some(sb) = cur_start_byte {
+                out.push((cur_seg, sb..byte_idx));
+                cur_seg += 1;
+            }
+            if char_idx >= last_char {
+                cur_start_byte = None;
+                break;
+            }
+            cur_start_byte = Some(byte_idx);
+        }
+    }
+    if let Some(sb) = cur_start_byte {
+        if cur_seg < seg_range.end {
+            out.push((cur_seg, sb..text.len()));
+        }
+    }
+    out
+}
+
+fn build_segment_layout_job(
+    seg_text: &str,
+    seg_offset: usize,
+    mapped_syntax: &[(Range<usize>, Color32)],
+    mapped_inline: &[(Range<usize>, Color32)],
+    mapped_search: Option<&Range<usize>>,
+    font_id: &FontId,
+    palette: &Palette,
+) -> LayoutJob {
+    let seg_end = seg_offset + seg_text.len();
+    let clip = |r: &Range<usize>| -> Option<Range<usize>> {
+        let s = r.start.max(seg_offset);
+        let e = r.end.min(seg_end);
+        (s < e).then(|| (s - seg_offset)..(e - seg_offset))
+    };
+    let syn: Vec<(Range<usize>, Color32)> = mapped_syntax
+        .iter()
+        .filter_map(|(r, c)| clip(r).map(|cr| (cr, *c)))
+        .collect();
+    let inl: Vec<(Range<usize>, Color32)> = mapped_inline
+        .iter()
+        .filter_map(|(r, c)| clip(r).map(|cr| (cr, *c)))
+        .collect();
+    let srch = mapped_search.and_then(clip);
+
+    let mut cuts = Vec::with_capacity(2 + syn.len() * 2 + inl.len() * 2 + 2);
     cuts.push(0);
-    cuts.push(text.len());
-    for (r, _) in &mapped_syntax {
+    cuts.push(seg_text.len());
+    for (r, _) in &syn {
         cuts.push(r.start);
         cuts.push(r.end);
     }
-    for (r, _) in &mapped_inline {
+    for (r, _) in &inl {
         cuts.push(r.start);
         cuts.push(r.end);
     }
-    if let Some(sr) = &mapped_search {
+    if let Some(sr) = &srch {
         cuts.push(sr.start);
         cuts.push(sr.end);
     }
@@ -1305,7 +1932,7 @@ fn build_line_layout_job(
     cuts.dedup();
 
     let mut job = LayoutJob {
-        text,
+        text: seg_text.to_owned(),
         ..Default::default()
     };
     job.wrap.max_width = f32::INFINITY;
@@ -1317,24 +1944,23 @@ fn build_line_layout_job(
         if start >= end {
             continue;
         }
-        while syn_idx < mapped_syntax.len() && mapped_syntax[syn_idx].0.end <= start {
+        while syn_idx < syn.len() && syn[syn_idx].0.end <= start {
             syn_idx += 1;
         }
-        while inl_idx < mapped_inline.len() && mapped_inline[inl_idx].0.end <= start {
+        while inl_idx < inl.len() && inl[inl_idx].0.end <= start {
             inl_idx += 1;
         }
-        let fg = mapped_syntax
+        let fg = syn
             .get(syn_idx)
             .filter(|(r, _)| r.start <= start && end <= r.end)
             .map_or(palette.editor_text, |(_, c)| *c);
-        let bg = if mapped_search
+        let bg = if srch
             .as_ref()
             .is_some_and(|sr| sr.start <= start && end <= sr.end)
         {
             palette.search_match_bg
         } else {
-            mapped_inline
-                .get(inl_idx)
+            inl.get(inl_idx)
                 .filter(|(r, _)| r.start <= start && end <= r.end)
                 .map_or(Color32::TRANSPARENT, |(_, c)| *c)
         };
@@ -1349,7 +1975,7 @@ fn build_line_layout_job(
             },
         });
     }
-    (job, tab_map)
+    job
 }
 
 fn hash_row_decoration(inline: &[(Range<usize>, Color32)], search: Option<&Range<usize>>) -> u64 {
@@ -1372,12 +1998,13 @@ mod tests {
     use super::*;
     use eframe::egui::{CentralPanel, PointerButton, RawInput};
 
-    fn run_pane_frame(
+    fn run_pane_frame_with_opts(
         ctx: &egui::Context,
         pane: &mut EditorPane,
         id: Id,
         raw_input: RawInput,
         request_focus: bool,
+        view_opts: EditorViewOptions,
     ) -> PaneRenderOutput {
         let mut out = None;
         let _ = ctx.run(raw_input, |ctx| {
@@ -1385,12 +2012,37 @@ mod tests {
             let font_id = FontId::monospace(13.0);
             CentralPanel::default().show(ctx, |ui| {
                 let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
-                out = Some(pane.show(ui, id, &font_id, 0, &palette, rect, request_focus, |_| {
-                    RowDecoration::default()
-                }));
+                out = Some(pane.show(
+                    ui,
+                    id,
+                    &font_id,
+                    0,
+                    view_opts,
+                    &palette,
+                    rect,
+                    request_focus,
+                    |_| RowDecoration::default(),
+                ));
             });
         });
         out.unwrap()
+    }
+
+    fn run_pane_frame(
+        ctx: &egui::Context,
+        pane: &mut EditorPane,
+        id: Id,
+        raw_input: RawInput,
+        request_focus: bool,
+    ) -> PaneRenderOutput {
+        run_pane_frame_with_opts(
+            ctx,
+            pane,
+            id,
+            raw_input,
+            request_focus,
+            EditorViewOptions::default(),
+        )
     }
 
     fn key_event(key: Key) -> Event {
@@ -1533,5 +2185,128 @@ mod tests {
         assert!(out2.focused);
         assert!(!out2.edited);
         assert_eq!(pane2.buf.rope().to_string(), "keep");
+    }
+
+    #[test]
+    fn hard_wrap_computes_visual_rows_navigation_and_fractional_line_inverse() {
+        let ctx = egui::Context::default();
+        let id = Id::new("test_editor_wrap");
+        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
+        // Line 0: 25 chars -> 3 visual rows at width 10; Line 1: 10 chars -> 1 visual row; Line 2: 5 chars -> 1 visual row.
+        pane.set_buffer(
+            TextBuffer::from_str_content("0123456789abcdefghij12345\nexact10chr\nshort"),
+            None,
+        );
+        let opts = EditorViewOptions {
+            wrap_lines: true,
+            wrap_width: 10,
+            show_line_numbers: false,
+        };
+        let out = run_pane_frame_with_opts(&ctx, &mut pane, id, RawInput::default(), true, opts);
+        // Without line numbers, text viewport starts at the pane's left edge.
+        assert_eq!(out.viewport_rect.left(), 0.0);
+        assert_eq!(pane.total_visual_rows(), 5);
+        assert_eq!(pane.line_to_visual_start(0), 0);
+        assert_eq!(pane.line_to_visual_start(1), 3);
+        assert_eq!(pane.line_to_visual_start(2), 4);
+        assert_eq!(pane.line_to_visual_start(3), 5);
+
+        // Fractional line <-> visual row round-trip across wrapped segments.
+        for v in [0.0f32, 0.5, 1.5, 2.5, 3.5, 4.5] {
+            let line_f = pane.visual_row_to_fractional_line(v);
+            let round = pane.fractional_line_to_visual_row(line_f);
+            assert!((round - v).abs() < 1e-4, "v={v} -> line_f={line_f} -> round={round}");
+        }
+
+        // ArrowDown steps through wrapped segments of line 0 before entering line 1.
+        pane.cursor = Pos { line: 0, col: 3 };
+        let down = RawInput {
+            events: vec![key_event(Key::ArrowDown)],
+            ..Default::default()
+        };
+        run_pane_frame_with_opts(&ctx, &mut pane, id, down, false, opts);
+        assert_eq!(pane.cursor, Pos { line: 0, col: 13 });
+
+        let down2 = RawInput {
+            events: vec![key_event(Key::ArrowDown)],
+            ..Default::default()
+        };
+        run_pane_frame_with_opts(&ctx, &mut pane, id, down2, false, opts);
+        assert_eq!(pane.cursor, Pos { line: 0, col: 23 });
+
+        let down3 = RawInput {
+            events: vec![key_event(Key::ArrowDown)],
+            ..Default::default()
+        };
+        run_pane_frame_with_opts(&ctx, &mut pane, id, down3, false, opts);
+        assert_eq!(pane.cursor, Pos { line: 1, col: 3 });
+
+        // ArrowUp from EOL of exact-10-char line moves to the last segment of line 0.
+        pane.cursor = Pos { line: 1, col: 10 };
+        pane.desired_col = None;
+        let up = RawInput {
+            events: vec![key_event(Key::ArrowUp)],
+            ..Default::default()
+        };
+        run_pane_frame_with_opts(&ctx, &mut pane, id, up, false, opts);
+        assert_eq!(pane.cursor, Pos { line: 0, col: 25 });
+    }
+
+    #[test]
+    fn hard_wrap_handles_multibyte_utf8_tabs_and_same_frame_edit_then_nav() {
+        // Multi-byte UTF-8 segment slicing preserves char boundaries.
+        let utf8 = "αβγδεζηθικλμ";
+        let segs = slice_char_segments(utf8, 5, 0..3);
+        let pieces: Vec<&str> = segs.into_iter().map(|(_, r)| &utf8[r]).collect();
+        assert_eq!(pieces, vec!["αβγδε", "ζηθικ", "λμ"]);
+
+        // Wrap-straddling tab: 8 ASCII chars + '\t' (vis cols 8..12) + "xy" (vis cols 12..14) at width 10.
+        let ctx = egui::Context::default();
+        let id = Id::new("test_editor_wrap_tab");
+        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
+        pane.set_buffer(TextBuffer::from_str_content("12345678\txy\nnext"), None);
+        let opts = EditorViewOptions {
+            wrap_lines: true,
+            wrap_width: 10,
+            show_line_numbers: true,
+        };
+        run_pane_frame_with_opts(&ctx, &mut pane, id, RawInput::default(), true, opts);
+        assert_eq!(pane.total_visual_rows(), 3);
+
+        // ArrowDown from start of seg 0 lands on seg 1 past the straddling tab (raw col 9 = 'x').
+        pane.cursor = Pos { line: 0, col: 0 };
+        let down = RawInput {
+            events: vec![key_event(Key::ArrowDown)],
+            ..Default::default()
+        };
+        run_pane_frame_with_opts(&ctx, &mut pane, id, down, false, opts);
+        assert_eq!(pane.cursor, Pos { line: 0, col: 9 });
+
+        // ArrowUp from line 1 col 0 lands on seg 1 (not skipping back to seg 0).
+        pane.cursor = Pos { line: 1, col: 0 };
+        pane.desired_col = None;
+        let up = RawInput {
+            events: vec![key_event(Key::ArrowUp)],
+            ..Default::default()
+        };
+        run_pane_frame_with_opts(&ctx, &mut pane, id, up, false, opts);
+        assert_eq!(pane.cursor, Pos { line: 0, col: 9 });
+
+        // Same-frame edit creating a new wrapped segment followed immediately by ArrowDown.
+        let mut pane2 = EditorPane::new("test2".into(), None, None, false, ThemeId::Dark);
+        pane2.set_buffer(TextBuffer::from_str_content("short"), None);
+        let id2 = Id::new("test_editor_same_frame_wrap");
+        run_pane_frame_with_opts(&ctx, &mut pane2, id2, RawInput::default(), true, opts);
+        let edit_then_down = RawInput {
+            events: vec![
+                Event::Text("0123456789".into()),
+                key_event(Key::Home),
+                key_event(Key::ArrowDown),
+            ],
+            ..Default::default()
+        };
+        run_pane_frame_with_opts(&ctx, &mut pane2, id2, edit_then_down, false, opts);
+        assert_eq!(pane2.total_visual_rows(), 2);
+        assert_eq!(pane2.cursor, Pos { line: 0, col: 10 });
     }
 }

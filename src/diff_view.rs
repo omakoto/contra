@@ -14,9 +14,11 @@ use rayon::prelude::*;
 
 use crate::diff_engine::{
     compute_inline_diff, count_three_way_conflicts, map_line_across_chunks, visible_chunk_indices,
-    ChunkKind, DiffAlgorithmChoice, DiffChunk, DiffOptions, DiffWorker, InlineDiff,
+    ChunkKind, DiffAlgorithmChoice, DiffChunk, DiffOptions, DiffWorker, InlineDiff, WhitespaceMode,
 };
-use crate::editor_pane::{editor_row_height, EditorPane, PaneRenderOutput, RowDecoration};
+use crate::editor_pane::{
+    editor_row_height, EditorPane, EditorViewOptions, PaneRenderOutput, RowDecoration,
+};
 use crate::git_vcs::read_git_blob;
 use crate::settings::FileDiffSettings;
 use crate::text_buf::{LoadOutcome, TextBuffer};
@@ -97,7 +99,9 @@ enum TabShortcut {
 #[derive(Default)]
 struct CachedDiffMap {
     generation: u64,
-    total_lines: usize,
+    pane_revision: u64,
+    wrap_width: Option<usize>,
+    total_vis_rows: usize,
     buckets_len: usize,
     runs: Vec<(usize, usize, ChunkVisual)>,
 }
@@ -209,6 +213,8 @@ pub struct FileDiffTab {
     last_scroll_x: Vec<f32>,
     last_row_height: f32,
     last_viewport_h: f32,
+    last_wrap_width: Option<usize>,
+    layout_initialized: bool,
     find_open: bool,
     find_focus_pending: bool,
     find_input_focused: bool,
@@ -268,7 +274,7 @@ impl FileDiffTab {
 
         let options = DiffOptions {
             algorithm: prefs.algorithm,
-            ignore_whitespace: prefs.ignore_whitespace,
+            whitespace_mode: prefs.ignore_whitespace,
         };
         let focused_pane = if pane_count == 3 {
             1
@@ -306,6 +312,8 @@ impl FileDiffTab {
             last_scroll_x: vec![0.0; pane_count],
             last_row_height: 17.0,
             last_viewport_h: 400.0,
+            last_wrap_width: None,
+            layout_initialized: false,
             find_open: false,
             find_focus_pending: false,
             find_input_focused: false,
@@ -326,6 +334,15 @@ impl FileDiffTab {
             format!("*{}", self.title)
         } else {
             self.title.clone()
+        }
+    }
+
+    pub fn set_whitespace_mode(&mut self, mode: WhitespaceMode) {
+        if self.options.whitespace_mode != mode {
+            self.options.whitespace_mode = mode;
+            if !self.is_loading() {
+                self.schedule_diff(Duration::ZERO);
+            }
         }
     }
 
@@ -827,6 +844,7 @@ impl FileDiffTab {
                     chunk.left.clone(),
                     self.panes[pair_idx + 1].buf.rope(),
                     chunk.right.clone(),
+                    self.options.whitespace_mode,
                 );
                 self.view.inline_cache.insert(key, inline);
             });
@@ -836,13 +854,14 @@ impl FileDiffTab {
     fn prefs(&self) -> FileDiffSettings {
         FileDiffSettings {
             algorithm: self.options.algorithm,
-            ignore_whitespace: self.options.ignore_whitespace,
+            ignore_whitespace: self.options.whitespace_mode,
             show_inline: self.view.show_inline,
             lock_scroll: self.lock_scroll,
             find_case_sensitive: self.find_case_sensitive,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -850,6 +869,7 @@ impl FileDiffTab {
         palette: &Palette,
         font_size: f32,
         font_generation: u64,
+        view_opts: EditorViewOptions,
         shortcuts_enabled: bool,
     ) {
         let pane_count = self.panes.len();
@@ -873,47 +893,80 @@ impl FileDiffTab {
 
         let font_id = FontId::monospace(font_size);
         let est_row_h = editor_row_height(ui, &font_id);
-        if (est_row_h - self.last_row_height).abs() > 0.01 && self.last_row_height > 0.0 {
+        let active_wrap = view_opts.active_wrap_width();
+        let row_h_changed = (est_row_h - self.last_row_height).abs() > 0.01 && self.last_row_height > 0.0;
+        let wrap_changed = active_wrap != self.last_wrap_width;
+        if self.layout_initialized && (row_h_changed || wrap_changed) {
             let old_h = self.last_row_height;
             let bias = self.last_viewport_h * 0.35;
             if self.lock_scroll {
                 let src = self.focused_pane.min(pane_count.saturating_sub(1));
-                let src_anchor = (self.panes[src].scroll_y + bias) / old_h;
-                let set_anchor = |pane: &mut EditorPane, anchor: f32, view_h: f32| {
-                    let max_y = (pane.buf.editor_line_count() as f32 * est_row_h - view_h).max(0.0);
-                    pane.set_scroll_y((anchor * est_row_h - bias).clamp(0.0, max_y));
+                let at_top = self.panes[src].scroll_y <= 0.5;
+                let src_anchor = if at_top {
+                    0.0
+                } else {
+                    self.panes[src]
+                        .visual_row_to_fractional_line((self.panes[src].scroll_y + bias) / old_h)
                 };
-                set_anchor(&mut self.panes[src], src_anchor, self.last_viewport_h);
+                for pane in &mut self.panes {
+                    pane.sync_wrap_layout(view_opts);
+                }
+                let set_anchor = |pane: &mut EditorPane, anchor: f32, view_h: f32, pin_top: bool| {
+                    if pin_top {
+                        pane.set_scroll_y(0.0);
+                    } else {
+                        let vis_row = pane.fractional_line_to_visual_row(anchor);
+                        let max_y = (pane.total_visual_rows() as f32 * est_row_h - view_h).max(0.0);
+                        pane.set_scroll_y((vis_row * est_row_h - bias).clamp(0.0, max_y));
+                    }
+                };
+                set_anchor(&mut self.panes[src], src_anchor, self.last_viewport_h, at_top);
                 let mut anchor = src_anchor;
                 for i in (src + 1)..pane_count {
                     anchor = map_line_across_chunks(&self.view.pairs[i - 1], anchor, true);
-                    set_anchor(&mut self.panes[i], anchor, self.last_viewport_h);
+                    set_anchor(&mut self.panes[i], anchor, self.last_viewport_h, at_top && anchor <= 0.0);
                 }
                 anchor = src_anchor;
                 for i in (0..src).rev() {
                     anchor = map_line_across_chunks(&self.view.pairs[i], anchor, false);
-                    set_anchor(&mut self.panes[i], anchor, self.last_viewport_h);
+                    set_anchor(&mut self.panes[i], anchor, self.last_viewport_h, at_top && anchor <= 0.0);
                 }
             } else {
                 for pane in &mut self.panes {
-                    let anchor = (pane.scroll_y + bias) / old_h;
-                    let max_y =
-                        (pane.buf.editor_line_count() as f32 * est_row_h - self.last_viewport_h)
-                            .max(0.0);
-                    pane.set_scroll_y((anchor * est_row_h - bias).clamp(0.0, max_y));
+                    let at_top = pane.scroll_y <= 0.5;
+                    let anchor = if at_top {
+                        0.0
+                    } else {
+                        pane.visual_row_to_fractional_line((pane.scroll_y + bias) / old_h)
+                    };
+                    pane.sync_wrap_layout(view_opts);
+                    if at_top {
+                        pane.set_scroll_y(0.0);
+                    } else {
+                        let vis_row = pane.fractional_line_to_visual_row(anchor);
+                        let max_y =
+                            (pane.total_visual_rows() as f32 * est_row_h - self.last_viewport_h)
+                                .max(0.0);
+                        pane.set_scroll_y((vis_row * est_row_h - bias).clamp(0.0, max_y));
+                    }
                 }
             }
             self.snapshot_scrolls();
+        } else {
+            for pane in &mut self.panes {
+                pane.sync_wrap_layout(view_opts);
+            }
         }
+        self.layout_initialized = true;
         self.last_row_height = est_row_h;
+        self.last_wrap_width = active_wrap;
 
         let visible_ranges: Vec<Range<usize>> = self
             .panes
             .iter()
             .map(|p| {
-                let start = (p.scroll_y / est_row_h).floor().max(0.0) as usize;
-                let count = ((self.last_viewport_h / est_row_h).ceil() as usize) + 4;
-                start..(start + count).min(p.buf.diff_line_count() + 1)
+                let vis = p.visible_logical_lines(p.scroll_y, self.last_viewport_h, est_row_h);
+                vis.start..(vis.end + 2).min(p.buf.diff_line_count() + 1)
             })
             .collect();
         self.ensure_inline_for_visible(&visible_ranges);
@@ -954,6 +1007,7 @@ impl FileDiffTab {
                 pane_id,
                 &font_id,
                 font_generation,
+                view_opts,
                 palette,
                 editor_rect,
                 focus_target == Some(pane_idx),
@@ -1092,12 +1146,19 @@ impl FileDiffTab {
                         }
                     }
                 });
-            if ui
-                .checkbox(&mut self.options.ignore_whitespace, "Ignore whitespace")
-                .changed()
-            {
-                options_changed = true;
-            }
+            ComboBox::from_id_salt(self.id.with("ws_mode"))
+                .selected_text(self.options.whitespace_mode.toolbar_label())
+                .width(136.0)
+                .show_ui(ui, |ui| {
+                    for mode in WhitespaceMode::ALL {
+                        if ui
+                            .selectable_value(&mut self.options.whitespace_mode, mode, mode.label())
+                            .changed()
+                        {
+                            options_changed = true;
+                        }
+                    }
+                });
             ui.checkbox(&mut self.view.show_inline, "Inline diff");
             ui.checkbox(&mut self.lock_scroll, "Lock scroll");
 
@@ -1244,24 +1305,35 @@ impl FileDiffTab {
         );
 
         let chunks = &self.view.pairs[pair_idx];
+        let left_pane = &self.panes[pair_idx];
+        let right_pane = &self.panes[pair_idx + 1];
         let left_scroll = left_out.used_scroll_y;
         let right_scroll = right_out.used_scroll_y;
         let row_h = left_out.row_height;
-        let left_vis = visible_line_window(left_scroll, left_out.viewport_rect.height(), row_h);
-        let right_vis = visible_line_window(right_scroll, right_out.viewport_rect.height(), row_h);
+        let left_vis =
+            left_pane.visible_logical_lines(left_scroll, left_out.viewport_rect.height(), row_h);
+        let right_vis =
+            right_pane.visible_logical_lines(right_scroll, right_out.viewport_rect.height(), row_h);
         let l_idx = visible_chunk_indices(chunks, left_vis, true);
         let r_idx = visible_chunk_indices(chunks, right_vis, false);
 
         let active_pc = self.view.active_nav.and_then(|n| self.view.nav_items.get(n).copied());
-        let left_ro = self.panes[pair_idx].read_only;
-        let right_ro = self.panes[pair_idx + 1].read_only;
+        let left_ro = left_pane.read_only;
+        let right_ro = right_pane.read_only;
         let x0 = rect.left();
         let x1 = rect.right();
 
         for_each_visible_chunk(l_idx, r_idx, |chunk_idx| {
             let chunk = &chunks[chunk_idx];
-            let (ly0, ly1) = chunk_y_span(&chunk.left, left_out.viewport_rect.top(), left_scroll, row_h);
-            let (ry0, ry1) = chunk_y_span(&chunk.right, right_out.viewport_rect.top(), right_scroll, row_h);
+            let (ly0, ly1) =
+                chunk_y_span(left_pane, &chunk.left, left_out.viewport_rect.top(), left_scroll, row_h);
+            let (ry0, ry1) = chunk_y_span(
+                right_pane,
+                &chunk.right,
+                right_out.viewport_rect.top(),
+                right_scroll,
+                row_h,
+            );
             let visual = chunk_visual(chunk, true);
             let active = active_pc == Some((pair_idx, chunk_idx));
             draw_bezier_ribbon(
@@ -1345,18 +1417,30 @@ impl FileDiffTab {
         painter.rect_filled(rect, 0.0, palette.link_map_bg);
         let height = rect.height().max(1.0);
         let buckets_len = height.ceil() as usize;
-        let total_lines_usize = self.panes[pane_idx].buf.editor_line_count().max(1);
-        let total_lines = total_lines_usize as f32;
+        let pane_rev = self.panes[pane_idx].buf.revision();
+        let total_vis_usize = self.panes[pane_idx].total_visual_rows().max(1);
+        let total_vis = total_vis_usize as f32;
 
         let cache = &mut self.diffmap_cache[cache_slot];
         if cache.generation != self.view.applied_generation
-            || cache.total_lines != total_lines_usize
+            || cache.pane_revision != pane_rev
+            || cache.wrap_width != self.last_wrap_width
+            || cache.total_vis_rows != total_vis_usize
             || cache.buckets_len != buckets_len
         {
             cache.generation = self.view.applied_generation;
-            cache.total_lines = total_lines_usize;
+            cache.pane_revision = pane_rev;
+            cache.wrap_width = self.last_wrap_width;
+            cache.total_vis_rows = total_vis_usize;
             cache.buckets_len = buckets_len;
-            cache.runs = rasterize_diffmap(&self.view.pairs[pair_idx], left_side, total_lines, height, buckets_len);
+            cache.runs = rasterize_diffmap(
+                &self.panes[pane_idx],
+                &self.view.pairs[pair_idx],
+                left_side,
+                total_vis,
+                height,
+                buckets_len,
+            );
         }
 
         for &(row, end, kind) in &cache.runs {
@@ -1367,7 +1451,7 @@ impl FileDiffTab {
             painter.rect_filled(r, 0.0, palette.map_color(kind));
         }
 
-        let total_px = (total_lines * out.row_height).max(out.viewport_rect.height());
+        let total_px = (total_vis * out.row_height).max(out.viewport_rect.height());
         let thumb_top = rect.top() + (out.used_scroll_y / total_px) * height;
         let thumb_h = ((out.viewport_rect.height() / total_px) * height).clamp(12.0, height);
         let thumb_rect = Rect::from_min_size(Pos2::new(rect.left(), thumb_top), vec2(rect.width(), thumb_h));
@@ -1412,20 +1496,24 @@ impl FileDiffTab {
         if let Some(src) = moved_y {
             let row_h = outputs[src].row_height;
             let bias = outputs[src].viewport_rect.height() * 0.35;
-            let mut anchor_line = (self.panes[src].scroll_y + bias) / row_h;
+            let src_anchor = self.panes[src]
+                .visual_row_to_fractional_line((self.panes[src].scroll_y + bias) / row_h);
+            let mut anchor_line = src_anchor;
             for (i, out) in outputs.iter().enumerate().skip(src + 1) {
                 anchor_line = map_line_across_chunks(&self.view.pairs[i - 1], anchor_line, true);
-                let target = (anchor_line * out.row_height - out.viewport_rect.height() * 0.35)
+                let vis_row = self.panes[i].fractional_line_to_visual_row(anchor_line);
+                let target = (vis_row * out.row_height - out.viewport_rect.height() * 0.35)
                     .clamp(0.0, out.max_scroll_y);
                 if (self.panes[i].scroll_y - target).abs() > 0.5 {
                     self.panes[i].set_scroll_y(target);
                     adjusted = true;
                 }
             }
-            anchor_line = (self.panes[src].scroll_y + bias) / row_h;
+            anchor_line = src_anchor;
             for (i, out) in outputs.iter().enumerate().take(src).rev() {
                 anchor_line = map_line_across_chunks(&self.view.pairs[i], anchor_line, false);
-                let target = (anchor_line * out.row_height - out.viewport_rect.height() * 0.35)
+                let vis_row = self.panes[i].fractional_line_to_visual_row(anchor_line);
+                let target = (vis_row * out.row_height - out.viewport_rect.height() * 0.35)
                     .clamp(0.0, out.max_scroll_y);
                 if (self.panes[i].scroll_y - target).abs() > 0.5 {
                     self.panes[i].set_scroll_y(target);
@@ -1643,9 +1731,10 @@ fn for_each_visible_chunk(
 }
 
 fn rasterize_diffmap(
+    pane: &EditorPane,
     chunks: &[DiffChunk],
     left_side: bool,
-    total_lines: f32,
+    total_vis_rows: f32,
     height: f32,
     buckets_len: usize,
 ) -> Vec<(usize, usize, ChunkVisual)> {
@@ -1653,8 +1742,10 @@ fn rasterize_diffmap(
     for chunk in chunks {
         let range = chunk.side(left_side);
         let visual = chunk_visual(chunk, left_side);
-        let y0 = ((range.start as f32 / total_lines) * height).floor() as usize;
-        let y1 = (((range.end.max(range.start + 1)) as f32 / total_lines) * height).ceil() as usize;
+        let v0 = pane.line_to_visual_start(range.start);
+        let v1 = pane.line_to_visual_start(range.end.max(range.start + 1));
+        let y0 = ((v0 as f32 / total_vis_rows) * height).floor() as usize;
+        let y1 = ((v1.max(v0 + 1) as f32 / total_vis_rows) * height).ceil() as usize;
         let end = y1.max(y0 + 2).min(buckets_len);
         for slot in &mut buckets[y0.min(buckets_len)..end] {
             if *slot != Some(ChunkVisual::Conflict) {
@@ -1748,18 +1839,20 @@ fn chunk_visual(chunk: &DiffChunk, left_side: bool) -> ChunkVisual {
     }
 }
 
-fn visible_line_window(scroll_y: f32, viewport_h: f32, row_h: f32) -> Range<usize> {
-    let start = (scroll_y / row_h).floor().max(0.0) as usize;
-    let count = ((viewport_h / row_h).ceil() as usize) + 2;
-    start.saturating_sub(1)..(start + count)
-}
-
-fn chunk_y_span(range: &Range<usize>, origin_y: f32, scroll_y: f32, row_h: f32) -> (f32, f32) {
-    let y0 = origin_y + (range.start as f64 * row_h as f64 - scroll_y as f64) as f32;
+fn chunk_y_span(
+    pane: &EditorPane,
+    range: &Range<usize>,
+    origin_y: f32,
+    scroll_y: f32,
+    row_h: f32,
+) -> (f32, f32) {
+    let v0 = pane.line_to_visual_start(range.start);
+    let y0 = origin_y + (v0 as f64 * row_h as f64 - scroll_y as f64) as f32;
     let y1 = if range.is_empty() {
         y0 + 2.0
     } else {
-        origin_y + (range.end as f64 * row_h as f64 - scroll_y as f64) as f32
+        let v1 = pane.line_to_visual_start(range.end);
+        origin_y + (v1 as f64 * row_h as f64 - scroll_y as f64) as f32
     };
     (y0, y1)
 }

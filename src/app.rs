@@ -7,6 +7,7 @@ use eframe::egui::{
 
 use crate::diff_view::{FileDiffTab, PaneSource, PaneSpec};
 use crate::dir_view::{DirDiffTab, DirOpenAction};
+use crate::editor_pane::EditorViewOptions;
 use crate::fonts::{apply_ui_font_size, FontSlot, FontState};
 use crate::git_vcs::{find_repo_root, repo_relative_path, GitEntry, GitStatusKind};
 use crate::settings::{
@@ -163,6 +164,9 @@ struct PrefsSnapshot {
     tree_font_size_bits: u32,
     ui_font_family: Option<String>,
     ui_font_size_bits: u32,
+    wrap_lines: bool,
+    wrap_width: usize,
+    show_line_numbers: bool,
     file_diff: FileDiffSettings,
     dir_diff: DirDiffSettings,
     git_vcs: GitVcsSettings,
@@ -253,6 +257,9 @@ impl MeldApp {
             tree_font_size_bits: self.settings.tree_font_size.to_bits(),
             ui_font_family: self.settings.ui_font_family.clone(),
             ui_font_size_bits: self.settings.ui_font_size.to_bits(),
+            wrap_lines: self.settings.wrap_lines,
+            wrap_width: self.settings.wrap_width,
+            show_line_numbers: self.settings.show_line_numbers,
             file_diff: self.settings.file_diff,
             dir_diff: self.settings.dir_diff,
             git_vcs: self.settings.git_vcs,
@@ -802,6 +809,11 @@ impl eframe::App for MeldApp {
         let mut git_action = None;
         let mut launched = None;
 
+        let editor_view_opts = EditorViewOptions {
+            wrap_lines: self.settings.wrap_lines,
+            wrap_width: self.settings.wrap_width,
+            show_line_numbers: self.settings.show_line_numbers,
+        };
         CentralPanel::default().show(ctx, |ui| {
             ui.add_enabled_ui(!modal_open, |ui| {
                 if let Some(entry) = self.tabs.get_mut(self.active) {
@@ -815,6 +827,7 @@ impl eframe::App for MeldApp {
                             &palette,
                             self.settings.font_size,
                             self.font_generation,
+                            editor_view_opts,
                             tab_shortcuts_enabled,
                         ),
                         Tab::DirDiff(dir_tab) => {
@@ -840,6 +853,7 @@ impl eframe::App for MeldApp {
             });
         });
 
+        let ws_before_dialog = self.settings.file_diff.ignore_whitespace;
         let slider_dragging = if !modal_open {
             let dragging = self.settings_dialog.show(ctx, &mut self.settings, &palette);
             if settings_was_open && !self.settings_dialog.open {
@@ -849,6 +863,14 @@ impl eframe::App for MeldApp {
         } else {
             false
         };
+        if self.settings.file_diff.ignore_whitespace != ws_before_dialog {
+            let mode = self.settings.file_diff.ignore_whitespace;
+            for entry in &mut self.tabs {
+                if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                    file_tab.set_whitespace_mode(mode);
+                }
+            }
+        }
 
         if self.settings.theme != prefs_before.theme {
             self.settings.theme.apply_to_ctx(ctx);

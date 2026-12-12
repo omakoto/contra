@@ -23,19 +23,11 @@ A fast, pure-Rust desktop visual diff and merge tool inspired by Meld, built wit
 
 Requires Rust `1.86+` and standard Linux X11/Wayland/OpenGL runtime libraries (`libGL`/`libEGL`, `libxkbcommon`). Cargo installs the binary into `~/.cargo/bin/meldrs`.
 
-Directly from GitHub (public HTTPS):
+Directly from GitHub:
 
 ```bash
 cargo install --git https://github.com/omakoto/meldrs --locked
 ```
-
-While the repository is private, install over SSH instead:
-
-```bash
-cargo install --git ssh://git@github.com/omakoto/meldrs.git --locked
-```
-
-*(If Cargo's built-in Git client hits auth issues over SSH, add `--config net.git-fetch-with-cli=true`.)*
 
 From a local clone:
 
@@ -165,7 +157,7 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 
 ## Known Gaps & Limitations
 
-- **Basic hand-rolled editing / IME**: Uses a custom `egui` monospace editor rather than a native toolkit text widget (no word wrap, multi-cursor, replace bar, or full platform IME/accessibility integration).
+- **Basic hand-rolled editing / IME**: Uses a custom `egui` monospace editor rather than a native toolkit text widget (no word-boundary soft wrap, multi-cursor, replace bar, or full platform IME/accessibility integration).
 - **2-way directory comparison only**: 3-way folder comparison and mixed `<file> <dir>` arguments are not supported; directory mode is view/open only (no in-tree file copy or delete actions).
 - **Syntax coverage**: Uses `syntect`'s built-in default grammars, which omit several newer languages (such as TOML, TypeScript, Kotlin, and Protobuf). Supporting them would mean adopting `two-face` or loading `.sublime-syntax` files from a user directory / `build.rs`.
 - **Huge single lines**: Syntax highlighting (4 KiB) and inline diffs (16 KiB) are capped, but multi-megabyte single lines (e.g., minified assets) are still expanded and shaped without horizontal truncation, and double-click word selection materializes the line into `Vec<char>`.
@@ -181,7 +173,10 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 
 ## Settings
 
-Open the **Settings** dialog from the top-right tab bar to pick a pre-made theme (`Dark`, `Light`, `Ocean Light`, `Solarized Dark`, `Solarized Light`, `Eighties Dark`, `Mocha Dark`, `High Contrast Dark`) and separate font families and sizes (`8–32 pt`) for the **Editor** (monospace), **Tree view** (directory diff and Git status lists), and **UI** (tabs, toolbars, buttons, dialogs) with live previews.
+Open the **Settings** dialog from the top-right tab bar to configure:
+- **Theme**: Pre-made themes (`Dark`, `Light`, `Ocean Light`, `Solarized Dark`, `Solarized Light`, `Eighties Dark`, `Mocha Dark`, `High Contrast Dark`).
+- **Editor & Diff**: Line numbers on/off (default on), hard line wrapping on/off (default off) with configurable wrap column width (`10–1000` cols, default `100`), and 6 whitespace-ignore modes (`Don't ignore`, `Trailing`, `Leading`, `Leading & trailing`, `Whitespace changes` — ignores ends and collapses internal whitespace runs, and `All whitespace` — ignores all whitespace; also selectable per tab from the diff toolbar).
+- **Fonts**: Separate font families and sizes (`8–32 pt`) for the **Editor** (monospace), **Tree view** (directory diff and Git status lists), and **UI** (tabs, toolbars, buttons, dialogs) with live previews.
 
-Preferences (theme, editor/tree/UI font families and sizes, window size, diff algorithm, ignore-whitespace, inline diff, lock scroll, find case-sensitivity, directory compare/filter options, and Git status filter options) are stored automatically at `$XDG_CONFIG_HOME/meldrs/settings.json` (falling back to `~/.config/meldrs/settings.json`).
+Preferences (theme, editor/tree/UI font families and sizes, line wrapping and wrap width, line-number visibility, window size, diff algorithm, whitespace-ignore mode, inline diff, lock scroll, find case-sensitivity, directory compare/filter options, and Git status filter options) are stored automatically at `$XDG_CONFIG_HOME/meldrs/settings.json` (falling back to `~/.config/meldrs/settings.json`).
 

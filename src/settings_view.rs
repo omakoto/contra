@@ -5,12 +5,14 @@ use eframe::egui::{
     StrokeKind, TextEdit, TextStyle, Ui, Window,
 };
 
+use crate::diff_engine::WhitespaceMode;
 use crate::editor_pane::editor_row_height;
 use crate::fonts::{
     spawn_font_scan, tree_arrow_width, tree_font_metrics, FontCatalog, FontSlot, SystemFont,
 };
 use crate::settings::{
-    settings_path, Settings, DEFAULT_FONT_SIZE, DEFAULT_UI_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE,
+    settings_path, Settings, DEFAULT_FONT_SIZE, DEFAULT_UI_FONT_SIZE, DEFAULT_WRAP_WIDTH,
+    MAX_FONT_SIZE, MAX_WRAP_WIDTH, MIN_FONT_SIZE, MIN_WRAP_WIDTH,
 };
 use crate::theme::{ChunkVisual, Palette, ThemeId};
 
@@ -45,6 +47,12 @@ struct FontListState<'a> {
     scanning: bool,
     scan_error: Option<&'a str>,
     font_error: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SectionInteraction {
+    input_active: bool,
+    slider_dragging: bool,
 }
 
 pub struct SettingsDialog {
@@ -114,7 +122,7 @@ impl SettingsDialog {
         }
     }
 
-    /// Renders the Settings dialog and returns `true` while a font-size slider
+    /// Renders the Settings dialog and returns `true` while any slider
     /// is actively dragged so disk persistence can wait until the drag finishes.
     pub fn show(&mut self, ctx: &egui::Context, settings: &mut Settings, palette: &Palette) -> bool {
         if !self.open {
@@ -151,9 +159,13 @@ impl SettingsDialog {
                         ui.add_space(10.0);
                         ui.separator();
                         ui.add_space(8.0);
-                        let (active, dragging) = self.show_font_section(ui, settings, palette);
-                        filter_active = active;
-                        slider_dragging = dragging;
+                        let editor = show_editor_diff_section(ui, settings);
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        let font = self.show_font_section(ui, settings, palette);
+                        filter_active = editor.input_active || font.input_active;
+                        slider_dragging = editor.slider_dragging || font.slider_dragging;
                     });
                 ui.add_space(8.0);
                 ui.separator();
@@ -193,7 +205,7 @@ impl SettingsDialog {
         ui: &mut Ui,
         settings: &mut Settings,
         palette: &Palette,
-    ) -> (bool, bool) {
+    ) -> SectionInteraction {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Fonts").strong());
             ui.selectable_value(&mut self.font_tab, FontSlot::Editor, "Editor");
@@ -226,15 +238,23 @@ impl SettingsDialog {
         ui.push_id(slot, |ui| {
             let filter_active = show_font_picker(ui, &spec, family, query, &list_state, palette);
             ui.add_space(8.0);
-            let (slider_dragging, slider_active) =
-                show_font_size_row(ui, font_size, spec.default_size);
+            let slider = show_font_size_row(ui, font_size, spec.default_size);
             ui.add_space(10.0);
             match slot {
-                FontSlot::Editor => show_editor_preview(ui, *font_size, palette),
+                FontSlot::Editor => show_editor_preview(
+                    ui,
+                    *font_size,
+                    settings.show_line_numbers,
+                    settings.wrap_lines.then_some(settings.wrap_width),
+                    palette,
+                ),
                 FontSlot::Tree => show_tree_preview(ui, *font_size, palette),
                 FontSlot::Ui => show_ui_preview(ui, palette),
             }
-            (filter_active || slider_active, slider_dragging)
+            SectionInteraction {
+                input_active: filter_active || slider.input_active,
+                slider_dragging: slider.slider_dragging,
+            }
         })
         .inner
     }
@@ -379,7 +399,61 @@ fn show_theme_picker(ui: &mut Ui, selected: &mut ThemeId) {
     });
 }
 
-fn show_font_size_row(ui: &mut Ui, font_size: &mut f32, default_size: f32) -> (bool, bool) {
+fn show_editor_diff_section(ui: &mut Ui, settings: &mut Settings) -> SectionInteraction {
+    ui.label(RichText::new("Editor & Diff").strong());
+    ui.add_space(4.0);
+    ui.checkbox(&mut settings.show_line_numbers, "Show line numbers");
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut settings.wrap_lines, "Wrap lines");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_enabled(
+                    settings.wrap_lines && settings.wrap_width != DEFAULT_WRAP_WIDTH,
+                    egui::Button::new("Reset"),
+                )
+                .clicked()
+            {
+                settings.wrap_width = DEFAULT_WRAP_WIDTH;
+            }
+        });
+    });
+    let wrap_slider = ui
+        .add_enabled_ui(settings.wrap_lines, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Wrap width");
+                ui.spacing_mut().slider_width = (ui.available_width() - 104.0).clamp(100.0, 220.0);
+                let resp = ui.add(
+                    Slider::new(&mut settings.wrap_width, MIN_WRAP_WIDTH..=MAX_WRAP_WIDTH)
+                        .suffix(" cols"),
+                );
+                SectionInteraction {
+                    input_active: resp.has_focus() || resp.lost_focus(),
+                    slider_dragging: resp.dragged(),
+                }
+            })
+            .inner
+        })
+        .inner;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Ignore whitespace");
+        ComboBox::from_id_salt("settings_whitespace_combo")
+            .selected_text(settings.file_diff.ignore_whitespace.label())
+            .width(240.0)
+            .show_ui(ui, |ui| {
+                for mode in WhitespaceMode::ALL {
+                    ui.selectable_value(
+                        &mut settings.file_diff.ignore_whitespace,
+                        mode,
+                        mode.label(),
+                    );
+                }
+            });
+    });
+    wrap_slider
+}
+
+fn show_font_size_row(ui: &mut Ui, font_size: &mut f32, default_size: f32) -> SectionInteraction {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Font size").strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -403,12 +477,21 @@ fn show_font_size_row(ui: &mut Ui, font_size: &mut f32, default_size: f32) -> (b
                 .step_by(0.5)
                 .suffix(" pt"),
         );
-        (resp.dragged(), resp.has_focus() || resp.lost_focus())
+        SectionInteraction {
+            input_active: resp.has_focus() || resp.lost_focus(),
+            slider_dragging: resp.dragged(),
+        }
     })
     .inner
 }
 
-fn show_editor_preview(ui: &mut Ui, font_size: f32, palette: &Palette) {
+fn show_editor_preview(
+    ui: &mut Ui,
+    font_size: f32,
+    show_line_numbers: bool,
+    wrap_width: Option<usize>,
+    palette: &Palette,
+) {
     let font_id = FontId::monospace(font_size);
     let rows = [
         ("1", "fn diff(a: &str, b: &str) {", None),
@@ -425,31 +508,64 @@ fn show_editor_preview(ui: &mut Ui, font_size: f32, palette: &Palette) {
         .show(ui, |ui| {
             let width = ui.available_width();
             let row_h = editor_row_height(ui, &font_id);
-            let gutter_w = (ui.fonts(|f| f.glyph_width(&font_id, '5')) + 14.0).ceil();
+            let gutter_w = if show_line_numbers {
+                (ui.fonts(|f| f.glyph_width(&font_id, '5')) + 14.0).ceil()
+            } else {
+                0.0
+            };
             for (num, text, visual) in rows {
-                let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), egui::Sense::hover());
-                let painter = ui.painter_at(rect);
-                if let Some(kind) = visual {
-                    painter.rect_filled(rect, 0.0, palette.line_bg(kind, false));
+                let segments: Vec<&str> = match wrap_width {
+                    Some(w) if w > 0 => split_preview_chunks(text, w),
+                    _ => vec![text],
+                };
+                for (seg_idx, seg) in segments.into_iter().enumerate() {
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), egui::Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    if let Some(kind) = visual {
+                        painter.rect_filled(rect, 0.0, palette.line_bg(kind, false));
+                    }
+                    let text_x = if show_line_numbers {
+                        let gutter_r = egui::Rect::from_min_size(rect.min, vec2(gutter_w, row_h));
+                        painter.rect_filled(gutter_r, 0.0, palette.gutter_bg);
+                        if seg_idx == 0 {
+                            painter.text(
+                                egui::pos2(gutter_r.right() - 6.0, rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                num,
+                                font_id.clone(),
+                                palette.gutter_text,
+                            );
+                        }
+                        gutter_r.right() + 6.0
+                    } else {
+                        rect.left() + 6.0
+                    };
+                    painter.text(
+                        egui::pos2(text_x, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        seg,
+                        font_id.clone(),
+                        palette.editor_text,
+                    );
                 }
-                let gutter_r = egui::Rect::from_min_size(rect.min, vec2(gutter_w, row_h));
-                painter.rect_filled(gutter_r, 0.0, palette.gutter_bg);
-                painter.text(
-                    egui::pos2(gutter_r.right() - 6.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    num,
-                    font_id.clone(),
-                    palette.gutter_text,
-                );
-                painter.text(
-                    egui::pos2(gutter_r.right() + 6.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    text,
-                    font_id.clone(),
-                    palette.editor_text,
-                );
             }
         });
+}
+
+fn split_preview_chunks(text: &str, width: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut count = 0usize;
+    for (idx, _) in text.char_indices() {
+        if count == width {
+            chunks.push(&text[start..idx]);
+            start = idx;
+            count = 0;
+        }
+        count += 1;
+    }
+    chunks.push(&text[start..]);
+    chunks
 }
 
 fn show_tree_preview(ui: &mut Ui, font_size: f32, palette: &Palette) {

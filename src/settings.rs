@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::diff_engine::{DiffAlgorithmChoice, DiffOptions};
+use crate::diff_engine::{
+    deserialize_whitespace_mode, DiffAlgorithmChoice, DiffOptions, WhitespaceMode,
+};
 use crate::dir_diff::{DirCompareOptions, DirFilter};
 use crate::fonts::FontSlot;
 use crate::text_buf::write_file_atomic;
@@ -18,6 +20,9 @@ pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 pub const DEFAULT_UI_FONT_SIZE: f32 = 12.5;
 pub const MIN_FONT_SIZE: f32 = 8.0;
 pub const MAX_FONT_SIZE: f32 = 32.0;
+pub const DEFAULT_WRAP_WIDTH: usize = 100;
+pub const MIN_WRAP_WIDTH: usize = 10;
+pub const MAX_WRAP_WIDTH: usize = 1000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,6 +34,9 @@ pub struct Settings {
     pub tree_font_size: f32,
     pub ui_font_family: Option<String>,
     pub ui_font_size: f32,
+    pub wrap_lines: bool,
+    pub wrap_width: usize,
+    pub show_line_numbers: bool,
     pub window_size: [f32; 2],
     pub file_diff: FileDiffSettings,
     pub dir_diff: DirDiffSettings,
@@ -45,6 +53,9 @@ impl Default for Settings {
             tree_font_size: DEFAULT_FONT_SIZE,
             ui_font_family: None,
             ui_font_size: DEFAULT_UI_FONT_SIZE,
+            wrap_lines: false,
+            wrap_width: DEFAULT_WRAP_WIDTH,
+            show_line_numbers: true,
             window_size: DEFAULT_WINDOW_SIZE,
             file_diff: FileDiffSettings::default(),
             dir_diff: DirDiffSettings::default(),
@@ -62,7 +73,8 @@ pub struct LoadedSettings {
 #[serde(default)]
 pub struct FileDiffSettings {
     pub algorithm: DiffAlgorithmChoice,
-    pub ignore_whitespace: bool,
+    #[serde(deserialize_with = "deserialize_whitespace_mode")]
+    pub ignore_whitespace: WhitespaceMode,
     pub show_inline: bool,
     pub lock_scroll: bool,
     pub find_case_sensitive: bool,
@@ -73,7 +85,7 @@ impl Default for FileDiffSettings {
         let diff = DiffOptions::default();
         Self {
             algorithm: diff.algorithm,
-            ignore_whitespace: diff.ignore_whitespace,
+            ignore_whitespace: diff.whitespace_mode,
             show_inline: true,
             lock_scroll: true,
             find_case_sensitive: false,
@@ -248,6 +260,7 @@ impl Settings {
         settings.tree_font_size = sanitize_font_size(settings.tree_font_size, DEFAULT_FONT_SIZE);
         settings.ui_font_family = sanitize_font_family(settings.ui_font_family);
         settings.ui_font_size = sanitize_font_size(settings.ui_font_size, DEFAULT_UI_FONT_SIZE);
+        settings.wrap_width = sanitize_wrap_width(settings.wrap_width);
         settings.window_size = [
             sanitize_dim(settings.window_size[0], MIN_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[0]),
             sanitize_dim(settings.window_size[1], MIN_WINDOW_SIZE[1], DEFAULT_WINDOW_SIZE[1]),
@@ -294,6 +307,14 @@ fn sanitize_font_size(value: f32, fallback: f32) -> f32 {
     }
 }
 
+fn sanitize_wrap_width(value: usize) -> usize {
+    if value == 0 {
+        DEFAULT_WRAP_WIDTH
+    } else {
+        value.clamp(MIN_WRAP_WIDTH, MAX_WRAP_WIDTH)
+    }
+}
+
 pub fn settings_path() -> Option<PathBuf> {
     settings_path_from(env::var_os("XDG_CONFIG_HOME").as_deref(), env::var_os("HOME").as_deref())
 }
@@ -327,10 +348,13 @@ mod tests {
             tree_font_size: 14.0,
             ui_font_family: Some("Inter".into()),
             ui_font_size: 13.5,
+            wrap_lines: true,
+            wrap_width: 80,
+            show_line_numbers: false,
             window_size: [1600.0, 950.0],
             file_diff: FileDiffSettings {
                 algorithm: DiffAlgorithmChoice::Myers,
-                ignore_whitespace: true,
+                ignore_whitespace: WhitespaceMode::Changes,
                 show_inline: false,
                 lock_scroll: false,
                 find_case_sensitive: true,
@@ -364,7 +388,7 @@ mod tests {
         let partial = dir.path().join("partial.json");
         fs::write(
             &partial,
-            r#"{"theme": "mocha_dark", "font_size": 99.0, "tree_font_family": "   ", "tree_font_size": 2.0, "ui_font_size": -1.0, "window_size": [-50.0, 100.0], "file_diff": {"ignore_whitespace": true}}"#,
+            r#"{"theme": "mocha_dark", "font_size": 99.0, "tree_font_family": "   ", "tree_font_size": 2.0, "ui_font_size": -1.0, "wrap_width": 0, "window_size": [-50.0, 100.0], "file_diff": {"ignore_whitespace": true}}"#,
         )
         .unwrap();
         let loaded = Settings::load_from_path(&partial).unwrap();
@@ -374,11 +398,24 @@ mod tests {
         assert_eq!(loaded.tree_font_size, MIN_FONT_SIZE);
         assert_eq!(loaded.ui_font_family, None);
         assert_eq!(loaded.ui_font_size, DEFAULT_UI_FONT_SIZE);
+        assert!(!loaded.wrap_lines);
+        assert_eq!(loaded.wrap_width, DEFAULT_WRAP_WIDTH);
+        assert!(loaded.show_line_numbers);
         assert_eq!(loaded.window_size, [DEFAULT_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]]);
-        assert!(loaded.file_diff.ignore_whitespace);
+        assert_eq!(loaded.file_diff.ignore_whitespace, WhitespaceMode::All);
         assert!(loaded.file_diff.show_inline);
         assert!(loaded.dir_diff.skip_git_dir);
         assert!(loaded.git_vcs.show_conflicted);
+
+        let clamped = dir.path().join("clamped.json");
+        fs::write(
+            &clamped,
+            r#"{"wrap_width": 5, "file_diff": {"ignore_whitespace": false}}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load_from_path(&clamped).unwrap();
+        assert_eq!(loaded.wrap_width, MIN_WRAP_WIDTH);
+        assert_eq!(loaded.file_diff.ignore_whitespace, WhitespaceMode::None);
     }
 
     #[test]
@@ -392,7 +429,7 @@ mod tests {
     #[test]
     fn merge_diff_preserves_unrelated_fields() {
         let mut shared = FileDiffSettings {
-            ignore_whitespace: true,
+            ignore_whitespace: WhitespaceMode::Trailing,
             ..FileDiffSettings::default()
         };
         let tab_before = FileDiffSettings::default();
@@ -401,7 +438,7 @@ mod tests {
             ..tab_before
         };
         shared.merge_diff(tab_before, tab_after);
-        assert!(shared.ignore_whitespace);
+        assert_eq!(shared.ignore_whitespace, WhitespaceMode::Trailing);
         assert!(!shared.lock_scroll);
     }
 

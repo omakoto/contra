@@ -10,12 +10,77 @@ use imara_diff::intern::{InternedInput, TokenSource};
 use imara_diff::{diff, Algorithm};
 use ropey::iter::Lines;
 use ropey::{Rope, RopeSlice};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::text_buf::{diff_line_count_of_rope, rope_slice_stripped};
+use crate::text_buf::{diff_line_count_of_rope, rope_slice_stripped, strip_eol};
 
 const MAX_INLINE_CHUNK_LINES: usize = 64;
 const MAX_INLINE_CHUNK_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhitespaceMode {
+    #[default]
+    None,
+    Trailing,
+    Leading,
+    LeadingAndTrailing,
+    Changes,
+    All,
+}
+
+impl WhitespaceMode {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Trailing,
+        Self::Leading,
+        Self::LeadingAndTrailing,
+        Self::Changes,
+        Self::All,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "Don't ignore whitespace",
+            Self::Trailing => "Ignore trailing whitespace",
+            Self::Leading => "Ignore leading whitespace",
+            Self::LeadingAndTrailing => "Ignore leading & trailing whitespace",
+            Self::Changes => "Ignore whitespace changes",
+            Self::All => "Ignore all whitespace",
+        }
+    }
+
+    pub const fn toolbar_label(self) -> &'static str {
+        match self {
+            Self::None => "WS: Exact",
+            Self::Trailing => "WS: No trailing",
+            Self::Leading => "WS: No leading",
+            Self::LeadingAndTrailing => "WS: No ends",
+            Self::Changes => "WS: Ignore changes",
+            Self::All => "WS: Ignore all",
+        }
+    }
+}
+
+/// Deserializes `WhitespaceMode` from either its current snake_case string
+/// representation or legacy boolean `ignore_whitespace` values (`false` -> `None`,
+/// `true` -> `All`) so existing settings files continue to load cleanly.
+pub fn deserialize_whitespace_mode<'de, D>(deserializer: D) -> Result<WhitespaceMode, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawWhitespace {
+        Bool(bool),
+        Mode(WhitespaceMode),
+    }
+    match RawWhitespace::deserialize(deserializer)? {
+        RawWhitespace::Bool(false) => Ok(WhitespaceMode::None),
+        RawWhitespace::Bool(true) => Ok(WhitespaceMode::All),
+        RawWhitespace::Mode(mode) => Ok(mode),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,14 +108,14 @@ impl DiffAlgorithmChoice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffOptions {
     pub algorithm: DiffAlgorithmChoice,
-    pub ignore_whitespace: bool,
+    pub whitespace_mode: WhitespaceMode,
 }
 
 impl Default for DiffOptions {
     fn default() -> Self {
         Self {
             algorithm: DiffAlgorithmChoice::Histogram,
-            ignore_whitespace: false,
+            whitespace_mode: WhitespaceMode::None,
         }
     }
 }
@@ -106,6 +171,7 @@ impl<'a> TokenSource for ExactRopeLines<'a> {
 struct NormalizedRopeLines<'a> {
     rope: &'a Rope,
     count: usize,
+    mode: WhitespaceMode,
 }
 
 impl<'a> TokenSource for NormalizedRopeLines<'a> {
@@ -115,6 +181,7 @@ impl<'a> TokenSource for NormalizedRopeLines<'a> {
     fn tokenize(&self) -> Self::Tokenizer {
         NormalizedRopeLineIter {
             lines: self.rope.lines().take(self.count),
+            mode: self.mode,
         }
     }
 
@@ -125,6 +192,7 @@ impl<'a> TokenSource for NormalizedRopeLines<'a> {
 
 struct NormalizedRopeLineIter<'a> {
     lines: std::iter::Take<Lines<'a>>,
+    mode: WhitespaceMode,
 }
 
 impl Iterator for NormalizedRopeLineIter<'_> {
@@ -133,7 +201,50 @@ impl Iterator for NormalizedRopeLineIter<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         self.lines
             .next()
-            .map(|slice| slice.chars().filter(|c| !c.is_whitespace()).collect())
+            .map(|slice| normalize_rope_line(slice, self.mode))
+    }
+}
+
+fn normalize_rope_line(slice: RopeSlice<'_>, mode: WhitespaceMode) -> String {
+    match mode {
+        WhitespaceMode::None => slice.to_string(),
+        WhitespaceMode::Trailing => rope_slice_stripped(slice).trim_end().to_owned(),
+        WhitespaceMode::Leading => {
+            // Strip only leading whitespace before the line body while preserving
+            // trailing whitespace and the original line ending.
+            let raw = Cow::from(slice);
+            let body = strip_eol(&raw);
+            let eol = &raw[body.len()..];
+            let trimmed = body.trim_start();
+            let mut out = String::with_capacity(trimmed.len() + eol.len());
+            out.push_str(trimmed);
+            out.push_str(eol);
+            out
+        }
+        WhitespaceMode::LeadingAndTrailing => rope_slice_stripped(slice).trim().to_owned(),
+        WhitespaceMode::Changes => {
+            let body = rope_slice_stripped(slice);
+            let mut out = String::with_capacity(body.len());
+            let mut pending_space = false;
+            for ch in body.chars() {
+                if ch.is_whitespace() {
+                    if !out.is_empty() {
+                        pending_space = true;
+                    }
+                } else {
+                    if pending_space {
+                        out.push(' ');
+                        pending_space = false;
+                    }
+                    out.push(ch);
+                }
+            }
+            out
+        }
+        WhitespaceMode::All => rope_slice_stripped(slice)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect(),
     }
 }
 
@@ -159,15 +270,17 @@ pub fn compute_pair_diff(left: &Rope, right: &Rope, options: DiffOptions) -> Vec
         });
     };
 
-    if options.ignore_whitespace {
+    if options.whitespace_mode != WhitespaceMode::None {
         let input = InternedInput::new(
             NormalizedRopeLines {
                 rope: left,
                 count: left_count,
+                mode: options.whitespace_mode,
             },
             NormalizedRopeLines {
                 rope: right,
                 count: right_count,
+                mode: options.whitespace_mode,
             },
         );
         diff(algo, &input, &mut push_hunk);
@@ -204,7 +317,7 @@ pub fn compute_diff(
             &ropes[2],
             &mut left_mid,
             &mut mid_right,
-            options.ignore_whitespace,
+            options.whitespace_mode,
         );
         vec![left_mid, mid_right]
     } else {
@@ -258,7 +371,7 @@ fn mark_three_way_conflicts(
     right: &Rope,
     left_mid: &mut [DiffChunk],
     mid_right: &mut [DiffChunk],
-    ignore_whitespace: bool,
+    whitespace_mode: WhitespaceMode,
 ) {
     let mut i = 0;
     let mut j = 0;
@@ -272,7 +385,7 @@ fn mark_three_way_conflicts(
                     left_mid[i].left.clone(),
                     right,
                     mid_right[j].right.clone(),
-                    ignore_whitespace,
+                    whitespace_mode,
                 );
             if !convergent {
                 left_mid[i].conflict = true;
@@ -296,7 +409,7 @@ fn line_ranges_equal(
     left_r: Range<usize>,
     right: &Rope,
     right_r: Range<usize>,
-    ignore_whitespace: bool,
+    whitespace_mode: WhitespaceMode,
 ) -> bool {
     if left_r.len() != right_r.len() {
         return false;
@@ -304,12 +417,10 @@ fn line_ranges_equal(
     left_r.zip(right_r).all(|(li, ri)| {
         let l = left.line(li);
         let r = right.line(ri);
-        if ignore_whitespace {
-            l.chars()
-                .filter(|c| !c.is_whitespace())
-                .eq(r.chars().filter(|c| !c.is_whitespace()))
-        } else {
+        if whitespace_mode == WhitespaceMode::None {
             l == r
+        } else {
+            normalize_rope_line(l, whitespace_mode) == normalize_rope_line(r, whitespace_mode)
         }
     })
 }
@@ -389,6 +500,7 @@ pub fn compute_inline_diff(
     left_range: Range<usize>,
     right: &Rope,
     right_range: Range<usize>,
+    whitespace_mode: WhitespaceMode,
 ) -> Option<InlineDiff> {
     if left_range.is_empty()
         || right_range.is_empty()
@@ -406,8 +518,8 @@ pub fn compute_inline_diff(
         MAX_INLINE_CHUNK_BYTES.saturating_sub(left_bytes),
     )?;
 
-    let left_tokens = tokenize_lines(&left_strs);
-    let right_tokens = tokenize_lines(&right_strs);
+    let left_tokens = tokenize_lines(&left_strs, whitespace_mode);
+    let right_tokens = tokenize_lines(&right_strs, whitespace_mode);
     let input = InternedInput::new(SliceTokens(&left_tokens), SliceTokens(&right_tokens));
 
     let mut result = InlineDiff {
@@ -439,13 +551,14 @@ fn collect_stripped_lines(rope: &Rope, range: Range<usize>, budget: usize) -> Op
     Some(out)
 }
 
-fn tokenize_lines<'a>(lines: &'a [Cow<'a, str>]) -> Vec<InlineToken<'a>> {
+fn tokenize_lines<'a>(lines: &'a [Cow<'a, str>], whitespace_mode: WhitespaceMode) -> Vec<InlineToken<'a>> {
     let mut tokens = Vec::new();
     for (line_offset, line) in lines.iter().enumerate() {
         let s = line.as_ref();
         let mut iter = s.char_indices().peekable();
         while let Some((start, ch)) = iter.next() {
             let mut end = start + ch.len_utf8();
+            let is_ws = ch.is_whitespace();
             if ch.is_alphanumeric() || ch == '_' {
                 while let Some(&(next_i, next_ch)) = iter.peek() {
                     if next_ch.is_alphanumeric() || next_ch == '_' {
@@ -455,7 +568,7 @@ fn tokenize_lines<'a>(lines: &'a [Cow<'a, str>]) -> Vec<InlineToken<'a>> {
                         break;
                     }
                 }
-            } else if ch.is_whitespace() {
+            } else if is_ws {
                 while let Some(&(next_i, next_ch)) = iter.peek() {
                     if next_ch.is_whitespace() {
                         end = next_i + next_ch.len_utf8();
@@ -465,10 +578,28 @@ fn tokenize_lines<'a>(lines: &'a [Cow<'a, str>]) -> Vec<InlineToken<'a>> {
                     }
                 }
             }
+            let text = if is_ws {
+                let at_start = start == 0;
+                let at_end = end == s.len();
+                match whitespace_mode {
+                    WhitespaceMode::None => &s[start..end],
+                    WhitespaceMode::Trailing if at_end => continue,
+                    WhitespaceMode::Trailing => &s[start..end],
+                    WhitespaceMode::Leading if at_start => continue,
+                    WhitespaceMode::Leading => &s[start..end],
+                    WhitespaceMode::LeadingAndTrailing if at_start || at_end => continue,
+                    WhitespaceMode::LeadingAndTrailing => &s[start..end],
+                    WhitespaceMode::Changes if at_start || at_end => continue,
+                    WhitespaceMode::Changes => " ",
+                    WhitespaceMode::All => continue,
+                }
+            } else {
+                &s[start..end]
+            };
             tokens.push(InlineToken {
                 line_offset: Some(line_offset),
                 bytes: start..end,
-                text: &s[start..end],
+                text,
             });
         }
         if line_offset + 1 < lines.len() {
@@ -628,13 +759,55 @@ mod tests {
             &left,
             &right,
             DiffOptions {
-                ignore_whitespace: true,
+                whitespace_mode: WhitespaceMode::All,
                 ..DiffOptions::default()
             },
         );
         assert_eq!(ignore_ws.len(), 1);
         assert_eq!(ignore_ws[0].left, 1..2);
         assert_eq!(ignore_ws[0].right, 1..2);
+    }
+
+    #[test]
+    fn pair_diff_distinguishes_all_six_whitespace_modes() {
+        let diff_with = |a: &str, b: &str, mode: WhitespaceMode| {
+            compute_pair_diff(
+                &Rope::from_str(a),
+                &Rope::from_str(b),
+                DiffOptions {
+                    whitespace_mode: mode,
+                    ..DiffOptions::default()
+                },
+            )
+        };
+
+        // Trailing only (also ignores CRLF vs LF at EOL, and empty/trailing-only lines)
+        assert!(diff_with("foo   \n", "foo\n", WhitespaceMode::Trailing).is_empty());
+        assert!(diff_with("foo\r\n", "foo\n", WhitespaceMode::Trailing).is_empty());
+        assert!(diff_with("   \n", "\n", WhitespaceMode::Trailing).is_empty());
+        assert!(!diff_with("  foo\n", "foo\n", WhitespaceMode::Trailing).is_empty());
+        assert!(!diff_with("a  b\n", "a b\n", WhitespaceMode::Trailing).is_empty());
+
+        // Leading only (preserves trailing spaces and EOL differences)
+        assert!(diff_with("  \tfoo\n", "foo\n", WhitespaceMode::Leading).is_empty());
+        assert!(diff_with("   \n", "\n", WhitespaceMode::Leading).is_empty());
+        assert!(!diff_with("  foo\r\n", "foo\n", WhitespaceMode::Leading).is_empty());
+        assert!(!diff_with("  foo", "foo\n", WhitespaceMode::Leading).is_empty());
+        assert!(!diff_with("foo  \n", "foo\n", WhitespaceMode::Leading).is_empty());
+        assert!(!diff_with("a  b\n", "a b\n", WhitespaceMode::Leading).is_empty());
+
+        // Leading and trailing
+        assert!(diff_with("  foo  \n", "foo\n", WhitespaceMode::LeadingAndTrailing).is_empty());
+        assert!(diff_with("  \t \n", "\n", WhitespaceMode::LeadingAndTrailing).is_empty());
+        assert!(!diff_with("a  b\n", "a b\n", WhitespaceMode::LeadingAndTrailing).is_empty());
+
+        // Whitespace changes: ignores ends and collapses internal runs, keeping token separation
+        assert!(diff_with("  a \t b  \n", "a b\n", WhitespaceMode::Changes).is_empty());
+        assert!(diff_with("   \n", "\n", WhitespaceMode::Changes).is_empty());
+        assert!(!diff_with("a b\n", "ab\n", WhitespaceMode::Changes).is_empty());
+
+        // All whitespace
+        assert!(diff_with("  a b  \n", "ab\n", WhitespaceMode::All).is_empty());
     }
 
     #[test]
@@ -670,7 +843,7 @@ mod tests {
             &[l, base, r],
             vec![1; 3],
             DiffOptions {
-                ignore_whitespace: true,
+                whitespace_mode: WhitespaceMode::All,
                 ..DiffOptions::default()
             },
         );
@@ -694,9 +867,49 @@ mod tests {
     fn inline_diff_highlights_changed_token() {
         let left = Rope::from_str("fn compute(alpha: i32) -> i32\n");
         let right = Rope::from_str("fn compute(beta: i32) -> i32\n");
-        let inline = compute_inline_diff(&left, 0..1, &right, 0..1).unwrap();
+        let inline = compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::None).unwrap();
         assert_eq!(inline.left_lines[0], vec![11..16]);
         assert_eq!(inline.right_lines[0], vec![11..15]);
+    }
+
+    #[test]
+    fn inline_diff_respects_whitespace_mode() {
+        let left = Rope::from_str("  alpha   beta  \n");
+        let right = Rope::from_str("alpha gamma\n");
+
+        let exact = compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::None).unwrap();
+        assert!(exact.left_lines[0].iter().any(|r| r.start == 0));
+
+        let trailing = compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::Trailing).unwrap();
+        assert!(trailing.left_lines[0].iter().any(|r| r.start == 0));
+        assert!(!trailing.left_lines[0].iter().any(|r| r.end == 16));
+
+        let leading = compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::Leading).unwrap();
+        assert!(!leading.left_lines[0].iter().any(|r| r.start == 0));
+        assert!(leading.left_lines[0].iter().any(|r| r.end == 16));
+
+        let both_ends =
+            compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::LeadingAndTrailing)
+                .unwrap();
+        assert!(!both_ends.left_lines[0].iter().any(|r| r.start == 0));
+        assert!(!both_ends.left_lines[0].iter().any(|r| r.end == 16));
+        // Internal run ("   " vs " ") is still highlighted under LeadingAndTrailing.
+        assert!(both_ends.left_lines[0].iter().any(|r| r.start == 7));
+
+        let changes = compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::Changes).unwrap();
+        assert_eq!(changes.left_lines[0], vec![10..14]);
+        assert_eq!(changes.right_lines[0], vec![6..11]);
+
+        let all = compute_inline_diff(
+            &Rope::from_str("a + b\n"),
+            0..1,
+            &Rope::from_str("a+c\n"),
+            0..1,
+            WhitespaceMode::All,
+        )
+        .unwrap();
+        assert_eq!(all.left_lines[0], vec![4..5]);
+        assert_eq!(all.right_lines[0], vec![2..3]);
     }
 
     #[test]
