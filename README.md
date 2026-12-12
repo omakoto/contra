@@ -19,9 +19,31 @@ A fast, pure-Rust desktop visual diff and merge tool inspired by Meld, built wit
   - Streams binary/UTF-8 probing with prefix chaining so non-seekable paths (such as FIFOs and shell process substitutions) load cleanly; binary (NUL) and invalid-UTF-8 files open read-only with a warning banner.
   - Atomic saves via a sibling temporary file, preserving permissions and resolving symlink targets before replacing.
 
-## Building
+## How to install
 
-Requires Rust `1.86+` and standard Linux X11/Wayland/OpenGL runtime libraries (`libGL`/`libEGL`, `libxkbcommon`).
+Requires Rust `1.86+` and standard Linux X11/Wayland/OpenGL runtime libraries (`libGL`/`libEGL`, `libxkbcommon`). Cargo installs the binary into `~/.cargo/bin/meldrs`.
+
+Directly from GitHub (public HTTPS):
+
+```bash
+cargo install --git https://github.com/omakoto/meldrs --locked
+```
+
+While the repository is private, install over SSH instead:
+
+```bash
+cargo install --git ssh://git@github.com/omakoto/meldrs.git --locked
+```
+
+*(If Cargo's built-in Git client hits auth issues over SSH, add `--config net.git-fetch-with-cli=true`.)*
+
+From a local clone:
+
+```bash
+cargo install --path . --locked
+```
+
+## Building
 
 ```bash
 cargo build --release
