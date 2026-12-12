@@ -7,7 +7,7 @@ A fast, pure-Rust desktop visual diff and merge tool inspired by Meld, built wit
 - **2-way file diff and merge** with side-by-side virtualized editing, curved cubic Bezier link maps, clickable copy (`→`/`←`) and delete (`×`) chunk actions (placed inline for single-line one-sided hunks), lazy token-level inline diff highlighting, cached outer diffmap overview strips, and piecewise-linear scroll locking.
 - **3-way file diff and merge** with concurrent pairwise diffing (`Left ↔ Middle` and `Middle ↔ Right`), overlapping/touching conflict highlighting on the middle pane (ignoring identical 1-to-1 convergent edits, including under whitespace-ignore mode), symmetric conflict cluster counts, and optional `-o`/`--output` save target for the middle pane.
 - **2-way directory comparison** powered by a cancellable parallel `rayon` walker with symlink safety (follows symlinks to regular files; compares other symlinks by link target without traversing symlinked dirs), Unix hard-link `(dev, ino)` short-circuiting, thread-local 64 KiB chunked byte comparison, an optional size+mtime fast check, `.git` skip toggle, lazy one-sided subdirectory expansion, status/name filters backed by descendant status bitmasks, and a virtualized tree view.
-- **Git VCS view** backed by the `git` CLI (`git status --porcelain=v1 -z -uall` and `git cat-file blob`). Opening a directory lists changed entries with status/path filters; double-clicking (or pressing `Enter`) opens a 2-way `HEAD` vs. working-tree diff, or a 3-way merge tab (`:2:` ours / working tree / `:3:` theirs) for conflicted files. Opening a single tracked file opens its `HEAD` vs. working-tree diff directly.
+- **Git VCS & native commit diff view** backed by the `git` CLI (`git status --porcelain=v1 -z -uall`, `git diff -z --raw`, and `git cat-file blob`) with **no temporary directory extraction**. Displays changes in a collapsible directory tree with rename/copy pairing, live refresh (`Ctrl+R`/`F5`), working-tree Revert/Delete actions (with Yes/No confirmation defaulting to No), and a right-click context menu. Supports `meldrs <repo>` (status vs. `HEAD`), `meldrs <file>` (`HEAD` vs. working tree), and `meldrs --git-diff` for arbitrary commit ranges (`A..B`, `A...B`), `--cached`/`--staged`, `--include-untracked`, and `--all-submodules`.
 - **Large-file responsiveness**:
   - Background coalescing, debounced `imara-diff` worker (Histogram or Myers, plus whitespace-ignore toggle) using generation tags so stale or pre-reload diffs are dropped.
   - O(1) persistent `ropey::Rope` snapshots handed to the worker without copying full buffers on the UI thread.
@@ -47,10 +47,16 @@ The release binary is written to `target/release/meldrs`.
 
 ```text
 meldrs [OPTIONS] [PATH]...
+meldrs --git-diff [--include-untracked] [--all-submodules] [--no-rename-detection] [-C <DIR>] [--] [GIT_DIFF_ARGS...]
 
 Options:
   -L, --label <LABEL>     Custom pane label (repeatable, matched positionally)
   -o, --output <OUTFILE>  Save target for merged output (middle in 3-way, right in 2-way)
+      --git-diff          Open a native Git diff tree view (forwards remaining args to `git diff`)
+      --include-untracked With `--git-diff`, include untracked files when diffing against working tree
+      --all-submodules    With `--git-diff`, diff HEAD vs. working tree across repo & initialized submodules
+      --no-rename-detection With `--git-diff`, disable Git rename detection (`--no-renames`)
+  -C, --repo <DIR>        With `--git-diff`, run Git inside `<DIR>` instead of cwd
   -h, --help              Print help
   -V, --version           Print version
 ```
@@ -70,9 +76,12 @@ meldrs local.rs base.rs remote.rs -o merged.rs
 # 2-way directory comparison
 meldrs dir_a dir_b
 
-# Git repository status view, or single-file diff against HEAD
+# Git repository status view, single-file diff against HEAD, or native commit/range diff
 meldrs .
 meldrs src/main.rs
+meldrs --git-diff HEAD~1..HEAD
+meldrs --git-diff --include-untracked HEAD
+meldrs --git-diff --all-submodules
 ```
 
 ## Git Integration
@@ -133,7 +142,7 @@ Matches Meld's default accelerators for implemented actions:
 - **View actions**: `Ctrl+R` / `F5` reload or refresh, `Shift+Ctrl+O` open focused/selected file in external editor, `Escape` stop current action (close find/replace bar, cancel modal, or cancel running scan/reload), `Alt+\` swap left and right panes, `F9` toggle outer diffmap overview strips (file diff).
 - **File navigation & search**: `Alt+Up` / `Ctrl+E` previous change, `Alt+Down` / `Ctrl+D` next change, `Ctrl+I` (or `Ctrl+J`) / `Ctrl+K` previous/next conflict (3-way), `Alt+PageUp` / `Alt+PageDown` previous/next pane, `Ctrl+F` find (`Enter` / `Shift+Enter` inside find bar), `Ctrl+H` find & replace, `Ctrl+G` / `F3` find next, `Ctrl+Shift+G` / `Shift+F3` find previous.
 - **Editing & chunk actions**: `Ctrl+S` save focused pane, `Shift+Ctrl+S` save focused pane to new path (native OS file dialog), `Shift+Ctrl+L` save all dirty panes, `Ctrl+Z` undo, `Shift+Ctrl+Z` (or `Ctrl+Y`) redo, `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` select/clipboard, `Alt+Left` / `Alt+Right` push chunk left/right, `Shift+Alt+Left` / `Shift+Alt+Right` pull chunk from left/right pane into the focused pane, `Alt+[` / `Alt+]` copy chunk left/right above target, `Alt+;` / `Alt+'` copy chunk left/right below target, `Alt+Delete` delete chunk in focused pane.
-- **Directory and Git lists**: `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` navigate rows, `Alt+Up` / `Ctrl+E` and `Alt+Down` / `Ctrl+D` step between changes (`Left`/`Right` collapse/expand directories); double-click or `Enter` toggles directories or opens the selected file diff tab; in folder comparisons, `Alt+Left` copies right → left, `Alt+Right` copies left → right (confirming before overwrite), and `Delete` (or `Alt+Delete`) deletes the selected entry (with confirmation for Left / Right / Both).
+- **Directory and Git trees**: `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` navigate rows, `Alt+Up` / `Ctrl+E` and `Alt+Down` / `Ctrl+D` step between changes (`Left`/`Right` collapse/expand directories); double-click or `Enter` toggles directories or opens the selected file diff tab; in folder comparisons, `Alt+Left` copies right → left, `Alt+Right` copies left → right (confirming before overwrite), and `Delete` (or `Alt+Delete`) deletes the selected entry (with confirmation for Left / Right / Both); in Git tree views comparing against the working tree, `Alt+Right` reverts the selected file/folder (index + working tree for commit diffs, or working tree for unstaged index diffs) and `Delete` / `Alt+Delete` deletes selected working-tree file(s) (with Yes/No confirmation defaulting to No; also available via right-click context menu).
 
 ## Syntax Highlighting
 
@@ -167,8 +176,8 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 - **Git integration edges**:
   - `git status --porcelain=v1 -z -uall` expands large untracked directories and is not killed immediately if the tab is closed while running.
   - `read_git_blob` buffers the full `git cat-file blob` output into memory before running the 8 KiB binary check.
-  - Non-UTF-8 Unix paths in Git output are lossily converted to UTF-8 strings.
-  - Only diffs against `HEAD` (and index stages `:2:`/`:3:` for unmerged files); no staged-only view, staging/reverting actions, or non-Git VCS backends.
+  - Non-Git VCS backends and interactive hunk staging are not implemented.
+  - **TODO**: Revisit optionally making the right pane editable (bound to the working-tree file) during historical commit-to-commit or `--cached` diffs when the file's content in that revision is byte-for-byte identical to the current working tree (currently historical/staged diffs are strictly read-only).
 - **Reload confirmation**: Clicking `Reload` in a file diff tab replaces buffers from disk/Git without prompting if a pane has unsaved edits.
 - **Meld CLI parity**: Flags such as `--newtab`, `--auto-compare`, `--auto-merge`, `--comparison-file`, and `--diff` are not implemented.
 - **Runtime GUI verification**: Initial implementation was verified with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release`, and `meldrs --help`; interactive desktop rendering and scrolling should be exercised manually across X11/Wayland setups.

@@ -16,6 +16,7 @@ mod text_buf;
 mod theme;
 mod vcs_view;
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -23,6 +24,7 @@ use clap::Parser;
 use eframe::egui;
 
 use crate::app::{LaunchTarget, MeldApp};
+use crate::git_vcs::GitDiffRequest;
 use crate::settings::{Settings, MIN_WINDOW_SIZE};
 
 pub fn path_display_name(path: &Path) -> String {
@@ -166,18 +168,183 @@ struct Cli {
     #[arg(short = 'o', long = "output", value_name = "OUTFILE")]
     output: Option<PathBuf>,
 
+    /// Open a native Git diff view (remaining arguments are passed to `git diff`, optionally after `--`).
+    #[arg(long = "git-diff")]
+    git_diff: bool,
+
+    /// With `--git-diff`, also include untracked files when comparing against the working tree.
+    #[arg(long = "include-untracked")]
+    include_untracked: bool,
+
+    /// With `--git-diff`, compare HEAD vs. working tree across the main repo and all initialized submodules.
+    #[arg(long = "all-submodules")]
+    all_submodules: bool,
+
+    /// With `--git-diff`, disable Git rename detection (`--no-renames`).
+    #[arg(long = "no-rename-detection")]
+    no_rename_detection: bool,
+
+    /// With `--git-diff`, run Git inside `<DIR>` instead of the current working directory.
+    #[arg(short = 'C', long = "repo", value_name = "DIR")]
+    repo: Option<PathBuf>,
+
     /// Zero paths (launcher), 1 file/folder (Git diff/status), 2 files/folders, or 3 files.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
 }
 
+/// Checks whether raw CLI arguments invoke `--git-diff` (without an early help/version flag).
+fn is_git_diff_invocation(args: &[OsString]) -> bool {
+    let mut saw_git_diff = false;
+    for arg in args.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "-h" || arg == "--help" || arg == "-V" || arg == "--version" {
+            return false;
+        }
+        if arg == "--git-diff" {
+            saw_git_diff = true;
+        }
+    }
+    saw_git_diff
+}
+
+fn strip_os_prefix(arg: &OsStr, prefix: &[u8]) -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        arg.as_bytes()
+            .strip_prefix(prefix)
+            .map(|rest| OsStr::from_bytes(rest).to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let prefix_str = std::str::from_utf8(prefix).ok()?;
+        arg.to_str()?
+            .strip_prefix(prefix_str)
+            .map(OsString::from)
+    }
+}
+
+/// Parses `--git-diff` mode directly from raw OS arguments so hyphenated `git diff`
+/// flags (such as `-w`, `--cached`, or `--diff-filter=M`) pass through untouched.
+fn parse_git_diff_cli(args: &[OsString]) -> Result<GitDiffRequest, String> {
+    let mut include_untracked = false;
+    let mut all_submodules = false;
+    let mut no_rename_detection = false;
+    let mut repo_dir: Option<PathBuf> = None;
+    let mut raw_diff_args: Vec<OsString> = Vec::new();
+
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            // A leading `--` before any git-diff arg acts as the meldrs/git-diff separator;
+            // once git-diff args have started, `--` belongs to `git diff` as a pathspec delimiter.
+            if raw_diff_args.is_empty() {
+                raw_diff_args.extend_from_slice(&args[i + 1..]);
+            } else {
+                raw_diff_args.extend_from_slice(&args[i..]);
+            }
+            break;
+        }
+        if arg == "--git-diff" {
+            i += 1;
+            continue;
+        }
+        if arg == "--include-untracked" {
+            include_untracked = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--all-submodules" {
+            all_submodules = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--no-rename-detection" {
+            no_rename_detection = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--repo" {
+            let Some(dir) = args.get(i + 1).filter(|d| !d.is_empty()) else {
+                return Err(format!(
+                    "{} requires a non-empty directory argument.",
+                    arg.to_string_lossy()
+                ));
+            };
+            repo_dir = Some(PathBuf::from(dir));
+            i += 2;
+            continue;
+        }
+        if let Some(dir) = strip_os_prefix(arg, b"--repo=") {
+            if dir.is_empty() {
+                return Err("--repo= requires a non-empty directory argument.".into());
+            }
+            repo_dir = Some(PathBuf::from(dir));
+            i += 1;
+            continue;
+        }
+        if let Some(dir) = strip_os_prefix(arg, b"-C") {
+            if !dir.is_empty() {
+                repo_dir = Some(PathBuf::from(dir));
+                i += 1;
+                continue;
+            }
+        }
+        raw_diff_args.push(arg.clone());
+        i += 1;
+    }
+
+    let work_dir = match repo_dir {
+        Some(dir) => {
+            if !dir.is_dir() {
+                return Err(format!(
+                    "Repository path is not an existing directory: {}",
+                    dir.display()
+                ));
+            }
+            dir
+        }
+        None => std::env::current_dir().map_err(|err| format!("Failed to determine cwd: {err}"))?,
+    };
+    GitDiffRequest::from_diff_cli(
+        work_dir,
+        raw_diff_args,
+        include_untracked,
+        all_submodules,
+        no_rename_detection,
+    )
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let target = match LaunchTarget::from_cli(cli.paths, cli.labels, cli.output) {
-        Ok(target) => target,
-        Err(err) => {
-            eprintln!("meldrs: {err}");
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    let target = if is_git_diff_invocation(&raw_args) {
+        match parse_git_diff_cli(&raw_args) {
+            Ok(req) => LaunchTarget::GitDiff(req),
+            Err(err) => {
+                eprintln!("meldrs: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        let cli = Cli::parse_from(&raw_args);
+        if cli.include_untracked
+            || cli.all_submodules
+            || cli.no_rename_detection
+            || cli.repo.is_some()
+        {
+            eprintln!("meldrs: --include-untracked, --all-submodules, --no-rename-detection, and -C/--repo require --git-diff.");
             return ExitCode::from(2);
+        }
+        match LaunchTarget::from_cli(cli.paths, cli.labels, cli.output) {
+            Ok(target) => target,
+            Err(err) => {
+                eprintln!("meldrs: {err}");
+                return ExitCode::from(2);
+            }
         }
     };
 
@@ -208,5 +375,76 @@ fn main() -> ExitCode {
             eprintln!("meldrs: failed to start window: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git_vcs::GitDiffMode;
+    use std::process::Command;
+
+    #[test]
+    fn git_diff_cli_handles_flag_ordering_help_and_repo_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        // Help after `--git-diff` falls back to clap help instead of `git diff --help`.
+        let help_args: Vec<OsString> = ["meldrs", "--git-diff", "--help"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(!is_git_diff_invocation(&help_args));
+
+        // Flags in any order before `--` are recognized consistently.
+        let args: Vec<OsString> = vec![
+            "meldrs".into(),
+            "-w".into(),
+            "--git-diff".into(),
+            "--include-untracked".into(),
+            "-C".into(),
+            dir.path().as_os_str().to_os_string(),
+            "--".into(),
+            "src/".into(),
+        ];
+        assert!(is_git_diff_invocation(&args));
+        let req = parse_git_diff_cli(&args).unwrap();
+        match req.mode {
+            GitDiffMode::Diff {
+                include_untracked,
+                raw_diff_args,
+                ..
+            } => {
+                assert!(include_untracked);
+                assert_eq!(
+                    raw_diff_args,
+                    vec![OsString::from("-w"), OsString::from("--"), OsString::from("src/")]
+                );
+            }
+            other => panic!("expected Diff mode, got {other:?}"),
+        }
+
+        // Empty `--repo=` and non-existent `-C` fail immediately at CLI parse time.
+        let empty_repo: Vec<OsString> = ["meldrs", "--git-diff", "--repo="]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(parse_git_diff_cli(&empty_repo).is_err());
+
+        let bad_dir = dir.path().join("does_not_exist");
+        let bad_repo: Vec<OsString> = vec![
+            "meldrs".into(),
+            "--git-diff".into(),
+            "-C".into(),
+            bad_dir.into_os_string(),
+        ];
+        assert!(parse_git_diff_cli(&bad_repo).is_err());
     }
 }

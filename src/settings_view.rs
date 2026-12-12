@@ -232,12 +232,12 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Open selected entry in external editor",
             },
             ShortcutEntry {
-                keys: "Alt+Left / Alt+Right (Directory)",
-                action: "Copy selected entry right->left / left->right",
+                keys: "Alt+Left / Alt+Right (Directory / Git)",
+                action: "Copy entry right->left / left->right (or revert in Git tree)",
             },
             ShortcutEntry {
-                keys: "Delete / Alt+Delete (Directory)",
-                action: "Delete selected entry (with confirmation)",
+                keys: "Delete / Alt+Delete (Directory / Git)",
+                action: "Delete selected entry from disk (with confirmation)",
             },
             ShortcutEntry {
                 keys: "Alt+\\ (Directory)",

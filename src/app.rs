@@ -13,7 +13,8 @@ use crate::filters::{
 };
 use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState};
 use crate::git_vcs::{
-    find_repo_root, git_blob_spec, repo_relative_path, GitEntry, GitStatusKind,
+    find_repo_root, git_blob_spec, repo_relative_path, GitDiffRequest, GitEntry, GitSide,
+    GitStatusKind,
 };
 use crate::settings::{
     DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings, MIN_WINDOW_SIZE,
@@ -35,6 +36,7 @@ pub enum LaunchTarget {
         right: PathBuf,
     },
     GitRepo(PathBuf),
+    GitDiff(GitDiffRequest),
     GitFile {
         repo_root: PathBuf,
         rel_path: PathBuf,
@@ -112,7 +114,7 @@ enum Tab {
     Launcher(LauncherState),
     FileDiff(Box<FileDiffTab>),
     DirDiff(Box<DirDiffTab>),
-    GitVcs(GitVcsTab),
+    GitVcs(Box<GitVcsTab>),
 }
 
 impl Tab {
@@ -439,7 +441,8 @@ impl MeldApp {
         let tab_modal = self.tabs.get(self.active).is_some_and(|entry| match &entry.kind {
             Tab::FileDiff(file_tab) => file_tab.has_modal_open(),
             Tab::DirDiff(dir_tab) => dir_tab.has_modal_open(),
-            _ => false,
+            Tab::GitVcs(vcs_tab) => vcs_tab.has_modal_open(),
+            Tab::Launcher(_) => false,
         });
         self.pending_close_id.is_some() || self.pending_quit || tab_modal
     }
@@ -504,8 +507,13 @@ impl MeldApp {
                 self.push_tab(id, Tab::DirDiff(Box::new(tab)));
             }
             LaunchTarget::GitRepo(root) => {
-                let tab = GitVcsTab::new(ctx, id, root, &self.settings.git_vcs);
-                self.push_tab(id, Tab::GitVcs(tab));
+                let req = GitDiffRequest::status(root);
+                let tab = GitVcsTab::new(ctx, id, req, &self.settings.git_vcs);
+                self.push_tab(id, Tab::GitVcs(Box::new(tab)));
+            }
+            LaunchTarget::GitDiff(request) => {
+                let tab = GitVcsTab::new(ctx, id, request, &self.settings.git_vcs);
+                self.push_tab(id, Tab::GitVcs(Box::new(tab)));
             }
             LaunchTarget::GitFile {
                 repo_root,
@@ -573,10 +581,9 @@ impl MeldApp {
 
     fn open_git_action(&mut self, ctx: &egui::Context, action: GitOpenAction) {
         let id = self.alloc_id();
-        let GitOpenAction { repo_root, entry } = action;
-        let abs_work = repo_root.join(&entry.rel_path);
-        let title = entry.rel_path.display().to_string();
-        let specs = git_entry_specs(repo_root, entry, abs_work);
+        let GitOpenAction { left, right, entry } = action;
+        let title = entry.tree_path.display().to_string();
+        let specs = git_entry_specs(&left, &right, &entry);
         let tab = self.new_file_diff_tab(ctx, id, title, specs);
         self.push_tab(id, Tab::FileDiff(Box::new(tab)));
     }
@@ -1144,7 +1151,8 @@ impl eframe::App for MeldApp {
                 match &mut entry.kind {
                     Tab::FileDiff(file_tab) => file_tab.show_modal(ctx, &palette),
                     Tab::DirDiff(dir_tab) => dir_tab.show_modal(ctx, &palette),
-                    _ => {}
+                    Tab::GitVcs(vcs_tab) => vcs_tab.show_modal(ctx, &palette),
+                    Tab::Launcher(_) => {}
                 }
             }
         }
@@ -1253,91 +1261,120 @@ fn path_row(ui: &mut Ui, label: &str, value: &mut String) {
     ui.add_space(4.0);
 }
 
-fn git_entry_specs(repo_root: PathBuf, entry: GitEntry, abs_work: PathBuf) -> Vec<PaneSpec> {
-    let work_spec = |label: String| -> PaneSpec {
-        let (source, reload_source) = if abs_work.exists() {
-            (PaneSource::File(abs_work.clone()), None)
-        } else {
-            (
-                PaneSource::Empty {
-                    notice: Some("Deleted in working tree.".into()),
-                    read_only: false,
-                },
-                Some(PaneSource::File(abs_work.clone())),
-            )
-        };
-        PaneSpec {
-            label,
-            path: Some(abs_work.clone()),
-            save_path: Some(abs_work.clone()),
-            source,
-            reload_source,
+fn build_git_pane_spec(
+    side: &GitSide,
+    repo_root: &std::path::Path,
+    path_in_side: &std::path::Path,
+    present: bool,
+    syntax_hint: &std::path::Path,
+) -> PaneSpec {
+    match side {
+        GitSide::Worktree => {
+            let abs_work = repo_root.join(path_in_side);
+            let (source, reload_source) = if abs_work.exists() {
+                (PaneSource::File(abs_work.clone()), None)
+            } else {
+                (
+                    PaneSource::Empty {
+                        notice: Some("Deleted in working tree.".into()),
+                        read_only: false,
+                    },
+                    Some(PaneSource::File(abs_work.clone())),
+                )
+            };
+            PaneSpec {
+                label: path_in_side.display().to_string(),
+                path: Some(abs_work.clone()),
+                save_path: Some(abs_work),
+                source,
+                reload_source,
+            }
         }
-    };
-    if entry.kind == GitStatusKind::Conflicted {
+        GitSide::Tree { .. } | GitSide::Index => {
+            let side_label = side.label();
+            let prefix = side.blob_prefix().unwrap_or_default();
+            let path_display = path_in_side.display();
+            let missing_notice = format!("File does not exist in {side_label}.");
+            let blob_source = PaneSource::GitBlob {
+                repo_root: repo_root.to_path_buf(),
+                spec: git_blob_spec(&prefix, path_in_side),
+                syntax_hint: syntax_hint.to_path_buf(),
+                missing_notice: missing_notice.clone(),
+            };
+            let (source, reload_source) = if present {
+                (blob_source, None)
+            } else {
+                (
+                    PaneSource::Empty {
+                        notice: Some(missing_notice),
+                        read_only: true,
+                    },
+                    Some(blob_source),
+                )
+            };
+            PaneSpec {
+                label: format!("{side_label}:{path_display}"),
+                path: None,
+                save_path: None,
+                source,
+                reload_source,
+            }
+        }
+    }
+}
+
+fn git_entry_specs(left: &GitSide, right: &GitSide, entry: &GitEntry) -> Vec<PaneSpec> {
+    let abs_work = entry.abs_worktree_path();
+    if entry.kind == GitStatusKind::Conflicted && right.is_worktree() {
         let rel = &entry.rel_path;
         let rel_display = rel.display();
+        let mut merged = build_git_pane_spec(right, &entry.repo_root, rel, entry.right_present, &abs_work);
+        merged.label = format!("MERGED ({rel_display})");
         return vec![
             PaneSpec {
                 label: format!("OURS (:2:{rel_display})"),
                 path: None,
                 save_path: None,
                 source: PaneSource::GitBlob {
-                    repo_root: repo_root.clone(),
+                    repo_root: entry.repo_root.clone(),
                     spec: git_blob_spec(":2:", rel),
                     syntax_hint: abs_work.clone(),
                     missing_notice: "No 'ours' stage (:2:) blob.".into(),
                 },
                 reload_source: None,
             },
-            work_spec(format!("MERGED ({rel_display})")),
+            merged,
             PaneSpec {
                 label: format!("THEIRS (:3:{rel_display})"),
                 path: None,
                 save_path: None,
                 source: PaneSource::GitBlob {
-                    repo_root,
+                    repo_root: entry.repo_root.clone(),
                     spec: git_blob_spec(":3:", rel),
-                    syntax_hint: abs_work.clone(),
+                    syntax_hint: abs_work,
                     missing_notice: "No 'theirs' stage (:3:) blob.".into(),
                 },
                 reload_source: None,
             },
         ];
     }
-    let head_path = entry.head_path();
-    let head_display = head_path.display();
-    let head_spec = if matches!(entry.kind, GitStatusKind::Untracked) {
-        PaneSpec {
-            label: format!("HEAD:{head_display} (untracked)"),
-            path: None,
-            save_path: None,
-            source: PaneSource::Empty {
-                notice: Some("Untracked file (not in HEAD).".into()),
-                read_only: true,
-            },
-            reload_source: Some(PaneSource::GitBlob {
-                repo_root,
-                spec: git_blob_spec("HEAD:", head_path),
-                syntax_hint: abs_work.clone(),
-                missing_notice: "Untracked file (not in HEAD).".into(),
-            }),
-        }
-    } else {
-        PaneSpec {
-            label: format!("HEAD:{head_display}"),
-            path: None,
-            save_path: None,
-            source: PaneSource::GitBlob {
-                repo_root,
-                spec: git_blob_spec("HEAD:", head_path),
-                syntax_hint: abs_work.clone(),
-                missing_notice: "File does not exist in HEAD.".into(),
-            },
-            reload_source: None,
-        }
-    };
-    vec![head_spec, work_spec(entry.rel_path.display().to_string())]
+
+    let left_hint = entry.repo_root.join(entry.left_path());
+    let left_spec = build_git_pane_spec(
+        left,
+        &entry.repo_root,
+        entry.left_path(),
+        entry.left_present,
+        &left_hint,
+    );
+    let right_spec = build_git_pane_spec(
+        right,
+        &entry.repo_root,
+        &entry.rel_path,
+        entry.right_present,
+        &abs_work,
+    );
+    vec![left_spec, right_spec]
 }
 
 fn patterns_eq(current: &[&str], applied: &[String]) -> bool {
@@ -1521,5 +1558,36 @@ mod tests {
         });
         assert!(!app.pending_quit);
         assert!(!app.has_modal_open());
+    }
+
+    #[test]
+    fn git_entry_specs_keeps_commit_diffs_read_only_and_pairs_renamed_paths() {
+        let entry = GitEntry {
+            repo_root: PathBuf::from("/repo"),
+            tree_path: PathBuf::from("src/new.rs"),
+            rel_path: PathBuf::from("src/new.rs"),
+            orig_path: Some(PathBuf::from("src/old.rs")),
+            status_code: "R95".into(),
+            similarity: Some(95),
+            kind: GitStatusKind::Renamed,
+            left_present: true,
+            right_present: true,
+        };
+        let left = GitSide::Tree {
+            rev: "abc1234".into(),
+            label: "abc1234".into(),
+        };
+        let right = GitSide::Tree {
+            rev: "def5678".into(),
+            label: "def5678".into(),
+        };
+        let specs = git_entry_specs(&left, &right, &entry);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].label, "abc1234:src/old.rs");
+        assert!(specs[0].save_path.is_none());
+        assert_eq!(specs[1].label, "def5678:src/new.rs");
+        assert!(specs[1].save_path.is_none());
+        assert!(matches!(specs[0].source, PaneSource::GitBlob { .. }));
+        assert!(matches!(specs[1].source, PaneSource::GitBlob { .. }));
     }
 }

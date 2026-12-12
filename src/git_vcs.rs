@@ -1,5 +1,8 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -7,12 +10,348 @@ use std::time::Instant;
 
 use eframe::egui;
 
+/// Well-known SHA-1 of Git's empty tree object (`git hash-object -t tree /dev/null`),
+/// used as the left base when diffing a root commit with no parent.
+pub const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+const AUTO_EXPAND_LIMIT: usize = 200;
+
+const MASK_MODIFIED: u8 = 1 << 0;
+const MASK_ADDED: u8 = 1 << 1;
+const MASK_DELETED: u8 = 1 << 2;
+const MASK_CONFLICTED: u8 = 1 << 3;
+
+/// `git diff` options that require a separate following argument token.
+const OPTIONS_WITH_ARGS: &[&str] = &[
+    "-S",
+    "-G",
+    "-O",
+    "--word-diff-regex",
+    "--output",
+    "--diff-filter",
+    "--ws-error-highlight",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitSide {
+    Tree { rev: String, label: String },
+    Index,
+    Worktree,
+}
+
+impl GitSide {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Tree { label, .. } => label,
+            Self::Index => "INDEX",
+            Self::Worktree => "Working Tree",
+        }
+    }
+
+    pub fn is_worktree(&self) -> bool {
+        matches!(self, Self::Worktree)
+    }
+
+    pub fn blob_prefix(&self) -> Option<String> {
+        match self {
+            Self::Tree { rev, .. } => Some(format!("{rev}:")),
+            Self::Index => Some(":".into()),
+            Self::Worktree => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitDiffMode {
+    /// Working-tree `git status --porcelain=v1 -z -uall` (`meldrs <repo>`).
+    Status,
+    /// Explicit `git diff` invocation (`meldrs --git-diff ...`).
+    Diff {
+        work_dir: PathBuf,
+        raw_diff_args: Vec<OsString>,
+        pathspecs: Vec<OsString>,
+        include_untracked: bool,
+        no_rename_detection: bool,
+    },
+    /// `HEAD` vs. working tree (including untracked files) across the main repo
+    /// and all initialized submodules listed in `.gitmodules`.
+    AllSubmodules { no_rename_detection: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitDiffRequest {
+    pub repo_root: PathBuf,
+    pub left: GitSide,
+    pub right: GitSide,
+    pub mode: GitDiffMode,
+}
+
+impl GitDiffRequest {
+    pub fn status(repo_root: PathBuf) -> Self {
+        Self {
+            repo_root,
+            left: GitSide::Tree {
+                rev: "HEAD".into(),
+                label: "HEAD".into(),
+            },
+            right: GitSide::Worktree,
+            mode: GitDiffMode::Status,
+        }
+    }
+
+    pub fn from_diff_cli(
+        work_dir: PathBuf,
+        raw_args: Vec<OsString>,
+        include_untracked: bool,
+        all_submodules: bool,
+        no_rename_detection: bool,
+    ) -> Result<Self, String> {
+        let repo_root = find_repo_root(&work_dir)?;
+        let parsed = parse_git_diff_args(&repo_root, &raw_args);
+        let no_renames = no_rename_detection || parsed.no_renames;
+
+        if all_submodules {
+            if !parsed.revisions.is_empty() || !parsed.pathspecs.is_empty() || parsed.is_cached {
+                return Err(
+                    "--all-submodules cannot be combined with revisions, paths, --cached, or --staged."
+                        .into(),
+                );
+            }
+            return Ok(Self {
+                repo_root,
+                left: GitSide::Tree {
+                    rev: "HEAD".into(),
+                    label: "HEAD".into(),
+                },
+                right: GitSide::Worktree,
+                mode: GitDiffMode::AllSubmodules {
+                    no_rename_detection: no_renames,
+                },
+            });
+        }
+
+        let (left, right) = resolve_diff_sides(&repo_root, &parsed.revisions, parsed.is_cached)?;
+
+        Ok(Self {
+            repo_root,
+            left,
+            right,
+            mode: GitDiffMode::Diff {
+                work_dir,
+                raw_diff_args: raw_args,
+                pathspecs: parsed.pathspecs,
+                include_untracked,
+                no_rename_detection: no_renames,
+            },
+        })
+    }
+
+    pub fn tab_title(&self) -> String {
+        let name = crate::path_display_name(&self.repo_root);
+        match &self.mode {
+            GitDiffMode::Status => format!("git: {name}"),
+            GitDiffMode::AllSubmodules { .. } => format!("git: {name} (all submodules)"),
+            GitDiffMode::Diff { .. } => {
+                format!(
+                    "git: {} <> {}",
+                    short_side_label(&self.left),
+                    short_side_label(&self.right)
+                )
+            }
+        }
+    }
+}
+
+fn short_side_label(side: &GitSide) -> String {
+    match side {
+        GitSide::Tree { rev, label } => {
+            if rev == EMPTY_TREE_SHA {
+                "(empty)".into()
+            } else if label.len() == 40 && label.bytes().all(|b| b.is_ascii_hexdigit()) {
+                label[..10].to_owned()
+            } else {
+                label.clone()
+            }
+        }
+        GitSide::Index => "INDEX".into(),
+        GitSide::Worktree => "Worktree".into(),
+    }
+}
+
+fn tree_side(rev: String) -> GitSide {
+    let label = if rev == EMPTY_TREE_SHA {
+        "(empty tree)".into()
+    } else {
+        rev.clone()
+    };
+    GitSide::Tree { rev, label }
+}
+
+#[derive(Debug, Default)]
+struct ParsedDiffArgs {
+    revisions: Vec<String>,
+    pathspecs: Vec<OsString>,
+    is_cached: bool,
+    no_renames: bool,
+}
+
+fn parse_git_diff_args(repo_root: &Path, args: &[OsString]) -> ParsedDiffArgs {
+    let mut out = ParsedDiffArgs::default();
+    let mut i = 0usize;
+    let mut in_paths = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if in_paths {
+            out.pathspecs.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            in_paths = true;
+            i += 1;
+            continue;
+        }
+        if let Some(s) = arg.to_str() {
+            if s.starts_with('-') {
+                if matches!(s, "--cached" | "--staged") {
+                    out.is_cached = true;
+                } else if matches!(s, "--no-renames" | "--no-rename-detection") {
+                    out.no_renames = true;
+                }
+                if OPTIONS_WITH_ARGS.contains(&s) {
+                    i += 2;
+                    continue;
+                }
+                if s.starts_with("-S") || s.starts_with("-G") || s.starts_with("-O") {
+                    i += if s.len() == 2 { 2 } else { 1 };
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            let has_range = out
+                .revisions
+                .iter()
+                .any(|r| r.contains("..") || r.contains("..."));
+            if out.revisions.len() < 2 && !has_range && is_valid_rev_or_range(repo_root, s) {
+                out.revisions.push(s.to_owned());
+                i += 1;
+                continue;
+            }
+        }
+        in_paths = true;
+        out.pathspecs.push(arg.clone());
+        i += 1;
+    }
+    out
+}
+
+fn is_valid_rev(repo_root: &Path, rev: &str) -> bool {
+    if rev.is_empty() {
+        return true;
+    }
+    if rev.starts_with('-') {
+        return false;
+    }
+    git_command(repo_root)
+        .args(["rev-parse", "--verify", "--quiet", rev])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn is_valid_rev_or_range(repo_root: &Path, arg: &str) -> bool {
+    if arg.is_empty() {
+        return false;
+    }
+    if let Some((left, right)) = arg.split_once("...").or_else(|| arg.split_once("..")) {
+        if left.is_empty() && right.is_empty() {
+            return false;
+        }
+        is_valid_rev(repo_root, left) && is_valid_rev(repo_root, right)
+    } else {
+        is_valid_rev(repo_root, arg)
+    }
+}
+
+fn resolve_diff_sides(
+    repo_root: &Path,
+    revisions: &[String],
+    is_cached: bool,
+) -> Result<(GitSide, GitSide), String> {
+    let (left, right) = match revisions.len() {
+        0 => {
+            if is_cached {
+                (tree_side("HEAD".into()), GitSide::Index)
+            } else {
+                (GitSide::Index, GitSide::Worktree)
+            }
+        }
+        1 => {
+            let rev = &revisions[0];
+            if let Some((l, r)) = rev.split_once("...") {
+                let left_ref = if l.is_empty() { "HEAD" } else { l };
+                let right_ref = if r.is_empty() { "HEAD" } else { r };
+                let base = run_merge_base(repo_root, left_ref, right_ref)?;
+                (
+                    GitSide::Tree {
+                        rev: base,
+                        label: format!("{left_ref}...{right_ref} (base)"),
+                    },
+                    tree_side(right_ref.to_owned()),
+                )
+            } else if let Some((l, r)) = rev.split_once("..") {
+                let left_ref = if l.is_empty() { "HEAD" } else { l };
+                let right_ref = if r.is_empty() { "HEAD" } else { r };
+                (
+                    tree_side(left_ref.to_owned()),
+                    tree_side(right_ref.to_owned()),
+                )
+            } else if is_cached {
+                (tree_side(rev.clone()), GitSide::Index)
+            } else {
+                (tree_side(rev.clone()), GitSide::Worktree)
+            }
+        }
+        _ => (
+            tree_side(revisions[0].clone()),
+            tree_side(revisions[1].clone()),
+        ),
+    };
+
+    if is_cached && !matches!(right, GitSide::Index) {
+        return Err(format!(
+            "Only one commit can be given with --cached or --staged (got '{}' and '{}').",
+            left.label(),
+            right.label()
+        ));
+    }
+    Ok((left, right))
+}
+
+fn run_merge_base(repo_root: &Path, left: &str, right: &str) -> Result<String, String> {
+    let output = git_command(repo_root)
+        .args(["merge-base", left, right])
+        .output()
+        .map_err(|err| format!("Failed to run git merge-base: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            "git merge-base failed (no common ancestor).".into()
+        } else {
+            format!("git merge-base failed: {detail}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitStatusKind {
     Modified,
     Added,
     Deleted,
     Renamed,
+    Copied,
     Untracked,
     Conflicted,
     Other,
@@ -25,32 +364,459 @@ impl GitStatusKind {
             Self::Added => "Added",
             Self::Deleted => "Deleted",
             Self::Renamed => "Renamed",
+            Self::Copied => "Copied",
             Self::Untracked => "Untracked",
             Self::Conflicted => "Conflicted",
             Self::Other => "Changed",
+        }
+    }
+
+    fn status_bit(&self) -> u8 {
+        match self {
+            Self::Modified | Self::Renamed | Self::Copied | Self::Other => MASK_MODIFIED,
+            Self::Added | Self::Untracked => MASK_ADDED,
+            Self::Deleted => MASK_DELETED,
+            Self::Conflicted => MASK_CONFLICTED,
+        }
+    }
+
+    fn dir_priority(&self) -> u8 {
+        match self {
+            Self::Conflicted => 4,
+            Self::Modified | Self::Renamed | Self::Copied | Self::Other => 3,
+            Self::Deleted => 2,
+            Self::Added | Self::Untracked => 1,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitEntry {
+    pub repo_root: PathBuf,
+    pub tree_path: PathBuf,
     pub rel_path: PathBuf,
     pub orig_path: Option<PathBuf>,
-    pub index_code: char,
-    pub worktree_code: char,
+    pub status_code: String,
+    pub similarity: Option<u8>,
     pub kind: GitStatusKind,
+    pub left_present: bool,
+    pub right_present: bool,
 }
 
 impl GitEntry {
     pub fn display_path(&self) -> String {
         match &self.orig_path {
-            Some(orig) => format!("{} -> {}", orig.display(), self.rel_path.display()),
-            None => self.rel_path.display().to_string(),
+            Some(orig) => {
+                // Prefix orig with the same submodule prefix as tree_path when present.
+                let rel_len = self.rel_path.components().count();
+                let tree_comps: Vec<_> = self.tree_path.components().collect();
+                let orig_display_path = if tree_comps.len() > rel_len {
+                    let prefix: PathBuf = tree_comps[..tree_comps.len() - rel_len]
+                        .iter()
+                        .collect();
+                    prefix.join(orig)
+                } else {
+                    orig.clone()
+                };
+                format!("{} -> {}", orig_display_path.display(), self.tree_path.display())
+            }
+            None => self.tree_path.display().to_string(),
         }
     }
 
-    pub fn head_path(&self) -> &Path {
+    /// Formats the leaf filename in the tree view, appending the source path or
+    /// filename when the entry is a rename or copy.
+    pub fn tree_leaf_label(&self, leaf_name: &str) -> String {
+        let Some(orig) = &self.orig_path else {
+            return leaf_name.to_owned();
+        };
+        let same_parent = orig.parent() == self.rel_path.parent();
+        let orig_label = if same_parent {
+            orig.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| orig.display().to_string())
+        } else {
+            orig.display().to_string()
+        };
+        format!("{leaf_name} (<- {orig_label})")
+    }
+
+    pub fn status_label(&self) -> String {
+        match (self.kind.label(), self.similarity) {
+            (label, Some(pct)) => format!("{label} {pct}%"),
+            (label, None) => label.to_owned(),
+        }
+    }
+
+    pub fn left_path(&self) -> &Path {
         self.orig_path.as_deref().unwrap_or(&self.rel_path)
+    }
+
+    pub fn abs_worktree_path(&self) -> PathBuf {
+        self.repo_root.join(&self.rel_path)
+    }
+
+    /// Returns `true` when this entry can be reverted from `left` into the working
+    /// tree. Copies (`C`) are excluded because the destination path did not exist on
+    /// the left side, and conflicted entries cannot be restored from `GitSide::Index`
+    /// because stage 0 does not exist for unmerged paths.
+    pub fn can_revert(&self, left: &GitSide) -> bool {
+        self.left_present
+            && !matches!(self.kind, GitStatusKind::Copied)
+            && !(matches!(self.kind, GitStatusKind::Conflicted) && matches!(left, GitSide::Index))
+    }
+
+    pub fn can_delete(&self) -> bool {
+        self.right_present
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GitTreeNode {
+    pub name: String,
+    pub tree_path: PathBuf,
+    pub is_dir: bool,
+    pub entry_idx: Option<usize>,
+    pub kind: GitStatusKind,
+    pub children: Vec<GitTreeNode>,
+    descendant_mask: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlatGitRow {
+    pub tree_path: PathBuf,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub expanded: bool,
+    pub kind: GitStatusKind,
+    pub entry_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GitTreeFilter<'a> {
+    pub show_modified: bool,
+    pub show_added: bool,
+    pub show_deleted: bool,
+    pub show_conflicted: bool,
+    pub query: &'a str,
+}
+
+impl GitTreeFilter<'_> {
+    fn mask(&self) -> u8 {
+        let mut mask = 0u8;
+        if self.show_modified {
+            mask |= MASK_MODIFIED;
+        }
+        if self.show_added {
+            mask |= MASK_ADDED;
+        }
+        if self.show_deleted {
+            mask |= MASK_DELETED;
+        }
+        if self.show_conflicted {
+            mask |= MASK_CONFLICTED;
+        }
+        mask
+    }
+
+    fn matches_entry(&self, entry: &GitEntry, query_lower: &str) -> bool {
+        let kind_ok = (entry.kind.status_bit() & self.mask()) != 0;
+        kind_ok
+            && (query_lower.is_empty()
+                || entry.display_path().to_lowercase().contains(query_lower))
+    }
+}
+
+pub fn build_git_tree(entries: &[GitEntry]) -> Vec<GitTreeNode> {
+    let mut roots: Vec<GitTreeNode> = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let components: Vec<OsString> = entry
+            .tree_path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(seg) => Some(seg.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        if components.is_empty() {
+            continue;
+        }
+        insert_tree_entry(&mut roots, &components, Path::new(""), idx, &entry.kind);
+    }
+    finalize_git_tree(&mut roots);
+    roots
+}
+
+fn insert_tree_entry(
+    nodes: &mut Vec<GitTreeNode>,
+    components: &[OsString],
+    prefix: &Path,
+    entry_idx: usize,
+    kind: &GitStatusKind,
+) {
+    let seg = &components[0];
+    let name = seg.to_string_lossy().into_owned();
+    let path = prefix.join(seg);
+    if components.len() == 1 {
+        nodes.push(GitTreeNode {
+            name,
+            tree_path: path,
+            is_dir: false,
+            entry_idx: Some(entry_idx),
+            kind: kind.clone(),
+            children: Vec::new(),
+            descendant_mask: kind.status_bit(),
+        });
+        return;
+    }
+
+    let dir_pos = nodes
+        .iter()
+        .position(|n| n.is_dir && n.tree_path == path)
+        .unwrap_or_else(|| {
+            nodes.push(GitTreeNode {
+                name,
+                tree_path: path.clone(),
+                is_dir: true,
+                entry_idx: None,
+                kind: GitStatusKind::Other,
+                children: Vec::new(),
+                descendant_mask: 0,
+            });
+            nodes.len() - 1
+        });
+    insert_tree_entry(&mut nodes[dir_pos].children, &components[1..], &path, entry_idx, kind);
+}
+
+fn finalize_git_tree(nodes: &mut [GitTreeNode]) -> (u8, Option<GitStatusKind>) {
+    nodes.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let mut union_mask = 0u8;
+    let mut best_kind: Option<GitStatusKind> = None;
+    for node in nodes.iter_mut() {
+        if node.is_dir {
+            let (child_mask, child_kind) = finalize_git_tree(&mut node.children);
+            node.descendant_mask = child_mask;
+            if let Some(k) = child_kind {
+                node.kind = k;
+            }
+        }
+        union_mask |= node.descendant_mask;
+        if best_kind
+            .as_ref()
+            .is_none_or(|cur| node.kind.dir_priority() > cur.dir_priority())
+        {
+            best_kind = Some(node.kind.clone());
+        }
+    }
+    (union_mask, best_kind)
+}
+
+pub fn collect_initial_expanded_dirs(nodes: &[GitTreeNode], out: &mut HashSet<PathBuf>) {
+    for node in nodes {
+        if out.len() >= AUTO_EXPAND_LIMIT {
+            return;
+        }
+        if node.is_dir {
+            out.insert(node.tree_path.clone());
+            collect_initial_expanded_dirs(&node.children, out);
+        }
+    }
+}
+
+pub fn collect_all_git_dir_paths(nodes: &[GitTreeNode], out: &mut HashSet<PathBuf>) {
+    for node in nodes {
+        if node.is_dir {
+            out.insert(node.tree_path.clone());
+            collect_all_git_dir_paths(&node.children, out);
+        }
+    }
+}
+
+pub fn flatten_git_tree(
+    nodes: &[GitTreeNode],
+    entries: &[GitEntry],
+    expanded: &HashSet<PathBuf>,
+    filter: &GitTreeFilter<'_>,
+) -> Vec<FlatGitRow> {
+    let query_lower = filter.query.trim().to_lowercase();
+    let mut rows = Vec::new();
+    flatten_git_slice(nodes, entries, 0, expanded, filter, &query_lower, &mut rows);
+    rows
+}
+
+fn flatten_git_slice(
+    nodes: &[GitTreeNode],
+    entries: &[GitEntry],
+    depth: usize,
+    expanded: &HashSet<PathBuf>,
+    filter: &GitTreeFilter<'_>,
+    query_lower: &str,
+    out: &mut Vec<FlatGitRow>,
+) -> bool {
+    let fmask = filter.mask();
+    let mut any_added = false;
+    for node in nodes {
+        if node.descendant_mask & fmask == 0 {
+            continue;
+        }
+        if node.is_dir {
+            let is_expanded = expanded.contains(&node.tree_path);
+            let insert_pos = out.len();
+            out.push(FlatGitRow {
+                tree_path: node.tree_path.clone(),
+                name: node.name.clone(),
+                depth,
+                is_dir: true,
+                expanded: is_expanded,
+                kind: node.kind.clone(),
+                entry_idx: None,
+            });
+            let child_visible = if is_expanded || !query_lower.is_empty() {
+                flatten_git_slice(
+                    &node.children,
+                    entries,
+                    depth + 1,
+                    expanded,
+                    filter,
+                    query_lower,
+                    out,
+                )
+            } else {
+                true
+            };
+            if child_visible {
+                out[insert_pos].expanded = is_expanded || !query_lower.is_empty();
+                any_added = true;
+            } else {
+                out.pop();
+            }
+        } else if let Some(idx) = node.entry_idx {
+            if filter.matches_entry(&entries[idx], query_lower) {
+                out.push(FlatGitRow {
+                    tree_path: node.tree_path.clone(),
+                    name: node.name.clone(),
+                    depth,
+                    is_dir: false,
+                    expanded: false,
+                    kind: node.kind.clone(),
+                    entry_idx: Some(idx),
+                });
+                any_added = true;
+            }
+        }
+    }
+    any_added
+}
+
+/// Returns `true` if any filtered entry inside `dir_path` satisfies `predicate`,
+/// short-circuiting without allocating a result vector.
+pub fn any_matching_dir_entry<F>(
+    nodes: &[GitTreeNode],
+    entries: &[GitEntry],
+    dir_path: &Path,
+    filter: &GitTreeFilter<'_>,
+    predicate: &F,
+) -> bool
+where
+    F: Fn(&GitEntry) -> bool,
+{
+    let Some(dir_node) = find_dir_node(nodes, dir_path) else {
+        return false;
+    };
+    let query_lower = if filter.query.trim().is_empty() {
+        String::new()
+    } else {
+        filter.query.trim().to_lowercase()
+    };
+    any_matching_subtree(&dir_node.children, entries, filter, &query_lower, predicate)
+}
+
+fn any_matching_subtree<F>(
+    nodes: &[GitTreeNode],
+    entries: &[GitEntry],
+    filter: &GitTreeFilter<'_>,
+    query_lower: &str,
+    predicate: &F,
+) -> bool
+where
+    F: Fn(&GitEntry) -> bool,
+{
+    let fmask = filter.mask();
+    for node in nodes {
+        if node.descendant_mask & fmask == 0 {
+            continue;
+        }
+        if node.is_dir {
+            if any_matching_subtree(&node.children, entries, filter, query_lower, predicate) {
+                return true;
+            }
+        } else if let Some(idx) = node.entry_idx {
+            let entry = &entries[idx];
+            if filter.matches_entry(entry, query_lower) && predicate(entry) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Collects indices of all filtered entries inside `dir_path` so folder-level
+/// revert/delete actions operate only on entries currently matching the view.
+pub fn collect_matching_dir_entries(
+    nodes: &[GitTreeNode],
+    entries: &[GitEntry],
+    dir_path: &Path,
+    filter: &GitTreeFilter<'_>,
+) -> Vec<usize> {
+    let query_lower = filter.query.trim().to_lowercase();
+    let mut out = Vec::new();
+    if let Some(dir_node) = find_dir_node(nodes, dir_path) {
+        collect_matching_subtree(&dir_node.children, entries, filter, &query_lower, &mut out);
+    }
+    out
+}
+
+fn find_dir_node<'a>(nodes: &'a [GitTreeNode], dir_path: &Path) -> Option<&'a GitTreeNode> {
+    for node in nodes {
+        if node.is_dir {
+            if node.tree_path == dir_path {
+                return Some(node);
+            }
+            if dir_path.starts_with(&node.tree_path) {
+                if let Some(found) = find_dir_node(&node.children, dir_path) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_matching_subtree(
+    nodes: &[GitTreeNode],
+    entries: &[GitEntry],
+    filter: &GitTreeFilter<'_>,
+    query_lower: &str,
+    out: &mut Vec<usize>,
+) {
+    let fmask = filter.mask();
+    for node in nodes {
+        if node.descendant_mask & fmask == 0 {
+            continue;
+        }
+        if node.is_dir {
+            collect_matching_subtree(&node.children, entries, filter, query_lower, out);
+        } else if let Some(idx) = node.entry_idx {
+            if filter.matches_entry(&entries[idx], query_lower) {
+                out.push(idx);
+            }
+        }
     }
 }
 
@@ -92,6 +858,7 @@ fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env("LC_ALL", "C")
         .env_remove("LANGUAGE")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(dir);
     cmd
@@ -99,6 +866,7 @@ fn git_command(dir: &Path) -> Command {
 
 pub struct GitScanResult {
     pub entries: Result<Vec<GitEntry>, String>,
+    pub header_summary: Option<String>,
     pub elapsed_ms: f32,
 }
 
@@ -116,7 +884,11 @@ pub fn find_repo_root(path: &Path) -> Result<PathBuf, String> {
         .map_err(|err| format!("Failed to run git: {err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Not a Git repository ({}): {}", path.display(), stderr.trim()));
+        return Err(format!(
+            "Not a Git repository ({}): {}",
+            path.display(),
+            stderr.trim()
+        ));
     }
     let mut raw = output.stdout.as_slice();
     while let Some(&last) = raw.last() {
@@ -130,7 +902,9 @@ pub fn find_repo_root(path: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn repo_relative_path(repo_root: &Path, file_path: &Path) -> Result<PathBuf, String> {
-    let abs_root = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
+    let abs_root = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
     // Canonicalize only the parent directory so tracked symlinks retain their repository path.
     let abs_file = match (file_path.parent(), file_path.file_name()) {
         (Some(parent), Some(name)) => {
@@ -162,21 +936,76 @@ pub fn repo_relative_path(repo_root: &Path, file_path: &Path) -> Result<PathBuf,
     }
 }
 
-pub fn spawn_status_scan(ctx: egui::Context, repo_root: PathBuf) -> Receiver<GitScanResult> {
+pub fn spawn_git_scan(ctx: egui::Context, request: GitDiffRequest) -> Receiver<GitScanResult> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
-        .name("meldrs-git-status".into())
+        .name("meldrs-git-scan".into())
         .spawn(move || {
             let started = Instant::now();
-            let entries = run_git_status(&repo_root);
+            let header_summary = resolve_header_summary(&request);
+            let entries = run_git_scan(&request);
             let _ = tx.send(GitScanResult {
                 entries,
+                header_summary,
                 elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
             });
             ctx.request_repaint();
         })
-        .expect("failed to spawn git status thread");
+        .expect("failed to spawn git scan thread");
     rx
+}
+
+fn resolve_header_summary(request: &GitDiffRequest) -> Option<String> {
+    let target_rev = match (&request.left, &request.right) {
+        (_, GitSide::Tree { rev, .. }) if rev != EMPTY_TREE_SHA => Some(rev.as_str()),
+        (GitSide::Tree { rev, .. }, _) if rev != EMPTY_TREE_SHA && rev != "HEAD" => {
+            Some(rev.as_str())
+        }
+        _ => None,
+    }?;
+    let output = git_command(&request.repo_root)
+        .args(["log", "-1", "--format=%h %s", target_rev])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!line.is_empty()).then_some(line)
+}
+
+pub fn run_git_scan(request: &GitDiffRequest) -> Result<Vec<GitEntry>, String> {
+    match &request.mode {
+        GitDiffMode::Status => run_git_status(&request.repo_root),
+        GitDiffMode::Diff {
+            work_dir,
+            raw_diff_args,
+            pathspecs,
+            include_untracked,
+            no_rename_detection,
+        } => {
+            let mut entries = run_git_diff_raw(
+                &request.repo_root,
+                work_dir,
+                Path::new(""),
+                raw_diff_args,
+                *no_rename_detection,
+            )?;
+            if *include_untracked && request.right.is_worktree() {
+                append_untracked_entries(
+                    &request.repo_root,
+                    work_dir,
+                    Path::new(""),
+                    pathspecs,
+                    &mut entries,
+                )?;
+            }
+            Ok(entries)
+        }
+        GitDiffMode::AllSubmodules {
+            no_rename_detection,
+        } => run_all_submodules_scan(&request.repo_root, *no_rename_detection),
+    }
 }
 
 fn run_git_status(repo_root: &Path) -> Result<Vec<GitEntry>, String> {
@@ -188,7 +1017,182 @@ fn run_git_status(repo_root: &Path) -> Result<Vec<GitEntry>, String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git status failed: {}", stderr.trim()));
     }
-    Ok(parse_porcelain_z(&output.stdout))
+    Ok(parse_porcelain_z(repo_root, &output.stdout))
+}
+
+fn run_git_diff_raw(
+    repo_root: &Path,
+    work_dir: &Path,
+    tree_prefix: &Path,
+    raw_diff_args: &[OsString],
+    no_rename_detection: bool,
+) -> Result<Vec<GitEntry>, String> {
+    let mut cmd = git_command(work_dir);
+    cmd.args(["diff", "-z", "--raw", "--ignore-submodules"]);
+
+    let has_git_no_renames = raw_diff_args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--no-renames");
+    if no_rename_detection && !has_git_no_renames {
+        cmd.arg("--no-renames");
+    }
+
+    let mut after_double_dash = false;
+    for arg in raw_diff_args {
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+            } else if arg == "--no-rename-detection" {
+                continue;
+            }
+        }
+        cmd.arg(arg);
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| format!("Failed to invoke git diff: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git diff failed: {}", stderr.trim()));
+    }
+    Ok(parse_diff_raw_z(repo_root, tree_prefix, &output.stdout))
+}
+
+fn append_untracked_entries(
+    repo_root: &Path,
+    work_dir: &Path,
+    tree_prefix: &Path,
+    pathspecs: &[OsString],
+    entries: &mut Vec<GitEntry>,
+) -> Result<(), String> {
+    let existing: HashSet<PathBuf> = entries.iter().map(|e| e.rel_path.clone()).collect();
+    // Without pathspecs, `git diff` scans the entire repository regardless of cwd,
+    // so run `git ls-files` from `repo_root` to avoid missing untracked files outside `work_dir`.
+    let ls_dir = if pathspecs.is_empty() {
+        repo_root
+    } else {
+        work_dir
+    };
+    let untracked = list_untracked_files(ls_dir, pathspecs)?;
+    for (rel_path, is_dir_entry) in untracked {
+        if existing.contains(&rel_path) {
+            continue;
+        }
+        let tree_path = if tree_prefix.as_os_str().is_empty() {
+            rel_path.clone()
+        } else {
+            tree_prefix.join(&rel_path)
+        };
+        entries.push(GitEntry {
+            repo_root: repo_root.to_path_buf(),
+            tree_path,
+            rel_path,
+            orig_path: None,
+            status_code: "??".into(),
+            similarity: None,
+            kind: GitStatusKind::Untracked,
+            left_present: false,
+            right_present: !is_dir_entry,
+        });
+    }
+    Ok(())
+}
+
+fn list_untracked_files(
+    work_dir: &Path,
+    pathspecs: &[OsString],
+) -> Result<Vec<(PathBuf, bool)>, String> {
+    let mut cmd = git_command(work_dir);
+    cmd.args(["ls-files", "-z", "--others", "--exclude-standard", "--full-name"]);
+    if !pathspecs.is_empty() {
+        cmd.arg("--");
+        cmd.args(pathspecs);
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| format!("Failed to invoke git ls-files: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git ls-files failed: {}", stderr.trim()));
+    }
+    Ok(output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let is_dir_entry = part.ends_with(b"/");
+            let trimmed = part.strip_suffix(b"/").unwrap_or(part);
+            (bytes_to_path_buf(trimmed), is_dir_entry)
+        })
+        .collect())
+}
+
+fn run_all_submodules_scan(
+    toplevel: &Path,
+    no_rename_detection: bool,
+) -> Result<Vec<GitEntry>, String> {
+    let mut all_entries = Vec::new();
+    let mut repos: Vec<PathBuf> = vec![PathBuf::new()];
+    repos.extend(get_submodule_paths(toplevel));
+
+    let head_args = [OsString::from("HEAD")];
+    for sub in repos {
+        let sub_abs = if sub.as_os_str().is_empty() {
+            toplevel.to_path_buf()
+        } else {
+            toplevel.join(&sub)
+        };
+        let mut sub_entries = if has_head_commit(&sub_abs) {
+            run_git_diff_raw(&sub_abs, &sub_abs, &sub, &head_args, no_rename_detection)?
+        } else {
+            Vec::new()
+        };
+        append_untracked_entries(&sub_abs, &sub_abs, &sub, &[], &mut sub_entries)?;
+        all_entries.extend(sub_entries);
+    }
+    Ok(all_entries)
+}
+
+fn get_submodule_paths(toplevel: &Path) -> Vec<PathBuf> {
+    let gitmodules = toplevel.join(".gitmodules");
+    if !gitmodules.exists() {
+        return Vec::new();
+    }
+    // Use `-z` so submodule keys containing whitespace and non-UTF-8 paths parse unambiguously.
+    let Ok(output) = git_command(toplevel)
+        .arg("config")
+        .arg("--file")
+        .arg(&gitmodules)
+        .args(["-z", "--get-regexp", r"^submodule\..*\.path$"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut subs = Vec::new();
+    for record in output.stdout.split(|&b| b == 0) {
+        if let Some(nl_pos) = record.iter().position(|&b| b == b'\n') {
+            let value = &record[nl_pos + 1..];
+            if value.is_empty() {
+                continue;
+            }
+            let sub_path = bytes_to_path_buf(value);
+            if toplevel.join(&sub_path).join(".git").exists() {
+                subs.push(sub_path);
+            }
+        }
+    }
+    subs
+}
+
+fn has_head_commit(repo_dir: &Path) -> bool {
+    git_command(repo_dir)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 /// Reads the raw bytes of a Git blob specification (e.g. `HEAD:src/main.rs` or
@@ -217,12 +1221,142 @@ pub fn read_git_blob(repo_root: &Path, spec: &OsStr) -> Result<Option<Vec<u8>>, 
 
 fn is_missing_git_object(stderr: &str) -> bool {
     stderr.contains("does not exist in")
+        || stderr.contains("does not exist (neither on disk nor in the index)")
         || stderr.contains("exists on disk, but not in")
         || stderr.contains("is in the index, but not at stage")
         || stderr.contains("Not a valid object name")
 }
 
-pub fn parse_porcelain_z(raw: &[u8]) -> Vec<GitEntry> {
+/// Removes a single regular file or symlink from the working tree, refusing to
+/// recursively delete directories (such as submodules or nested git repos).
+fn remove_worktree_file_only(target: &Path) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(format!("Failed to inspect {}: {err}", target.display()));
+        }
+    };
+    if meta.file_type().is_dir() {
+        return Err(format!(
+            "Refusing to recursively delete directory {}",
+            target.display()
+        ));
+    }
+    fs::remove_file(target)
+        .map(|()| true)
+        .map_err(|err| format!("Failed to delete {}: {err}", target.display()))
+}
+
+/// Reverts the specified entries back to `left`, restoring both index and working
+/// tree when `left` is a Git tree/commit (and working tree when `left` is the index).
+pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, String> {
+    let mut by_repo: BTreeMap<&Path, Vec<&GitEntry>> = BTreeMap::new();
+    for &entry in entries {
+        if entry.can_revert(left) {
+            by_repo.entry(&entry.repo_root).or_default().push(entry);
+        }
+    }
+    if by_repo.is_empty() {
+        return Ok(0);
+    }
+
+    let mut total = 0usize;
+    for (repo_root, group) in by_repo {
+        let mut restore_paths: Vec<&Path> = Vec::new();
+        let mut restore_set: HashSet<&Path> = HashSet::new();
+        let mut candidate_renamed_dests: Vec<&Path> = Vec::new();
+        for entry in &group {
+            let src = entry.left_path();
+            if restore_set.insert(src) {
+                restore_paths.push(src);
+            }
+            if matches!(entry.kind, GitStatusKind::Renamed) && entry.rel_path != src {
+                candidate_renamed_dests.push(&entry.rel_path);
+            }
+        }
+        // Never remove a rename destination that is also being restored in the same batch.
+        let renamed_dests: Vec<&Path> = candidate_renamed_dests
+            .into_iter()
+            .filter(|dest| !restore_set.contains(dest))
+            .collect();
+
+        let mut cmd = git_command(repo_root);
+        cmd.arg("restore");
+        match left {
+            GitSide::Tree { rev, .. } => {
+                cmd.args(["--staged", "--worktree"])
+                    .arg(format!("--source={rev}"));
+            }
+            GitSide::Index => {
+                cmd.arg("--worktree");
+            }
+            GitSide::Worktree => {
+                return Err("Cannot revert when the left side is the working tree.".into());
+            }
+        }
+        cmd.arg("--");
+        for p in &restore_paths {
+            cmd.arg(p);
+        }
+        let output = cmd
+            .output()
+            .map_err(|err| format!("Failed to run git restore: {err}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("git restore failed: {}", stderr.trim()));
+        }
+
+        // Remove destination files created by renames from both index (when reverting
+        // to a tree) and working tree.
+        if !renamed_dests.is_empty() {
+            if matches!(left, GitSide::Tree { .. }) {
+                let mut rm_cmd = git_command(repo_root);
+                rm_cmd.args(["rm", "--cached", "--ignore-unmatch", "-q", "--"]);
+                for p in &renamed_dests {
+                    rm_cmd.arg(p);
+                }
+                let rm_out = rm_cmd
+                    .output()
+                    .map_err(|err| format!("Failed to unstage renamed path: {err}"))?;
+                if !rm_out.status.success() {
+                    let stderr = String::from_utf8_lossy(&rm_out.stderr);
+                    return Err(format!("git rm --cached failed: {}", stderr.trim()));
+                }
+            }
+            for dest in renamed_dests {
+                let abs_dest = repo_root.join(dest);
+                let _ = remove_worktree_file_only(&abs_dest)?;
+            }
+        }
+        total += group.len();
+    }
+    Ok(total)
+}
+
+/// Deletes only regular files/symlinks corresponding to `entries` — never
+/// recursively removing directories, submodules, or unmodified sibling files.
+pub fn delete_worktree_entries(entries: &[&GitEntry]) -> Result<usize, String> {
+    let mut deleted = 0usize;
+    let mut errors = Vec::new();
+    for entry in entries {
+        if !entry.can_delete() {
+            continue;
+        }
+        let target = entry.abs_worktree_path();
+        match remove_worktree_file_only(&target) {
+            Ok(true) => deleted += 1,
+            Ok(false) => {}
+            Err(err) => errors.push(err),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Ok(deleted)
+}
+
+pub fn parse_porcelain_z(repo_root: &Path, raw: &[u8]) -> Vec<GitEntry> {
     let mut entries = Vec::new();
     let mut parts = raw.split(|&b| b == 0);
     while let Some(record) = parts.next() {
@@ -231,20 +1365,162 @@ pub fn parse_porcelain_z(raw: &[u8]) -> Vec<GitEntry> {
         }
         let x = record[0] as char;
         let y = record[1] as char;
-        let rel_path = bytes_to_path_buf(&record[3..]);
+        let raw_path = &record[3..];
+        let is_dir_entry = raw_path.ends_with(b"/");
+        let trimmed_path = raw_path.strip_suffix(b"/").unwrap_or(raw_path);
+        let rel_path = bytes_to_path_buf(trimmed_path);
         let orig_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
             parts.next().map(bytes_to_path_buf)
         } else {
             None
         };
         let kind = classify_codes(x, y);
+        // `DU` (deleted by us) and `DD` (deleted by both) are absent from HEAD.
+        let left_present = !matches!((x, y), ('?', '?') | ('A', _) | (_, 'A') | ('D', 'U') | ('D', 'D'));
+        // In porcelain v1, `UD` means deleted by them / modified by us (file still exists
+        // in the working tree), whereas `DU`, `DD`, `D `, and `*D` have no working-tree file.
+        let missing_in_worktree = matches!(
+            (x, y),
+            ('D', ' ') | ('D', 'U') | ('D', 'D') | (' ', 'D') | ('M', 'D') | ('A', 'D') | ('R', 'D') | ('C', 'D')
+        );
+        let right_present = !is_dir_entry && !missing_in_worktree;
         entries.push(GitEntry {
+            repo_root: repo_root.to_path_buf(),
+            tree_path: rel_path.clone(),
             rel_path,
             orig_path,
-            index_code: x,
-            worktree_code: y,
+            status_code: format!("{x}{y}"),
+            similarity: None,
             kind,
+            left_present,
+            right_present,
         });
+    }
+    entries
+}
+
+pub fn parse_diff_raw_z(repo_root: &Path, tree_prefix: &Path, raw: &[u8]) -> Vec<GitEntry> {
+    let mut entries: Vec<GitEntry> = Vec::new();
+    let mut seen_by_rel: HashMap<PathBuf, usize> = HashMap::new();
+    let mut parts: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+    if parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+
+    let push_dedup = |entries: &mut Vec<GitEntry>,
+                      seen: &mut HashMap<PathBuf, usize>,
+                      entry: GitEntry| {
+        if let Some(&existing_idx) = seen.get(&entry.rel_path) {
+            // `git diff --raw` emits both `U` and `M` for unmerged files; keep the `Conflicted` record.
+            if entry.kind == GitStatusKind::Conflicted {
+                entries[existing_idx] = entry;
+            }
+            return;
+        }
+        seen.insert(entry.rel_path.clone(), entries.len());
+        entries.push(entry);
+    };
+
+    let mut i = 0usize;
+    while i < parts.len() {
+        let meta = parts[i];
+        if meta.is_empty() {
+            i += 1;
+            continue;
+        }
+        let meta_str = String::from_utf8_lossy(meta);
+        let mut is_submodule = false;
+        let status = if let Some(rest) = meta_str.strip_prefix(':') {
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            if fields.len() >= 5 {
+                if fields[0] == "160000" || fields[1] == "160000" {
+                    is_submodule = true;
+                }
+                fields[4]
+            } else {
+                meta_str.as_ref()
+            }
+        } else {
+            meta_str.as_ref()
+        };
+
+        let make_tree_path = |rel: &Path| {
+            if tree_prefix.as_os_str().is_empty() {
+                rel.to_path_buf()
+            } else {
+                tree_prefix.join(rel)
+            }
+        };
+
+        if status.starts_with('R') || status.starts_with('C') {
+            if i + 2 >= parts.len() {
+                break;
+            }
+            if !is_submodule {
+                let orig_path = bytes_to_path_buf(parts[i + 1]);
+                let rel_path = bytes_to_path_buf(parts[i + 2]);
+                let similarity = status[1..].parse::<u8>().ok();
+                let is_rename = status.starts_with('R');
+                let status_code = match similarity {
+                    Some(pct) => format!("{}{pct}", if is_rename { 'R' } else { 'C' }),
+                    None => status.to_owned(),
+                };
+                push_dedup(
+                    &mut entries,
+                    &mut seen_by_rel,
+                    GitEntry {
+                        repo_root: repo_root.to_path_buf(),
+                        tree_path: make_tree_path(&rel_path),
+                        rel_path,
+                        orig_path: Some(orig_path),
+                        status_code,
+                        similarity,
+                        kind: if is_rename {
+                            GitStatusKind::Renamed
+                        } else {
+                            GitStatusKind::Copied
+                        },
+                        left_present: true,
+                        right_present: true,
+                    },
+                );
+            }
+            i += 3;
+        } else {
+            if i + 1 >= parts.len() {
+                break;
+            }
+            if !is_submodule {
+                let rel_path = bytes_to_path_buf(parts[i + 1]);
+                let (kind, left_present, right_present) = if status == "D" {
+                    (GitStatusKind::Deleted, true, false)
+                } else if status == "A" {
+                    (GitStatusKind::Added, false, true)
+                } else if status == "U" {
+                    (GitStatusKind::Conflicted, true, true)
+                } else if status.starts_with('M') || status == "T" {
+                    (GitStatusKind::Modified, true, true)
+                } else {
+                    (GitStatusKind::Other, true, true)
+                };
+                push_dedup(
+                    &mut entries,
+                    &mut seen_by_rel,
+                    GitEntry {
+                        repo_root: repo_root.to_path_buf(),
+                        tree_path: make_tree_path(&rel_path),
+                        rel_path,
+                        orig_path: None,
+                        status_code: status.to_owned(),
+                        similarity: None,
+                        kind,
+                        left_present,
+                        right_present,
+                    },
+                );
+            }
+            i += 2;
+        }
     }
     entries
 }
@@ -254,6 +1530,7 @@ fn classify_codes(x: char, y: char) -> GitStatusKind {
         ('?', '?') => GitStatusKind::Untracked,
         ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') => GitStatusKind::Conflicted,
         ('R', _) | (_, 'R') => GitStatusKind::Renamed,
+        ('C', _) | (_, 'C') => GitStatusKind::Copied,
         ('A', _) | (_, 'A') => GitStatusKind::Added,
         ('D', _) | (_, 'D') => GitStatusKind::Deleted,
         ('M', _) | (_, 'M') | ('T', _) | (_, 'T') => GitStatusKind::Modified,
@@ -265,19 +1542,305 @@ fn classify_codes(x: char, y: char) -> GitStatusKind {
 mod tests {
     use super::*;
 
+    fn init_temp_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .env("LC_ALL", "C")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .expect("git must be installed");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        dir
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let st = Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("git must be installed");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
     #[test]
     fn parses_porcelain_v1_nul_records() {
+        let root = Path::new("/repo");
         let raw = b" M src/lib.rs\0R  new name.rs\0old name.rs\0?? untracked.txt\0UU conflict.rs\0 D gone.rs\0";
-        let entries = parse_porcelain_z(raw);
+        let entries = parse_porcelain_z(root, raw);
         assert_eq!(entries.len(), 5);
         assert_eq!(entries[0].kind, GitStatusKind::Modified);
         assert_eq!(entries[0].rel_path, PathBuf::from("src/lib.rs"));
+        assert!(entries[0].left_present && entries[0].right_present);
         assert_eq!(entries[1].kind, GitStatusKind::Renamed);
         assert_eq!(entries[1].rel_path, PathBuf::from("new name.rs"));
-        assert_eq!(entries[1].orig_path.as_deref(), Some(Path::new("old name.rs")));
+        assert_eq!(
+            entries[1].orig_path.as_deref(),
+            Some(Path::new("old name.rs"))
+        );
         assert_eq!(entries[2].kind, GitStatusKind::Untracked);
+        assert!(!entries[2].left_present && entries[2].right_present);
         assert_eq!(entries[3].kind, GitStatusKind::Conflicted);
         assert_eq!(entries[4].kind, GitStatusKind::Deleted);
+        assert!(entries[4].left_present && !entries[4].right_present);
+    }
+
+    #[test]
+    fn parses_diff_raw_z_with_renames_copies_and_skips_submodules() {
+        let root = Path::new("/repo");
+        let raw = concat!(
+            ":100644 100644 111 222 M\0src/a.rs\0",
+            ":100644 100644 111 222 R095\0src/old.rs\0src/new.rs\0",
+            ":100644 100644 111 222 C100\0src/base.rs\0src/copy.rs\0",
+            ":160000 160000 111 222 M\0sub/mod\0",
+            ":000000 100644 000 333 A\0added.txt\0",
+            ":100644 000000 111 000 D\0deleted.txt\0",
+        )
+        .as_bytes();
+        let entries = parse_diff_raw_z(root, Path::new(""), raw);
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].kind, GitStatusKind::Modified);
+        assert_eq!(entries[1].kind, GitStatusKind::Renamed);
+        assert_eq!(entries[1].similarity, Some(95));
+        assert_eq!(entries[1].orig_path.as_deref(), Some(Path::new("src/old.rs")));
+        assert_eq!(entries[1].rel_path, PathBuf::from("src/new.rs"));
+        assert_eq!(entries[1].tree_leaf_label("new.rs"), "new.rs (<- old.rs)");
+        assert_eq!(entries[2].kind, GitStatusKind::Copied);
+        assert_eq!(entries[2].similarity, Some(100));
+        assert!(!entries[2].can_revert(&GitSide::Index));
+        assert_eq!(entries[3].kind, GitStatusKind::Added);
+        assert!(!entries[3].left_present && entries[3].right_present);
+        assert_eq!(entries[4].kind, GitStatusKind::Deleted);
+        assert!(entries[4].left_present && !entries[4].right_present);
+    }
+
+    #[test]
+    fn deduplicates_unmerged_u_and_m_records_and_disables_index_revert_for_conflicts() {
+        let root = Path::new("/repo");
+        let raw = concat!(
+            ":000000 100644 000 000 U\0conflict.rs\0",
+            ":100644 100644 111 000 M\0conflict.rs\0",
+        )
+        .as_bytes();
+        let entries = parse_diff_raw_z(root, Path::new(""), raw);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, GitStatusKind::Conflicted);
+        assert!(!entries[0].can_revert(&GitSide::Index));
+        assert!(entries[0].can_revert(&GitSide::Tree {
+            rev: "HEAD".into(),
+            label: "HEAD".into(),
+        }));
+    }
+
+    #[test]
+    fn builds_and_filters_git_tree_with_subdirectories() {
+        let root = PathBuf::from("/repo");
+        let entries = vec![
+            GitEntry {
+                repo_root: root.clone(),
+                tree_path: PathBuf::from("src/a.rs"),
+                rel_path: PathBuf::from("src/a.rs"),
+                orig_path: None,
+                status_code: "M".into(),
+                similarity: None,
+                kind: GitStatusKind::Modified,
+                left_present: true,
+                right_present: true,
+            },
+            GitEntry {
+                repo_root: root.clone(),
+                tree_path: PathBuf::from("src/nested/b.rs"),
+                rel_path: PathBuf::from("src/nested/b.rs"),
+                orig_path: None,
+                status_code: "??".into(),
+                similarity: None,
+                kind: GitStatusKind::Untracked,
+                left_present: false,
+                right_present: true,
+            },
+            GitEntry {
+                repo_root: root,
+                tree_path: PathBuf::from("README.md"),
+                rel_path: PathBuf::from("README.md"),
+                orig_path: None,
+                status_code: "D".into(),
+                similarity: None,
+                kind: GitStatusKind::Deleted,
+                left_present: true,
+                right_present: false,
+            },
+        ];
+        let tree = build_git_tree(&entries);
+        // Directories sort before files.
+        assert_eq!(tree.len(), 2);
+        assert!(tree[0].is_dir);
+        assert_eq!(tree[0].name, "src");
+        assert_eq!(tree[1].name, "README.md");
+
+        let mut expanded = HashSet::new();
+        collect_initial_expanded_dirs(&tree, &mut expanded);
+        let filter = GitTreeFilter {
+            show_modified: true,
+            show_added: true,
+            show_deleted: true,
+            show_conflicted: true,
+            query: "",
+        };
+        let rows = flatten_git_tree(&tree, &entries, &expanded, &filter);
+        assert_eq!(rows.len(), 5);
+
+        let only_untracked = GitTreeFilter {
+            show_modified: false,
+            show_added: true,
+            show_deleted: false,
+            show_conflicted: false,
+            query: "",
+        };
+        let matched = collect_matching_dir_entries(&tree, &entries, Path::new("src"), &only_untracked);
+        assert_eq!(matched, vec![1]);
+    }
+
+    #[test]
+    fn diff_revisions_untracked_revert_and_safe_delete_end_to_end() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/keep.txt"), "keep\n").unwrap();
+        fs::write(root.join("src/edit.txt"), "v1\n").unwrap();
+        fs::write(root.join("src/rename_me.txt"), "rename content line 1\nline 2\nline 3\n").unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "initial"]);
+
+        // Stage a modification, stage a rename, and add an untracked file.
+        fs::write(root.join("src/edit.txt"), "v2-staged\n").unwrap();
+        run_git(root, &["add", "src/edit.txt"]);
+        run_git(root, &["mv", "src/rename_me.txt", "src/renamed.txt"]);
+        fs::write(root.join("src/untracked.txt"), "brand new\n").unwrap();
+
+        let req = GitDiffRequest::from_diff_cli(
+            root.to_path_buf(),
+            vec![OsString::from("HEAD")],
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(req.left.label(), "HEAD");
+        assert!(req.right.is_worktree());
+
+        let entries = run_git_scan(&req).unwrap();
+        assert!(entries.iter().any(|e| e.rel_path == Path::new("src/edit.txt") && e.kind == GitStatusKind::Modified));
+        assert!(entries.iter().any(|e| e.rel_path == Path::new("src/renamed.txt") && e.kind == GitStatusKind::Renamed));
+        assert!(entries.iter().any(|e| e.rel_path == Path::new("src/untracked.txt") && e.kind == GitStatusKind::Untracked));
+
+        // Revert both edit.txt and renamed.txt back to HEAD (index + worktree).
+        let to_revert: Vec<&GitEntry> = entries
+            .iter()
+            .filter(|e| e.can_revert(&req.left))
+            .collect();
+        let reverted = revert_entries(&req.left, &to_revert).unwrap();
+        assert_eq!(reverted, 2);
+        assert_eq!(fs::read_to_string(root.join("src/edit.txt")).unwrap(), "v1\n");
+        assert!(root.join("src/rename_me.txt").exists());
+        assert!(!root.join("src/renamed.txt").exists());
+
+        // Safe delete: deleting the untracked entry under src/ must NOT remove src/keep.txt.
+        let to_delete: Vec<&GitEntry> = entries
+            .iter()
+            .filter(|e| e.rel_path == Path::new("src/untracked.txt"))
+            .collect();
+        assert_eq!(delete_worktree_entries(&to_delete).unwrap(), 1);
+        assert!(!root.join("src/untracked.txt").exists());
+        assert!(root.join("src/keep.txt").exists());
+
+        // Safe delete must refuse to recursively remove directories.
+        let dir_entry = GitEntry {
+            repo_root: root.to_path_buf(),
+            tree_path: PathBuf::from("src"),
+            rel_path: PathBuf::from("src"),
+            orig_path: None,
+            status_code: "M".into(),
+            similarity: None,
+            kind: GitStatusKind::Modified,
+            left_present: true,
+            right_present: true,
+        };
+        assert!(delete_worktree_entries(&[&dir_entry]).is_err());
+        assert!(root.join("src/keep.txt").exists());
+
+        // Repository should now be completely clean (both index and worktree).
+        let after = run_git_scan(&req).unwrap();
+        assert!(after.is_empty(), "expected clean repo, got {after:?}");
+
+        // Running `--include-untracked` from a subdirectory without pathspecs still finds
+        // untracked files at repo root, and `..` is treated as a pathspec (not HEAD..HEAD).
+        fs::write(root.join("root_untracked.txt"), "root\n").unwrap();
+        let sub_req = GitDiffRequest::from_diff_cli(
+            root.join("src"),
+            vec![OsString::from("HEAD")],
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let sub_entries = run_git_scan(&sub_req).unwrap();
+        assert!(sub_entries
+            .iter()
+            .any(|e| e.rel_path == Path::new("root_untracked.txt")));
+
+        let dotdot_req = GitDiffRequest::from_diff_cli(
+            root.join("src"),
+            vec![OsString::from("..")],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(dotdot_req.left, GitSide::Index);
+        assert_eq!(dotdot_req.right, GitSide::Worktree);
+    }
+
+    #[test]
+    fn commit_range_diff_resolves_two_trees_and_rejects_cached_range() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "c1"]);
+        fs::write(root.join("a.txt"), "two\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "c2"]);
+
+        let req = GitDiffRequest::from_diff_cli(
+            root.to_path_buf(),
+            vec![OsString::from("HEAD^..HEAD")],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!req.right.is_worktree());
+        let entries = run_git_scan(&req).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, PathBuf::from("a.txt"));
+
+        let err = GitDiffRequest::from_diff_cli(
+            root.to_path_buf(),
+            vec![OsString::from("--cached"), OsString::from("HEAD^..HEAD")],
+            false,
+            false,
+            false,
+        );
+        assert!(err.is_err());
     }
 
     #[cfg(unix)]
@@ -286,7 +1849,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let raw = b" M dir/bad\xffname.txt\0R  new\xfe.txt\0old\xfd.txt\0";
-        let entries = parse_porcelain_z(raw);
+        let entries = parse_porcelain_z(Path::new("/repo"), raw);
         assert_eq!(entries.len(), 2);
         assert_eq!(
             entries[0].rel_path.as_os_str().as_bytes(),
@@ -298,25 +1861,10 @@ mod tests {
             b"old\xfd.txt"
         );
 
-        // End-to-end test in a temporary Git repository with a non-UTF-8 filename.
-        let dir = tempfile::tempdir().unwrap();
-        let run_git = |args: &[&str]| {
-            let st = Command::new("git")
-                .env("LC_ALL", "C")
-                .arg("-C")
-                .arg(dir.path())
-                .args(args)
-                .status()
-                .expect("git must be installed");
-            assert!(st.success(), "git {args:?} failed");
-        };
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        run_git(&["config", "user.name", "Test"]);
-
+        let dir = init_temp_repo();
         let non_utf8_rel = Path::new(OsStr::from_bytes(b"file_\xff.txt"));
         let full = dir.path().join(non_utf8_rel);
-        std::fs::write(&full, b"v1\n").unwrap();
+        fs::write(&full, b"v1\n").unwrap();
         let add_st = Command::new("git")
             .env("LC_ALL", "C")
             .arg("-C")
@@ -326,10 +1874,9 @@ mod tests {
             .status()
             .unwrap();
         assert!(add_st.success());
-        run_git(&["commit", "-q", "-m", "init"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "init"]);
 
-        // Modify working tree file and add a brand-new untracked file to test missing HEAD blob.
-        std::fs::write(&full, b"v2\n").unwrap();
+        fs::write(&full, b"v2\n").unwrap();
         let status_entries = run_git_status(dir.path()).unwrap();
         assert_eq!(status_entries.len(), 1);
         assert_eq!(status_entries[0].rel_path, non_utf8_rel);
@@ -342,5 +1889,22 @@ mod tests {
 
         let missing_spec = git_blob_spec("HEAD:", Path::new("never_existed.txt"));
         assert_eq!(read_git_blob(dir.path(), &missing_spec).unwrap(), None);
+        let missing_index_spec = git_blob_spec(":", Path::new("never_existed.txt"));
+        assert_eq!(read_git_blob(dir.path(), &missing_index_spec).unwrap(), None);
+    }
+
+    #[test]
+    fn handles_non_ascii_dashed_args_and_du_dd_porcelain_left_presence() {
+        let root = Path::new("/repo");
+        // Must not panic when a dashed argument has a multi-byte UTF-8 character right after '-'.
+        let parsed = parse_git_diff_args(root, &[OsString::from("-ä")]);
+        assert!(parsed.revisions.is_empty());
+
+        let raw = b"DU deleted_by_us.txt\0DD deleted_by_both.txt\0UD deleted_by_them.txt\0";
+        let entries = parse_porcelain_z(root, raw);
+        assert_eq!(entries.len(), 3);
+        assert!(!entries[0].left_present && !entries[0].right_present);
+        assert!(!entries[1].left_present && !entries[1].right_present);
+        assert!(entries[2].left_present && entries[2].right_present);
     }
 }
