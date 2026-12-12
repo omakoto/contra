@@ -1590,4 +1590,97 @@ mod tests {
         assert!(matches!(specs[0].source, PaneSource::GitBlob { .. }));
         assert!(matches!(specs[1].source, PaneSource::GitBlob { .. }));
     }
+
+    #[test]
+    fn alt_x_maximize_does_not_insert_x_into_focused_editable_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        // Use paths that do not exist yet so both panes open synchronously as editable
+        // empty buffers without waiting on the background file loader thread.
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+
+        let ctx = egui::Context::default();
+        let mut app = MeldApp::new(
+            &ctx,
+            LaunchTarget::Files {
+                paths: vec![left_path, right_path],
+                labels: Vec::new(),
+                output: None,
+            },
+            LoadedSettings {
+                settings: Settings::default(),
+                load_failed: false,
+            },
+            1.0,
+        );
+        let run_frame = |ctx: &egui::Context, app: &mut MeldApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.handle_window_shortcuts(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let palette = Palette::for_theme(app.settings.theme)
+                        .with_diff_color_strength(app.settings.diff_color_strength);
+                    let ext_editor = app.settings.external_editor_config();
+                    let view_opts = crate::editor_pane::EditorViewOptions::default();
+                    let mut appearance = crate::diff_view::DiffAppearance {
+                        theme: &mut app.settings.theme,
+                        diff_color_strength: &mut app.settings.diff_color_strength,
+                        font_family: &mut app.settings.font_family,
+                        font_size: &mut app.settings.font_size,
+                        syntax_highlight: &mut app.settings.syntax_highlight,
+                        wrap_lines: &mut app.settings.wrap_lines,
+                        wrap_to_window: &mut app.settings.wrap_to_window,
+                        wrap_width: &mut app.settings.wrap_width,
+                        font_catalog: &app.font_catalog,
+                    };
+                    if let Tab::FileDiff(tab) = &mut app.tabs[0].kind {
+                        tab.show(
+                            ui,
+                            &mut app.settings.file_diff,
+                            &mut appearance,
+                            &palette,
+                            app.font_generation,
+                            view_opts,
+                            &ext_editor,
+                            true,
+                        );
+                    }
+                });
+            });
+        };
+
+        // Run initial frames so the editable left pane finishes loading and acquires focus.
+        run_frame(&ctx, &mut app, Vec::new());
+        run_frame(&ctx, &mut app, Vec::new());
+
+        // Simulate `egui-winit` emitting both `Event::Key(X, ALT)` and `Event::Text("x")`.
+        run_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::Key {
+                    key: Key::X,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::ALT,
+                },
+                egui::Event::Text("x".into()),
+            ],
+        );
+
+        assert!(app.is_maximized);
+        assert!(!app.tabs[0].kind.has_unsaved());
+
+        // Confirm the pane actually had focus and accepts ordinary text on the next frame.
+        run_frame(&ctx, &mut app, vec![egui::Event::Text("q".into())]);
+        assert!(app.tabs[0].kind.has_unsaved());
+    }
 }

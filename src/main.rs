@@ -33,15 +33,90 @@ pub fn path_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Returns `true` for keys that can produce a companion `Event::Text` on key press.
+fn key_can_emit_text(key: egui::Key) -> bool {
+    use egui::Key::*;
+    matches!(
+        key,
+        Space
+            | Colon
+            | Comma
+            | Backslash
+            | Slash
+            | Pipe
+            | Questionmark
+            | Exclamationmark
+            | OpenBracket
+            | CloseBracket
+            | OpenCurlyBracket
+            | CloseCurlyBracket
+            | Backtick
+            | Minus
+            | Period
+            | Plus
+            | Equals
+            | Semicolon
+            | Quote
+            | Num0
+            | Num1
+            | Num2
+            | Num3
+            | Num4
+            | Num5
+            | Num6
+            | Num7
+            | Num8
+            | Num9
+            | A
+            | B
+            | C
+            | D
+            | E
+            | F
+            | G
+            | H
+            | I
+            | J
+            | K
+            | L
+            | M
+            | N
+            | O
+            | P
+            | Q
+            | R
+            | S
+            | T
+            | U
+            | V
+            | W
+            | X
+            | Y
+            | Z
+    )
+}
+
 /// Consumes the first matching key-press event whose modifiers match `pattern`
 /// exactly (unlike `InputState::consume_key`, which ignores extra Shift/Alt).
+/// For printable keys, also consumes the immediately following companion
+/// `Event::Text` (emitted by `egui-winit` on `Alt+<key>`) so consumed shortcuts
+/// cannot leak characters into focused text inputs or editor panes.
 pub fn consume_exact_binding<T: Copy>(
     input: &mut egui::InputState,
     bindings: &[(egui::Modifiers, egui::Key, T)],
 ) -> Option<T> {
     for &(pattern, key, action) in bindings {
         let mut matched = false;
+        let mut drop_companion_text = false;
         input.events.retain(|event| {
+            if drop_companion_text {
+                drop_companion_text = false;
+                if let egui::Event::Text(text) = event {
+                    if text.chars().count() <= 2 {
+                        return false;
+                    }
+                }
+            }
             let hit = matches!(
                 event,
                 egui::Event::Key {
@@ -51,7 +126,10 @@ pub fn consume_exact_binding<T: Copy>(
                     ..
                 } if *ev_key == key && ev_mods.matches_exact(pattern)
             );
-            matched |= hit;
+            if hit {
+                matched = true;
+                drop_companion_text = key_can_emit_text(key);
+            }
             !hit
         });
         if matched {
@@ -559,5 +637,57 @@ mod tests {
             "--git-diff".into(),
         ];
         assert!(parse_git_diff_cli(&bad_repo).is_err());
+    }
+
+    #[test]
+    fn consume_exact_binding_drops_companion_text_without_eating_unrelated_text() {
+        let key_press = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        // `Alt+X` emits both `Event::Key` and a companion `Event::Text("x")` in `egui-winit`;
+        // consuming `Alt+X` drops both while preserving surrounding typed characters.
+        let mut input = egui::InputState::default();
+        input.events = vec![
+            key_press(egui::Key::A, egui::Modifiers::NONE),
+            egui::Event::Text("a".into()),
+            key_press(egui::Key::X, egui::Modifiers::ALT),
+            egui::Event::Text("x".into()),
+            key_press(egui::Key::B, egui::Modifiers::NONE),
+            egui::Event::Text("b".into()),
+        ];
+        let action = consume_exact_binding(
+            &mut input,
+            &[(egui::Modifiers::ALT, egui::Key::X, "maximize")],
+        );
+        assert_eq!(action, Some("maximize"));
+        let remaining_text: Vec<&str> = input
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Text(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(remaining_text, vec!["a", "b"]);
+
+        // Consuming a non-text key like `Escape` does not drop a following `Event::Text`.
+        let mut esc_input = egui::InputState::default();
+        esc_input.events = vec![
+            key_press(egui::Key::Escape, egui::Modifiers::NONE),
+            egui::Event::Text("z".into()),
+        ];
+        assert_eq!(
+            consume_exact_binding(&mut esc_input, &[(egui::Modifiers::NONE, egui::Key::Escape, 1)]),
+            Some(1)
+        );
+        assert!(esc_input
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Text(s) if s == "z")));
     }
 }
