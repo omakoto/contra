@@ -171,6 +171,7 @@ struct PrefsSnapshot {
     ui_font_family: Option<String>,
     ui_font_size_bits: u32,
     wrap_lines: bool,
+    wrap_to_window: bool,
     wrap_width: usize,
     show_line_numbers: bool,
     tab_width: usize,
@@ -298,6 +299,7 @@ impl MeldApp {
             ui_font_family: self.settings.ui_font_family.clone(),
             ui_font_size_bits: self.settings.ui_font_size.to_bits(),
             wrap_lines: self.settings.wrap_lines,
+            wrap_to_window: self.settings.wrap_to_window,
             wrap_width: self.settings.wrap_width,
             show_line_numbers: self.settings.show_line_numbers,
             tab_width: self.settings.tab_width,
@@ -923,12 +925,11 @@ impl eframe::App for MeldApp {
         let palette = Palette::for_theme(self.settings.theme)
             .with_diff_color_strength(self.settings.diff_color_strength);
         let settings_was_open = self.settings_dialog.open;
-        if settings_was_open
-            || matches!(
-                self.tabs.get(self.active).map(|e| &e.kind),
-                Some(Tab::FileDiff(_))
-            )
-        {
+        let ui_toolbar_was_open = matches!(
+            self.tabs.get(self.active).map(|e| &e.kind),
+            Some(Tab::FileDiff(file_tab)) if file_tab.is_ui_toolbar_open()
+        );
+        if settings_was_open {
             self.font_catalog.ensure_scan_started(ctx);
         }
         self.font_catalog.poll();
@@ -961,6 +962,9 @@ impl eframe::App for MeldApp {
                                 diff_color_strength: &mut self.settings.diff_color_strength,
                                 font_family: &mut self.settings.font_family,
                                 font_size: &mut self.settings.font_size,
+                                wrap_lines: &mut self.settings.wrap_lines,
+                                wrap_to_window: &mut self.settings.wrap_to_window,
+                                wrap_width: &mut self.settings.wrap_width,
                                 font_catalog: &self.font_catalog,
                             };
                             file_tab.show(
@@ -999,6 +1003,16 @@ impl eframe::App for MeldApp {
                 }
             });
         });
+        let ui_toolbar_is_open = matches!(
+            self.tabs.get(self.active).map(|e| &e.kind),
+            Some(Tab::FileDiff(file_tab)) if file_tab.is_ui_toolbar_open()
+        );
+        if ui_toolbar_is_open {
+            if !ui_toolbar_was_open {
+                self.font_catalog.retry_if_failed(ctx);
+            }
+            self.font_catalog.ensure_scan_started(ctx);
+        }
         let patterns_after_tabs = active_file_filter_patterns(&self.settings.file_filters);
         if patterns_after_tabs != active_file_filter_patterns(&file_filters_before_tabs) {
             self.applied_file_filter_patterns =

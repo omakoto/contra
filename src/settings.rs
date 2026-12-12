@@ -43,6 +43,7 @@ pub struct Settings {
     pub ui_font_family: Option<String>,
     pub ui_font_size: f32,
     pub wrap_lines: bool,
+    pub wrap_to_window: bool,
     pub wrap_width: usize,
     pub show_line_numbers: bool,
     pub tab_width: usize,
@@ -72,6 +73,7 @@ impl Default for Settings {
             ui_font_family: None,
             ui_font_size: DEFAULT_UI_FONT_SIZE,
             wrap_lines: false,
+            wrap_to_window: false,
             wrap_width: DEFAULT_WRAP_WIDTH,
             show_line_numbers: true,
             tab_width: DEFAULT_TAB_WIDTH,
@@ -313,6 +315,7 @@ impl Settings {
             ui_font_family,
             ui_font_size,
             wrap_lines,
+            wrap_to_window,
             wrap_width,
             show_line_numbers,
             tab_width,
@@ -356,6 +359,9 @@ impl Settings {
         }
         if *wrap_lines != before.wrap_lines {
             self.wrap_lines = *wrap_lines;
+        }
+        if *wrap_to_window != before.wrap_to_window {
+            self.wrap_to_window = *wrap_to_window;
         }
         if *wrap_width != before.wrap_width {
             self.wrap_width = *wrap_width;
@@ -501,6 +507,7 @@ mod tests {
             ui_font_family: Some("Inter".into()),
             ui_font_size: 13.5,
             wrap_lines: true,
+            wrap_to_window: true,
             wrap_width: 80,
             show_line_numbers: false,
             tab_width: 4,
@@ -568,6 +575,7 @@ mod tests {
         assert_eq!(loaded.ui_font_family, None);
         assert_eq!(loaded.ui_font_size, DEFAULT_UI_FONT_SIZE);
         assert!(!loaded.wrap_lines);
+        assert!(!loaded.wrap_to_window);
         assert_eq!(loaded.wrap_width, DEFAULT_WRAP_WIDTH);
         assert!(loaded.show_line_numbers);
         assert_eq!(loaded.tab_width, DEFAULT_TAB_WIDTH);

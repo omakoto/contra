@@ -313,7 +313,9 @@ impl SettingsDialog {
                     ui,
                     *font_size,
                     settings.show_line_numbers,
-                    settings.wrap_lines.then_some(settings.wrap_width),
+                    settings.wrap_lines,
+                    settings.wrap_to_window,
+                    settings.wrap_width,
                     palette,
                 ),
                 FontSlot::Tree => show_tree_preview(ui, *font_size, palette),
@@ -346,7 +348,9 @@ fn show_editor_tab(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add_enabled(
-                    settings.wrap_lines && settings.wrap_width != DEFAULT_WRAP_WIDTH,
+                    settings.wrap_lines
+                        && !settings.wrap_to_window
+                        && settings.wrap_width != DEFAULT_WRAP_WIDTH,
                     Button::new("Reset"),
                 )
                 .clicked()
@@ -355,9 +359,17 @@ fn show_editor_tab(
             }
         });
     });
+    ui.add_enabled_ui(settings.wrap_lines, |ui| {
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            ui.checkbox(&mut settings.wrap_to_window, "Wrap at window width")
+                .on_hover_text("Dynamically wrap lines to fit each diff pane's visible width");
+        });
+    });
     let wrap_slider = ui
-        .add_enabled_ui(settings.wrap_lines, |ui| {
+        .add_enabled_ui(settings.wrap_lines && !settings.wrap_to_window, |ui| {
             ui.horizontal(|ui| {
+                ui.add_space(18.0);
                 ui.label("Wrap width");
                 ui.spacing_mut().slider_width = (ui.available_width() - 104.0).clamp(120.0, 260.0);
                 let resp = ui.add(
@@ -958,7 +970,9 @@ fn show_editor_preview(
     ui: &mut Ui,
     font_size: f32,
     show_line_numbers: bool,
-    wrap_width: Option<usize>,
+    wrap_lines: bool,
+    wrap_to_window: bool,
+    wrap_width: usize,
     palette: &Palette,
 ) {
     let font_id = FontId::monospace(font_size);
@@ -971,7 +985,7 @@ fn show_editor_preview(
     ];
     egui::Frame::NONE
         .fill(palette.editor_bg)
-        .stroke(Stroke::new(1.0, palette.gutter_border))
+        .stroke(Stroke::new(1.0_f32, palette.gutter_border))
         .corner_radius(3.0)
         .inner_margin(4.0)
         .show(ui, |ui| {
@@ -982,8 +996,18 @@ fn show_editor_preview(
             } else {
                 0.0
             };
+            let effective_wrap = if wrap_lines {
+                if wrap_to_window {
+                    let char_w = ui.fonts(|f| f.glyph_width(&font_id, 'M').max(4.0));
+                    Some(((width - gutter_w - 12.0) / char_w).floor().max(1.0) as usize)
+                } else {
+                    Some(wrap_width)
+                }
+            } else {
+                None
+            };
             for (num, text, visual) in rows {
-                let segments: Vec<&str> = match wrap_width {
+                let segments: Vec<&str> = match effective_wrap {
                     Some(w) if w > 0 => split_preview_chunks(text, w),
                     _ => vec![text],
                 };

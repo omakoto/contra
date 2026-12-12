@@ -18,7 +18,8 @@ use crate::diff_engine::{
     ChunkKind, DiffAlgorithmChoice, DiffChunk, DiffOptions, DiffWorker, InlineDiff, WhitespaceMode,
 };
 use crate::editor_pane::{
-    editor_row_height, EditorPane, EditorViewOptions, PaneRenderOutput, RowDecoration,
+    editor_row_height, gutter_width_for_lines, wrap_cols_for_pane_width, EditorPane,
+    EditorViewOptions, PaneRenderOutput, RowDecoration,
 };
 use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledTextFilters, TextFilterRule};
@@ -36,13 +37,17 @@ const MAX_INLINE_CACHE: usize = 512;
 const DIFF_FONT_SIZE_PRESETS: &[f32] = &[
     8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 22.0, 24.0, 28.0, 32.0,
 ];
+const WRAP_WIDTH_PRESETS: &[usize] = &[80, 100, 120, 160];
 
-/// Global appearance controls exposed directly in the diff view toolbar.
+/// Global appearance and wrapping controls exposed in the diff view toolbars.
 pub struct DiffAppearance<'a> {
     pub theme: &'a mut ThemeId,
     pub diff_color_strength: &'a mut DiffColorStrength,
     pub font_family: &'a mut Option<String>,
     pub font_size: &'a mut f32,
+    pub wrap_lines: &'a mut bool,
+    pub wrap_to_window: &'a mut bool,
+    pub wrap_width: &'a mut usize,
     pub font_catalog: &'a FontCatalogState,
 }
 
@@ -252,6 +257,7 @@ pub struct FileDiffTab {
     last_viewport_h: f32,
     last_wrap_width: Option<usize>,
     layout_initialized: bool,
+    ui_toolbar_open: bool,
     find_open: bool,
     find_replace_mode: bool,
     find_focus_pending: bool,
@@ -370,6 +376,7 @@ impl FileDiffTab {
             last_viewport_h: 400.0,
             last_wrap_width: None,
             layout_initialized: false,
+            ui_toolbar_open: false,
             find_open: false,
             find_replace_mode: false,
             find_focus_pending: false,
@@ -1587,6 +1594,10 @@ impl FileDiffTab {
         }
     }
 
+    pub fn is_ui_toolbar_open(&self) -> bool {
+        self.ui_toolbar_open
+    }
+
     pub fn set_status_message(&mut self, msg: impl Into<String>) {
         self.status_message = Some(msg.into());
     }
@@ -1617,6 +1628,9 @@ impl FileDiffTab {
         let prefs_before = self.prefs();
 
         self.show_toolbar(ui, appearance, palette, external_editor);
+        if self.ui_toolbar_open {
+            self.show_ui_toolbar(ui, appearance, palette);
+        }
         if self.find_open {
             self.show_find_bar(ui, palette, shortcuts_enabled);
         } else {
@@ -1628,9 +1642,20 @@ impl FileDiffTab {
         prefs.merge_diff(prefs_before, self.prefs());
         ui.separator();
 
+        let full = ui.available_rect_before_wrap();
+        let (left_map_rect, right_map_rect, pane_rects, link_rects) =
+            compute_diff_layout(full, pane_count, self.show_overview_map);
+
         let font_id = FontId::monospace(*appearance.font_size);
         let est_row_h = editor_row_height(ui, &font_id);
-        let active_wrap = view_opts.active_wrap_width();
+        let effective_view_opts = self.resolve_view_opts(
+            ui,
+            view_opts,
+            appearance,
+            &font_id,
+            &pane_rects,
+        );
+        let active_wrap = effective_view_opts.active_wrap_width();
         let row_h_changed = (est_row_h - self.last_row_height).abs() > 0.01 && self.last_row_height > 0.0;
         let wrap_changed = active_wrap != self.last_wrap_width;
         if self.layout_initialized && (row_h_changed || wrap_changed) {
@@ -1646,7 +1671,10 @@ impl FileDiffTab {
                         .visual_row_to_fractional_line((self.panes[src].scroll_y + bias) / old_h)
                 };
                 for pane in &mut self.panes {
-                    pane.sync_wrap_layout(view_opts);
+                    pane.sync_wrap_layout(effective_view_opts);
+                    if wrap_changed && active_wrap.is_some() {
+                        pane.set_scroll_x(0.0);
+                    }
                 }
                 let set_anchor = |pane: &mut EditorPane, anchor: f32, view_h: f32, pin_top: bool| {
                     if pin_top {
@@ -1676,7 +1704,10 @@ impl FileDiffTab {
                     } else {
                         pane.visual_row_to_fractional_line((pane.scroll_y + bias) / old_h)
                     };
-                    pane.sync_wrap_layout(view_opts);
+                    pane.sync_wrap_layout(effective_view_opts);
+                    if wrap_changed && active_wrap.is_some() {
+                        pane.set_scroll_x(0.0);
+                    }
                     if at_top {
                         pane.set_scroll_y(0.0);
                     } else {
@@ -1691,7 +1722,7 @@ impl FileDiffTab {
             self.snapshot_scrolls();
         } else {
             for pane in &mut self.panes {
-                pane.sync_wrap_layout(view_opts);
+                pane.sync_wrap_layout(effective_view_opts);
             }
         }
         self.layout_initialized = true;
@@ -1708,9 +1739,6 @@ impl FileDiffTab {
             .collect();
         self.ensure_inline_for_visible(&visible_ranges);
 
-        let full = ui.available_rect_before_wrap();
-        let (left_map_rect, right_map_rect, pane_rects, link_rects) =
-            compute_diff_layout(full, pane_count, self.show_overview_map);
         // Reserve the entire layout block so enclosing panels track bounds accurately.
         ui.allocate_rect(full, Sense::hover());
 
@@ -1754,7 +1782,7 @@ impl FileDiffTab {
                 pane_id,
                 &font_id,
                 font_generation,
-                view_opts,
+                effective_view_opts,
                 palette,
                 editor_rect,
                 focus_target == Some(pane_idx),
@@ -1827,6 +1855,49 @@ impl FileDiffTab {
         } else if any_edited {
             self.schedule_diff(EDIT_DIFF_DEBOUNCE);
         }
+    }
+
+    fn resolve_view_opts(
+        &self,
+        ui: &Ui,
+        base: EditorViewOptions,
+        appearance: &DiffAppearance<'_>,
+        font_id: &FontId,
+        pane_rects: &[Rect],
+    ) -> EditorViewOptions {
+        let mut opts = base;
+        opts.wrap_lines = *appearance.wrap_lines;
+        opts.wrap_width = *appearance.wrap_width;
+        if opts.wrap_lines && *appearance.wrap_to_window {
+            let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
+            let scrollbar_reserve = if ui.spacing().scroll.floating {
+                0.0
+            } else {
+                ui.spacing().scroll.allocated_width()
+            };
+            // Share the narrowest pane's column count across all panes so matching lines
+            // wrap to identical visual row counts and stay aligned side-by-side.
+            let max_gutter = self
+                .panes
+                .iter()
+                .map(|p| {
+                    gutter_width_for_lines(
+                        p.buf.editor_line_count(),
+                        char_w,
+                        opts.show_line_numbers,
+                    )
+                })
+                .fold(0.0_f32, f32::max);
+            let min_pane_w = pane_rects
+                .iter()
+                .map(|r| r.width())
+                .fold(f32::INFINITY, f32::min);
+            if min_pane_w.is_finite() {
+                opts.wrap_width =
+                    wrap_cols_for_pane_width(min_pane_w, max_gutter, char_w, scrollbar_reserve);
+            }
+        }
+        opts
     }
 
     fn show_toolbar(
@@ -2014,12 +2085,20 @@ impl FileDiffTab {
                     .response
                     .on_hover_text("Control how whitespace differences are handled when comparing lines");
             });
+            show_wrap_toolbar_combo(ui, self.id, appearance);
             ui.checkbox(&mut self.view.show_inline, "Inline diff")
                 .on_hover_text("Highlight changed words and tokens within modified lines");
             ui.checkbox(&mut self.lock_scroll, "Lock scroll")
                 .on_hover_text("Keep panes scrolled in sync across matching lines");
             ui.separator();
-            show_appearance_controls(ui, self.id, appearance, palette);
+            let ui_toggle_label = if self.ui_toolbar_open { "UI v" } else { "UI >" };
+            if ui
+                .selectable_label(self.ui_toolbar_open, ui_toggle_label)
+                .on_hover_text("Show or hide UI toolbar (theme, diff colors, font, font size)")
+                .clicked()
+            {
+                self.ui_toolbar_open = !self.ui_toolbar_open;
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.is_loading() {
@@ -2100,6 +2179,18 @@ impl FileDiffTab {
         if options_changed {
             self.schedule_diff(Duration::ZERO);
         }
+    }
+
+    fn show_ui_toolbar(
+        &self,
+        ui: &mut Ui,
+        appearance: &mut DiffAppearance<'_>,
+        palette: &Palette,
+    ) {
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            show_appearance_controls(ui, self.id, appearance, palette);
+        });
     }
 
     fn show_find_bar(&mut self, ui: &mut Ui, palette: &Palette, shortcuts_enabled: bool) {
@@ -3119,6 +3210,82 @@ fn conflict_nav_clusters(
     out
 }
 
+fn wrap_toolbar_label(wrap_lines: bool, wrap_to_window: bool, wrap_width: usize) -> String {
+    if !wrap_lines {
+        "Wrap: Off".into()
+    } else if wrap_to_window {
+        "Wrap: Window".into()
+    } else {
+        format!("Wrap: {wrap_width}")
+    }
+}
+
+fn wrap_width_options(current: usize) -> Vec<usize> {
+    let mut widths = Vec::with_capacity(WRAP_WIDTH_PRESETS.len() + 1);
+    let mut inserted_current = WRAP_WIDTH_PRESETS.contains(&current);
+    for &preset in WRAP_WIDTH_PRESETS {
+        if !inserted_current && current < preset {
+            widths.push(current);
+            inserted_current = true;
+        }
+        widths.push(preset);
+    }
+    if !inserted_current {
+        widths.push(current);
+    }
+    widths
+}
+
+fn show_wrap_toolbar_combo(ui: &mut Ui, id: Id, appearance: &mut DiffAppearance<'_>) {
+    show_toolbar_combo(ui, 120.0, |ui, width| {
+        let label = wrap_toolbar_label(
+            *appearance.wrap_lines,
+            *appearance.wrap_to_window,
+            *appearance.wrap_width,
+        );
+        ComboBox::from_id_salt(id.with("wrap_mode"))
+            .selected_text(label)
+            .width(width)
+            .truncate()
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(!*appearance.wrap_lines, "Off")
+                    .on_hover_text("Do not wrap long lines")
+                    .clicked()
+                {
+                    *appearance.wrap_lines = false;
+                }
+                if ui
+                    .selectable_label(
+                        *appearance.wrap_lines && *appearance.wrap_to_window,
+                        "Window width",
+                    )
+                    .on_hover_text("Wrap lines dynamically to fit each diff pane's visible width")
+                    .clicked()
+                {
+                    *appearance.wrap_lines = true;
+                    *appearance.wrap_to_window = true;
+                }
+                ui.separator();
+                for cols in wrap_width_options(*appearance.wrap_width) {
+                    let selected = *appearance.wrap_lines
+                        && !*appearance.wrap_to_window
+                        && *appearance.wrap_width == cols;
+                    if ui
+                        .selectable_label(selected, format!("{cols} columns"))
+                        .clicked()
+                    {
+                        *appearance.wrap_lines = true;
+                        *appearance.wrap_to_window = false;
+                        *appearance.wrap_width = cols;
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Line wrapping: Off, Window width, or fixed column width");
+    });
+}
+
 fn format_font_size(size: f32) -> String {
     if (size - size.round()).abs() < 0.05 {
         format!("{:.0} pt", size.round())
@@ -3171,13 +3338,48 @@ fn show_toolbar_combo<R>(
     .inner
 }
 
+/// Groups a toolbar label with its fixed-width `ComboBox` inside a single wrapped
+/// item so the label never splits across lines or separates from its dropdown when
+/// `ui.horizontal_wrapped` wraps to a new row.
+fn show_labeled_toolbar_combo<R>(
+    ui: &mut Ui,
+    label: &str,
+    base_combo_width: f32,
+    palette: &Palette,
+    add_contents: impl FnOnce(&mut Ui, f32) -> R,
+) -> R {
+    let combo_width =
+        (base_combo_width * toolbar_ui_scale(ui)).min(ui.max_rect().width().max(64.0));
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let label_width = ui
+        .fonts(|f| {
+            f.layout_no_wrap(label.to_owned(), font_id, palette.muted)
+                .size()
+                .x
+        })
+        .ceil();
+    let spacing = ui.spacing().item_spacing.x;
+    let total_width =
+        (label_width + spacing + combo_width + 4.0).min(ui.max_rect().width().max(64.0));
+    let bounded_combo_width = (total_width - label_width - spacing).clamp(48.0, combo_width);
+    ui.allocate_ui_with_layout(
+        vec2(total_width, ui.spacing().interact_size.y),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.add(egui::Label::new(RichText::new(label).color(palette.muted)).extend());
+            add_contents(ui, bounded_combo_width)
+        },
+    )
+    .inner
+}
+
 fn show_appearance_controls(
     ui: &mut Ui,
     id: Id,
     appearance: &mut DiffAppearance<'_>,
     palette: &Palette,
 ) {
-    show_toolbar_combo(ui, 144.0, |ui, width| {
+    show_labeled_toolbar_combo(ui, "Theme:", 144.0, palette, |ui, width| {
         ComboBox::from_id_salt(id.with("theme"))
             .selected_text(appearance.theme.label())
             .width(width)
@@ -3191,9 +3393,9 @@ fn show_appearance_controls(
             .on_hover_text("Color theme for the application and diff panes");
     });
 
-    show_toolbar_combo(ui, 108.0, |ui, width| {
+    show_labeled_toolbar_combo(ui, "Diff colors:", 92.0, palette, |ui, width| {
         ComboBox::from_id_salt(id.with("diff_color_strength"))
-            .selected_text(appearance.diff_color_strength.toolbar_label())
+            .selected_text(appearance.diff_color_strength.label())
             .width(width)
             .truncate()
             .show_ui(ui, |ui| {
@@ -3206,7 +3408,7 @@ fn show_appearance_controls(
             .on_hover_text("Strength of diff highlight backgrounds (Subtle, Medium, or Strong)");
     });
 
-    show_toolbar_combo(ui, 144.0, |ui, width| {
+    show_labeled_toolbar_combo(ui, "Font:", 180.0, palette, |ui, width| {
         let font_label = appearance
             .font_family
             .as_deref()
@@ -3254,7 +3456,7 @@ fn show_appearance_controls(
             .on_hover_text("Monospace font family for diff text");
     });
 
-    show_toolbar_combo(ui, 68.0, |ui, width| {
+    show_labeled_toolbar_combo(ui, "Size:", 68.0, palette, |ui, width| {
         ComboBox::from_id_salt(id.with("font_size"))
             .selected_text(format_font_size(*appearance.font_size))
             .width(width)
@@ -3281,6 +3483,9 @@ mod tests {
         diff_color_strength: DiffColorStrength,
         font_family: Option<String>,
         font_size: f32,
+        wrap_lines: bool,
+        wrap_to_window: bool,
+        wrap_width: usize,
         font_catalog: FontCatalogState,
     }
 
@@ -3291,6 +3496,9 @@ mod tests {
                 diff_color_strength: DiffColorStrength::Medium,
                 font_family: None,
                 font_size: 13.0,
+                wrap_lines: false,
+                wrap_to_window: false,
+                wrap_width: 100,
                 font_catalog: FontCatalogState::default(),
             }
         }
@@ -3303,6 +3511,9 @@ mod tests {
                 diff_color_strength: &mut self.diff_color_strength,
                 font_family: &mut self.font_family,
                 font_size: &mut self.font_size,
+                wrap_lines: &mut self.wrap_lines,
+                wrap_to_window: &mut self.wrap_to_window,
+                wrap_width: &mut self.wrap_width,
                 font_catalog: &self.font_catalog,
             }
         }
@@ -3956,9 +4167,10 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_appearance_dropdowns_wrap_and_stay_within_viewport_bounds() {
+    fn ui_toolbar_starts_collapsed_and_wraps_within_viewport_when_expanded() {
         let ctx = egui::Context::default();
         let mut tab = make_two_way_tab(&ctx, "a\n", "b\n");
+        assert!(!tab.is_ui_toolbar_open());
         let palette = Palette::for_theme(ThemeId::HighContrastDark);
         let ext = ExternalEditorConfig {
             use_default_system_editor: true,
@@ -3970,33 +4182,129 @@ mod tests {
             ..TestAppearance::default()
         };
 
-        for width in [700.0_f32, 1360.0_f32] {
+        let render_toolbars = |tab: &mut FileDiffTab, appearance: &mut TestAppearance, width: f32| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0))),
                 ..Default::default()
             };
-            let mut toolbar_rect = Rect::NOTHING;
-            let mut interact_h = 0.0_f32;
+            let mut rect = Rect::NOTHING;
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    interact_h = ui.spacing().interact_size.y;
-                    let mut diff_appearance = appearance.borrow();
-                    toolbar_rect = ui
+                    rect = ui
                         .scope(|ui| {
+                            let mut diff_appearance = appearance.borrow();
                             tab.show_toolbar(ui, &mut diff_appearance, &palette, &ext);
+                            if tab.ui_toolbar_open {
+                                tab.show_ui_toolbar(ui, &mut diff_appearance, &palette);
+                            }
                         })
                         .response
                         .rect;
                 });
             });
-            assert!(
-                toolbar_rect.right() <= width + 1.0,
-                "toolbar overflowed viewport width {width}: rect={toolbar_rect:?}"
-            );
-            assert!(
-                toolbar_rect.height() > interact_h * 1.5,
-                "expected toolbar to wrap onto multiple rows at width {width}: rect={toolbar_rect:?}"
-            );
-        }
+            rect
+        };
+
+        // Collapsed at default width fits cleanly within viewport and takes less height than expanded.
+        let collapsed_wide = render_toolbars(&mut tab, &mut appearance, 1360.0);
+        assert!(
+            collapsed_wide.right() <= 1361.0,
+            "collapsed toolbar overflowed 1360px: {collapsed_wide:?}"
+        );
+
+        tab.ui_toolbar_open = true;
+        let expanded_wide = render_toolbars(&mut tab, &mut appearance, 1360.0);
+        assert!(
+            expanded_wide.right() <= 1361.0,
+            "expanded toolbars overflowed 1360px: {expanded_wide:?}"
+        );
+        assert!(
+            expanded_wide.height() > collapsed_wide.height() + 10.0,
+            "expanding UI toolbar should add the second toolbar row: collapsed={collapsed_wide:?}, expanded={expanded_wide:?}"
+        );
+
+        // At narrow widths (e.g. 520px), the expanded UI toolbar wraps instead of overflowing.
+        let expanded_narrow = render_toolbars(&mut tab, &mut appearance, 520.0);
+        assert!(
+            expanded_narrow.right() <= 521.0,
+            "expanded toolbars overflowed 520px: {expanded_narrow:?}"
+        );
+        assert!(
+            expanded_narrow.height() > expanded_wide.height() + 10.0,
+            "expected narrow viewport to wrap toolbar controls: wide={expanded_wide:?}, narrow={expanded_narrow:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_toolbar_helpers_format_labels_and_preserve_custom_widths() {
+        assert_eq!(wrap_toolbar_label(false, false, 100), "Wrap: Off");
+        assert_eq!(wrap_toolbar_label(false, true, 100), "Wrap: Off");
+        assert_eq!(wrap_toolbar_label(true, true, 100), "Wrap: Window");
+        assert_eq!(wrap_toolbar_label(true, false, 100), "Wrap: 100");
+        assert_eq!(wrap_toolbar_label(true, false, 72), "Wrap: 72");
+
+        assert_eq!(wrap_width_options(100), vec![80, 100, 120, 160]);
+        assert_eq!(wrap_width_options(72), vec![72, 80, 100, 120, 160]);
+        assert_eq!(wrap_width_options(140), vec![80, 100, 120, 140, 160]);
+        assert_eq!(wrap_width_options(200), vec![80, 100, 120, 160, 200]);
+    }
+
+    #[test]
+    fn wrap_to_window_tracks_viewport_width_and_keeps_panes_aligned() {
+        let ctx = egui::Context::default();
+        let long_line = format!("{}\n", "a".repeat(200));
+        // Asymmetric line counts (1 line vs 1001 lines) produce different gutter digit widths;
+        // both panes must still share one column width so identical lines wrap identically.
+        let right_text = format!("{long_line}{}", "x\n".repeat(1000));
+        let mut tab = make_two_way_tab(&ctx, &long_line, &right_text);
+        let palette = Palette::dark();
+        let mut prefs = FileDiffSettings::default();
+        let opts = EditorViewOptions::default();
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let mut appearance = TestAppearance {
+            wrap_lines: true,
+            wrap_to_window: true,
+            wrap_width: 100,
+            ..TestAppearance::default()
+        };
+
+        let mut run_at = |tab: &mut FileDiffTab, appearance: &mut TestAppearance, width: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(ui, &mut prefs, &mut diff_appearance, &palette, 0, opts, &ext, true);
+                });
+            });
+            tab.last_wrap_width.expect("wrap width should be active")
+        };
+
+        let narrow_cols = run_at(&mut tab, &mut appearance, 760.0);
+        let left_rows_narrow = tab.panes[0].line_to_visual_start(1);
+        let right_rows_narrow = tab.panes[1].line_to_visual_start(1);
+        assert!(left_rows_narrow > 1);
+        assert_eq!(left_rows_narrow, right_rows_narrow);
+
+        let wide_cols = run_at(&mut tab, &mut appearance, 1400.0);
+        assert!(
+            wide_cols > narrow_cols,
+            "expected window-width wrap columns to grow with viewport: narrow={narrow_cols}, wide={wide_cols}"
+        );
+        assert_eq!(
+            tab.panes[0].line_to_visual_start(1),
+            tab.panes[1].line_to_visual_start(1)
+        );
+
+        // Shrinking back to narrow recomputes the exact narrow width and resets horizontal scroll.
+        tab.panes[0].set_scroll_x(120.0);
+        let shrunk_cols = run_at(&mut tab, &mut appearance, 760.0);
+        assert_eq!(shrunk_cols, narrow_cols);
+        assert_eq!(tab.panes[0].scroll_x, 0.0);
     }
 }

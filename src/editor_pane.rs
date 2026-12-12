@@ -22,6 +22,7 @@ use crate::theme::{Palette, ThemeId};
 const DEFAULT_EDITOR_TAB_WIDTH: usize = 8;
 const TEXT_LEFT_PAD: f32 = 6.0;
 const TEXT_RIGHT_PAD: f32 = 40.0;
+const WRAP_RIGHT_PAD: f32 = 16.0;
 const ROW_PAD_Y: f32 = 2.0;
 const MAX_GALLEY_CACHE: usize = 256;
 const MAX_LINE_SEGMENTS_CACHE: usize = 256;
@@ -61,6 +62,28 @@ impl EditorViewOptions {
     pub fn effective_tab_width(self) -> usize {
         self.tab_width.max(1)
     }
+}
+
+pub fn gutter_width_for_lines(line_count: usize, char_w: f32, show_line_numbers: bool) -> f32 {
+    if show_line_numbers {
+        let digits = line_count.max(1).to_string().len().max(3);
+        (digits as f32 * char_w + 16.0).ceil()
+    } else {
+        0.0
+    }
+}
+
+/// Computes how many monospace columns fit in an editor pane without triggering
+/// a horizontal scrollbar when wrapping to the visible window/pane width.
+pub fn wrap_cols_for_pane_width(
+    pane_width: f32,
+    gutter_width: f32,
+    char_w: f32,
+    scrollbar_reserve: f32,
+) -> usize {
+    let text_area =
+        pane_width - gutter_width - scrollbar_reserve - TEXT_LEFT_PAD - WRAP_RIGHT_PAD;
+    (text_area / char_w.max(4.0)).floor().max(1.0) as usize
 }
 
 /// Caches per-line visual row counts and a Fenwick tree of block sums when hard
@@ -924,23 +947,32 @@ impl EditorPane {
         let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
         let line_count = self.buf.editor_line_count();
         let total_vis_rows = self.total_visual_rows();
-        let gutter_width = if view_opts.show_line_numbers {
-            let digits = line_count.max(1).to_string().len().max(3);
-            (digits as f32 * char_w + 16.0).ceil()
-        } else {
-            0.0
-        };
+        let gutter_width =
+            gutter_width_for_lines(line_count, char_w, view_opts.show_line_numbers);
 
         let gutter_rect = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + gutter_width, rect.max.y));
         let scroll_outer = Rect::from_min_max(Pos2::new(gutter_rect.max.x, rect.min.y), rect.max);
         let est_w = scroll_outer.width().min(self.last_inner_size.x.max(row_height)).max(char_w * 4.0);
         let est_h = scroll_outer.height().min(self.last_inner_size.y.max(row_height)).max(row_height);
 
-        let min_content_w = match wrap_width {
-            Some(w) => w as f32 * char_w + TEXT_LEFT_PAD + TEXT_RIGHT_PAD,
-            None => self.estimated_max_cols as f32 * char_w + TEXT_LEFT_PAD + TEXT_RIGHT_PAD,
+        let right_pad = if wrap_width.is_some() {
+            WRAP_RIGHT_PAD
+        } else {
+            TEXT_RIGHT_PAD
         };
-        self.max_line_px = self.max_line_px.max(min_content_w).max(scroll_outer.width());
+        let min_content_w = match wrap_width {
+            Some(w) => w as f32 * char_w + TEXT_LEFT_PAD + right_pad,
+            None => self.estimated_max_cols as f32 * char_w + TEXT_LEFT_PAD + right_pad,
+        };
+        self.max_line_px = self.max_line_px.max(min_content_w);
+        let scrollbar_reserve = if ui.spacing().scroll.floating {
+            0.0
+        } else {
+            ui.spacing().scroll.allocated_width()
+        };
+        let content_w = self
+            .max_line_px
+            .max((scroll_outer.width() - scrollbar_reserve).max(0.0));
         let total_height = (total_vis_rows as f32 * row_height).max(scroll_outer.height());
 
         if self.pending_scroll_to_cursor {
@@ -955,7 +987,7 @@ impl EditorPane {
             used_scroll_y: self.scroll_y,
             row_height,
             max_scroll_y: (total_height - est_h).max(0.0),
-            max_scroll_x: (self.max_line_px - est_w).max(0.0),
+            max_scroll_x: (content_w - est_w).max(0.0),
         };
 
         let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(scroll_outer));
@@ -973,7 +1005,7 @@ impl EditorPane {
         let scroll_out = scroll_area.show_viewport(&mut child_ui, |ui, viewport| {
             let was_focused = ui.memory(|m| m.has_focus(id));
             // Register the interaction strictly under `id` so egui retains keyboard focus across passes.
-            let (_, content_rect) = ui.allocate_space(vec2(self.max_line_px, total_height));
+            let (_, content_rect) = ui.allocate_space(vec2(content_w, total_height));
             let response = ui
                 .interact(content_rect, id, Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::Text);
@@ -1115,7 +1147,7 @@ impl EditorPane {
         out.viewport_rect = inner_clip;
         out.used_scroll_y = used_scroll_y;
         out.max_scroll_y = (final_total_height - inner_size.y).max(0.0);
-        out.max_scroll_x = (self.max_line_px - inner_size.x).max(0.0);
+        out.max_scroll_x = (content_w - inner_size.x).max(0.0);
 
         if view_opts.show_line_numbers {
             let gutter_clip =
@@ -1300,7 +1332,12 @@ impl EditorPane {
                     continue;
                 }
                 let galley = ui.fonts(|f| f.layout_job(job));
-                let needed_w = galley.size().x + TEXT_LEFT_PAD + TEXT_RIGHT_PAD;
+                let right_pad = if wrap_width.is_some() {
+                    WRAP_RIGHT_PAD
+                } else {
+                    TEXT_RIGHT_PAD
+                };
+                let needed_w = galley.size().x + TEXT_LEFT_PAD + right_pad;
                 if needed_w > self.max_line_px {
                     self.max_line_px = needed_w;
                     ui.ctx().request_repaint();

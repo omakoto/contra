@@ -114,14 +114,6 @@ impl DiffColorStrength {
         }
     }
 
-    pub const fn toolbar_label(self) -> &'static str {
-        match self {
-            Self::Subtle => "Diff: Subtle",
-            Self::Medium => "Diff: Medium",
-            Self::Strong => "Diff: Strong",
-        }
-    }
-
     pub const fn description(self) -> &'static str {
         match self {
             Self::Subtle => "Softer, lower-intensity diff highlight backgrounds",
