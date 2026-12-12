@@ -22,16 +22,29 @@ use crate::editor_pane::{
 };
 use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledTextFilters, TextFilterRule};
+use crate::fonts::{FontCatalogState, FontSlot};
 use crate::git_vcs::read_git_blob;
-use crate::settings::FileDiffSettings;
+use crate::settings::{FileDiffSettings, DEFAULT_UI_FONT_SIZE};
 use crate::text_buf::{DiskStamp, LoadOutcome, TextBuffer};
-use crate::theme::{ChunkVisual, Palette, ThemeId};
+use crate::theme::{ChunkVisual, DiffColorStrength, Palette, ThemeId};
 
 const LINK_MAP_WIDTH: f32 = 46.0;
 const DIFFMAP_WIDTH: f32 = 12.0;
 const BEZIER_SEGMENTS: usize = 14;
 const EDIT_DIFF_DEBOUNCE: Duration = Duration::from_millis(120);
 const MAX_INLINE_CACHE: usize = 512;
+const DIFF_FONT_SIZE_PRESETS: &[f32] = &[
+    8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 22.0, 24.0, 28.0, 32.0,
+];
+
+/// Global appearance controls exposed directly in the diff view toolbar.
+pub struct DiffAppearance<'a> {
+    pub theme: &'a mut ThemeId,
+    pub diff_color_strength: &'a mut DiffColorStrength,
+    pub font_family: &'a mut Option<String>,
+    pub font_size: &'a mut f32,
+    pub font_catalog: &'a FontCatalogState,
+}
 
 pub struct PaneSpec {
     pub label: String,
@@ -1574,13 +1587,23 @@ impl FileDiffTab {
         }
     }
 
+    pub fn set_status_message(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+    }
+
+    pub fn clear_status_message_if(&mut self, expected: &str) {
+        if self.status_message.as_deref() == Some(expected) {
+            self.status_message = None;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
         prefs: &mut FileDiffSettings,
+        appearance: &mut DiffAppearance<'_>,
         palette: &Palette,
-        font_size: f32,
         font_generation: u64,
         view_opts: EditorViewOptions,
         external_editor: &ExternalEditorConfig,
@@ -1593,7 +1616,7 @@ impl FileDiffTab {
         self.poll_background();
         let prefs_before = self.prefs();
 
-        self.show_toolbar(ui, palette, external_editor);
+        self.show_toolbar(ui, appearance, palette, external_editor);
         if self.find_open {
             self.show_find_bar(ui, palette, shortcuts_enabled);
         } else {
@@ -1605,7 +1628,7 @@ impl FileDiffTab {
         prefs.merge_diff(prefs_before, self.prefs());
         ui.separator();
 
-        let font_id = FontId::monospace(font_size);
+        let font_id = FontId::monospace(*appearance.font_size);
         let est_row_h = editor_row_height(ui, &font_id);
         let active_wrap = view_opts.active_wrap_width();
         let row_h_changed = (est_row_h - self.last_row_height).abs() > 0.01 && self.last_row_height > 0.0;
@@ -1809,6 +1832,7 @@ impl FileDiffTab {
     fn show_toolbar(
         &mut self,
         ui: &mut Ui,
+        appearance: &mut DiffAppearance<'_>,
         palette: &Palette,
         external_editor: &ExternalEditorConfig,
     ) {
@@ -1950,44 +1974,52 @@ impl FileDiffTab {
             }
             ui.separator();
 
-            ComboBox::from_id_salt(self.id.with("algo"))
-                .selected_text(self.options.algorithm.label())
-                .width(92.0)
-                .show_ui(ui, |ui| {
-                    for choice in [DiffAlgorithmChoice::Histogram, DiffAlgorithmChoice::Myers] {
-                        if ui
-                            .selectable_value(&mut self.options.algorithm, choice, choice.label())
-                            .on_hover_text(choice.description())
-                            .changed()
-                        {
-                            options_changed = true;
+            show_toolbar_combo(ui, 92.0, |ui, width| {
+                ComboBox::from_id_salt(self.id.with("algo"))
+                    .selected_text(self.options.algorithm.label())
+                    .width(width)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for choice in [DiffAlgorithmChoice::Histogram, DiffAlgorithmChoice::Myers] {
+                            if ui
+                                .selectable_value(&mut self.options.algorithm, choice, choice.label())
+                                .on_hover_text(choice.description())
+                                .changed()
+                            {
+                                options_changed = true;
+                            }
                         }
-                    }
-                })
-                .response
-                .on_hover_text(
-                    "Diff algorithm: Histogram anchors on rare lines for cleaner code diffs; Myers finds the shortest edit script",
-                );
-            ComboBox::from_id_salt(self.id.with("ws_mode"))
-                .selected_text(self.options.whitespace_mode.toolbar_label())
-                .width(136.0)
-                .show_ui(ui, |ui| {
-                    for mode in WhitespaceMode::ALL {
-                        if ui
-                            .selectable_value(&mut self.options.whitespace_mode, mode, mode.label())
-                            .on_hover_text(mode.description())
-                            .changed()
-                        {
-                            options_changed = true;
+                    })
+                    .response
+                    .on_hover_text(
+                        "Diff algorithm: Histogram anchors on rare lines for cleaner code diffs; Myers finds the shortest edit script",
+                    );
+            });
+            show_toolbar_combo(ui, 136.0, |ui, width| {
+                ComboBox::from_id_salt(self.id.with("ws_mode"))
+                    .selected_text(self.options.whitespace_mode.toolbar_label())
+                    .width(width)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for mode in WhitespaceMode::ALL {
+                            if ui
+                                .selectable_value(&mut self.options.whitespace_mode, mode, mode.label())
+                                .on_hover_text(mode.description())
+                                .changed()
+                            {
+                                options_changed = true;
+                            }
                         }
-                    }
-                })
-                .response
-                .on_hover_text("Control how whitespace differences are handled when comparing lines");
+                    })
+                    .response
+                    .on_hover_text("Control how whitespace differences are handled when comparing lines");
+            });
             ui.checkbox(&mut self.view.show_inline, "Inline diff")
                 .on_hover_text("Highlight changed words and tokens within modified lines");
             ui.checkbox(&mut self.lock_scroll, "Lock scroll")
                 .on_hover_text("Keep panes scrolled in sync across matching lines");
+            ui.separator();
+            show_appearance_controls(ui, self.id, appearance, palette);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.is_loading() {
@@ -3087,9 +3119,194 @@ fn conflict_nav_clusters(
     out
 }
 
+fn format_font_size(size: f32) -> String {
+    if (size - size.round()).abs() < 0.05 {
+        format!("{:.0} pt", size.round())
+    } else {
+        format!("{size:.1} pt")
+    }
+}
+
+fn font_size_options(current: f32) -> Vec<f32> {
+    let mut sizes = Vec::with_capacity(DIFF_FONT_SIZE_PRESETS.len() + 1);
+    let mut inserted_current = DIFF_FONT_SIZE_PRESETS
+        .iter()
+        .any(|&preset| (preset - current).abs() < 0.05);
+    for &preset in DIFF_FONT_SIZE_PRESETS {
+        if !inserted_current && current < preset {
+            sizes.push(current);
+            inserted_current = true;
+        }
+        sizes.push(preset);
+    }
+    if !inserted_current {
+        sizes.push(current);
+    }
+    sizes
+}
+
+fn toolbar_ui_scale(ui: &Ui) -> f32 {
+    let body_pt = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .map_or(DEFAULT_UI_FONT_SIZE, |f| f.size);
+    (body_pt / DEFAULT_UI_FONT_SIZE).max(1.0)
+}
+
+/// Allocates a fixed-width horizontal slot inside `ui.horizontal_wrapped` so egui's
+/// `ComboBox` wraps cleanly onto the next row when space runs out and `.truncate()`
+/// bounds label width to the slot width rather than expanding to the full row.
+fn show_toolbar_combo<R>(
+    ui: &mut Ui,
+    base_width: f32,
+    add_contents: impl FnOnce(&mut Ui, f32) -> R,
+) -> R {
+    let width = (base_width * toolbar_ui_scale(ui)).min(ui.max_rect().width().max(64.0));
+    ui.allocate_ui_with_layout(
+        vec2(width, ui.spacing().interact_size.y),
+        Layout::left_to_right(Align::Center),
+        |ui| add_contents(ui, width),
+    )
+    .inner
+}
+
+fn show_appearance_controls(
+    ui: &mut Ui,
+    id: Id,
+    appearance: &mut DiffAppearance<'_>,
+    palette: &Palette,
+) {
+    show_toolbar_combo(ui, 144.0, |ui, width| {
+        ComboBox::from_id_salt(id.with("theme"))
+            .selected_text(appearance.theme.label())
+            .width(width)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for &theme_id in ThemeId::ALL {
+                    ui.selectable_value(appearance.theme, theme_id, theme_id.label());
+                }
+            })
+            .response
+            .on_hover_text("Color theme for the application and diff panes");
+    });
+
+    show_toolbar_combo(ui, 108.0, |ui, width| {
+        ComboBox::from_id_salt(id.with("diff_color_strength"))
+            .selected_text(appearance.diff_color_strength.toolbar_label())
+            .width(width)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for &strength in DiffColorStrength::ALL {
+                    ui.selectable_value(appearance.diff_color_strength, strength, strength.label())
+                        .on_hover_text(strength.description());
+                }
+            })
+            .response
+            .on_hover_text("Strength of diff highlight backgrounds (Subtle, Medium, or Strong)");
+    });
+
+    show_toolbar_combo(ui, 144.0, |ui, width| {
+        let font_label = appearance
+            .font_family
+            .as_deref()
+            .unwrap_or("Default font");
+        ComboBox::from_id_salt(id.with("font_family"))
+            .selected_text(font_label)
+            .width(width)
+            .height(320.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                let is_default = appearance.font_family.is_none();
+                if ui
+                    .selectable_label(is_default, "Default (built-in monospace)")
+                    .clicked()
+                {
+                    *appearance.font_family = None;
+                }
+                let selected_lower = appearance.font_family.as_deref().map(str::to_lowercase);
+                let fonts = appearance.font_catalog.fonts_for(FontSlot::Editor);
+                let in_list = fonts.zip(selected_lower.as_deref()).is_some_and(|(list, sel)| {
+                    list.iter().any(|f| f.family.to_lowercase() == sel)
+                });
+                if let Some(custom) = appearance.font_family.as_deref().filter(|_| !in_list) {
+                    let _ = ui.selectable_label(true, custom);
+                }
+                if appearance.font_catalog.is_scanning() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Scanning system fonts...").color(palette.muted));
+                    });
+                } else if let Some(fonts) = fonts {
+                    for font in fonts {
+                        let selected =
+                            selected_lower.as_deref() == Some(font.family.to_lowercase().as_str());
+                        if ui.selectable_label(selected, &font.family).clicked() {
+                            *appearance.font_family = Some(font.family.clone());
+                        }
+                    }
+                }
+                if let Some(err) = appearance.font_catalog.scan_error() {
+                    ui.label(RichText::new(err).small().color(palette.status_error));
+                }
+            })
+            .response
+            .on_hover_text("Monospace font family for diff text");
+    });
+
+    show_toolbar_combo(ui, 68.0, |ui, width| {
+        ComboBox::from_id_salt(id.with("font_size"))
+            .selected_text(format_font_size(*appearance.font_size))
+            .width(width)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for size in font_size_options(*appearance.font_size) {
+                    let selected = (*appearance.font_size - size).abs() < 0.05;
+                    if ui.selectable_label(selected, format_font_size(size)).clicked() {
+                        *appearance.font_size = size;
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Font size for diff text");
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestAppearance {
+        theme: ThemeId,
+        diff_color_strength: DiffColorStrength,
+        font_family: Option<String>,
+        font_size: f32,
+        font_catalog: FontCatalogState,
+    }
+
+    impl Default for TestAppearance {
+        fn default() -> Self {
+            Self {
+                theme: ThemeId::Dark,
+                diff_color_strength: DiffColorStrength::Medium,
+                font_family: None,
+                font_size: 13.0,
+                font_catalog: FontCatalogState::default(),
+            }
+        }
+    }
+
+    impl TestAppearance {
+        fn borrow(&mut self) -> DiffAppearance<'_> {
+            DiffAppearance {
+                theme: &mut self.theme,
+                diff_color_strength: &mut self.diff_color_strength,
+                font_family: &mut self.font_family,
+                font_size: &mut self.font_size,
+                font_catalog: &self.font_catalog,
+            }
+        }
+    }
 
     #[test]
     fn action_panes_match_meld_directionality() {
@@ -3290,9 +3507,11 @@ mod tests {
             use_default_system_editor: true,
             command: String::new(),
         };
+        let mut appearance = TestAppearance::default();
         let _ = ctx.run(undo_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, &ext, true);
+                let mut diff_appearance = appearance.borrow();
+                tab.show(ui, &mut prefs, &mut diff_appearance, &palette, 0, opts, &ext, true);
             });
         });
         assert_eq!(tab.panes[1].buf.rope().to_string(), "beta\n");
@@ -3311,7 +3530,8 @@ mod tests {
         };
         let _ = ctx.run(redo_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, &ext, true);
+                let mut diff_appearance = appearance.borrow();
+                tab.show(ui, &mut prefs, &mut diff_appearance, &palette, 0, opts, &ext, true);
             });
         });
         assert_eq!(tab.panes[1].buf.rope().to_string(), "alpha\n");
@@ -3364,9 +3584,11 @@ mod tests {
             use_default_system_editor: true,
             command: String::new(),
         };
+        let mut appearance = TestAppearance::default();
         let _ = ctx.run(ctrl_z(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, &ext, false);
+                let mut diff_appearance = appearance.borrow();
+                tab.show(ui, &mut prefs, &mut diff_appearance, &palette, 0, opts, &ext, false);
             });
         });
         assert_eq!(tab.panes[0].buf.rope().to_string(), "ACone\n");
@@ -3411,9 +3633,11 @@ mod tests {
                 }],
                 ..Default::default()
             };
+            let mut appearance = TestAppearance::default();
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    tab.show(ui, prefs, &palette, 13.0, 0, opts, &ext, true);
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(ui, prefs, &mut diff_appearance, &palette, 0, opts, &ext, true);
                 });
             });
         };
@@ -3487,8 +3711,10 @@ mod tests {
         // Shift+Alt+Left pulls from left pane; Shift+Alt+Right pulls from right pane.
         let mut pull_tab = make_two_way_tab(&ctx, "left_line\n", "right_line\n");
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut appearance = TestAppearance::default();
             egui::CentralPanel::default().show(ctx, |ui| {
-                pull_tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, &ext, true);
+                let mut diff_appearance = appearance.borrow();
+                pull_tab.show(ui, &mut prefs, &mut diff_appearance, &palette, 0, opts, &ext, true);
             });
         });
         for _ in 0..40 {
@@ -3511,8 +3737,10 @@ mod tests {
 
         let mut pull_right_tab = make_two_way_tab(&ctx, "left_v1\n", "right_v2\n");
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut appearance = TestAppearance::default();
             egui::CentralPanel::default().show(ctx, |ui| {
-                pull_right_tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, &ext, true);
+                let mut diff_appearance = appearance.borrow();
+                pull_right_tab.show(ui, &mut prefs, &mut diff_appearance, &palette, 0, opts, &ext, true);
             });
         });
         for _ in 0..40 {
@@ -3707,5 +3935,68 @@ mod tests {
         }
         assert!(!tab.is_loading());
         assert_eq!(tab.panes[0].buf.rope().to_string(), "external output content\n");
+    }
+
+    #[test]
+    fn font_size_dropdown_formats_and_preserves_custom_half_point_sizes() {
+        assert_eq!(format_font_size(13.0), "13 pt");
+        assert_eq!(format_font_size(13.5), "13.5 pt");
+
+        let standard = font_size_options(13.0);
+        assert_eq!(standard.len(), DIFF_FONT_SIZE_PRESETS.len());
+
+        let with_custom = font_size_options(13.5);
+        assert_eq!(with_custom.len(), DIFF_FONT_SIZE_PRESETS.len() + 1);
+        let idx = with_custom
+            .iter()
+            .position(|&s| (s - 13.5).abs() < f32::EPSILON)
+            .expect("custom size should be inserted");
+        assert_eq!(with_custom[idx - 1], 13.0);
+        assert_eq!(with_custom[idx + 1], 14.0);
+    }
+
+    #[test]
+    fn toolbar_appearance_dropdowns_wrap_and_stay_within_viewport_bounds() {
+        let ctx = egui::Context::default();
+        let mut tab = make_two_way_tab(&ctx, "a\n", "b\n");
+        let palette = Palette::for_theme(ThemeId::HighContrastDark);
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let mut appearance = TestAppearance {
+            theme: ThemeId::HighContrastDark,
+            font_family: Some("Very Long Custom Monospace Font Family Name Extra Regular".into()),
+            ..TestAppearance::default()
+        };
+
+        for width in [700.0_f32, 1360.0_f32] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0))),
+                ..Default::default()
+            };
+            let mut toolbar_rect = Rect::NOTHING;
+            let mut interact_h = 0.0_f32;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    interact_h = ui.spacing().interact_size.y;
+                    let mut diff_appearance = appearance.borrow();
+                    toolbar_rect = ui
+                        .scope(|ui| {
+                            tab.show_toolbar(ui, &mut diff_appearance, &palette, &ext);
+                        })
+                        .response
+                        .rect;
+                });
+            });
+            assert!(
+                toolbar_rect.right() <= width + 1.0,
+                "toolbar overflowed viewport width {width}: rect={toolbar_rect:?}"
+            );
+            assert!(
+                toolbar_rect.height() > interact_h * 1.5,
+                "expected toolbar to wrap onto multiple rows at width {width}: rect={toolbar_rect:?}"
+            );
+        }
     }
 }

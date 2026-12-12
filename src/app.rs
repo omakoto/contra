@@ -5,13 +5,13 @@ use eframe::egui::{
     Ui, Window,
 };
 
-use crate::diff_view::{FileDiffTab, PaneSource, PaneSpec};
+use crate::diff_view::{DiffAppearance, FileDiffTab, PaneSource, PaneSpec};
 use crate::dir_view::{DirDiffTab, DirOpenAction};
 use crate::editor_pane::EditorViewOptions;
 use crate::filters::{
     active_file_filter_patterns, active_text_filter_patterns, FileFilterRule, TextFilterRule,
 };
-use crate::fonts::{apply_ui_font_size, FontSlot, FontState};
+use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState};
 use crate::git_vcs::{
     find_repo_root, git_blob_spec, repo_relative_path, GitEntry, GitStatusKind,
 };
@@ -19,7 +19,7 @@ use crate::settings::{
     DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings, MIN_WINDOW_SIZE,
 };
 use crate::settings_view::{SettingsDialog, SettingsDialogStatus};
-use crate::theme::{Palette, ThemeId};
+use crate::theme::{DiffColorStrength, Palette, ThemeId};
 use crate::vcs_view::{GitOpenAction, GitVcsTab};
 
 #[derive(Clone, Debug)]
@@ -163,6 +163,7 @@ impl Default for LauncherState {
 #[derive(PartialEq, Eq)]
 struct PrefsSnapshot {
     theme: ThemeId,
+    diff_color_strength: DiffColorStrength,
     font_family: Option<String>,
     font_size_bits: u32,
     tree_font_family: Option<String>,
@@ -201,6 +202,7 @@ pub struct MeldApp {
     applied_trim_blank_lines: bool,
     settings_read_only: bool,
     settings_dialog: SettingsDialog,
+    font_catalog: FontCatalogState,
     font_state: FontState,
     font_generation: u64,
     base_scale: f32,
@@ -269,6 +271,7 @@ impl MeldApp {
             applied_trim_blank_lines,
             settings_read_only: loaded.load_failed,
             settings_dialog,
+            font_catalog: FontCatalogState::default(),
             font_state,
             font_generation: 0,
             base_scale,
@@ -287,6 +290,7 @@ impl MeldApp {
     fn prefs_snapshot(&self) -> PrefsSnapshot {
         PrefsSnapshot {
             theme: self.settings.theme,
+            diff_color_strength: self.settings.diff_color_strength,
             font_family: self.settings.font_family.clone(),
             font_size_bits: self.settings.font_size.to_bits(),
             tree_font_family: self.settings.tree_font_family.clone(),
@@ -339,15 +343,32 @@ impl MeldApp {
             ctx,
             slot,
             current.as_deref(),
-            self.settings_dialog.known_fonts(slot),
+            self.font_catalog.fonts_for(slot),
         ) {
             Ok(()) => {
                 // Re-installing font definitions rebuilds egui's font atlas for every family.
                 self.font_generation = self.font_generation.wrapping_add(1);
+                if slot == FontSlot::Editor {
+                    if let Some(prev_err) = self.settings_dialog.font_error(slot).map(str::to_owned)
+                    {
+                        for entry in &mut self.tabs {
+                            if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                                file_tab.clear_status_message_if(&prev_err);
+                            }
+                        }
+                    }
+                }
                 self.settings_dialog.set_font_error(slot, None);
             }
             Err(err) => {
                 *self.settings.font_family_mut(slot) = previous.clone();
+                if slot == FontSlot::Editor {
+                    if let Some(entry) = self.tabs.get_mut(self.active) {
+                        if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                            file_tab.set_status_message(err.clone());
+                        }
+                    }
+                }
                 self.settings_dialog.set_font_error(slot, Some(err));
                 ctx.request_repaint();
             }
@@ -735,7 +756,8 @@ impl MeldApp {
                                 self.settings_dialog.open = false;
                                 switched_tab = true;
                             } else {
-                                self.settings_dialog.open(ctx);
+                                self.font_catalog.retry_if_failed(ctx);
+                                self.settings_dialog.open();
                             }
                         }
                     });
@@ -898,8 +920,18 @@ impl eframe::App for MeldApp {
         // the Settings dialog in the same frame the confirmation window opens.
         let modal_open = self.has_modal_open();
 
-        let palette = Palette::for_theme(self.settings.theme);
+        let palette = Palette::for_theme(self.settings.theme)
+            .with_diff_color_strength(self.settings.diff_color_strength);
         let settings_was_open = self.settings_dialog.open;
+        if settings_was_open
+            || matches!(
+                self.tabs.get(self.active).map(|e| &e.kind),
+                Some(Tab::FileDiff(_))
+            )
+        {
+            self.font_catalog.ensure_scan_started(ctx);
+        }
+        self.font_catalog.poll();
         let tab_shortcuts_enabled = !modal_open && !settings_was_open;
         let mut dir_action = None;
         let mut git_action = None;
@@ -923,16 +955,25 @@ impl eframe::App for MeldApp {
                         Tab::Launcher(state) => {
                             launched = show_launcher(ui, state, tab_shortcuts_enabled)
                         }
-                        Tab::FileDiff(file_tab) => file_tab.show(
-                            ui,
-                            &mut self.settings.file_diff,
-                            &palette,
-                            self.settings.font_size,
-                            self.font_generation,
-                            editor_view_opts,
-                            &external_editor,
-                            tab_shortcuts_enabled,
-                        ),
+                        Tab::FileDiff(file_tab) => {
+                            let mut appearance = DiffAppearance {
+                                theme: &mut self.settings.theme,
+                                diff_color_strength: &mut self.settings.diff_color_strength,
+                                font_family: &mut self.settings.font_family,
+                                font_size: &mut self.settings.font_size,
+                                font_catalog: &self.font_catalog,
+                            };
+                            file_tab.show(
+                                ui,
+                                &mut self.settings.file_diff,
+                                &mut appearance,
+                                &palette,
+                                self.font_generation,
+                                editor_view_opts,
+                                &external_editor,
+                                tab_shortcuts_enabled,
+                            )
+                        }
                         Tab::DirDiff(dir_tab) => {
                             dir_action = dir_tab.show(
                                 ui,
@@ -974,7 +1015,12 @@ impl eframe::App for MeldApp {
 
         let ws_before_dialog = self.settings.file_diff.ignore_whitespace;
         let dialog_status = if !modal_open {
-            let status = self.settings_dialog.show(ctx, &mut self.settings, &palette);
+            let status = self.settings_dialog.show(
+                ctx,
+                &mut self.settings,
+                &palette,
+                &self.font_catalog,
+            );
             if settings_was_open && !self.settings_dialog.open {
                 self.focus_active_file_tab();
             }

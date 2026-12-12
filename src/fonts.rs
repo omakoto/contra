@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 
@@ -36,6 +36,64 @@ impl FontCatalog {
             FontSlot::Editor => &self.monospace,
             FontSlot::Tree | FontSlot::Ui => &self.all,
         }
+    }
+}
+
+/// Shared asynchronous system font discovery state used by both the Settings
+/// dialog and the diff toolbar font picker.
+#[derive(Default)]
+pub struct FontCatalogState {
+    catalog: Option<FontCatalog>,
+    scan_rx: Option<Receiver<Result<FontCatalog, String>>>,
+    scan_error: Option<String>,
+}
+
+impl FontCatalogState {
+    pub fn ensure_scan_started(&mut self, ctx: &egui::Context) {
+        if self.catalog.is_none() && self.scan_rx.is_none() && self.scan_error.is_none() {
+            self.scan_rx = Some(spawn_font_scan(ctx.clone()));
+        }
+    }
+
+    pub fn retry_if_failed(&mut self, ctx: &egui::Context) {
+        if self.catalog.is_none() && self.scan_rx.is_none() && self.scan_error.is_some() {
+            self.scan_error = None;
+            self.scan_rx = Some(spawn_font_scan(ctx.clone()));
+        }
+    }
+
+    pub fn poll(&mut self) {
+        let Some(rx) = &self.scan_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(catalog)) => {
+                self.scan_rx = None;
+                self.scan_error = None;
+                self.catalog = Some(catalog);
+            }
+            Ok(Err(err)) => {
+                self.scan_rx = None;
+                self.scan_error = Some(err);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.scan_rx = None;
+                self.scan_error = Some("Font discovery thread terminated unexpectedly.".into());
+            }
+        }
+    }
+
+    pub fn fonts_for(&self, slot: FontSlot) -> Option<&[SystemFont]> {
+        self.catalog.as_ref().map(|c| c.for_slot(slot))
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.scan_rx.is_some()
+    }
+
+    pub fn scan_error(&self) -> Option<&str> {
+        self.scan_error.as_deref()
     }
 }
 
@@ -443,5 +501,28 @@ mod tests {
             assert_eq!(style.text_styles[&egui::TextStyle::Body].size, 25.0);
             assert_eq!(style.text_styles[&egui::TextStyle::Heading].size, 36.0);
         }
+    }
+
+    #[test]
+    fn font_catalog_state_does_not_respawn_after_scan_failure() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut state = FontCatalogState {
+            catalog: None,
+            scan_rx: Some(rx),
+            scan_error: None,
+        };
+        assert!(state.is_scanning());
+
+        tx.send(Err("fc-list not found".into())).unwrap();
+        state.poll();
+        assert!(!state.is_scanning());
+        assert_eq!(state.scan_error(), Some("fc-list not found"));
+        assert!(state.fonts_for(FontSlot::Editor).is_none());
+
+        // Subsequent per-frame calls must not re-spawn background scans once an error is recorded.
+        state.ensure_scan_started(&ctx);
+        assert!(!state.is_scanning());
+        assert_eq!(state.scan_error(), Some("fc-list not found"));
     }
 }

@@ -16,7 +16,7 @@ use crate::filters::{
 };
 use crate::fonts::FontSlot;
 use crate::text_buf::write_file_atomic;
-use crate::theme::ThemeId;
+use crate::theme::{DiffColorStrength, ThemeId};
 
 pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1360.0, 860.0];
 pub const MIN_WINDOW_SIZE: [f32; 2] = [640.0, 400.0];
@@ -35,6 +35,7 @@ pub const MAX_TAB_WIDTH: usize = 32;
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeId,
+    pub diff_color_strength: DiffColorStrength,
     pub font_family: Option<String>,
     pub font_size: f32,
     pub tree_font_family: Option<String>,
@@ -63,6 +64,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeId::default(),
+            diff_color_strength: DiffColorStrength::default(),
             font_family: None,
             font_size: DEFAULT_FONT_SIZE,
             tree_font_family: None,
@@ -303,6 +305,7 @@ impl Settings {
     pub fn merge_diff(&mut self, before: &Self, after: &Self) {
         let Self {
             theme,
+            diff_color_strength,
             font_family,
             font_size,
             tree_font_family,
@@ -329,6 +332,9 @@ impl Settings {
 
         if *theme != before.theme {
             self.theme = *theme;
+        }
+        if *diff_color_strength != before.diff_color_strength {
+            self.diff_color_strength = *diff_color_strength;
         }
         if *font_family != before.font_family {
             self.font_family = font_family.clone();
@@ -487,6 +493,7 @@ mod tests {
         let path = dir.path().join("nested").join("settings.json");
         let original = Settings {
             theme: ThemeId::SolarizedDark,
+            diff_color_strength: DiffColorStrength::Subtle,
             font_family: Some("DejaVu Sans Mono".into()),
             font_size: 15.5,
             tree_font_family: Some("Noto Sans".into()),
@@ -554,6 +561,7 @@ mod tests {
         .unwrap();
         let loaded = Settings::load_from_path(&partial).unwrap();
         assert_eq!(loaded.theme, ThemeId::MochaDark);
+        assert_eq!(loaded.diff_color_strength, DiffColorStrength::Medium);
         assert_eq!(loaded.font_size, MAX_FONT_SIZE);
         assert_eq!(loaded.tree_font_family, None);
         assert_eq!(loaded.tree_font_size, MIN_FONT_SIZE);

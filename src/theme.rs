@@ -94,6 +94,63 @@ impl ThemeId {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffColorStrength {
+    Subtle,
+    #[default]
+    Medium,
+    Strong,
+}
+
+impl DiffColorStrength {
+    pub const ALL: &'static [Self] = &[Self::Subtle, Self::Medium, Self::Strong];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Subtle => "Subtle",
+            Self::Medium => "Medium",
+            Self::Strong => "Strong",
+        }
+    }
+
+    pub const fn toolbar_label(self) -> &'static str {
+        match self {
+            Self::Subtle => "Diff: Subtle",
+            Self::Medium => "Diff: Medium",
+            Self::Strong => "Diff: Strong",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Subtle => "Softer, lower-intensity diff highlight backgrounds",
+            Self::Medium => "Balanced default diff highlight backgrounds",
+            Self::Strong => "Stronger, higher-intensity diff highlight backgrounds",
+        }
+    }
+
+    fn scale_fill_alpha(self, alpha: u8) -> u8 {
+        match self {
+            Self::Subtle => scale_alpha(alpha, 55, 100),
+            Self::Medium => alpha,
+            Self::Strong => scale_alpha(alpha, 145, 100),
+        }
+    }
+
+    fn scale_stroke_alpha(self, alpha: u8) -> u8 {
+        match self {
+            Self::Subtle => scale_alpha(alpha, 75, 100),
+            Self::Medium => alpha,
+            Self::Strong => scale_alpha(alpha, 125, 100),
+        }
+    }
+}
+
+fn scale_alpha(alpha: u8, num: u32, den: u32) -> u8 {
+    ((alpha as u32 * num + den / 2) / den).clamp(1, 255) as u8
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkVisual {
     Insert,
@@ -105,6 +162,7 @@ pub enum ChunkVisual {
 #[derive(Clone, Debug)]
 pub struct Palette {
     pub id: ThemeId,
+    pub diff_color_strength: DiffColorStrength,
     pub dark: bool,
     pub high_contrast: bool,
     pub editor_bg: Color32,
@@ -144,9 +202,15 @@ impl Palette {
         }
     }
 
+    pub fn with_diff_color_strength(mut self, strength: DiffColorStrength) -> Self {
+        self.diff_color_strength = strength;
+        self
+    }
+
     pub fn dark() -> Self {
         Self {
             id: ThemeId::Dark,
+            diff_color_strength: DiffColorStrength::Medium,
             dark: true,
             high_contrast: false,
             editor_bg: Color32::from_rgb(28, 31, 36),
@@ -176,6 +240,7 @@ impl Palette {
     fn light() -> Self {
         Self {
             id: ThemeId::Light,
+            diff_color_strength: DiffColorStrength::Medium,
             dark: false,
             high_contrast: false,
             editor_bg: Color32::from_rgb(252, 252, 253),
@@ -362,7 +427,7 @@ impl Palette {
             (false, _, false) => 48,
             (false, _, true) => 80,
         };
-        self.tint(kind, alpha)
+        self.tint(kind, self.diff_color_strength.scale_fill_alpha(alpha))
     }
 
     pub fn inline_bg(&self, kind: ChunkVisual) -> Color32 {
@@ -373,7 +438,7 @@ impl Palette {
         } else {
             96
         };
-        self.tint(kind, alpha)
+        self.tint(kind, self.diff_color_strength.scale_fill_alpha(alpha))
     }
 
     pub fn link_fill(&self, kind: ChunkVisual, active: bool) -> Color32 {
@@ -385,12 +450,12 @@ impl Palette {
             (false, _, false) => 84,
             (false, _, true) => 136,
         };
-        self.tint(kind, alpha)
+        self.tint(kind, self.diff_color_strength.scale_fill_alpha(alpha))
     }
 
     pub fn link_stroke(&self, kind: ChunkVisual, active: bool) -> Color32 {
         let alpha = if active || self.high_contrast { 240 } else { 145 };
-        self.tint(kind, alpha)
+        self.tint(kind, self.diff_color_strength.scale_stroke_alpha(alpha))
     }
 
     pub fn map_color(&self, kind: ChunkVisual) -> Color32 {
@@ -436,30 +501,62 @@ mod tests {
     #[test]
     fn light_theme_tints_stay_within_premultiplied_alpha_bounds() {
         for id in [ThemeId::Light, ThemeId::OceanLight, ThemeId::SolarizedLight] {
-            let p = Palette::for_theme(id);
+            for &strength in DiffColorStrength::ALL {
+                let p = Palette::for_theme(id).with_diff_color_strength(strength);
+                for kind in [
+                    ChunkVisual::Insert,
+                    ChunkVisual::Delete,
+                    ChunkVisual::Replace,
+                    ChunkVisual::Conflict,
+                ] {
+                    let samples = [
+                        p.line_bg(kind, false),
+                        p.line_bg(kind, true),
+                        p.inline_bg(kind),
+                        p.link_fill(kind, false),
+                        p.link_fill(kind, true),
+                        p.link_stroke(kind, false),
+                        p.link_stroke(kind, true),
+                    ];
+                    for c in samples {
+                        // Premultiplied RGB channels <= alpha prevents gamma-space
+                        // `ONE, ONE_MINUS_SRC_ALPHA` blending from clipping channels past 255.
+                        assert!(
+                            c.r() <= c.a() && c.g() <= c.a() && c.b() <= c.a(),
+                            "{id:?} {strength:?} {kind:?} exceeds alpha bound: {c:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diff_color_strength_scales_tint_alpha_monotonically() {
+        for &id in ThemeId::ALL {
+            let subtle = Palette::for_theme(id).with_diff_color_strength(DiffColorStrength::Subtle);
+            let medium = Palette::for_theme(id);
+            let strong = Palette::for_theme(id).with_diff_color_strength(DiffColorStrength::Strong);
             for kind in [
                 ChunkVisual::Insert,
                 ChunkVisual::Delete,
                 ChunkVisual::Replace,
                 ChunkVisual::Conflict,
             ] {
-                let samples = [
-                    p.line_bg(kind, false),
-                    p.line_bg(kind, true),
-                    p.inline_bg(kind),
-                    p.link_fill(kind, false),
-                    p.link_fill(kind, true),
-                    p.link_stroke(kind, false),
-                    p.link_stroke(kind, true),
-                ];
-                for c in samples {
-                    // Premultiplied RGB channels <= alpha prevents gamma-space
-                    // `ONE, ONE_MINUS_SRC_ALPHA` blending from clipping channels past 255.
-                    assert!(
-                        c.r() <= c.a() && c.g() <= c.a() && c.b() <= c.a(),
-                        "{id:?} {kind:?} exceeds alpha bound: {c:?}"
-                    );
-                }
+                assert!(subtle.line_bg(kind, false).a() < medium.line_bg(kind, false).a());
+                assert!(medium.line_bg(kind, false).a() < strong.line_bg(kind, false).a());
+                assert!(subtle.line_bg(kind, true).a() < medium.line_bg(kind, true).a());
+                assert!(medium.line_bg(kind, true).a() < strong.line_bg(kind, true).a());
+                assert!(subtle.inline_bg(kind).a() < medium.inline_bg(kind).a());
+                assert!(medium.inline_bg(kind).a() < strong.inline_bg(kind).a());
+                assert!(subtle.link_fill(kind, false).a() < medium.link_fill(kind, false).a());
+                assert!(medium.link_fill(kind, false).a() < strong.link_fill(kind, false).a());
+                assert!(subtle.link_fill(kind, true).a() < medium.link_fill(kind, true).a());
+                assert!(medium.link_fill(kind, true).a() < strong.link_fill(kind, true).a());
+                assert!(subtle.link_stroke(kind, false).a() < medium.link_stroke(kind, false).a());
+                assert!(medium.link_stroke(kind, false).a() < strong.link_stroke(kind, false).a());
+                assert!(subtle.link_stroke(kind, true).a() < medium.link_stroke(kind, true).a());
+                assert!(medium.link_stroke(kind, true).a() < strong.link_stroke(kind, true).a());
             }
         }
     }

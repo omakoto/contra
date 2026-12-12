@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui::{
     self, vec2, Align, Button, ComboBox, FontId, Id, Layout, RichText, ScrollArea, Slider, Stroke,
@@ -13,14 +12,14 @@ use crate::filters::{
     TextFilterRule,
 };
 use crate::fonts::{
-    spawn_font_scan, tree_arrow_width, tree_font_metrics, FontCatalog, FontSlot, SystemFont,
+    tree_arrow_width, tree_font_metrics, FontCatalogState, FontSlot, SystemFont,
 };
 use crate::settings::{
     settings_path, Settings, DEFAULT_FONT_SIZE, DEFAULT_TAB_WIDTH, DEFAULT_UI_FONT_SIZE,
     DEFAULT_WRAP_WIDTH, MAX_FONT_SIZE, MAX_TAB_WIDTH, MAX_WRAP_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
     MIN_WRAP_WIDTH,
 };
-use crate::theme::{ChunkVisual, Palette, ThemeId};
+use crate::theme::{ChunkVisual, DiffColorStrength, Palette, ThemeId};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum SettingsTab {
@@ -90,9 +89,6 @@ pub struct SettingsDialog {
     pub open: bool,
     active_tab: SettingsTab,
     font_tab: FontSlot,
-    catalog: Option<FontCatalog>,
-    scan_rx: Option<Receiver<Result<FontCatalog, String>>>,
-    scan_error: Option<String>,
     font_errors: [Option<String>; 3],
     font_queries: [String; 3],
     selected_file_filter: Option<usize>,
@@ -115,9 +111,6 @@ impl Default for SettingsDialog {
             open: false,
             active_tab: SettingsTab::Ui,
             font_tab: FontSlot::Editor,
-            catalog: None,
-            scan_rx: None,
-            scan_error: None,
             font_errors: [None, None, None],
             font_queries: [String::new(), String::new(), String::new()],
             selected_file_filter: Some(0),
@@ -130,41 +123,16 @@ impl Default for SettingsDialog {
 }
 
 impl SettingsDialog {
-    pub fn open(&mut self, ctx: &egui::Context) {
+    pub fn open(&mut self) {
         self.open = true;
-        if self.catalog.is_none() && self.scan_rx.is_none() {
-            self.scan_rx = Some(spawn_font_scan(ctx.clone()));
-        }
     }
 
-    pub fn known_fonts(&self, slot: FontSlot) -> Option<&[SystemFont]> {
-        self.catalog.as_ref().map(|c| c.for_slot(slot))
+    pub fn font_error(&self, slot: FontSlot) -> Option<&str> {
+        self.font_errors[slot.index()].as_deref()
     }
 
     pub fn set_font_error(&mut self, slot: FontSlot, err: Option<String>) {
         self.font_errors[slot.index()] = err;
-    }
-
-    fn poll_font_scan(&mut self) {
-        let Some(rx) = &self.scan_rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Ok(catalog)) => {
-                self.scan_rx = None;
-                self.scan_error = None;
-                self.catalog = Some(catalog);
-            }
-            Ok(Err(err)) => {
-                self.scan_rx = None;
-                self.scan_error = Some(err);
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.scan_rx = None;
-                self.scan_error = Some("Font discovery thread terminated unexpectedly.".into());
-            }
-        }
     }
 
     /// Renders the Settings dialog and reports which expensive operations
@@ -175,11 +143,11 @@ impl SettingsDialog {
         ctx: &egui::Context,
         settings: &mut Settings,
         palette: &Palette,
+        font_catalog: &FontCatalogState,
     ) -> SettingsDialogStatus {
         if !self.open {
             return SettingsDialogStatus::default();
         }
-        self.poll_font_scan();
         let popup_was_open = ctx.memory(|m| m.any_popup_open());
         let body_pt = ctx
             .style()
@@ -224,10 +192,16 @@ impl SettingsDialog {
                     .show(ui, |ui| match self.active_tab {
                         SettingsTab::Ui => {
                             show_theme_picker(ui, &mut settings.theme);
+                            ui.add_space(8.0);
+                            show_diff_color_strength_picker(
+                                ui,
+                                &mut settings.diff_color_strength,
+                                palette,
+                            );
                             ui.add_space(10.0);
                             ui.separator();
                             ui.add_space(8.0);
-                            interaction = self.show_font_section(ui, settings, palette);
+                            interaction = self.show_font_section(ui, settings, palette, font_catalog);
                         }
                         SettingsTab::Editor => {
                             interaction =
@@ -298,6 +272,7 @@ impl SettingsDialog {
         ui: &mut Ui,
         settings: &mut Settings,
         palette: &Palette,
+        font_catalog: &FontCatalogState,
     ) -> SectionInteraction {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Fonts").strong());
@@ -311,9 +286,9 @@ impl SettingsDialog {
         let spec = slot_spec(slot);
         let idx = slot.index();
         let list_state = FontListState {
-            fonts: self.catalog.as_ref().map(|c| c.for_slot(slot)),
-            scanning: self.scan_rx.is_some(),
-            scan_error: self.scan_error.as_deref(),
+            fonts: font_catalog.fonts_for(slot),
+            scanning: font_catalog.is_scanning(),
+            scan_error: font_catalog.scan_error(),
             font_error: self.font_errors[idx].as_deref(),
         };
         let query = &mut self.font_queries[idx];
@@ -914,6 +889,39 @@ fn show_theme_picker(ui: &mut Ui, selected: &mut ThemeId) {
     });
 }
 
+fn show_diff_color_strength_picker(
+    ui: &mut Ui,
+    selected: &mut DiffColorStrength,
+    palette: &Palette,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Diff colors").strong());
+        for &strength in DiffColorStrength::ALL {
+            ui.selectable_value(selected, strength, strength.label())
+                .on_hover_text(strength.description());
+        }
+        let preview_palette = palette.clone().with_diff_color_strength(*selected);
+        ui.add_space(6.0);
+        for kind in [
+            ChunkVisual::Insert,
+            ChunkVisual::Replace,
+            ChunkVisual::Delete,
+            ChunkVisual::Conflict,
+        ] {
+            let (rect, _) = ui.allocate_exact_size(vec2(18.0, 16.0), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 2.0, preview_palette.editor_bg);
+            painter.rect_filled(rect, 2.0, preview_palette.line_bg(kind, false));
+            painter.rect_stroke(
+                rect,
+                2.0,
+                Stroke::new(1.0_f32, preview_palette.gutter_border),
+                StrokeKind::Inside,
+            );
+        }
+    });
+}
+
 fn show_font_size_row(ui: &mut Ui, font_size: &mut f32, default_size: f32) -> SectionInteraction {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Font size").strong());
@@ -1113,6 +1121,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut settings = Settings::default();
         let palette = Palette::dark();
+        let font_catalog = FontCatalogState::default();
         let mut dialog = SettingsDialog {
             open: true,
             active_tab: SettingsTab::FileFilters,
@@ -1122,7 +1131,7 @@ mod tests {
         // Initial pass: no TextEdit focused -> nothing deferred.
         let mut status = SettingsDialogStatus::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            status = dialog.show(ctx, &mut settings, &palette);
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
         });
         assert!(!status.defer_persist);
         assert!(!status.defer_file_filters);
@@ -1142,7 +1151,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(tab_input, |ctx| {
-                status = dialog.show(ctx, &mut settings, &palette);
+                status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
             });
             if status.defer_file_filters && status.defer_persist {
                 focused_input = true;
@@ -1167,7 +1176,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(enter_input, |ctx| {
-            status = dialog.show(ctx, &mut settings, &palette);
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
         });
         assert!(!status.defer_persist);
         assert!(!status.defer_file_filters);
