@@ -3,6 +3,7 @@ mod diff_engine;
 mod diff_view;
 mod dir_diff;
 mod dir_view;
+mod dpi;
 mod editor_pane;
 mod fonts;
 mod git_vcs;
@@ -173,7 +174,15 @@ fn main() -> ExitCode {
     match eframe::run_native(
         "meldrs",
         options,
-        Box::new(move |cc| Ok(Box::new(MeldApp::new(&cc.egui_ctx, target, loaded_settings)))),
+        Box::new(move |cc| {
+            let base_scale = dpi::detect_base_scale(cc);
+            Ok(Box::new(MeldApp::new(
+                &cc.egui_ctx,
+                target,
+                loaded_settings,
+                base_scale,
+            )))
+        }),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

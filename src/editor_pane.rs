@@ -78,6 +78,7 @@ struct CacheEpoch {
     theme_id: ThemeId,
     font_generation: u64,
     font_bits: u32,
+    ppp_bits: u32,
 }
 
 pub struct EditorPane {
@@ -139,6 +140,7 @@ impl EditorPane {
                 theme_id,
                 font_generation: 0,
                 font_bits: 0,
+                ppp_bits: 0,
             },
             galley_cache: HashMap::new(),
             pending_scroll_to_cursor: false,
@@ -284,8 +286,10 @@ impl EditorPane {
     ) -> PaneRenderOutput {
         self.syntax.set_theme(palette.id);
         let font_bits = font_id.size.to_bits();
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
         if self.cache_epoch.font_generation != font_generation
             || self.cache_epoch.font_bits != font_bits
+            || self.cache_epoch.ppp_bits != ppp_bits
         {
             self.max_line_px = 0.0;
         }
@@ -484,6 +488,7 @@ impl EditorPane {
             theme_id: palette.id,
             font_generation,
             font_bits: font_id.size.to_bits(),
+            ppp_bits: ui.ctx().pixels_per_point().to_bits(),
         };
         let all_cached = base_epoch == self.cache_epoch
             && self.syntax.is_caught_up_to(visible.start)

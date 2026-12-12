@@ -168,6 +168,10 @@ struct PrefsSnapshot {
     git_vcs: GitVcsSettings,
 }
 
+const MIN_EFFECTIVE_ZOOM: f32 = 0.2;
+const MAX_EFFECTIVE_ZOOM: f32 = 5.0;
+const USER_ZOOM_STEP: f32 = 0.1;
+
 pub struct MeldApp {
     next_id: u64,
     tabs: Vec<TabEntry>,
@@ -177,6 +181,8 @@ pub struct MeldApp {
     settings_dialog: SettingsDialog,
     font_state: FontState,
     font_generation: u64,
+    base_scale: f32,
+    user_zoom: f32,
     prefs_dirty: bool,
     window_size_dirty: bool,
     pending_close_id: Option<u64>,
@@ -185,7 +191,25 @@ pub struct MeldApp {
 }
 
 impl MeldApp {
-    pub fn new(ctx: &egui::Context, initial: LaunchTarget, loaded: LoadedSettings) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        initial: LaunchTarget,
+        loaded: LoadedSettings,
+        base_scale: f32,
+    ) -> Self {
+        let base_scale = if base_scale.is_finite() && base_scale > 0.0 {
+            base_scale.clamp(MIN_EFFECTIVE_ZOOM, MAX_EFFECTIVE_ZOOM)
+        } else {
+            1.0
+        };
+        // Apply the initial GNOME DPI baseline directly on Options before Frame 0 so
+        // egui-winit computes the initial screen_rect at the right scale without
+        // Context::begin_pass rescaling its default placeholder screen_rect.
+        // Keyboard zoom is handled explicitly below so Ctrl+0 resets to `base_scale`.
+        ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            o.zoom_factor = base_scale;
+        });
         loaded.settings.theme.apply_to_ctx(ctx);
         apply_ui_font_size(ctx, loaded.settings.ui_font_size);
         let mut settings_dialog = SettingsDialog::default();
@@ -208,6 +232,8 @@ impl MeldApp {
             settings_dialog,
             font_state,
             font_generation: 0,
+            base_scale,
+            user_zoom: 1.0,
             prefs_dirty: false,
             window_size_dirty: false,
             pending_close_id: None,
@@ -540,6 +566,29 @@ impl MeldApp {
         }
     }
 
+    fn handle_zoom_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::gui_zoom::kb_shortcuts;
+        let next_user_zoom = ctx.input_mut(|i| {
+            if i.consume_shortcut(&kb_shortcuts::ZOOM_RESET) {
+                Some(1.0)
+            } else if i.consume_shortcut(&kb_shortcuts::ZOOM_IN)
+                || i.consume_shortcut(&kb_shortcuts::ZOOM_IN_SECONDARY)
+            {
+                Some(step_user_zoom(self.base_scale, self.user_zoom, USER_ZOOM_STEP))
+            } else if i.consume_shortcut(&kb_shortcuts::ZOOM_OUT) {
+                Some(step_user_zoom(self.base_scale, self.user_zoom, -USER_ZOOM_STEP))
+            } else {
+                None
+            }
+        });
+        if let Some(zoom) = next_user_zoom {
+            self.user_zoom = zoom;
+            let effective =
+                (self.base_scale * self.user_zoom).clamp(MIN_EFFECTIVE_ZOOM, MAX_EFFECTIVE_ZOOM);
+            ctx.set_zoom_factor(effective);
+        }
+    }
+
     fn force_close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
@@ -834,6 +883,7 @@ impl eframe::App for MeldApp {
         }
 
         self.show_unsaved_dialog(ctx);
+        self.handle_zoom_shortcuts(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1020,4 +1070,94 @@ fn git_entry_specs(repo_root: PathBuf, entry: GitEntry, abs_work: PathBuf) -> Ve
         }
     };
     vec![head_spec, work_spec(entry.rel_path)]
+}
+
+fn step_user_zoom(base_scale: f32, current_user_zoom: f32, delta: f32) -> f32 {
+    let min_zoom = (MIN_EFFECTIVE_ZOOM / base_scale).max(MIN_EFFECTIVE_ZOOM);
+    let max_zoom = (MAX_EFFECTIVE_ZOOM / base_scale).min(MAX_EFFECTIVE_ZOOM);
+    let stepped = ((current_user_zoom + delta) * 10.0).round() / 10.0;
+    stepped.clamp(min_zoom, max_zoom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_zoom_steps_relative_to_base_scale_without_dead_boundary_steps() {
+        let base = 1.5;
+        let zoomed_in = step_user_zoom(base, 1.0, USER_ZOOM_STEP);
+        assert!((zoomed_in - 1.1).abs() < 1e-6);
+        let zoomed_back = step_user_zoom(base, zoomed_in, -USER_ZOOM_STEP);
+        assert!((zoomed_back - 1.0).abs() < 1e-6);
+
+        let max_zoom = MAX_EFFECTIVE_ZOOM / base;
+        let clamped_high = step_user_zoom(base, max_zoom, USER_ZOOM_STEP);
+        assert!((clamped_high - max_zoom).abs() < 1e-6);
+        let stepped_down = step_user_zoom(base, clamped_high, -USER_ZOOM_STEP);
+        assert!(stepped_down < clamped_high);
+        assert!((base * stepped_down) < MAX_EFFECTIVE_ZOOM);
+    }
+
+    #[test]
+    fn meld_app_initializes_zoom_factor_to_base_scale() {
+        let ctx = egui::Context::default();
+        let loaded = LoadedSettings {
+            settings: Settings::default(),
+            load_failed: false,
+        };
+        let _app = MeldApp::new(&ctx, LaunchTarget::Empty, loaded, 1.5);
+        assert_eq!(ctx.zoom_factor(), 1.5);
+        assert!(!ctx.options(|o| o.zoom_with_keyboard));
+
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let ctx = egui::Context::default();
+            let loaded = LoadedSettings {
+                settings: Settings::default(),
+                load_failed: false,
+            };
+            let _app = MeldApp::new(&ctx, LaunchTarget::Empty, loaded, invalid);
+            assert_eq!(ctx.zoom_factor(), 1.0);
+        }
+    }
+
+    #[test]
+    fn zoom_shortcuts_scale_and_reset_relative_to_base_scale() {
+        let ctx = egui::Context::default();
+        let loaded = LoadedSettings {
+            settings: Settings::default(),
+            load_failed: false,
+        };
+        let mut app = MeldApp::new(&ctx, LaunchTarget::Empty, loaded, 1.5);
+
+        let send_ctrl_key = |ctx: &egui::Context, app: &mut MeldApp, key: Key| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.handle_zoom_shortcuts(ctx);
+            });
+            // Run one follow-up pass so Context::begin_pass applies queued set_zoom_factor.
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        };
+
+        send_ctrl_key(&ctx, &mut app, Key::Equals);
+        assert!((ctx.zoom_factor() - 1.65).abs() < 1e-5);
+
+        send_ctrl_key(&ctx, &mut app, Key::Minus);
+        assert!((ctx.zoom_factor() - 1.5).abs() < 1e-5);
+
+        send_ctrl_key(&ctx, &mut app, Key::Minus);
+        assert!((ctx.zoom_factor() - 1.35).abs() < 1e-5);
+
+        send_ctrl_key(&ctx, &mut app, Key::Num0);
+        assert!((ctx.zoom_factor() - 1.5).abs() < 1e-5);
+    }
 }

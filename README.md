@@ -150,7 +150,8 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 ## Project Layout
 
 - `src/main.rs` — CLI parsing (`clap`) and `eframe` startup.
-- `src/app.rs` — Tab management, launcher tab, theme toggle, and close/quit save confirmation dialogs.
+- `src/dpi.rs` — Wayland GNOME `text-scaling-factor` DPI detection (`gsettings` with `xdg-desktop-portal` fallback) so high-DPI text scaling applies consistently alongside X11's `Xft.dpi`.
+- `src/app.rs` — Tab management, launcher tab, theme toggle, DPI-aware zoom shortcuts, and close/quit save confirmation dialogs.
 - `src/text_buf.rs` — `ropey` wrapper (`cr_lines`), probing/loading, atomic saving, undo/redo history, and wrapping text search.
 - `src/diff_engine.rs` — `imara-diff` line diffing, 3-way conflict detection/cluster counting, background worker, scroll mapping, and inline token diffing.
 - `src/syntax.rs` — Lazy checkpointed `syntect` highlighting cache.
