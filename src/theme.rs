@@ -195,10 +195,10 @@ impl Palette {
             status_conflict: Color32::from_rgb(196, 32, 32),
             status_error: Color32::from_rgb(176, 102, 16),
             muted: Color32::from_rgb(112, 120, 132),
-            chunk_insert: (116, 214, 128),
-            chunk_delete: (224, 138, 138),
-            chunk_replace: (116, 174, 244),
-            chunk_conflict: (240, 106, 106),
+            chunk_insert: (56, 180, 78),
+            chunk_delete: (214, 94, 94),
+            chunk_replace: (50, 134, 228),
+            chunk_conflict: (228, 72, 80),
         }
     }
 
@@ -341,33 +341,42 @@ impl Palette {
         }
     }
 
-    pub fn line_bg(&self, kind: ChunkVisual, active: bool) -> Color32 {
+    fn tint(&self, kind: ChunkVisual, alpha: u8) -> Color32 {
         let (r, g, b) = self.base_rgb(kind);
+        if self.dark {
+            Color32::from_rgba_unmultiplied(r, g, b, alpha)
+        } else {
+            // Premultiply in gamma space on light surfaces so egui_glow's sRGB
+            // `ONE, ONE_MINUS_SRC_ALPHA` blend composites cleanly as
+            // `fg * a + bg * (1 - a)` without lifting RGB channels toward white.
+            Color32::from_rgb(r, g, b).gamma_multiply_u8(alpha)
+        }
+    }
+
+    pub fn line_bg(&self, kind: ChunkVisual, active: bool) -> Color32 {
         let alpha = match (self.dark, self.high_contrast, active) {
             (true, true, false) => 48,
             (true, true, true) => 76,
             (true, false, false) => 36,
             (true, false, true) => 60,
-            (false, _, false) => 42,
-            (false, _, true) => 70,
+            (false, _, false) => 48,
+            (false, _, true) => 80,
         };
-        Color32::from_rgba_unmultiplied(r, g, b, alpha)
+        self.tint(kind, alpha)
     }
 
     pub fn inline_bg(&self, kind: ChunkVisual) -> Color32 {
-        let (r, g, b) = self.base_rgb(kind);
         let alpha = if self.high_contrast {
             92
         } else if self.dark {
             76
         } else {
-            88
+            96
         };
-        Color32::from_rgba_unmultiplied(r, g, b, alpha)
+        self.tint(kind, alpha)
     }
 
     pub fn link_fill(&self, kind: ChunkVisual, active: bool) -> Color32 {
-        let (r, g, b) = self.base_rgb(kind);
         let alpha = match (self.dark, self.high_contrast, active) {
             (true, true, false) => 88,
             (true, true, true) => 144,
@@ -376,17 +385,82 @@ impl Palette {
             (false, _, false) => 84,
             (false, _, true) => 136,
         };
-        Color32::from_rgba_unmultiplied(r, g, b, alpha)
+        self.tint(kind, alpha)
     }
 
     pub fn link_stroke(&self, kind: ChunkVisual, active: bool) -> Color32 {
-        let (r, g, b) = self.base_rgb(kind);
         let alpha = if active || self.high_contrast { 240 } else { 145 };
-        Color32::from_rgba_unmultiplied(r, g, b, alpha)
+        self.tint(kind, alpha)
     }
 
     pub fn map_color(&self, kind: ChunkVisual) -> Color32 {
         let (r, g, b) = self.base_rgb(kind);
         Color32::from_rgb(r, g, b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Simulates egui_glow's premultiplied gamma-space `ONE, ONE_MINUS_SRC_ALPHA` blend.
+    fn composite_over(bg: Color32, fg: Color32) -> (u8, u8, u8) {
+        let inv_a = 1.0 - (fg.a() as f32 / 255.0);
+        let blend = |s: u8, d: u8| -> u8 { ((s as f32) + (d as f32) * inv_a).round().clamp(0.0, 255.0) as u8 };
+        (blend(fg.r(), bg.r()), blend(fg.g(), bg.g()), blend(fg.b(), bg.b()))
+    }
+
+    fn channel_l1_distance(a: (u8, u8, u8), b: (u8, u8, u8)) -> u32 {
+        a.0.abs_diff(b.0) as u32 + a.1.abs_diff(b.1) as u32 + a.2.abs_diff(b.2) as u32
+    }
+
+    #[test]
+    fn light_and_ocean_light_diff_tints_stay_visible_and_distinct() {
+        for id in [ThemeId::Light, ThemeId::OceanLight] {
+            let p = Palette::for_theme(id);
+            let bg = (p.editor_bg.r(), p.editor_bg.g(), p.editor_bg.b());
+            let insert = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Insert, false));
+            let replace = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Replace, false));
+            let delete = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Delete, false));
+
+            assert!(channel_l1_distance(bg, insert) >= 50, "{id:?} insert too close to bg: {insert:?}");
+            assert!(channel_l1_distance(bg, replace) >= 50, "{id:?} replace too close to bg: {replace:?}");
+            assert!(channel_l1_distance(bg, delete) >= 40, "{id:?} delete too close to bg: {delete:?}");
+            // Insert stays distinctly green and replace stays distinctly blue rather than collapsing to pale cyan.
+            assert!(insert.1 > insert.2 + 10, "{id:?} insert lost green hue: {insert:?}");
+            assert!(replace.2 > replace.1 + 10, "{id:?} replace lost blue hue: {replace:?}");
+            assert_ne!(insert, replace);
+        }
+    }
+
+    #[test]
+    fn light_theme_tints_stay_within_premultiplied_alpha_bounds() {
+        for id in [ThemeId::Light, ThemeId::OceanLight, ThemeId::SolarizedLight] {
+            let p = Palette::for_theme(id);
+            for kind in [
+                ChunkVisual::Insert,
+                ChunkVisual::Delete,
+                ChunkVisual::Replace,
+                ChunkVisual::Conflict,
+            ] {
+                let samples = [
+                    p.line_bg(kind, false),
+                    p.line_bg(kind, true),
+                    p.inline_bg(kind),
+                    p.link_fill(kind, false),
+                    p.link_fill(kind, true),
+                    p.link_stroke(kind, false),
+                    p.link_stroke(kind, true),
+                ];
+                for c in samples {
+                    // Premultiplied RGB channels <= alpha prevents gamma-space
+                    // `ONE, ONE_MINUS_SRC_ALPHA` blending from clipping channels past 255.
+                    assert!(
+                        c.r() <= c.a() && c.g() <= c.a() && c.b() <= c.a(),
+                        "{id:?} {kind:?} exceeds alpha bound: {c:?}"
+                    );
+                }
+            }
+        }
     }
 }
