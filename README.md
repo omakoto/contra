@@ -147,7 +147,9 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 - `src/text_buf.rs` — `ropey` wrapper (`cr_lines`), probing/loading, atomic saving, undo/redo history, and wrapping text search.
 - `src/diff_engine.rs` — `imara-diff` line diffing, 3-way conflict detection/cluster counting, background worker, scroll mapping, and inline token diffing.
 - `src/syntax.rs` — Lazy checkpointed `syntect` highlighting cache.
-- `src/editor_pane.rs` — Custom virtualized monospace editor widget and gutter.
+- `src/editor_pane.rs` — Custom virtualized monospace editor widget, gutter, hard line wrapping, configurable tab stops, and whitespace markers.
+- `src/external_editor.rs` — System default (`xdg-open`/`open`) and custom `$EDITOR` launcher with `{file}`/`{line}` placeholders.
+- `src/filters.rs` — Shell-glob/brace filename filters for directory comparison and regex/capture-group text filters for file comparison.
 - `src/fonts.rs` — System font discovery (`fc-list`), `egui` font family installation for editor, tree views, and UI chrome with bundled glyph fallback, and UI text-style scaling.
 - `src/diff_view.rs` — Shared 2- and 3-way diff view, toolbar, find bar, cubic Bezier link map, outer diffmaps, and scroll lock synchronization.
 - `src/dir_diff.rs` / `src/dir_view.rs` — Parallel 2-way directory scanner and virtualized tree UI.
@@ -173,10 +175,11 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 
 ## Settings
 
-Open the **Settings** dialog from the top-right tab bar to configure:
-- **Theme**: Pre-made themes (`Dark`, `Light`, `Ocean Light`, `Solarized Dark`, `Solarized Light`, `Eighties Dark`, `Mocha Dark`, `High Contrast Dark`).
-- **Editor & Diff**: Line numbers on/off (default on), hard line wrapping on/off (default off) with configurable wrap column width (`10–1000` cols, default `100`), and 6 whitespace-ignore modes (`Don't ignore`, `Trailing`, `Leading`, `Leading & trailing`, `Whitespace changes` — ignores ends and collapses internal whitespace runs, and `All whitespace` — ignores all whitespace; also selectable per tab from the diff toolbar).
-- **Fonts**: Separate font families and sizes (`8–32 pt`) for the **Editor** (monospace), **Tree view** (directory diff and Git status lists), and **UI** (tabs, toolbars, buttons, dialogs) with live previews.
+Open the **Settings** dialog from the top-right tab bar (organized into 4 tabs):
+- **UI**: Pre-made themes (`Dark`, `Light`, `Ocean Light`, `Solarized Dark`, `Solarized Light`, `Eighties Dark`, `Mocha Dark`, `High Contrast Dark`) and separate font families and sizes (`8–32 pt`) for the **Editor** (monospace), **Tree view** (directory diff and Git status lists), and **UI** (tabs, toolbars, buttons, dialogs) with live previews.
+- **Editor**: Line numbers on/off (default on), highlight current line (default on), show whitespace (`·` for spaces, `→` for tabs; default off), hard line wrapping on/off (default off) with configurable wrap width (`10–1000` cols, default `100`), tab width (`1–32`, default `8`), insert spaces instead of tabs (default off), and external editor configuration ("Use default system editor" via `xdg-open`, or custom command defaulting to `$EDITOR` with optional `{file}`/`{line}` placeholders). Files can be opened externally from each pane header's `Ext` button or the diff toolbar's `Open External` menu.
+- **File Filters**: Configurable Meld-style shell wildcard + brace-expansion filename filter list (`Backups`, `OS-specific metadata`, `Version Control`, `Binaries`, `Media`) applied to directory comparisons and toggleable live from the directory toolbar's `Filters` menu.
+- **Text Filters**: 6 whitespace-ignore modes (`Don't ignore`, `Trailing`, `Leading`, `Leading & trailing`, `Whitespace changes`, `All whitespace` — also selectable per tab from the diff toolbar), blank-line change trimming ("Trim blank line differences from the start and end of changes"), and configurable regex text filters with Meld-style capture-group replacement (`CVS/SVN keywords`, `C++ comment`, `C comment`, `All whitespace`, `Leading whitespace`, `Trailing whitespace`, `Script comment`).
 
-Preferences (theme, editor/tree/UI font families and sizes, line wrapping and wrap width, line-number visibility, window size, diff algorithm, whitespace-ignore mode, inline diff, lock scroll, find case-sensitivity, directory compare/filter options, and Git status filter options) are stored automatically at `$XDG_CONFIG_HOME/meldrs/settings.json` (falling back to `~/.config/meldrs/settings.json`).
+Preferences are stored automatically at `$XDG_CONFIG_HOME/meldrs/settings.json` (falling back to `~/.config/meldrs/settings.json`).
 

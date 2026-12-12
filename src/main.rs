@@ -5,6 +5,8 @@ mod dir_diff;
 mod dir_view;
 mod dpi;
 mod editor_pane;
+mod external_editor;
+mod filters;
 mod fonts;
 mod git_vcs;
 mod settings;

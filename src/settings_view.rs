@@ -1,20 +1,35 @@
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui::{
-    self, vec2, Align, ComboBox, FontId, Id, Key, Layout, RichText, ScrollArea, Slider, Stroke,
-    StrokeKind, TextEdit, TextStyle, Ui, Window,
+    self, vec2, Align, Button, ComboBox, FontId, Id, Key, Layout, RichText, ScrollArea, Slider,
+    Stroke, StrokeKind, TextEdit, TextStyle, Ui, Window,
 };
 
 use crate::diff_engine::WhitespaceMode;
 use crate::editor_pane::editor_row_height;
+use crate::filters::{
+    default_file_filters, default_text_filters, validate_text_filter_pattern, FileFilterRule,
+    TextFilterRule,
+};
 use crate::fonts::{
     spawn_font_scan, tree_arrow_width, tree_font_metrics, FontCatalog, FontSlot, SystemFont,
 };
 use crate::settings::{
-    settings_path, Settings, DEFAULT_FONT_SIZE, DEFAULT_UI_FONT_SIZE, DEFAULT_WRAP_WIDTH,
-    MAX_FONT_SIZE, MAX_WRAP_WIDTH, MIN_FONT_SIZE, MIN_WRAP_WIDTH,
+    settings_path, Settings, DEFAULT_FONT_SIZE, DEFAULT_TAB_WIDTH, DEFAULT_UI_FONT_SIZE,
+    DEFAULT_WRAP_WIDTH, MAX_FONT_SIZE, MAX_TAB_WIDTH, MAX_WRAP_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
+    MIN_WRAP_WIDTH,
 };
 use crate::theme::{ChunkVisual, Palette, ThemeId};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SettingsTab {
+    #[default]
+    Ui,
+    Editor,
+    FileFilters,
+    TextFilters,
+}
 
 struct FontSlotSpec {
     default_label: &'static str,
@@ -55,14 +70,28 @@ struct SectionInteraction {
     slider_dragging: bool,
 }
 
+impl SectionInteraction {
+    fn merge(self, other: Self) -> Self {
+        Self {
+            input_active: self.input_active || other.input_active,
+            slider_dragging: self.slider_dragging || other.slider_dragging,
+        }
+    }
+}
+
 pub struct SettingsDialog {
     pub open: bool,
+    active_tab: SettingsTab,
     font_tab: FontSlot,
     catalog: Option<FontCatalog>,
     scan_rx: Option<Receiver<Result<FontCatalog, String>>>,
     scan_error: Option<String>,
     font_errors: [Option<String>; 3],
     font_queries: [String; 3],
+    selected_file_filter: Option<usize>,
+    selected_text_filter: Option<usize>,
+    text_regex_validation_cache: HashMap<String, Option<String>>,
+    editor_env_hint: String,
     config_path_label: String,
 }
 
@@ -71,14 +100,23 @@ impl Default for SettingsDialog {
         let config_path_label = settings_path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(unavailable: no absolute XDG_CONFIG_HOME or HOME)".into());
+        let editor_env_hint = match std::env::var("EDITOR") {
+            Ok(v) if !v.trim().is_empty() => format!("$EDITOR ({})", v.trim()),
+            _ => "$EDITOR (e.g. code -g {file}:{line})".into(),
+        };
         Self {
             open: false,
+            active_tab: SettingsTab::Ui,
             font_tab: FontSlot::Editor,
             catalog: None,
             scan_rx: None,
             scan_error: None,
             font_errors: [None, None, None],
             font_queries: [String::new(), String::new(), String::new()],
+            selected_file_filter: Some(0),
+            selected_text_filter: Some(0),
+            text_regex_validation_cache: HashMap::new(),
+            editor_env_hint,
             config_path_label,
         }
     }
@@ -135,38 +173,72 @@ impl SettingsDialog {
             .text_styles
             .get(&TextStyle::Body)
             .map_or(DEFAULT_UI_FONT_SIZE, |f| f.size);
-        let chrome_h = body_pt * 4.5 + 72.0;
-        let max_body_h = (ctx.screen_rect().height() - chrome_h).max(100.0);
-        let max_win_w = (ctx.screen_rect().width() - 40.0).max(320.0);
+        let chrome_h = body_pt * 6.0 + 96.0;
+        let max_body_h = (ctx.screen_rect().height() - chrome_h).max(160.0);
+        let max_win_w = (ctx.screen_rect().width() - 40.0).max(360.0);
         let mut keep_open = true;
-        let mut filter_active = false;
-        let mut slider_dragging = false;
+        let mut interaction = SectionInteraction::default();
 
         Window::new("Settings")
             .id(Id::new("meldrs_settings_window"))
             .collapsible(false)
             .resizable(false)
-            .default_width(460.0)
+            .default_width(580.0)
             .max_width(max_win_w)
             .open(&mut keep_open)
             .show(ctx, |ui| {
-                ui.set_min_width(440.0f32.min(max_win_w - 20.0));
+                ui.set_min_width(540.0f32.min(max_win_w - 20.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.active_tab, SettingsTab::Ui, "UI");
+                    ui.selectable_value(&mut self.active_tab, SettingsTab::Editor, "Editor");
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        SettingsTab::FileFilters,
+                        "File Filters",
+                    );
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        SettingsTab::TextFilters,
+                        "Text Filters",
+                    );
+                });
+                ui.separator();
+                ui.add_space(4.0);
+
                 ScrollArea::vertical()
-                    .id_salt("settings_dialog_body")
+                    .id_salt(("settings_dialog_body", self.active_tab as u8))
                     .max_height(max_body_h)
-                    .show(ui, |ui| {
-                        show_theme_picker(ui, &mut settings.theme);
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-                        let editor = show_editor_diff_section(ui, settings);
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-                        let font = self.show_font_section(ui, settings, palette);
-                        filter_active = editor.input_active || font.input_active;
-                        slider_dragging = editor.slider_dragging || font.slider_dragging;
+                    .show(ui, |ui| match self.active_tab {
+                        SettingsTab::Ui => {
+                            show_theme_picker(ui, &mut settings.theme);
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            interaction = self.show_font_section(ui, settings, palette);
+                        }
+                        SettingsTab::Editor => {
+                            interaction =
+                                show_editor_tab(ui, settings, &self.editor_env_hint, palette);
+                        }
+                        SettingsTab::FileFilters => {
+                            interaction = show_file_filters_tab(
+                                ui,
+                                &mut settings.file_filters,
+                                &mut self.selected_file_filter,
+                                palette,
+                            );
+                        }
+                        SettingsTab::TextFilters => {
+                            interaction = show_text_filters_tab(
+                                ui,
+                                settings,
+                                &mut self.selected_text_filter,
+                                &mut self.text_regex_validation_cache,
+                                palette,
+                            );
+                        }
                     });
+
                 ui.add_space(8.0);
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -191,13 +263,13 @@ impl SettingsDialog {
 
         const ESC: &[(egui::Modifiers, Key, ())] = &[(egui::Modifiers::NONE, Key::Escape, ())];
         let close_via_esc = !popup_was_open
-            && !filter_active
+            && !interaction.input_active
             && ctx.memory(|m| m.focused()).is_none()
             && ctx.input_mut(|i| crate::consume_exact_binding(i, ESC).is_some());
         if !keep_open || close_via_esc {
             self.open = false;
         }
-        slider_dragging
+        interaction.slider_dragging
     }
 
     fn show_font_section(
@@ -260,6 +332,428 @@ impl SettingsDialog {
     }
 }
 
+fn show_editor_tab(
+    ui: &mut Ui,
+    settings: &mut Settings,
+    editor_env_hint: &str,
+    palette: &Palette,
+) -> SectionInteraction {
+    let mut interaction = SectionInteraction::default();
+
+    ui.label(RichText::new("Display & Wrapping").strong());
+    ui.add_space(4.0);
+    ui.checkbox(&mut settings.show_line_numbers, "Show line numbers");
+    ui.checkbox(&mut settings.highlight_current_line, "Highlight current line");
+    ui.checkbox(&mut settings.show_whitespace, "Show whitespace");
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut settings.wrap_lines, "Wrap lines");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_enabled(
+                    settings.wrap_lines && settings.wrap_width != DEFAULT_WRAP_WIDTH,
+                    Button::new("Reset"),
+                )
+                .clicked()
+            {
+                settings.wrap_width = DEFAULT_WRAP_WIDTH;
+            }
+        });
+    });
+    let wrap_slider = ui
+        .add_enabled_ui(settings.wrap_lines, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Wrap width");
+                ui.spacing_mut().slider_width = (ui.available_width() - 104.0).clamp(120.0, 260.0);
+                let resp = ui.add(
+                    Slider::new(&mut settings.wrap_width, MIN_WRAP_WIDTH..=MAX_WRAP_WIDTH)
+                        .suffix(" cols"),
+                );
+                SectionInteraction {
+                    input_active: resp.has_focus() || resp.lost_focus(),
+                    slider_dragging: resp.dragged(),
+                }
+            })
+            .inner
+        })
+        .inner;
+    interaction = interaction.merge(wrap_slider);
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+
+    ui.label(RichText::new("Indentation").strong());
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Tab width");
+        ui.spacing_mut().slider_width = (ui.available_width() - 160.0).clamp(120.0, 240.0);
+        let resp = ui.add(Slider::new(
+            &mut settings.tab_width,
+            MIN_TAB_WIDTH..=MAX_TAB_WIDTH,
+        ));
+        interaction = interaction.merge(SectionInteraction {
+            input_active: resp.has_focus() || resp.lost_focus(),
+            slider_dragging: resp.dragged(),
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_enabled(settings.tab_width != DEFAULT_TAB_WIDTH, Button::new("Reset"))
+                .clicked()
+            {
+                settings.tab_width = DEFAULT_TAB_WIDTH;
+            }
+        });
+    });
+    ui.checkbox(
+        &mut settings.insert_spaces_for_tabs,
+        "Insert spaces instead of tabs",
+    );
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+
+    ui.label(RichText::new("External Editor").strong());
+    ui.add_space(4.0);
+    ui.checkbox(
+        &mut settings.use_default_system_editor,
+        "Use default system editor",
+    );
+    let cmd_active = ui
+        .add_enabled_ui(!settings.use_default_system_editor, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Editor command");
+                let resp = ui.add(
+                    TextEdit::singleline(&mut settings.external_editor_command)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(editor_env_hint),
+                );
+                resp.has_focus() || resp.lost_focus()
+            })
+            .inner
+        })
+        .inner;
+    interaction.input_active |= cmd_active;
+    ui.label(
+        RichText::new(
+            "Leave empty to use $EDITOR. Optional {file} and {line} placeholders are substituted; otherwise the file path is appended.",
+        )
+        .small()
+        .color(palette.muted),
+    );
+    interaction
+}
+
+fn show_file_filters_tab(
+    ui: &mut Ui,
+    rules: &mut Vec<FileFilterRule>,
+    selected: &mut Option<usize>,
+    palette: &Palette,
+) -> SectionInteraction {
+    ui.label(RichText::new("Filename filters").strong());
+    ui.label(
+        RichText::new(
+            "When performing directory comparisons, you may filter out files and directories by name. Each pattern is a list of shell style wildcards separated by spaces.",
+        )
+        .small()
+        .color(palette.muted),
+    );
+    ui.add_space(6.0);
+
+    let mut rows: Vec<(&mut bool, &mut String, &mut String, Option<String>)> = rules
+        .iter_mut()
+        .map(|r| (&mut r.active, &mut r.name, &mut r.pattern, None))
+        .collect();
+    let input_active = show_filter_table(ui, "file_filters", &mut rows, selected, palette);
+
+    ui.add_space(6.0);
+    let mut reset = false;
+    show_filter_list_controls(
+        ui,
+        rules,
+        selected,
+        || FileFilterRule {
+            active: true,
+            name: "New filter".into(),
+            pattern: String::new(),
+        },
+        &mut reset,
+    );
+    if reset {
+        *rules = default_file_filters();
+        *selected = (!rules.is_empty()).then_some(0);
+    }
+
+    SectionInteraction {
+        input_active,
+        slider_dragging: false,
+    }
+}
+
+fn show_text_filters_tab(
+    ui: &mut Ui,
+    settings: &mut Settings,
+    selected: &mut Option<usize>,
+    validation_cache: &mut HashMap<String, Option<String>>,
+    palette: &Palette,
+) -> SectionInteraction {
+    ui.label(RichText::new("Whitespace").strong());
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Ignore whitespace");
+        ComboBox::from_id_salt("settings_whitespace_combo")
+            .selected_text(settings.file_diff.ignore_whitespace.label())
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for mode in WhitespaceMode::ALL {
+                    ui.selectable_value(
+                        &mut settings.file_diff.ignore_whitespace,
+                        mode,
+                        mode.label(),
+                    );
+                }
+            });
+    });
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    ui.label(RichText::new("Change trimming").strong());
+    ui.add_space(2.0);
+    ui.checkbox(
+        &mut settings.trim_blank_lines,
+        "Trim blank line differences from the start and end of changes",
+    );
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    ui.label(RichText::new("Text filters").strong());
+    ui.label(
+        RichText::new(
+            "When performing file comparisons, you may ignore certain types of changes. Each pattern here is a regular expression which replaces matching text with the empty string before comparison is performed. If the expression contains groups, only the groups are replaced.",
+        )
+        .small()
+        .color(palette.muted),
+    );
+    ui.add_space(6.0);
+
+    let errors: Vec<Option<String>> = settings
+        .text_filters
+        .iter()
+        .map(|r| {
+            validation_cache
+                .entry(r.pattern.clone())
+                .or_insert_with(|| validate_text_filter_pattern(&r.pattern).err())
+                .clone()
+        })
+        .collect();
+    if validation_cache.len() > 64 {
+        let active_keys: std::collections::HashSet<&str> = settings
+            .text_filters
+            .iter()
+            .map(|r| r.pattern.as_str())
+            .collect();
+        validation_cache.retain(|k, _| active_keys.contains(k.as_str()));
+    }
+    let mut rows: Vec<(&mut bool, &mut String, &mut String, Option<String>)> = settings
+        .text_filters
+        .iter_mut()
+        .zip(errors)
+        .map(|(r, err)| (&mut r.active, &mut r.name, &mut r.pattern, err))
+        .collect();
+    let input_active = show_filter_table(ui, "text_filters", &mut rows, selected, palette);
+
+    ui.add_space(6.0);
+    let mut reset = false;
+    show_filter_list_controls(
+        ui,
+        &mut settings.text_filters,
+        selected,
+        || TextFilterRule {
+            active: true,
+            name: "New filter".into(),
+            pattern: String::new(),
+        },
+        &mut reset,
+    );
+    if reset {
+        settings.text_filters = default_text_filters();
+        *selected = (!settings.text_filters.is_empty()).then_some(0);
+    }
+
+    SectionInteraction {
+        input_active,
+        slider_dragging: false,
+    }
+}
+
+fn show_filter_table(
+    ui: &mut Ui,
+    id_salt: &str,
+    rows: &mut [(&mut bool, &mut String, &mut String, Option<String>)],
+    selected: &mut Option<usize>,
+    palette: &Palette,
+) -> bool {
+    let mut input_active = false;
+    if let Some(sel) = *selected {
+        if sel >= rows.len() {
+            *selected = (!rows.is_empty()).then_some(rows.len().saturating_sub(1));
+        }
+    }
+    let total_w = ui.available_width().max(360.0);
+    let active_w = 46.0;
+    let spacing = ui.spacing().item_spacing.x;
+    let name_w = ((total_w - active_w - spacing * 2.0 - 24.0) * 0.34).clamp(110.0, 175.0);
+    let pattern_w = (total_w - active_w - name_w - spacing * 2.0 - 24.0).max(160.0);
+
+    egui::Frame::group(ui.style())
+        .inner_margin(4.0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(2.0);
+                ui.add_sized([active_w, 18.0], egui::Label::new(RichText::new("Active").strong()));
+                ui.add_sized([name_w, 18.0], egui::Label::new(RichText::new("Name").strong()));
+                ui.label(RichText::new("Pattern").strong());
+            });
+            ui.separator();
+            ScrollArea::vertical()
+                .id_salt((id_salt, "scroll"))
+                .max_height(210.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let row_h = ui.spacing().interact_size.y;
+                    for (idx, (active, name, pattern, err)) in rows.iter_mut().enumerate() {
+                        let is_selected = *selected == Some(idx);
+                        let row_resp = egui::Frame::NONE
+                            .fill(if is_selected {
+                                palette.active_line_tint
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .inner_margin(egui::Margin::symmetric(2, 2))
+                            .show(ui, |ui| {
+                                ui.push_id((id_salt, idx), |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.allocate_ui_with_layout(
+                                            vec2(active_w, row_h),
+                                            Layout::centered_and_justified(
+                                                egui::Direction::LeftToRight,
+                                            ),
+                                            |ui| {
+                                                if ui.checkbox(active, "").clicked() {
+                                                    *selected = Some(idx);
+                                                }
+                                            },
+                                        );
+                                        let name_resp = ui.add(
+                                            TextEdit::singleline(*name).desired_width(name_w),
+                                        );
+                                        if name_resp.gained_focus() || name_resp.clicked() {
+                                            *selected = Some(idx);
+                                        }
+                                        input_active |=
+                                            name_resp.has_focus() || name_resp.lost_focus();
+
+                                        let mut pat_edit =
+                                            TextEdit::singleline(*pattern).desired_width(pattern_w);
+                                        if err.is_some() {
+                                            pat_edit = pat_edit.text_color(palette.status_error);
+                                        }
+                                        let pat_resp = ui.add(pat_edit);
+                                        if pat_resp.gained_focus() || pat_resp.clicked() {
+                                            *selected = Some(idx);
+                                        }
+                                        input_active |=
+                                            pat_resp.has_focus() || pat_resp.lost_focus();
+                                        if let Some(msg) = err.as_deref() {
+                                            pat_resp.on_hover_text(msg);
+                                        }
+                                    });
+                                    if let Some(msg) = err.as_deref() {
+                                        ui.label(
+                                            RichText::new(format!("Invalid regex: {msg}"))
+                                                .small()
+                                                .color(palette.status_error),
+                                        );
+                                    }
+                                });
+                            });
+                        if row_resp.response.contains_pointer()
+                            && ui.input(|i| i.pointer.primary_clicked())
+                        {
+                            *selected = Some(idx);
+                        }
+                    }
+                });
+        });
+    input_active
+}
+
+fn show_filter_list_controls<T>(
+    ui: &mut Ui,
+    items: &mut Vec<T>,
+    selected: &mut Option<usize>,
+    make_new: impl FnOnce() -> T,
+    reset: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        if ui
+            .button("+")
+            .on_hover_text("Add filter")
+            .clicked()
+        {
+            items.push(make_new());
+            *selected = Some(items.len() - 1);
+        }
+        let can_remove = selected.is_some_and(|i| i < items.len());
+        if ui
+            .add_enabled(can_remove, Button::new("-"))
+            .on_hover_text("Remove selected filter")
+            .clicked()
+        {
+            if let Some(idx) = *selected {
+                items.remove(idx);
+                *selected = if items.is_empty() {
+                    None
+                } else {
+                    Some(idx.min(items.len() - 1))
+                };
+            }
+        }
+        ui.separator();
+        let can_up = selected.is_some_and(|i| i > 0 && i < items.len());
+        if ui
+            .add_enabled(can_up, Button::new("^"))
+            .on_hover_text("Move up")
+            .clicked()
+        {
+            if let Some(idx) = *selected {
+                items.swap(idx, idx - 1);
+                *selected = Some(idx - 1);
+            }
+        }
+        let can_down = selected.is_some_and(|i| i + 1 < items.len());
+        if ui
+            .add_enabled(can_down, Button::new("v"))
+            .on_hover_text("Move down")
+            .clicked()
+        {
+            if let Some(idx) = *selected {
+                items.swap(idx, idx + 1);
+                *selected = Some(idx + 1);
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Reset defaults").clicked() {
+                *reset = true;
+            }
+        });
+    });
+}
+
 fn show_font_picker(
     ui: &mut Ui,
     spec: &FontSlotSpec,
@@ -274,7 +768,7 @@ fn show_font_picker(
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .add_enabled(selected_family.is_some(), egui::Button::new("Default"))
+                .add_enabled(selected_family.is_some(), Button::new("Default"))
                 .clicked()
             {
                 *selected_family = None;
@@ -361,7 +855,7 @@ fn show_theme_picker(ui: &mut Ui, selected: &mut ThemeId) {
         for &id in ThemeId::ALL {
             let p = Palette::for_theme(id);
             let is_selected = *selected == id;
-            let (rect, resp) = ui.allocate_exact_size(vec2(214.0, 26.0), egui::Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(vec2(252.0, 26.0), egui::Sense::click());
             let painter = ui.painter();
             painter.rect_filled(rect, 3.0, p.editor_bg);
             let border = if is_selected {
@@ -399,60 +893,6 @@ fn show_theme_picker(ui: &mut Ui, selected: &mut ThemeId) {
     });
 }
 
-fn show_editor_diff_section(ui: &mut Ui, settings: &mut Settings) -> SectionInteraction {
-    ui.label(RichText::new("Editor & Diff").strong());
-    ui.add_space(4.0);
-    ui.checkbox(&mut settings.show_line_numbers, "Show line numbers");
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut settings.wrap_lines, "Wrap lines");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add_enabled(
-                    settings.wrap_lines && settings.wrap_width != DEFAULT_WRAP_WIDTH,
-                    egui::Button::new("Reset"),
-                )
-                .clicked()
-            {
-                settings.wrap_width = DEFAULT_WRAP_WIDTH;
-            }
-        });
-    });
-    let wrap_slider = ui
-        .add_enabled_ui(settings.wrap_lines, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Wrap width");
-                ui.spacing_mut().slider_width = (ui.available_width() - 104.0).clamp(100.0, 220.0);
-                let resp = ui.add(
-                    Slider::new(&mut settings.wrap_width, MIN_WRAP_WIDTH..=MAX_WRAP_WIDTH)
-                        .suffix(" cols"),
-                );
-                SectionInteraction {
-                    input_active: resp.has_focus() || resp.lost_focus(),
-                    slider_dragging: resp.dragged(),
-                }
-            })
-            .inner
-        })
-        .inner;
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Ignore whitespace");
-        ComboBox::from_id_salt("settings_whitespace_combo")
-            .selected_text(settings.file_diff.ignore_whitespace.label())
-            .width(240.0)
-            .show_ui(ui, |ui| {
-                for mode in WhitespaceMode::ALL {
-                    ui.selectable_value(
-                        &mut settings.file_diff.ignore_whitespace,
-                        mode,
-                        mode.label(),
-                    );
-                }
-            });
-    });
-    wrap_slider
-}
-
 fn show_font_size_row(ui: &mut Ui, font_size: &mut f32, default_size: f32) -> SectionInteraction {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Font size").strong());
@@ -460,7 +900,7 @@ fn show_font_size_row(ui: &mut Ui, font_size: &mut f32, default_size: f32) -> Se
             if ui
                 .add_enabled(
                     (*font_size - default_size).abs() > f32::EPSILON,
-                    egui::Button::new("Reset"),
+                    Button::new("Reset"),
                 )
                 .clicked()
             {

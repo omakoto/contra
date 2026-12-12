@@ -10,6 +10,10 @@ use crate::diff_engine::{
     deserialize_whitespace_mode, DiffAlgorithmChoice, DiffOptions, WhitespaceMode,
 };
 use crate::dir_diff::{DirCompareOptions, DirFilter};
+use crate::external_editor::ExternalEditorConfig;
+use crate::filters::{
+    default_file_filters, default_text_filters, FileFilterRule, TextFilterRule,
+};
 use crate::fonts::FontSlot;
 use crate::text_buf::write_file_atomic;
 use crate::theme::ThemeId;
@@ -23,6 +27,9 @@ pub const MAX_FONT_SIZE: f32 = 32.0;
 pub const DEFAULT_WRAP_WIDTH: usize = 100;
 pub const MIN_WRAP_WIDTH: usize = 10;
 pub const MAX_WRAP_WIDTH: usize = 1000;
+pub const DEFAULT_TAB_WIDTH: usize = 8;
+pub const MIN_TAB_WIDTH: usize = 1;
+pub const MAX_TAB_WIDTH: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,6 +44,15 @@ pub struct Settings {
     pub wrap_lines: bool,
     pub wrap_width: usize,
     pub show_line_numbers: bool,
+    pub tab_width: usize,
+    pub insert_spaces_for_tabs: bool,
+    pub highlight_current_line: bool,
+    pub show_whitespace: bool,
+    pub use_default_system_editor: bool,
+    pub external_editor_command: String,
+    pub file_filters: Vec<FileFilterRule>,
+    pub trim_blank_lines: bool,
+    pub text_filters: Vec<TextFilterRule>,
     pub window_size: [f32; 2],
     pub file_diff: FileDiffSettings,
     pub dir_diff: DirDiffSettings,
@@ -56,10 +72,28 @@ impl Default for Settings {
             wrap_lines: false,
             wrap_width: DEFAULT_WRAP_WIDTH,
             show_line_numbers: true,
+            tab_width: DEFAULT_TAB_WIDTH,
+            insert_spaces_for_tabs: false,
+            highlight_current_line: true,
+            show_whitespace: false,
+            use_default_system_editor: true,
+            external_editor_command: String::new(),
+            file_filters: default_file_filters(),
+            trim_blank_lines: false,
+            text_filters: default_text_filters(),
             window_size: DEFAULT_WINDOW_SIZE,
             file_diff: FileDiffSettings::default(),
             dir_diff: DirDiffSettings::default(),
             git_vcs: GitVcsSettings::default(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn external_editor_config(&self) -> ExternalEditorConfig {
+        ExternalEditorConfig {
+            use_default_system_editor: self.use_default_system_editor,
+            command: self.external_editor_command.clone(),
         }
     }
 }
@@ -119,7 +153,6 @@ impl FileDiffSettings {
 #[serde(default)]
 pub struct DirDiffSettings {
     pub quick_stat: bool,
-    pub skip_git_dir: bool,
     pub show_same: bool,
     pub show_modified: bool,
     pub show_left_only: bool,
@@ -132,7 +165,6 @@ impl Default for DirDiffSettings {
         let filter = DirFilter::default();
         Self {
             quick_stat: opts.quick_stat,
-            skip_git_dir: opts.skip_git_dir,
             show_same: filter.show_same,
             show_modified: filter.show_modified,
             show_left_only: filter.show_left_only,
@@ -147,9 +179,6 @@ impl DirDiffSettings {
     pub fn merge_diff(&mut self, before: Self, after: Self) {
         if after.quick_stat != before.quick_stat {
             self.quick_stat = after.quick_stat;
-        }
-        if after.skip_git_dir != before.skip_git_dir {
-            self.skip_git_dir = after.skip_git_dir;
         }
         if after.show_same != before.show_same {
             self.show_same = after.show_same;
@@ -261,6 +290,7 @@ impl Settings {
         settings.ui_font_family = sanitize_font_family(settings.ui_font_family);
         settings.ui_font_size = sanitize_font_size(settings.ui_font_size, DEFAULT_UI_FONT_SIZE);
         settings.wrap_width = sanitize_wrap_width(settings.wrap_width);
+        settings.tab_width = sanitize_tab_width(settings.tab_width);
         settings.window_size = [
             sanitize_dim(settings.window_size[0], MIN_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[0]),
             sanitize_dim(settings.window_size[1], MIN_WINDOW_SIZE[1], DEFAULT_WINDOW_SIZE[1]),
@@ -315,6 +345,14 @@ fn sanitize_wrap_width(value: usize) -> usize {
     }
 }
 
+fn sanitize_tab_width(value: usize) -> usize {
+    if value == 0 {
+        DEFAULT_TAB_WIDTH
+    } else {
+        value.clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+    }
+}
+
 pub fn settings_path() -> Option<PathBuf> {
     settings_path_from(env::var_os("XDG_CONFIG_HOME").as_deref(), env::var_os("HOME").as_deref())
 }
@@ -351,6 +389,23 @@ mod tests {
             wrap_lines: true,
             wrap_width: 80,
             show_line_numbers: false,
+            tab_width: 4,
+            insert_spaces_for_tabs: true,
+            highlight_current_line: false,
+            show_whitespace: true,
+            use_default_system_editor: false,
+            external_editor_command: "code -g {file}:{line}".into(),
+            file_filters: vec![FileFilterRule {
+                active: true,
+                name: "Logs".into(),
+                pattern: "*.log".into(),
+            }],
+            trim_blank_lines: true,
+            text_filters: vec![TextFilterRule {
+                active: true,
+                name: "Comments".into(),
+                pattern: r"//.*".into(),
+            }],
             window_size: [1600.0, 950.0],
             file_diff: FileDiffSettings {
                 algorithm: DiffAlgorithmChoice::Myers,
@@ -361,7 +416,6 @@ mod tests {
             },
             dir_diff: DirDiffSettings {
                 quick_stat: true,
-                skip_git_dir: false,
                 show_same: true,
                 show_modified: false,
                 show_left_only: false,
@@ -388,7 +442,7 @@ mod tests {
         let partial = dir.path().join("partial.json");
         fs::write(
             &partial,
-            r#"{"theme": "mocha_dark", "font_size": 99.0, "tree_font_family": "   ", "tree_font_size": 2.0, "ui_font_size": -1.0, "wrap_width": 0, "window_size": [-50.0, 100.0], "file_diff": {"ignore_whitespace": true}}"#,
+            r#"{"theme": "mocha_dark", "font_size": 99.0, "tree_font_family": "   ", "tree_font_size": 2.0, "ui_font_size": -1.0, "wrap_width": 0, "tab_width": 0, "window_size": [-50.0, 100.0], "file_diff": {"ignore_whitespace": true}, "dir_diff": {"skip_git_dir": true}}"#,
         )
         .unwrap();
         let loaded = Settings::load_from_path(&partial).unwrap();
@@ -401,10 +455,17 @@ mod tests {
         assert!(!loaded.wrap_lines);
         assert_eq!(loaded.wrap_width, DEFAULT_WRAP_WIDTH);
         assert!(loaded.show_line_numbers);
+        assert_eq!(loaded.tab_width, DEFAULT_TAB_WIDTH);
+        assert!(!loaded.insert_spaces_for_tabs);
+        assert!(loaded.highlight_current_line);
+        assert!(!loaded.show_whitespace);
+        assert!(loaded.use_default_system_editor);
+        assert!(!loaded.trim_blank_lines);
+        assert_eq!(loaded.file_filters, default_file_filters());
+        assert_eq!(loaded.text_filters, default_text_filters());
         assert_eq!(loaded.window_size, [DEFAULT_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]]);
         assert_eq!(loaded.file_diff.ignore_whitespace, WhitespaceMode::All);
         assert!(loaded.file_diff.show_inline);
-        assert!(loaded.dir_diff.skip_git_dir);
         assert!(loaded.git_vcs.show_conflicted);
 
         let clamped = dir.path().join("clamped.json");

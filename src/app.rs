@@ -8,6 +8,9 @@ use eframe::egui::{
 use crate::diff_view::{FileDiffTab, PaneSource, PaneSpec};
 use crate::dir_view::{DirDiffTab, DirOpenAction};
 use crate::editor_pane::EditorViewOptions;
+use crate::filters::{
+    active_file_filter_patterns, active_text_filter_patterns, FileFilterRule, TextFilterRule,
+};
 use crate::fonts::{apply_ui_font_size, FontSlot, FontState};
 use crate::git_vcs::{find_repo_root, repo_relative_path, GitEntry, GitStatusKind};
 use crate::settings::{
@@ -167,6 +170,15 @@ struct PrefsSnapshot {
     wrap_lines: bool,
     wrap_width: usize,
     show_line_numbers: bool,
+    tab_width: usize,
+    insert_spaces_for_tabs: bool,
+    highlight_current_line: bool,
+    show_whitespace: bool,
+    use_default_system_editor: bool,
+    external_editor_command: String,
+    file_filters: Vec<FileFilterRule>,
+    trim_blank_lines: bool,
+    text_filters: Vec<TextFilterRule>,
     file_diff: FileDiffSettings,
     dir_diff: DirDiffSettings,
     git_vcs: GitVcsSettings,
@@ -260,10 +272,38 @@ impl MeldApp {
             wrap_lines: self.settings.wrap_lines,
             wrap_width: self.settings.wrap_width,
             show_line_numbers: self.settings.show_line_numbers,
+            tab_width: self.settings.tab_width,
+            insert_spaces_for_tabs: self.settings.insert_spaces_for_tabs,
+            highlight_current_line: self.settings.highlight_current_line,
+            show_whitespace: self.settings.show_whitespace,
+            use_default_system_editor: self.settings.use_default_system_editor,
+            external_editor_command: self.settings.external_editor_command.clone(),
+            file_filters: self.settings.file_filters.clone(),
+            trim_blank_lines: self.settings.trim_blank_lines,
+            text_filters: self.settings.text_filters.clone(),
             file_diff: self.settings.file_diff,
             dir_diff: self.settings.dir_diff,
             git_vcs: self.settings.git_vcs,
         }
+    }
+
+    fn new_file_diff_tab(
+        &self,
+        ctx: &egui::Context,
+        id: u64,
+        title: String,
+        specs: Vec<PaneSpec>,
+    ) -> FileDiffTab {
+        FileDiffTab::new(
+            ctx,
+            id,
+            title,
+            specs,
+            &self.settings.file_diff,
+            self.settings.trim_blank_lines,
+            self.settings.text_filters.clone(),
+            self.settings.theme,
+        )
     }
 
     fn sync_font_slot(&mut self, ctx: &egui::Context, slot: FontSlot, previous: &Option<String>) {
@@ -390,18 +430,18 @@ impl MeldApp {
                     });
                 }
                 let title = names.join(" | ");
-                let tab = FileDiffTab::new(
-                    ctx,
-                    id,
-                    title,
-                    specs,
-                    &self.settings.file_diff,
-                    self.settings.theme,
-                );
+                let tab = self.new_file_diff_tab(ctx, id, title, specs);
                 self.push_tab(id, Tab::FileDiff(Box::new(tab)));
             }
             LaunchTarget::Dirs { left, right } => {
-                let tab = DirDiffTab::new(ctx, id, left, right, &self.settings.dir_diff);
+                let tab = DirDiffTab::new(
+                    ctx,
+                    id,
+                    left,
+                    right,
+                    &self.settings.dir_diff,
+                    &self.settings.file_filters,
+                );
                 self.push_tab(id, Tab::DirDiff(tab));
             }
             LaunchTarget::GitRepo(root) => {
@@ -436,14 +476,7 @@ impl MeldApp {
                         reload_source: None,
                     },
                 ];
-                let tab = FileDiffTab::new(
-                    ctx,
-                    id,
-                    format!("HEAD <> {rel_path}"),
-                    specs,
-                    &self.settings.file_diff,
-                    self.settings.theme,
-                );
+                let tab = self.new_file_diff_tab(ctx, id, format!("HEAD <> {rel_path}"), specs);
                 self.push_tab(id, Tab::FileDiff(Box::new(tab)));
             }
         }
@@ -474,14 +507,7 @@ impl MeldApp {
             }
         };
         let specs = vec![make_spec(action.left, "L"), make_spec(action.right, "R")];
-        let tab = FileDiffTab::new(
-            ctx,
-            id,
-            rel,
-            specs,
-            &self.settings.file_diff,
-            self.settings.theme,
-        );
+        let tab = self.new_file_diff_tab(ctx, id, rel, specs);
         self.push_tab(id, Tab::FileDiff(Box::new(tab)));
     }
 
@@ -491,14 +517,7 @@ impl MeldApp {
         let abs_work = repo_root.join(&entry.rel_path);
         let title = entry.rel_path.clone();
         let specs = git_entry_specs(repo_root, entry, abs_work);
-        let tab = FileDiffTab::new(
-            ctx,
-            id,
-            title,
-            specs,
-            &self.settings.file_diff,
-            self.settings.theme,
-        );
+        let tab = self.new_file_diff_tab(ctx, id, title, specs);
         self.push_tab(id, Tab::FileDiff(Box::new(tab)));
     }
 
@@ -813,7 +832,13 @@ impl eframe::App for MeldApp {
             wrap_lines: self.settings.wrap_lines,
             wrap_width: self.settings.wrap_width,
             show_line_numbers: self.settings.show_line_numbers,
+            tab_width: self.settings.tab_width,
+            insert_spaces_for_tabs: self.settings.insert_spaces_for_tabs,
+            highlight_current_line: self.settings.highlight_current_line,
+            show_whitespace: self.settings.show_whitespace,
         };
+        let external_editor = self.settings.external_editor_config();
+        let file_filters_before_tabs = self.settings.file_filters.clone();
         CentralPanel::default().show(ctx, |ui| {
             ui.add_enabled_ui(!modal_open, |ui| {
                 if let Some(entry) = self.tabs.get_mut(self.active) {
@@ -828,12 +853,14 @@ impl eframe::App for MeldApp {
                             self.settings.font_size,
                             self.font_generation,
                             editor_view_opts,
+                            &external_editor,
                             tab_shortcuts_enabled,
                         ),
                         Tab::DirDiff(dir_tab) => {
                             dir_action = dir_tab.show(
                                 ui,
                                 &mut self.settings.dir_diff,
+                                &mut self.settings.file_filters,
                                 &palette,
                                 self.settings.tree_font_size,
                                 tab_shortcuts_enabled,
@@ -852,8 +879,23 @@ impl eframe::App for MeldApp {
                 }
             });
         });
+        if active_file_filter_patterns(&self.settings.file_filters)
+            != active_file_filter_patterns(&file_filters_before_tabs)
+        {
+            let filters = self.settings.file_filters.clone();
+            for (idx, entry) in self.tabs.iter_mut().enumerate() {
+                if idx != self.active {
+                    if let Tab::DirDiff(dir_tab) = &mut entry.kind {
+                        dir_tab.set_file_filters(ctx, &filters);
+                    }
+                }
+            }
+        }
 
         let ws_before_dialog = self.settings.file_diff.ignore_whitespace;
+        let file_filters_before_dialog = self.settings.file_filters.clone();
+        let trim_before_dialog = self.settings.trim_blank_lines;
+        let text_filters_before_dialog = self.settings.text_filters.clone();
         let slider_dragging = if !modal_open {
             let dragging = self.settings_dialog.show(ctx, &mut self.settings, &palette);
             if settings_was_open && !self.settings_dialog.open {
@@ -868,6 +910,28 @@ impl eframe::App for MeldApp {
             for entry in &mut self.tabs {
                 if let Tab::FileDiff(file_tab) = &mut entry.kind {
                     file_tab.set_whitespace_mode(mode);
+                }
+            }
+        }
+        if self.settings.trim_blank_lines != trim_before_dialog
+            || active_text_filter_patterns(&self.settings.text_filters)
+                != active_text_filter_patterns(&text_filters_before_dialog)
+        {
+            let trim = self.settings.trim_blank_lines;
+            let filters = self.settings.text_filters.clone();
+            for entry in &mut self.tabs {
+                if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                    file_tab.set_text_filter_options(trim, filters.clone());
+                }
+            }
+        }
+        if active_file_filter_patterns(&self.settings.file_filters)
+            != active_file_filter_patterns(&file_filters_before_dialog)
+        {
+            let filters = self.settings.file_filters.clone();
+            for entry in &mut self.tabs {
+                if let Tab::DirDiff(dir_tab) = &mut entry.kind {
+                    dir_tab.set_file_filters(ctx, &filters);
                 }
             }
         }

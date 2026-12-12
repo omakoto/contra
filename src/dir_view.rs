@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::TryRecvError;
+use std::sync::Arc;
 
 use eframe::egui::{
     self, vec2, Align, Button, Color32, Id, Key, Layout, RichText, ScrollArea, Sense, TextEdit, Ui,
@@ -11,6 +12,7 @@ use crate::dir_diff::{
     collect_changed_dir_paths, flatten_tree, populate_one_side_children, spawn_dir_scan,
     DirCompareOptions, DirCounts, DirFilter, DirNode, DirScanHandle, EntryStatus, FlatDirRow,
 };
+use crate::filters::{CompiledFileFilters, FileFilterRule};
 use crate::fonts::{tree_arrow_width, tree_font_metrics};
 use crate::settings::DirDiffSettings;
 use crate::theme::Palette;
@@ -49,12 +51,13 @@ impl DirDiffTab {
         left_root: PathBuf,
         right_root: PathBuf,
         prefs: &DirDiffSettings,
+        file_filters: &[FileFilterRule],
     ) -> Self {
         let ln = crate::path_display_name(&left_root);
         let rn = crate::path_display_name(&right_root);
         let options = DirCompareOptions {
             quick_stat: prefs.quick_stat,
-            skip_git_dir: prefs.skip_git_dir,
+            file_filters: Arc::new(CompiledFileFilters::compile(file_filters)),
         };
         let filter = DirFilter {
             show_same: prefs.show_same,
@@ -63,7 +66,12 @@ impl DirDiffTab {
             show_right_only: prefs.show_right_only,
             query: String::new(),
         };
-        let scan = spawn_dir_scan(ctx.clone(), left_root.clone(), right_root.clone(), options);
+        let scan = spawn_dir_scan(
+            ctx.clone(),
+            left_root.clone(),
+            right_root.clone(),
+            options.clone(),
+        );
         Self {
             id: Id::new(("dir_diff_tab", id_seed)),
             title: format!("{ln} <> {rn}"),
@@ -90,6 +98,11 @@ impl DirDiffTab {
         &self.title
     }
 
+    pub fn set_file_filters(&mut self, ctx: &egui::Context, rules: &[FileFilterRule]) {
+        self.options.file_filters = Arc::new(CompiledFileFilters::compile(rules));
+        self.restart_scan(ctx);
+    }
+
     fn restart_scan(&mut self, ctx: &egui::Context) {
         if let Some(prev) = self.scan.take() {
             prev.cancel.store(true, Ordering::Relaxed);
@@ -99,7 +112,7 @@ impl DirDiffTab {
             ctx.clone(),
             self.left_root.clone(),
             self.right_root.clone(),
-            self.options,
+            self.options.clone(),
         ));
     }
 
@@ -134,8 +147,14 @@ impl DirDiffTab {
         }
     }
 
-    fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) -> (bool, bool, bool) {
+    fn show_toolbar(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        file_filters: &mut [FileFilterRule],
+    ) -> (bool, bool, bool, bool) {
         let mut rescan = false;
+        let mut filters_changed = false;
         let mut refilter = false;
         let mut filter_focused = false;
         ui.horizontal_wrapped(|ui| {
@@ -159,7 +178,34 @@ impl DirDiffTab {
                 .checkbox(&mut self.options.quick_stat, "Fast size+mtime")
                 .on_hover_text("Skip byte comparison when regular file sizes and modification times match")
                 .changed();
-            rescan |= ui.checkbox(&mut self.options.skip_git_dir, "Skip .git").changed();
+            let active_filters = file_filters.iter().filter(|r| r.active).count();
+            let filter_label = if active_filters > 0 {
+                format!("Filters ({active_filters})")
+            } else {
+                "Filters".into()
+            };
+            ui.menu_button(filter_label, |ui| {
+                if file_filters.is_empty() {
+                    ui.label(RichText::new("No file filters configured.").color(palette.muted));
+                } else {
+                    for rule in file_filters.iter_mut() {
+                        let label = if !rule.name.trim().is_empty() {
+                            rule.name.as_str()
+                        } else if !rule.pattern.trim().is_empty() {
+                            rule.pattern.as_str()
+                        } else {
+                            "(unnamed)"
+                        };
+                        if ui
+                            .checkbox(&mut rule.active, label)
+                            .on_hover_text(&rule.pattern)
+                            .changed()
+                        {
+                            filters_changed = true;
+                        }
+                    }
+                }
+            });
             if ui.button("Expand changed").clicked() {
                 collect_changed_dir_paths(&self.nodes, &mut self.expanded);
                 refilter = true;
@@ -198,13 +244,12 @@ impl DirDiffTab {
                 }
             });
         });
-        (rescan, refilter, filter_focused)
+        (rescan, filters_changed, refilter, filter_focused)
     }
 
     fn prefs(&self) -> DirDiffSettings {
         DirDiffSettings {
             quick_stat: self.options.quick_stat,
-            skip_git_dir: self.options.skip_git_dir,
             show_same: self.filter.show_same,
             show_modified: self.filter.show_modified,
             show_left_only: self.filter.show_left_only,
@@ -216,13 +261,15 @@ impl DirDiffTab {
         &mut self,
         ui: &mut Ui,
         prefs: &mut DirDiffSettings,
+        file_filters: &mut [FileFilterRule],
         palette: &Palette,
         tree_font_size: f32,
         shortcuts_enabled: bool,
     ) -> Option<DirOpenAction> {
         self.poll_scan(ui.ctx());
         let prefs_before = self.prefs();
-        let (rescan, refilter, filter_focused) = self.show_toolbar(ui, palette);
+        let (rescan, filters_changed, refilter, filter_focused) =
+            self.show_toolbar(ui, palette, file_filters);
         prefs.merge_diff(prefs_before, self.prefs());
         if let Some(err) = &self.scan_error {
             ui.colored_label(palette.status_error, err);
@@ -242,7 +289,10 @@ impl DirDiffTab {
                 }
             }
         }
-        if rescan || (shortcuts_enabled && crate::refresh_shortcut_pressed(ui)) {
+        if filters_changed {
+            self.options.file_filters = Arc::new(CompiledFileFilters::compile(file_filters));
+            self.restart_scan(ui.ctx());
+        } else if rescan || (shortcuts_enabled && crate::refresh_shortcut_pressed(ui)) {
             self.restart_scan(ui.ctx());
         } else if refilter {
             self.rebuild_flat();
@@ -403,7 +453,7 @@ impl DirDiffTab {
                     &rel,
                     &self.left_root,
                     &self.right_root,
-                    self.options.skip_git_dir,
+                    &self.options.file_filters,
                 );
                 self.expanded.insert(rel);
             }

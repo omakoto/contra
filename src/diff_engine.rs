@@ -12,6 +12,7 @@ use ropey::iter::Lines;
 use ropey::{Rope, RopeSlice};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::filters::{CompiledTextFilters, TextFilterRule};
 use crate::text_buf::{diff_line_count_of_rope, rope_slice_stripped, strip_eol};
 
 const MAX_INLINE_CHUNK_LINES: usize = 64;
@@ -105,10 +106,12 @@ impl DiffAlgorithmChoice {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffOptions {
     pub algorithm: DiffAlgorithmChoice,
     pub whitespace_mode: WhitespaceMode,
+    pub trim_blank_lines: bool,
+    pub text_filters: Vec<TextFilterRule>,
 }
 
 impl Default for DiffOptions {
@@ -116,6 +119,8 @@ impl Default for DiffOptions {
         Self {
             algorithm: DiffAlgorithmChoice::Histogram,
             whitespace_mode: WhitespaceMode::None,
+            trim_blank_lines: false,
+            text_filters: Vec::new(),
         }
     }
 }
@@ -248,9 +253,44 @@ fn normalize_rope_line(slice: RopeSlice<'_>, mode: WhitespaceMode) -> String {
     }
 }
 
-pub fn compute_pair_diff(left: &Rope, right: &Rope, options: DiffOptions) -> Vec<DiffChunk> {
-    let left_count = diff_line_count_of_rope(left);
-    let right_count = diff_line_count_of_rope(right);
+fn prepare_filtered_rope<'a>(rope: &'a Rope, filters: &CompiledTextFilters) -> Cow<'a, Rope> {
+    if filters.is_empty() {
+        return Cow::Borrowed(rope);
+    }
+    let text: Cow<'_, str> = rope
+        .slice(..)
+        .as_str()
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(rope.to_string()));
+    match filters.apply_if_matched(&text) {
+        Some(filtered) => Cow::Owned(Rope::from_str(&filtered)),
+        None => Cow::Borrowed(rope),
+    }
+}
+
+#[cfg(test)]
+pub fn compute_pair_diff(left: &Rope, right: &Rope, options: &DiffOptions) -> Vec<DiffChunk> {
+    let filters = CompiledTextFilters::compile(&options.text_filters);
+    let fl = prepare_filtered_rope(left, &filters);
+    let fr = prepare_filtered_rope(right, &filters);
+    compute_pair_diff_prepared(
+        fl.as_ref(),
+        diff_line_count_of_rope(left),
+        fr.as_ref(),
+        diff_line_count_of_rope(right),
+        options,
+    )
+}
+
+fn compute_pair_diff_prepared(
+    left: &Rope,
+    left_count: usize,
+    right: &Rope,
+    right_count: usize,
+    options: &DiffOptions,
+) -> Vec<DiffChunk> {
+    let left_count = left_count.min(left.len_lines());
+    let right_count = right_count.min(right.len_lines());
     let mut chunks = Vec::new();
     let algo = options.algorithm.to_imara();
 
@@ -297,7 +337,46 @@ pub fn compute_pair_diff(left: &Rope, right: &Rope, options: DiffOptions) -> Vec
         );
         diff(algo, &input, &mut push_hunk);
     }
+    if options.trim_blank_lines {
+        trim_blank_line_edges(left, right, &mut chunks);
+    }
     chunks
+}
+
+fn is_blank_rope_line(rope: &Rope, line: usize) -> bool {
+    line < rope.len_lines() && rope_slice_stripped(rope.line(line)).trim().is_empty()
+}
+
+/// Trims blank lines from the start and end of each side of every diff chunk,
+/// dropping chunks whose differences consisted exclusively of blank lines.
+fn trim_blank_line_edges(left: &Rope, right: &Rope, chunks: &mut Vec<DiffChunk>) {
+    chunks.retain_mut(|chunk| {
+        while chunk.left.start < chunk.left.end && is_blank_rope_line(left, chunk.left.start) {
+            chunk.left.start += 1;
+        }
+        while chunk.left.start < chunk.left.end
+            && is_blank_rope_line(left, chunk.left.end - 1)
+        {
+            chunk.left.end -= 1;
+        }
+        while chunk.right.start < chunk.right.end && is_blank_rope_line(right, chunk.right.start) {
+            chunk.right.start += 1;
+        }
+        while chunk.right.start < chunk.right.end
+            && is_blank_rope_line(right, chunk.right.end - 1)
+        {
+            chunk.right.end -= 1;
+        }
+        if chunk.left.is_empty() && chunk.right.is_empty() {
+            return false;
+        }
+        chunk.kind = match (chunk.left.is_empty(), chunk.right.is_empty()) {
+            (true, false) => ChunkKind::Insert,
+            (false, true) => ChunkKind::Delete,
+            _ => ChunkKind::Replace,
+        };
+        true
+    });
 }
 
 pub fn compute_diff(
@@ -307,23 +386,52 @@ pub fn compute_diff(
     options: DiffOptions,
 ) -> DiffResult {
     let started = Instant::now();
-    let pairs = if ropes.len() == 3 {
+    let filters = CompiledTextFilters::compile(&options.text_filters);
+    let orig_counts: Vec<usize> = ropes.iter().map(diff_line_count_of_rope).collect();
+    let effective: Vec<Cow<'_, Rope>> = ropes
+        .iter()
+        .map(|r| prepare_filtered_rope(r, &filters))
+        .collect();
+    let pairs = if effective.len() == 3 {
         let (mut left_mid, mut mid_right) = rayon::join(
-            || compute_pair_diff(&ropes[0], &ropes[1], options),
-            || compute_pair_diff(&ropes[1], &ropes[2], options),
+            || {
+                compute_pair_diff_prepared(
+                    effective[0].as_ref(),
+                    orig_counts[0],
+                    effective[1].as_ref(),
+                    orig_counts[1],
+                    &options,
+                )
+            },
+            || {
+                compute_pair_diff_prepared(
+                    effective[1].as_ref(),
+                    orig_counts[1],
+                    effective[2].as_ref(),
+                    orig_counts[2],
+                    &options,
+                )
+            },
         );
         mark_three_way_conflicts(
-            &ropes[0],
-            &ropes[2],
+            effective[0].as_ref(),
+            effective[2].as_ref(),
             &mut left_mid,
             &mut mid_right,
             options.whitespace_mode,
         );
         vec![left_mid, mid_right]
     } else {
-        ropes
-            .windows(2)
-            .map(|w| compute_pair_diff(&w[0], &w[1], options))
+        (0..effective.len().saturating_sub(1))
+            .map(|i| {
+                compute_pair_diff_prepared(
+                    effective[i].as_ref(),
+                    orig_counts[i],
+                    effective[i + 1].as_ref(),
+                    orig_counts[i + 1],
+                    &options,
+                )
+            })
             .collect()
     };
     DiffResult {
@@ -501,6 +609,7 @@ pub fn compute_inline_diff(
     right: &Rope,
     right_range: Range<usize>,
     whitespace_mode: WhitespaceMode,
+    text_filters: &CompiledTextFilters,
 ) -> Option<InlineDiff> {
     if left_range.is_empty()
         || right_range.is_empty()
@@ -518,8 +627,8 @@ pub fn compute_inline_diff(
         MAX_INLINE_CHUNK_BYTES.saturating_sub(left_bytes),
     )?;
 
-    let left_tokens = tokenize_lines(&left_strs, whitespace_mode);
-    let right_tokens = tokenize_lines(&right_strs, whitespace_mode);
+    let left_tokens = tokenize_lines(&left_strs, whitespace_mode, text_filters);
+    let right_tokens = tokenize_lines(&right_strs, whitespace_mode, text_filters);
     let input = InternedInput::new(SliceTokens(&left_tokens), SliceTokens(&right_tokens));
 
     let mut result = InlineDiff {
@@ -551,56 +660,103 @@ fn collect_stripped_lines(rope: &Rope, range: Range<usize>, budget: usize) -> Op
     Some(out)
 }
 
-fn tokenize_lines<'a>(lines: &'a [Cow<'a, str>], whitespace_mode: WhitespaceMode) -> Vec<InlineToken<'a>> {
+fn tokenize_lines<'a>(
+    lines: &'a [Cow<'a, str>],
+    whitespace_mode: WhitespaceMode,
+    text_filters: &CompiledTextFilters,
+) -> Vec<InlineToken<'a>> {
     let mut tokens = Vec::new();
+    let mut line_raw: Vec<(bool, Range<usize>, &'a str)> = Vec::new();
     for (line_offset, line) in lines.iter().enumerate() {
-        let s = line.as_ref();
-        let mut iter = s.char_indices().peekable();
-        while let Some((start, ch)) = iter.next() {
-            let mut end = start + ch.len_utf8();
-            let is_ws = ch.is_whitespace();
-            if ch.is_alphanumeric() || ch == '_' {
-                while let Some(&(next_i, next_ch)) = iter.peek() {
-                    if next_ch.is_alphanumeric() || next_ch == '_' {
-                        end = next_i + next_ch.len_utf8();
-                        iter.next();
-                    } else {
-                        break;
+        line_raw.clear();
+        let kept_slices = text_filters.apply_line_with_origin(line.as_ref());
+        for (orig_range, s) in kept_slices {
+            let mut iter = s.char_indices().peekable();
+            while let Some((start, ch)) = iter.next() {
+                let mut end = start + ch.len_utf8();
+                let is_ws = ch.is_whitespace();
+                if ch.is_alphanumeric() || ch == '_' {
+                    while let Some(&(next_i, next_ch)) = iter.peek() {
+                        if next_ch.is_alphanumeric() || next_ch == '_' {
+                            end = next_i + next_ch.len_utf8();
+                            iter.next();
+                        } else {
+                            break;
+                        }
+                    }
+                } else if is_ws {
+                    while let Some(&(next_i, next_ch)) = iter.peek() {
+                        if next_ch.is_whitespace() {
+                            end = next_i + next_ch.len_utf8();
+                            iter.next();
+                        } else {
+                            break;
+                        }
                     }
                 }
-            } else if is_ws {
-                while let Some(&(next_i, next_ch)) = iter.peek() {
-                    if next_ch.is_whitespace() {
-                        end = next_i + next_ch.len_utf8();
-                        iter.next();
-                    } else {
-                        break;
-                    }
-                }
+                let orig_start = orig_range.start + start;
+                let orig_end = orig_range.start + end;
+                line_raw.push((is_ws, orig_start..orig_end, &s[start..end]));
             }
-            let text = if is_ws {
-                let at_start = start == 0;
-                let at_end = end == s.len();
+        }
+
+        // Trim leading/trailing whitespace across the filtered token stream so
+        // whitespace runs split by a removed text-filter match behave identically
+        // to line-level whitespace normalization.
+        let mut lo = 0usize;
+        let mut hi = line_raw.len();
+        if matches!(
+            whitespace_mode,
+            WhitespaceMode::Leading | WhitespaceMode::LeadingAndTrailing | WhitespaceMode::Changes
+        ) {
+            while lo < hi && line_raw[lo].0 {
+                lo += 1;
+            }
+        }
+        if matches!(
+            whitespace_mode,
+            WhitespaceMode::Trailing | WhitespaceMode::LeadingAndTrailing | WhitespaceMode::Changes
+        ) {
+            while hi > lo && line_raw[hi - 1].0 {
+                hi -= 1;
+            }
+        }
+
+        let mut prev_was_ws = false;
+        for (is_ws, bytes, raw_text) in line_raw[lo..hi].iter().cloned() {
+            if is_ws {
                 match whitespace_mode {
-                    WhitespaceMode::None => &s[start..end],
-                    WhitespaceMode::Trailing if at_end => continue,
-                    WhitespaceMode::Trailing => &s[start..end],
-                    WhitespaceMode::Leading if at_start => continue,
-                    WhitespaceMode::Leading => &s[start..end],
-                    WhitespaceMode::LeadingAndTrailing if at_start || at_end => continue,
-                    WhitespaceMode::LeadingAndTrailing => &s[start..end],
-                    WhitespaceMode::Changes if at_start || at_end => continue,
-                    WhitespaceMode::Changes => " ",
                     WhitespaceMode::All => continue,
+                    WhitespaceMode::Changes => {
+                        // Collapse adjacent interior whitespace tokens separated
+                        // only by a filtered-out match into a single space token.
+                        if prev_was_ws {
+                            continue;
+                        }
+                        prev_was_ws = true;
+                        tokens.push(InlineToken {
+                            line_offset: Some(line_offset),
+                            bytes,
+                            text: " ",
+                        });
+                    }
+                    _ => {
+                        prev_was_ws = true;
+                        tokens.push(InlineToken {
+                            line_offset: Some(line_offset),
+                            bytes,
+                            text: raw_text,
+                        });
+                    }
                 }
             } else {
-                &s[start..end]
-            };
-            tokens.push(InlineToken {
-                line_offset: Some(line_offset),
-                bytes: start..end,
-                text,
-            });
+                prev_was_ws = false;
+                tokens.push(InlineToken {
+                    line_offset: Some(line_offset),
+                    bytes,
+                    text: raw_text,
+                });
+            }
         }
         if line_offset + 1 < lines.len() {
             tokens.push(InlineToken {
@@ -750,7 +906,7 @@ mod tests {
         let left = Rope::from_str("let x = 1;\nlet y = 2;\n");
         let right = Rope::from_str("let   x=1;\nlet y = 3;\n");
 
-        let exact = compute_pair_diff(&left, &right, DiffOptions::default());
+        let exact = compute_pair_diff(&left, &right, &DiffOptions::default());
         assert_eq!(exact.len(), 1);
         assert_eq!(exact[0].left, 0..2);
         assert_eq!(exact[0].right, 0..2);
@@ -758,7 +914,7 @@ mod tests {
         let ignore_ws = compute_pair_diff(
             &left,
             &right,
-            DiffOptions {
+            &DiffOptions {
                 whitespace_mode: WhitespaceMode::All,
                 ..DiffOptions::default()
             },
@@ -774,7 +930,7 @@ mod tests {
             compute_pair_diff(
                 &Rope::from_str(a),
                 &Rope::from_str(b),
-                DiffOptions {
+                &DiffOptions {
                     whitespace_mode: mode,
                     ..DiffOptions::default()
                 },
@@ -859,15 +1015,49 @@ mod tests {
             let pos = piecemeal.len_chars();
             piecemeal.insert(pos, std::str::from_utf8(chunk).unwrap());
         }
-        let chunks = compute_pair_diff(&whole, &piecemeal, DiffOptions::default());
+        let chunks = compute_pair_diff(&whole, &piecemeal, &DiffOptions::default());
         assert!(chunks.is_empty());
+    }
+
+    #[test]
+    fn pair_diff_applies_text_filters_and_blank_line_trimming() {
+        let left = Rope::from_str("let x = 1; // old comment\n\nlet y = 2;\n");
+        let right = Rope::from_str("let x = 1; // new comment\nlet y = 3;\n");
+        let opts = DiffOptions {
+            trim_blank_lines: true,
+            text_filters: vec![TextFilterRule {
+                active: true,
+                name: "C++ comment".into(),
+                pattern: r"//.*".into(),
+            }],
+            ..DiffOptions::default()
+        };
+        let chunks = compute_pair_diff(&left, &right, &opts);
+        // Line 0 matches after stripping `//.*`, and the leading blank line on left is trimmed.
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].left, 2..3);
+        assert_eq!(chunks[0].right, 1..2);
+
+        // Pure blank-line insertion disappears completely under trim_blank_lines.
+        let blank_only = compute_pair_diff(
+            &Rope::from_str("a\nb\n"),
+            &Rope::from_str("a\n\n\nb\n"),
+            &DiffOptions {
+                trim_blank_lines: true,
+                ..DiffOptions::default()
+            },
+        );
+        assert!(blank_only.is_empty());
     }
 
     #[test]
     fn inline_diff_highlights_changed_token() {
         let left = Rope::from_str("fn compute(alpha: i32) -> i32\n");
         let right = Rope::from_str("fn compute(beta: i32) -> i32\n");
-        let inline = compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::None).unwrap();
+        let empty_filters = CompiledTextFilters::default();
+        let inline =
+            compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::None, &empty_filters)
+                .unwrap();
         assert_eq!(inline.left_lines[0], vec![11..16]);
         assert_eq!(inline.right_lines[0], vec![11..15]);
     }
@@ -876,27 +1066,41 @@ mod tests {
     fn inline_diff_respects_whitespace_mode() {
         let left = Rope::from_str("  alpha   beta  \n");
         let right = Rope::from_str("alpha gamma\n");
+        let empty = CompiledTextFilters::default();
 
-        let exact = compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::None).unwrap();
+        let exact =
+            compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::None, &empty).unwrap();
         assert!(exact.left_lines[0].iter().any(|r| r.start == 0));
 
-        let trailing = compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::Trailing).unwrap();
+        let trailing =
+            compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::Trailing, &empty)
+                .unwrap();
         assert!(trailing.left_lines[0].iter().any(|r| r.start == 0));
         assert!(!trailing.left_lines[0].iter().any(|r| r.end == 16));
 
-        let leading = compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::Leading).unwrap();
+        let leading =
+            compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::Leading, &empty)
+                .unwrap();
         assert!(!leading.left_lines[0].iter().any(|r| r.start == 0));
         assert!(leading.left_lines[0].iter().any(|r| r.end == 16));
 
-        let both_ends =
-            compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::LeadingAndTrailing)
-                .unwrap();
+        let both_ends = compute_inline_diff(
+            &left,
+            0..1,
+            &right,
+            0..1,
+            WhitespaceMode::LeadingAndTrailing,
+            &empty,
+        )
+        .unwrap();
         assert!(!both_ends.left_lines[0].iter().any(|r| r.start == 0));
         assert!(!both_ends.left_lines[0].iter().any(|r| r.end == 16));
         // Internal run ("   " vs " ") is still highlighted under LeadingAndTrailing.
         assert!(both_ends.left_lines[0].iter().any(|r| r.start == 7));
 
-        let changes = compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::Changes).unwrap();
+        let changes =
+            compute_inline_diff(&left, 0..1, &right, 0..1, WhitespaceMode::Changes, &empty)
+                .unwrap();
         assert_eq!(changes.left_lines[0], vec![10..14]);
         assert_eq!(changes.right_lines[0], vec![6..11]);
 
@@ -906,10 +1110,149 @@ mod tests {
             &Rope::from_str("a+c\n"),
             0..1,
             WhitespaceMode::All,
+            &empty,
         )
         .unwrap();
         assert_eq!(all.left_lines[0], vec![4..5]);
         assert_eq!(all.right_lines[0], vec![2..3]);
+
+        // Text filter ignores C++ comments in inline diff too.
+        let cpp = CompiledTextFilters::compile(&[TextFilterRule {
+            active: true,
+            name: "C++".into(),
+            pattern: r"//.*".into(),
+        }]);
+        let filtered_inline = compute_inline_diff(
+            &Rope::from_str("let a = 1; // foo\n"),
+            0..1,
+            &Rope::from_str("let b = 1; // bar\n"),
+            0..1,
+            WhitespaceMode::None,
+            &cpp,
+        )
+        .unwrap();
+        assert_eq!(filtered_inline.left_lines[0], vec![4..5]);
+        assert_eq!(filtered_inline.right_lines[0], vec![4..5]);
+
+        // Whitespace split by a filtered C comment behaves consistently with
+        // Leading and Changes whitespace modes.
+        let c_comment = CompiledTextFilters::compile(&[TextFilterRule {
+            active: true,
+            name: "C comment".into(),
+            pattern: r"/\*.*?\*/".into(),
+        }]);
+        let lead_split = compute_inline_diff(
+            &Rope::from_str("  /* c */  foo\n"),
+            0..1,
+            &Rope::from_str("bar\n"),
+            0..1,
+            WhitespaceMode::Leading,
+            &c_comment,
+        )
+        .unwrap();
+        assert_eq!(lead_split.left_lines[0], vec![11..14]);
+
+        let changes_split = compute_inline_diff(
+            &Rope::from_str("a /* c */ b\n"),
+            0..1,
+            &Rope::from_str("a  d\n"),
+            0..1,
+            WhitespaceMode::Changes,
+            &c_comment,
+        )
+        .unwrap();
+        assert_eq!(changes_split.left_lines[0], vec![10..11]);
+        assert_eq!(changes_split.right_lines[0], vec![3..4]);
+    }
+
+    #[test]
+    fn text_filters_keep_line_alignment_on_crlf_cr_and_eof_without_newline() {
+        let cpp = vec![TextFilterRule {
+            active: true,
+            name: "C++".into(),
+            pattern: r"//.*".into(),
+        }];
+        let opts = DiffOptions {
+            text_filters: cpp.clone(),
+            ..DiffOptions::default()
+        };
+
+        // CRLF: commented line matches uncommented line with identical CRLF EOL.
+        let crlf_chunks = compute_pair_diff(
+            &Rope::from_str("let x = 1; // comment\r\nlet y = 2;\r\n"),
+            &Rope::from_str("let x = 1; \r\nlet y = 2;\r\n"),
+            &opts,
+        );
+        assert!(crlf_chunks.is_empty());
+
+        // Standalone CR: All whitespace filter matches \r but preserves CR line boundaries.
+        let all_ws = vec![TextFilterRule {
+            active: true,
+            name: "All whitespace".into(),
+            pattern: r"[ \t\r\f\v]*".into(),
+        }];
+        let cr_chunks = compute_pair_diff(
+            &Rope::from_str("a b\rc d\r"),
+            &Rope::from_str("ab\rc x\r"),
+            &DiffOptions {
+                text_filters: all_ws,
+                ..DiffOptions::default()
+            },
+        );
+        assert_eq!(cr_chunks.len(), 1);
+        assert_eq!(cr_chunks[0].left, 1..2);
+        assert_eq!(cr_chunks[0].right, 1..2);
+
+        // Final line without trailing newline stripped to empty must remain a Replace
+        // covering line 1..2 on both sides rather than collapsing into an Insert.
+        let eof_chunks = compute_pair_diff(
+            &Rope::from_str("a\n// comment"),
+            &Rope::from_str("a\nlet x = 1;"),
+            &opts,
+        );
+        assert_eq!(eof_chunks.len(), 1);
+        assert_eq!(eof_chunks[0].kind, ChunkKind::Replace);
+        assert_eq!(eof_chunks[0].left, 1..2);
+        assert_eq!(eof_chunks[0].right, 1..2);
+    }
+
+    #[test]
+    fn three_way_diff_applies_text_filters_and_trim_blank_lines_to_conflicts() {
+        let opts = DiffOptions {
+            trim_blank_lines: true,
+            text_filters: vec![TextFilterRule {
+                active: true,
+                name: "C++".into(),
+                pattern: r"//.*".into(),
+            }],
+            ..DiffOptions::default()
+        };
+        // Left and right converge to the same code once comments are filtered, so
+        // the middle hunk must not be flagged as a conflict.
+        let convergent = compute_diff(
+            1,
+            &[
+                Rope::from_str("a\nlet x = 2; // left\nb\n"),
+                Rope::from_str("a\nlet x = 1;\nb\n"),
+                Rope::from_str("a\nlet x = 2; // right\nb\n"),
+            ],
+            vec![1, 1, 1],
+            opts.clone(),
+        );
+        assert_eq!(count_three_way_conflicts(&convergent.pairs[0], &convergent.pairs[1]), 0);
+
+        // Divergent non-blank changes with extra leading blank line still flag conflict.
+        let divergent = compute_diff(
+            2,
+            &[
+                Rope::from_str("a\n\nlet x = 2; // left\nb\n"),
+                Rope::from_str("a\nlet x = 1;\nb\n"),
+                Rope::from_str("a\nlet x = 3; // right\nb\n"),
+            ],
+            vec![1, 1, 1],
+            opts,
+        );
+        assert_eq!(count_three_way_conflicts(&divergent.pairs[0], &divergent.pairs[1]), 1);
     }
 
     #[test]

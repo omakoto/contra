@@ -13,6 +13,7 @@ use std::time::Instant;
 use eframe::egui;
 use rayon::prelude::*;
 
+use crate::filters::{default_file_filters, CompiledFileFilters};
 use crate::text_buf::read_chunk_full;
 
 const COMPARE_BUF_BYTES: usize = 64 * 1024;
@@ -30,17 +31,17 @@ thread_local! {
     ));
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DirCompareOptions {
     pub quick_stat: bool,
-    pub skip_git_dir: bool,
+    pub file_filters: Arc<CompiledFileFilters>,
 }
 
 impl Default for DirCompareOptions {
     fn default() -> Self {
         Self {
             quick_stat: false,
-            skip_git_dir: true,
+            file_filters: Arc::new(CompiledFileFilters::compile(&default_file_filters())),
         }
     }
 }
@@ -156,7 +157,7 @@ pub fn spawn_dir_scan(
                 &left_root,
                 &right_root,
                 Path::new(""),
-                options,
+                &options,
                 &scanned_bg,
                 &cancel_bg,
             ) {
@@ -197,7 +198,7 @@ pub fn compare_dirs_sync(
 ) -> Vec<DirNode> {
     let scanned = AtomicUsize::new(0);
     let cancel = AtomicBool::new(false);
-    scan_pair(left_root, right_root, Path::new(""), options, &scanned, &cancel).unwrap()
+    scan_pair(left_root, right_root, Path::new(""), &options, &scanned, &cancel).unwrap()
 }
 
 /// Populates one directory level for an unmatched subtree on demand so scanning
@@ -207,7 +208,7 @@ pub fn populate_one_side_children(
     target_rel: &Path,
     left_root: &Path,
     right_root: &Path,
-    skip_git_dir: bool,
+    file_filters: &CompiledFileFilters,
 ) -> bool {
     for node in nodes {
         if node.rel_path == target_rel {
@@ -221,7 +222,7 @@ pub fn populate_one_side_children(
                 right_root.join(&node.rel_path)
             };
             node.lazy_one_side = false;
-            match read_dir_names(&dir_path, skip_git_dir) {
+            match read_dir_names(&dir_path, file_filters) {
                 Ok((names, item_errors)) => {
                     let mut children: Vec<DirNode> = names
                         .into_iter()
@@ -250,7 +251,7 @@ pub fn populate_one_side_children(
                 target_rel,
                 left_root,
                 right_root,
-                skip_git_dir,
+                file_filters,
             )
         {
             return true;
@@ -391,7 +392,7 @@ fn scan_pair(
     left_dir: &Path,
     right_dir: &Path,
     rel_prefix: &Path,
-    options: DirCompareOptions,
+    options: &DirCompareOptions,
     scanned: &AtomicUsize,
     cancel: &AtomicBool,
 ) -> Result<Vec<DirNode>, String> {
@@ -399,9 +400,9 @@ fn scan_pair(
         return Ok(Vec::new());
     }
     let (left_names, left_errs) =
-        read_dir_names(left_dir, options.skip_git_dir).map_err(|err| format!("left: {err}"))?;
+        read_dir_names(left_dir, &options.file_filters).map_err(|err| format!("left: {err}"))?;
     let (right_names, right_errs) =
-        read_dir_names(right_dir, options.skip_git_dir).map_err(|err| format!("right: {err}"))?;
+        read_dir_names(right_dir, &options.file_filters).map_err(|err| format!("right: {err}"))?;
 
     let mut presence: HashMap<OsString, (bool, bool)> =
         HashMap::with_capacity(left_names.len().max(right_names.len()));
@@ -442,7 +443,7 @@ fn compare_entry(
     rel_path: PathBuf,
     left_opt: Option<PathBuf>,
     right_opt: Option<PathBuf>,
-    options: DirCompareOptions,
+    options: &DirCompareOptions,
     scanned: &AtomicUsize,
     cancel: &AtomicBool,
 ) -> Option<DirNode> {
@@ -666,14 +667,17 @@ fn files_equal_bytes(left: &Path, right: &Path, cancel: &AtomicBool) -> io::Resu
     })
 }
 
-fn read_dir_names(dir: &Path, skip_git_dir: bool) -> io::Result<(Vec<OsString>, Vec<io::Error>)> {
+fn read_dir_names(
+    dir: &Path,
+    file_filters: &CompiledFileFilters,
+) -> io::Result<(Vec<OsString>, Vec<io::Error>)> {
     let mut names = Vec::new();
     let mut errors = Vec::new();
     for item in fs::read_dir(dir)? {
         match item {
             Ok(entry) => {
                 let name = entry.file_name();
-                if skip_git_dir && name == ".git" {
+                if !file_filters.is_empty() && file_filters.is_filtered(&name.to_string_lossy()) {
                     continue;
                 }
                 names.push(name);
@@ -749,6 +753,27 @@ mod tests {
         assert_eq!(find("diff.txt").status, EntryStatus::Modified);
         assert_eq!(find("only_l.txt").status, EntryStatus::LeftOnly);
         assert_eq!(find("only_r.txt").status, EntryStatus::RightOnly);
+    }
+
+    #[test]
+    fn dir_compare_applies_active_file_filters() {
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+
+        fs::create_dir(left.path().join(".git")).unwrap();
+        fs::write(left.path().join(".git/HEAD"), "ref").unwrap();
+        fs::write(left.path().join("keep.rs"), "a").unwrap();
+        fs::write(left.path().join("temp.bak"), "b").unwrap();
+        fs::write(left.path().join("build.o"), "c").unwrap();
+        fs::write(left.path().join("pic.png"), "d").unwrap();
+
+        let nodes = compare_dirs_sync(left.path(), right.path(), DirCompareOptions::default());
+        let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        assert!(names.contains(&"keep.rs"));
+        assert!(names.contains(&"pic.png")); // Media filter is off by default
+        assert!(!names.contains(&".git"));
+        assert!(!names.contains(&"temp.bak"));
+        assert!(!names.contains(&"build.o"));
     }
 
     #[cfg(unix)]

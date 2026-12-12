@@ -1429,6 +1429,7 @@ dependencies = [
  "ab_glyph",
  "clap",
  "eframe",
+ "fancy-regex",
  "imara-diff",
  "raw-window-handle",
  "rayon",

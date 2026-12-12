@@ -19,6 +19,8 @@ use crate::diff_engine::{
 use crate::editor_pane::{
     editor_row_height, EditorPane, EditorViewOptions, PaneRenderOutput, RowDecoration,
 };
+use crate::external_editor::ExternalEditorConfig;
+use crate::filters::{CompiledTextFilters, TextFilterRule};
 use crate::git_vcs::read_git_blob;
 use crate::settings::FileDiffSettings;
 use crate::text_buf::{LoadOutcome, TextBuffer};
@@ -197,6 +199,7 @@ pub struct FileDiffTab {
     loader_rx: Option<Receiver<Vec<LoadedPane>>>,
     diff_worker: DiffWorker,
     options: DiffOptions,
+    compiled_text_filters: CompiledTextFilters,
     lock_scroll: bool,
     show_overview_map: bool,
     view: DiffPresentation,
@@ -228,12 +231,15 @@ pub struct FileDiffTab {
 }
 
 impl FileDiffTab {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: &egui::Context,
         id_seed: u64,
         title: String,
         specs: Vec<PaneSpec>,
         prefs: &FileDiffSettings,
+        trim_blank_lines: bool,
+        text_filters: Vec<TextFilterRule>,
         theme_id: ThemeId,
     ) -> Self {
         let pane_count = specs.len();
@@ -274,9 +280,12 @@ impl FileDiffTab {
             Some(spawn_file_loader(ctx.clone(), file_jobs))
         };
 
+        let compiled_text_filters = CompiledTextFilters::compile(&text_filters);
         let options = DiffOptions {
             algorithm: prefs.algorithm,
             whitespace_mode: prefs.ignore_whitespace,
+            trim_blank_lines,
+            text_filters,
         };
         let focused_pane = if pane_count == 3 {
             1
@@ -290,7 +299,8 @@ impl FileDiffTab {
             sources,
             loader_rx,
             diff_worker: DiffWorker::new(ctx.clone()),
-            options,
+            options: options.clone(),
+            compiled_text_filters,
             lock_scroll: prefs.lock_scroll,
             show_overview_map: true,
             view: DiffPresentation {
@@ -350,6 +360,23 @@ impl FileDiffTab {
         }
     }
 
+    pub fn set_text_filter_options(
+        &mut self,
+        trim_blank_lines: bool,
+        text_filters: Vec<TextFilterRule>,
+    ) {
+        if self.options.trim_blank_lines != trim_blank_lines
+            || self.options.text_filters != text_filters
+        {
+            self.options.trim_blank_lines = trim_blank_lines;
+            self.compiled_text_filters = CompiledTextFilters::compile(&text_filters);
+            self.options.text_filters = text_filters;
+            if !self.is_loading() {
+                self.schedule_diff(EDIT_DIFF_DEBOUNCE);
+            }
+        }
+    }
+
     pub fn has_unsaved_changes(&self) -> bool {
         self.panes.iter().any(|p| p.buf.is_dirty())
     }
@@ -388,7 +415,7 @@ impl FileDiffTab {
         let revisions = self.current_revisions();
         self.diff_pending = true;
         self.diff_worker
-            .request(generation, ropes, revisions, self.options, debounce);
+            .request(generation, ropes, revisions, self.options.clone(), debounce);
     }
 
     fn clear_diff_state(&mut self) {
@@ -950,6 +977,7 @@ impl FileDiffTab {
                     self.panes[pair_idx + 1].buf.rope(),
                     chunk.right.clone(),
                     self.options.whitespace_mode,
+                    &self.compiled_text_filters,
                 );
                 self.view.inline_cache.insert(key, inline);
             });
@@ -966,6 +994,56 @@ impl FileDiffTab {
         }
     }
 
+    fn open_pane_external(&mut self, pane_idx: usize, external_editor: &ExternalEditorConfig) {
+        let Some(pane) = self.panes.get(pane_idx) else {
+            return;
+        };
+        let Some(path) = pane.path.clone() else {
+            self.status_message = Some(format!("{} has no file on disk to open externally.", pane.label));
+            return;
+        };
+        let line = pane.cursor.line + 1;
+        let label = pane.label.clone();
+        let dirty = pane.buf.is_dirty();
+        match external_editor.open_file(&path, line) {
+            Ok(()) => {
+                self.status_message = Some(if dirty {
+                    format!("Opened {label} in external editor (note: unsaved edits in meldrs)")
+                } else {
+                    format!("Opened {label} in external editor")
+                });
+            }
+            Err(err) => {
+                self.status_message = Some(err);
+            }
+        }
+    }
+
+    fn open_all_external(&mut self, external_editor: &ExternalEditorConfig) {
+        let targets: Vec<(String, PathBuf, usize)> = self
+            .panes
+            .iter()
+            .filter_map(|p| p.path.clone().map(|path| (p.label.clone(), path, p.cursor.line + 1)))
+            .collect();
+        if targets.is_empty() {
+            self.status_message = Some("No on-disk files to open externally.".into());
+            return;
+        }
+        let mut opened = 0usize;
+        let mut errors = Vec::new();
+        for (_, path, line) in targets {
+            match external_editor.open_file(&path, line) {
+                Ok(()) => opened += 1,
+                Err(err) => errors.push(err),
+            }
+        }
+        if !errors.is_empty() {
+            self.status_message = Some(errors.join("; "));
+        } else {
+            self.status_message = Some(format!("Opened {opened} file(s) in external editor"));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -975,6 +1053,7 @@ impl FileDiffTab {
         font_size: f32,
         font_generation: u64,
         view_opts: EditorViewOptions,
+        external_editor: &ExternalEditorConfig,
         shortcuts_enabled: bool,
     ) {
         let pane_count = self.panes.len();
@@ -984,7 +1063,7 @@ impl FileDiffTab {
         self.poll_background();
         let prefs_before = self.prefs();
 
-        self.show_toolbar(ui, palette);
+        self.show_toolbar(ui, palette, external_editor);
         if self.find_open {
             self.show_find_bar(ui, palette, shortcuts_enabled);
         } else {
@@ -1096,14 +1175,18 @@ impl FileDiffTab {
             self.needs_focus = false;
         }
         let header_focused = focus_target.unwrap_or(self.focused_pane);
+        let mut open_external_pane: Option<usize> = None;
         for (pane_idx, &area) in pane_rects.iter().enumerate() {
-            let editor_rect = show_pane_header(
+            let (editor_rect, ext_clicked) = show_pane_header(
                 ui,
                 &self.panes[pane_idx],
                 pane_idx == header_focused,
                 area,
                 palette,
             );
+            if ext_clicked {
+                open_external_pane = Some(pane_idx);
+            }
             let pane_id = self.id.with(("pane", pane_idx));
             if self.undo_history.last() != Some(&pane_idx) {
                 self.panes[pane_idx].buf.break_undo_coalescing();
@@ -1182,6 +1265,9 @@ impl FileDiffTab {
                 self.panes[pair_idx + 1].move_cursor_to_line(right_line);
             }
         }
+        if let Some(pane_idx) = open_external_pane {
+            self.open_pane_external(pane_idx, external_editor);
+        }
         if pending_action.is_some_and(|action| self.apply_action(action)) {
             ui.ctx().request_repaint();
         } else if any_edited {
@@ -1189,13 +1275,19 @@ impl FileDiffTab {
         }
     }
 
-    fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) {
+    fn show_toolbar(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        external_editor: &ExternalEditorConfig,
+    ) {
         let mut options_changed = false;
         let mut reload = false;
         let mut undo = false;
         let mut redo = false;
         let mut save_one = false;
         let mut save_all = false;
+        let mut open_external: Option<Option<usize>> = None;
         let mut step = 0i32;
 
         let focused = self.focused_pane.min(self.panes.len().saturating_sub(1));
@@ -1204,6 +1296,8 @@ impl FileDiffTab {
         let can_save = self.panes[focused].can_save() && self.panes[focused].buf.is_dirty();
         let any_dirty = self.has_unsaved_changes();
         let has_files = self.sources.iter().any(Option::is_some);
+        let any_on_disk = self.panes.iter().any(|p| p.path.is_some());
+        let pane_count = self.panes.len();
 
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -1244,6 +1338,26 @@ impl FileDiffTab {
             if has_files && ui.button("Reload").clicked() {
                 reload = true;
             }
+            ui.menu_button("Open External", |ui| {
+                for idx in 0..pane_count {
+                    let side = pane_side_name(pane_count, idx);
+                    let has_path = self.panes[idx].path.is_some();
+                    let label = format!("Edit {side} in external editor");
+                    let resp = ui.add_enabled(has_path, Button::new(label));
+                    if resp.clicked() {
+                        open_external = Some(Some(idx));
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(any_on_disk, Button::new("Edit All in external editor"))
+                    .clicked()
+                {
+                    open_external = Some(None);
+                    ui.close_menu();
+                }
+            });
             if ui.selectable_label(self.find_open, "Find").clicked() {
                 if self.find_open {
                     self.close_find_bar();
@@ -1335,6 +1449,12 @@ impl FileDiffTab {
         if save_all {
             self.save_all();
             self.needs_focus = true;
+        }
+        if let Some(target) = open_external {
+            match target {
+                Some(idx) => self.open_pane_external(idx, external_editor),
+                None => self.open_all_external(external_editor),
+            }
         }
         if reload {
             self.reload_files(ui.ctx());
@@ -1687,13 +1807,23 @@ fn compute_diff_layout(
     (left_map, right_map, pane_rects, link_rects)
 }
 
+fn pane_side_name(pane_count: usize, idx: usize) -> &'static str {
+    match (pane_count, idx) {
+        (3, 0) => "Left",
+        (3, 1) => "Middle",
+        (3, 2) => "Right",
+        (_, 0) => "Left",
+        _ => "Right",
+    }
+}
+
 fn show_pane_header(
     ui: &mut Ui,
     pane: &EditorPane,
     focused: bool,
     area: Rect,
     palette: &Palette,
-) -> Rect {
+) -> (Rect, bool) {
     let header_h = 24.0;
     let header_rect = Rect::from_min_size(area.min, vec2(area.width(), header_h));
     ui.painter().rect_filled(header_rect, 0.0, palette.gutter_bg);
@@ -1729,7 +1859,16 @@ fn show_pane_header(
     if pane.read_only {
         header_ui.label(RichText::new("[RO]").small().color(palette.muted));
     }
+    let mut ext_clicked = false;
     header_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let has_path = pane.path.is_some();
+        let ext_resp = ui
+            .add_enabled(has_path, Button::new(RichText::new("Ext").small()).small())
+            .on_hover_text("Open file in external editor")
+            .on_disabled_hover_text("No file on disk to open externally");
+        if ext_resp.clicked() {
+            ext_clicked = true;
+        }
         ui.label(
             RichText::new(format!(
                 "Ln {}, Col {}  |  {}",
@@ -1758,7 +1897,7 @@ fn show_pane_header(
         );
         top = banner_rect.max.y;
     }
-    Rect::from_min_max(Pos2::new(area.min.x, top), area.max)
+    (Rect::from_min_max(Pos2::new(area.min.x, top), area.max), ext_clicked)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2326,7 +2465,7 @@ mod tests {
             tab.next_generation,
             &[tab.panes[0].buf.rope().clone(), tab.panes[1].buf.rope().clone()],
             tab.current_revisions(),
-            tab.options,
+            tab.options.clone(),
         );
         tab.view.applied_generation = res.generation;
         tab.diff_revisions = res.revisions;
@@ -2365,6 +2504,8 @@ mod tests {
             "L | R".into(),
             specs,
             &FileDiffSettings::default(),
+            false,
+            Vec::new(),
             ThemeId::Dark,
         );
         tab.panes[0].set_buffer(TextBuffer::from_str_content(left), None);
@@ -2449,9 +2590,13 @@ mod tests {
             }],
             ..Default::default()
         };
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
         let _ = ctx.run(undo_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, true);
+                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, &ext, true);
             });
         });
         assert_eq!(tab.panes[1].buf.rope().to_string(), "beta\n");
@@ -2470,7 +2615,7 @@ mod tests {
         };
         let _ = ctx.run(redo_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, true);
+                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, &ext, true);
             });
         });
         assert_eq!(tab.panes[1].buf.rope().to_string(), "alpha\n");
@@ -2519,9 +2664,13 @@ mod tests {
             }],
             ..Default::default()
         };
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
         let _ = ctx.run(ctrl_z(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, false);
+                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, &ext, false);
             });
         });
         assert_eq!(tab.panes[0].buf.rope().to_string(), "ACone\n");
