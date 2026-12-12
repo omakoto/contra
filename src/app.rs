@@ -215,6 +215,7 @@ pub struct MeldApp {
     pending_quit: bool,
     allow_close: bool,
     is_fullscreen: bool,
+    is_maximized: bool,
 }
 
 impl MeldApp {
@@ -284,6 +285,7 @@ impl MeldApp {
             pending_quit: false,
             allow_close: false,
             is_fullscreen: false,
+            is_maximized: false,
         };
         app.open_target(ctx, initial);
         app
@@ -605,6 +607,7 @@ impl MeldApp {
             NewTab,
             CloseTab,
             ToggleFullscreen,
+            ToggleMaximize,
             StepTab(isize),
             MoveTab(isize),
             SelectTab(usize),
@@ -622,6 +625,7 @@ impl MeldApp {
             (CMD, Key::N, WinAction::NewTab),
             (CMD, Key::W, WinAction::CloseTab),
             (NONE, Key::F11, WinAction::ToggleFullscreen),
+            (ALT, Key::X, WinAction::ToggleMaximize),
             (CMD_ALT, Key::PageUp, WinAction::StepTab(-1)),
             (CMD_ALT, Key::PageDown, WinAction::StepTab(1)),
             (CMD, Key::PageUp, WinAction::StepTab(-1)),
@@ -655,6 +659,22 @@ impl MeldApp {
                     .unwrap_or(self.is_fullscreen);
                 self.is_fullscreen = !current;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+            }
+            Some(WinAction::ToggleMaximize) => {
+                let current_fullscreen = ctx
+                    .input(|i| i.viewport().fullscreen)
+                    .unwrap_or(self.is_fullscreen);
+                if current_fullscreen {
+                    self.is_fullscreen = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    self.is_maximized = true;
+                } else {
+                    let current = ctx
+                        .input(|i| i.viewport().maximized)
+                        .unwrap_or(self.is_maximized);
+                    self.is_maximized = !current;
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
             }
             Some(WinAction::StepTab(delta)) if !self.tabs.is_empty() => {
                 let max_idx = self.tabs.len().saturating_sub(1) as isize;
@@ -753,7 +773,9 @@ impl MeldApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .selectable_label(self.settings_dialog.open, "Settings")
-                            .on_hover_text("Open or close application settings (theme, fonts, editor, filters)")
+                            .on_hover_text(
+                                "Open or close application settings (theme, fonts, editor, filters, shortcuts)",
+                            )
                             .clicked()
                         {
                             if self.settings_dialog.open {
@@ -1468,6 +1490,18 @@ mod tests {
         assert!(app.is_fullscreen);
         send(&ctx, &mut app, Modifiers::NONE, Key::F11);
         assert!(!app.is_fullscreen);
+
+        // Alt+X toggles maximized state, and exits fullscreen into maximized when fullscreen.
+        assert!(!app.is_maximized);
+        send(&ctx, &mut app, Modifiers::ALT, Key::X);
+        assert!(app.is_maximized);
+        send(&ctx, &mut app, Modifiers::ALT, Key::X);
+        assert!(!app.is_maximized);
+        send(&ctx, &mut app, Modifiers::NONE, Key::F11);
+        assert!(app.is_fullscreen);
+        send(&ctx, &mut app, Modifiers::ALT, Key::X);
+        assert!(!app.is_fullscreen);
+        assert!(app.is_maximized);
 
         // Escape dismisses the unsaved-changes confirmation dialog.
         app.pending_quit = true;

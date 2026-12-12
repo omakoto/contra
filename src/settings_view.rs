@@ -28,7 +28,228 @@ enum SettingsTab {
     Editor,
     FileFilters,
     TextFilters,
+    Shortcuts,
 }
+
+struct ShortcutEntry {
+    keys: &'static str,
+    action: &'static str,
+}
+
+struct ShortcutSection {
+    title: &'static str,
+    entries: &'static [ShortcutEntry],
+}
+
+const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
+    ShortcutSection {
+        title: "Window & Tabs",
+        entries: &[
+            ShortcutEntry { keys: "Ctrl+N", action: "Open new comparison tab" },
+            ShortcutEntry { keys: "Ctrl+W", action: "Close active tab" },
+            ShortcutEntry { keys: "Ctrl+Q", action: "Quit application" },
+            ShortcutEntry { keys: "F11", action: "Toggle fullscreen" },
+            ShortcutEntry { keys: "Alt+X", action: "Toggle maximize" },
+            ShortcutEntry {
+                keys: "Ctrl+Alt+PageUp / Ctrl+PageUp",
+                action: "Switch to previous tab",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Alt+PageDown / Ctrl+PageDown",
+                action: "Switch to next tab",
+            },
+            ShortcutEntry {
+                keys: "Shift+Ctrl+Alt+PageUp / Shift+Ctrl+PageUp",
+                action: "Move active tab left",
+            },
+            ShortcutEntry {
+                keys: "Shift+Ctrl+Alt+PageDown / Shift+Ctrl+PageDown",
+                action: "Move active tab right",
+            },
+            ShortcutEntry {
+                keys: "Alt+1..Alt+9, Alt+0",
+                action: "Jump directly to tabs 1-10",
+            },
+            ShortcutEntry {
+                keys: "Enter (Launcher)",
+                action: "Start comparison from launcher form",
+            },
+            ShortcutEntry {
+                keys: "Escape",
+                action: "Dismiss modal dialog or Settings window",
+            },
+        ],
+    },
+    ShortcutSection {
+        title: "Zoom",
+        entries: &[
+            ShortcutEntry { keys: "Ctrl++ / Ctrl+=", action: "Zoom UI in" },
+            ShortcutEntry { keys: "Ctrl+-", action: "Zoom UI out" },
+            ShortcutEntry { keys: "Ctrl+0", action: "Reset UI zoom to default" },
+        ],
+    },
+    ShortcutSection {
+        title: "Diff View & Navigation",
+        entries: &[
+            ShortcutEntry { keys: "Ctrl+R / F5", action: "Reload files from disk" },
+            ShortcutEntry {
+                keys: "Shift+Ctrl+O",
+                action: "Open focused pane in external editor",
+            },
+            ShortcutEntry {
+                keys: "F9",
+                action: "Toggle outer diffmap overview strips",
+            },
+            ShortcutEntry { keys: "Alt+\\", action: "Swap left and right panes" },
+            ShortcutEntry { keys: "Alt+Up / Ctrl+E", action: "Jump to previous change" },
+            ShortcutEntry { keys: "Alt+Down / Ctrl+D", action: "Jump to next change" },
+            ShortcutEntry {
+                keys: "Ctrl+I / Ctrl+J",
+                action: "Jump to previous conflict (3-way)",
+            },
+            ShortcutEntry { keys: "Ctrl+K", action: "Jump to next conflict (3-way)" },
+            ShortcutEntry { keys: "Alt+PageUp", action: "Focus previous pane" },
+            ShortcutEntry { keys: "Alt+PageDown", action: "Focus next pane" },
+            ShortcutEntry {
+                keys: "Escape",
+                action: "Close find bar, cancel reload, or clear search highlight",
+            },
+        ],
+    },
+    ShortcutSection {
+        title: "Find & Replace",
+        entries: &[
+            ShortcutEntry { keys: "Ctrl+F", action: "Open Find bar" },
+            ShortcutEntry { keys: "Ctrl+H", action: "Open Find & Replace bar" },
+            ShortcutEntry { keys: "Ctrl+G / F3", action: "Find next match" },
+            ShortcutEntry {
+                keys: "Shift+Ctrl+G / Shift+F3",
+                action: "Find previous match",
+            },
+            ShortcutEntry {
+                keys: "Enter / Shift+Enter (Find)",
+                action: "Jump to next / previous match",
+            },
+            ShortcutEntry {
+                keys: "Enter (Replace)",
+                action: "Replace current match and advance",
+            },
+        ],
+    },
+    ShortcutSection {
+        title: "Editing & File Actions",
+        entries: &[
+            ShortcutEntry { keys: "Ctrl+S", action: "Save focused pane" },
+            ShortcutEntry { keys: "Shift+Ctrl+S", action: "Save focused pane as..." },
+            ShortcutEntry { keys: "Shift+Ctrl+L", action: "Save all dirty panes" },
+            ShortcutEntry { keys: "Ctrl+Z", action: "Undo last edit" },
+            ShortcutEntry { keys: "Shift+Ctrl+Z / Ctrl+Y", action: "Redo last edit" },
+            ShortcutEntry { keys: "Ctrl+A", action: "Select all text in focused pane" },
+            ShortcutEntry {
+                keys: "Ctrl+C / Ctrl+X / Ctrl+V",
+                action: "Copy / Cut / Paste",
+            },
+            ShortcutEntry {
+                keys: "Arrow keys (+ Shift)",
+                action: "Move cursor (extend selection)",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Left / Ctrl+Right (+ Shift)",
+                action: "Move / select by word",
+            },
+            ShortcutEntry {
+                keys: "Home / End (+ Shift)",
+                action: "Move / select to line start or end",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Home / Ctrl+End (+ Shift)",
+                action: "Move / select to file start or end",
+            },
+            ShortcutEntry {
+                keys: "PageUp / PageDown (+ Shift)",
+                action: "Move / select by page",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Backspace / Ctrl+Delete",
+                action: "Delete word backward / forward",
+            },
+        ],
+    },
+    ShortcutSection {
+        title: "Chunk Actions (File Diff)",
+        entries: &[
+            ShortcutEntry {
+                keys: "Alt+Left / Alt+Right",
+                action: "Push chunk at cursor left / right",
+            },
+            ShortcutEntry {
+                keys: "Shift+Alt+Left / Shift+Alt+Right",
+                action: "Pull chunk from left / right pane into focused pane",
+            },
+            ShortcutEntry {
+                keys: "Alt+[ / Alt+]",
+                action: "Copy chunk above target in left / right pane",
+            },
+            ShortcutEntry {
+                keys: "Alt+; / Alt+'",
+                action: "Copy chunk below target in left / right pane",
+            },
+            ShortcutEntry {
+                keys: "Alt+Delete",
+                action: "Delete chunk at cursor in focused pane",
+            },
+        ],
+    },
+    ShortcutSection {
+        title: "Directory & Git Views",
+        entries: &[
+            ShortcutEntry {
+                keys: "Up / Down / PageUp / PageDown / Home / End",
+                action: "Navigate rows",
+            },
+            ShortcutEntry {
+                keys: "Left / Right (Directory)",
+                action: "Collapse / expand selected directory",
+            },
+            ShortcutEntry {
+                keys: "Enter",
+                action: "Toggle directory or open selected file diff",
+            },
+            ShortcutEntry {
+                keys: "Alt+Up / Ctrl+E",
+                action: "Jump to previous changed entry",
+            },
+            ShortcutEntry {
+                keys: "Alt+Down / Ctrl+D",
+                action: "Jump to next changed entry",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+R / F5",
+                action: "Rescan directories / refresh Git status",
+            },
+            ShortcutEntry {
+                keys: "Shift+Ctrl+O",
+                action: "Open selected entry in external editor",
+            },
+            ShortcutEntry {
+                keys: "Alt+Left / Alt+Right (Directory)",
+                action: "Copy selected entry right->left / left->right",
+            },
+            ShortcutEntry {
+                keys: "Delete / Alt+Delete (Directory)",
+                action: "Delete selected entry (with confirmation)",
+            },
+            ShortcutEntry {
+                keys: "Alt+\\ (Directory)",
+                action: "Swap left and right directory roots",
+            },
+            ShortcutEntry {
+                keys: "Escape",
+                action: "Cancel running scan or clear status message",
+            },
+        ],
+    },
+];
 
 struct FontSlotSpec {
     default_label: &'static str,
@@ -91,6 +312,7 @@ pub struct SettingsDialog {
     font_tab: FontSlot,
     font_errors: [Option<String>; 3],
     font_queries: [String; 3],
+    shortcut_query: String,
     selected_file_filter: Option<usize>,
     selected_text_filter: Option<usize>,
     text_regex_validation_cache: HashMap<String, Option<String>>,
@@ -113,6 +335,7 @@ impl Default for SettingsDialog {
             font_tab: FontSlot::Editor,
             font_errors: [None, None, None],
             font_queries: [String::new(), String::new(), String::new()],
+            shortcut_query: String::new(),
             selected_file_filter: Some(0),
             selected_text_filter: Some(0),
             text_regex_validation_cache: HashMap::new(),
@@ -182,6 +405,11 @@ impl SettingsDialog {
                         SettingsTab::TextFilters,
                         "Text Filters",
                     );
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        SettingsTab::Shortcuts,
+                        "Shortcuts",
+                    );
                 });
                 ui.separator();
                 ui.add_space(4.0);
@@ -223,6 +451,10 @@ impl SettingsDialog {
                                 &mut self.text_regex_validation_cache,
                                 palette,
                             );
+                        }
+                        SettingsTab::Shortcuts => {
+                            interaction =
+                                show_shortcuts_tab(ui, &mut self.shortcut_query, palette);
                         }
                     });
 
@@ -595,6 +827,151 @@ fn show_text_filters_tab(
     }
 
     interaction
+}
+
+const SHORTCUT_COL_GAP: f32 = 12.0;
+
+fn show_shortcut_row(
+    ui: &mut Ui,
+    entry: &ShortcutEntry,
+    striped: bool,
+    key_col_w: f32,
+    action_col_w: f32,
+    palette: &Palette,
+) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let inner_w = key_col_w + SHORTCUT_COL_GAP + action_col_w;
+    let row_fill = if striped {
+        ui.visuals().faint_bg_color
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let mut key_rect = egui::Rect::NOTHING;
+    let mut action_rect = egui::Rect::NOTHING;
+    let row_resp = egui::Frame::NONE
+        .fill(row_fill)
+        .corner_radius(2.0)
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = SHORTCUT_COL_GAP;
+                ui.allocate_ui_with_layout(
+                    vec2(key_col_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_min_width(key_col_w);
+                        key_rect = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(entry.keys)
+                                        .monospace()
+                                        .color(palette.status_modified),
+                                )
+                                .wrap(),
+                            )
+                            .rect;
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(action_col_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_min_width(action_col_w);
+                        action_rect = ui.add(egui::Label::new(entry.action).wrap()).rect;
+                    },
+                );
+            });
+        })
+        .response;
+    (row_resp.rect, key_rect, action_rect)
+}
+
+fn show_shortcuts_tab(
+    ui: &mut Ui,
+    query_buf: &mut String,
+    palette: &Palette,
+) -> SectionInteraction {
+    ui.label(
+        RichText::new(
+            "Keyboard shortcuts reference (read-only). On macOS, Ctrl corresponds to Cmd.",
+        )
+        .small()
+        .color(palette.muted),
+    );
+    ui.add_space(6.0);
+
+    let mut filter_active = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !query_buf.is_empty() && ui.button("Clear").clicked() {
+                query_buf.clear();
+            }
+            let resp = ui.add(
+                TextEdit::singleline(query_buf)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Filter shortcuts by key or action..."),
+            );
+            filter_active = resp.has_focus() || resp.lost_focus();
+        });
+    });
+    ui.add_space(8.0);
+
+    let query = query_buf.trim().to_lowercase();
+    let avail_w = ui.available_width().max(320.0);
+    let inner_w = (avail_w - 12.0).max(300.0);
+    let key_col_w = (inner_w * 0.42).clamp(160.0, 230.0);
+    let action_col_w = (inner_w - key_col_w - SHORTCUT_COL_GAP).max(120.0);
+    let mut matched_any = false;
+
+    for section in SHORTCUT_SECTIONS {
+        let section_matches = !query.is_empty() && section.title.to_lowercase().contains(&query);
+        let entries: Vec<&ShortcutEntry> = section
+            .entries
+            .iter()
+            .filter(|entry| {
+                query.is_empty()
+                    || section_matches
+                    || entry.keys.to_lowercase().contains(&query)
+                    || entry.action.to_lowercase().contains(&query)
+            })
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        if matched_any {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+        }
+        matched_any = true;
+
+        ui.label(RichText::new(section.title).strong());
+        ui.add_space(4.0);
+        ui.scope(|ui| {
+            // Keep alternating row stripes flush vertically while each Frame sizes
+            // strictly to its wrapped content height so labels never overlap or clip.
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (row_idx, entry) in entries.iter().enumerate() {
+                show_shortcut_row(
+                    ui,
+                    entry,
+                    row_idx % 2 == 1,
+                    key_col_w,
+                    action_col_w,
+                    palette,
+                );
+            }
+        });
+    }
+
+    if !matched_any {
+        ui.label(RichText::new("No matching shortcuts.").color(palette.muted));
+    }
+
+    SectionInteraction {
+        escape_blocked: filter_active,
+        editing_settings: false,
+    }
 }
 
 fn show_filter_table(
@@ -1205,5 +1582,112 @@ mod tests {
         });
         assert!(!status.defer_persist);
         assert!(!status.defer_file_filters);
+    }
+
+    #[test]
+    fn shortcuts_tab_lists_non_empty_entries_and_renders_with_filter() {
+        assert!(!SHORTCUT_SECTIONS.is_empty());
+        let mut all_keys = Vec::new();
+        for section in SHORTCUT_SECTIONS {
+            assert!(!section.title.is_empty());
+            assert!(!section.entries.is_empty());
+            for entry in section.entries {
+                assert!(!entry.keys.trim().is_empty());
+                assert!(!entry.action.trim().is_empty());
+                all_keys.push(entry.keys);
+            }
+        }
+        assert!(all_keys.contains(&"Alt+X"));
+        assert!(all_keys.contains(&"F11"));
+        assert!(all_keys.contains(&"Ctrl+F"));
+        assert!(all_keys.contains(&"Ctrl+0"));
+
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let palette = Palette::dark();
+        let font_catalog = FontCatalogState::default();
+        let mut dialog = SettingsDialog {
+            open: true,
+            active_tab: SettingsTab::Shortcuts,
+            ..SettingsDialog::default()
+        };
+
+        let mut status = SettingsDialogStatus::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+        });
+        assert!(!status.defer_persist);
+
+        dialog.shortcut_query = "maximize".into();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+        });
+        assert!(!status.defer_persist);
+    }
+
+    #[test]
+    fn shortcut_rows_contain_wrapped_text_without_overlap_across_font_sizes() {
+        for ui_size in [DEFAULT_UI_FONT_SIZE, 22.0_f32] {
+            let ctx = egui::Context::default();
+            crate::fonts::apply_ui_font_size(&ctx, ui_size);
+            let palette = Palette::for_theme(ThemeId::Light);
+            let entries = SHORTCUT_SECTIONS[0].entries;
+            let mut rows = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    vec2(540.0, 1200.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let avail_w = ui.available_width().max(320.0);
+                    let inner_w = (avail_w - 12.0).max(300.0);
+                    let key_col_w = (inner_w * 0.42).clamp(160.0, 230.0);
+                    let action_col_w = (inner_w - key_col_w - SHORTCUT_COL_GAP).max(120.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (idx, entry) in entries.iter().enumerate() {
+                        rows.push(show_shortcut_row(
+                            ui,
+                            entry,
+                            idx % 2 == 1,
+                            key_col_w,
+                            action_col_w,
+                            &palette,
+                        ));
+                    }
+                });
+            });
+
+            assert_eq!(rows.len(), entries.len());
+            let expected_action_x = rows[0].2.left();
+            for (idx, &(row_rect, key_rect, action_rect)) in rows.iter().enumerate() {
+                assert!(
+                    key_rect.top() >= row_rect.top() - 0.5
+                        && key_rect.bottom() <= row_rect.bottom() + 0.5,
+                    "ui_size={ui_size} row {idx}: key label {key_rect:?} escaped row {row_rect:?}"
+                );
+                assert!(
+                    action_rect.top() >= row_rect.top() - 0.5
+                        && action_rect.bottom() <= row_rect.bottom() + 0.5,
+                    "ui_size={ui_size} row {idx}: action label {action_rect:?} escaped row {row_rect:?}"
+                );
+                assert!(
+                    (action_rect.left() - expected_action_x).abs() <= 1.0,
+                    "ui_size={ui_size} row {idx}: misaligned action column {} vs {}",
+                    action_rect.left(),
+                    expected_action_x
+                );
+                if idx > 0 {
+                    let prev_bottom = rows[idx - 1].0.bottom();
+                    assert!(
+                        row_rect.top() >= prev_bottom - 0.5,
+                        "ui_size={ui_size} row {idx} overlapped previous row: prev_bottom={prev_bottom}, top={}",
+                        row_rect.top()
+                    );
+                }
+            }
+        }
     }
 }
