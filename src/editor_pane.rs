@@ -44,7 +44,7 @@ impl Default for EditorViewOptions {
             wrap_width: 100,
             show_line_numbers: true,
             tab_width: DEFAULT_EDITOR_TAB_WIDTH,
-            insert_spaces_for_tabs: false,
+            insert_spaces_for_tabs: true,
             highlight_current_line: true,
             show_whitespace: false,
         }

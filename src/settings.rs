@@ -73,7 +73,7 @@ impl Default for Settings {
             wrap_width: DEFAULT_WRAP_WIDTH,
             show_line_numbers: true,
             tab_width: DEFAULT_TAB_WIDTH,
-            insert_spaces_for_tabs: false,
+            insert_spaces_for_tabs: true,
             highlight_current_line: true,
             show_whitespace: false,
             use_default_system_editor: true,
@@ -390,7 +390,7 @@ mod tests {
             wrap_width: 80,
             show_line_numbers: false,
             tab_width: 4,
-            insert_spaces_for_tabs: true,
+            insert_spaces_for_tabs: false,
             highlight_current_line: false,
             show_whitespace: true,
             use_default_system_editor: false,
@@ -456,7 +456,7 @@ mod tests {
         assert_eq!(loaded.wrap_width, DEFAULT_WRAP_WIDTH);
         assert!(loaded.show_line_numbers);
         assert_eq!(loaded.tab_width, DEFAULT_TAB_WIDTH);
-        assert!(!loaded.insert_spaces_for_tabs);
+        assert!(loaded.insert_spaces_for_tabs);
         assert!(loaded.highlight_current_line);
         assert!(!loaded.show_whitespace);
         assert!(loaded.use_default_system_editor);
