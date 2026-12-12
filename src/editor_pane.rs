@@ -532,13 +532,19 @@ impl EditorPane {
         if self.read_only {
             return false;
         }
-        self.cursor = self
+        let prev_rev = self.buf.revision();
+        let next_cursor = self
             .buf
             .replace_line_range(range, replacement, self.cursor, self.anchor);
+        if self.buf.revision() == prev_rev {
+            return false;
+        }
+        self.cursor = next_cursor;
         self.wrap_layout.sync_current(&self.buf);
         self.anchor = None;
         self.desired_col = None;
         self.search_match = None;
+        self.pending_scroll_to_cursor = true;
         true
     }
 
@@ -1434,17 +1440,11 @@ impl EditorPane {
         }
     }
 
-    fn handle_command_key(&mut self, key: Key, mods: Modifiers, out: &mut PaneRenderOutput) -> bool {
+    fn handle_command_key(&mut self, key: Key, _mods: Modifiers, _out: &mut PaneRenderOutput) -> bool {
         match key {
             Key::A => {
                 self.anchor = Some(Pos::default());
                 self.cursor = self.buf.end_pos();
-            }
-            Key::Z if !self.read_only => {
-                out.edited |= if mods.shift { self.redo() } else { self.undo() };
-            }
-            Key::Y if !self.read_only => {
-                out.edited |= self.redo();
             }
             _ => return false,
         }

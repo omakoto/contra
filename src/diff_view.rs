@@ -207,6 +207,8 @@ pub struct FileDiffTab {
     diff_elapsed_ms: f32,
     diff_pending: bool,
     diffmap_cache: [CachedDiffMap; 2],
+    undo_history: Vec<usize>,
+    redo_history: Vec<usize>,
     focused_pane: usize,
     needs_focus: bool,
     last_scroll_y: Vec<f32>,
@@ -306,6 +308,8 @@ impl FileDiffTab {
             diff_elapsed_ms: 0.0,
             diff_pending: false,
             diffmap_cache: [CachedDiffMap::default(), CachedDiffMap::default()],
+            undo_history: Vec::new(),
+            redo_history: Vec::new(),
             focused_pane,
             needs_focus: true,
             last_scroll_y: vec![0.0; pane_count],
@@ -426,6 +430,8 @@ impl FileDiffTab {
                     for item in loaded {
                         let pane = &mut self.panes[item.index];
                         pane.loading = false;
+                        self.undo_history.retain(|&idx| idx != item.index);
+                        self.redo_history.retain(|&idx| idx != item.index);
                         match item.outcome {
                             Ok(outcome) => {
                                 pane.read_only = item.force_read_only || outcome.read_only;
@@ -570,6 +576,12 @@ impl FileDiffTab {
         self.sources.swap(0, 1);
         self.last_scroll_y.swap(0, 1);
         self.last_scroll_x.swap(0, 1);
+        for idx in &mut self.undo_history {
+            *idx = 1 - *idx;
+        }
+        for idx in &mut self.redo_history {
+            *idx = 1 - *idx;
+        }
         self.focused_pane = 1 - self.focused_pane;
         self.title = format!("{} | {}", self.panes[0].label, self.panes[1].label);
         self.clear_diff_state();
@@ -649,6 +661,19 @@ impl FileDiffTab {
         if !ui.is_enabled() {
             return;
         }
+        if !self.find_input_focused {
+            let mut changed = false;
+            for is_redo in drain_undo_redo_shortcuts(ui) {
+                changed |= if is_redo {
+                    self.redo_last()
+                } else {
+                    self.undo_last()
+                };
+            }
+            if changed {
+                ui.ctx().request_repaint();
+            }
+        }
         let Some(shortcut) = poll_tab_shortcut(ui, self.find_input_focused) else {
             return;
         };
@@ -677,7 +702,9 @@ impl FileDiffTab {
             }
             TabShortcut::Chunk(chunk_shortcut) => {
                 if let Some(action) = self.resolve_chunk_shortcut(chunk_shortcut) {
-                    self.apply_action(action);
+                    if self.apply_action(action) {
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
             TabShortcut::ToggleOverviewMap => {
@@ -770,11 +797,81 @@ impl FileDiffTab {
         !self.has_unsaved_changes()
     }
 
-    fn apply_action(&mut self, action: HunkAction) {
-        if self.diff_stale() {
-            return;
+    fn can_undo(&self) -> bool {
+        self.undo_history
+            .iter()
+            .rev()
+            .any(|&idx| !self.panes[idx].read_only && self.panes[idx].buf.can_undo())
+    }
+
+    fn can_redo(&self) -> bool {
+        self.redo_history
+            .iter()
+            .rev()
+            .any(|&idx| !self.panes[idx].read_only && self.panes[idx].buf.can_redo())
+    }
+
+    /// Synchronizes the tab-wide chronological undo stack after `pane_idx` is
+    /// edited, clearing redo across all panes and pruning oldest entries if the
+    /// pane's bounded undo buffer trimmed history.
+    fn record_pane_edit(&mut self, pane_idx: usize, prev_undo_seq: u64) {
+        self.redo_history.clear();
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            if i != pane_idx {
+                pane.buf.clear_redo();
+                pane.buf.break_undo_coalescing();
+            }
         }
-        let changed = match action {
+        let pushed = self.panes[pane_idx].buf.undo_seq().wrapping_sub(prev_undo_seq) as usize;
+        for _ in 0..pushed {
+            self.undo_history.push(pane_idx);
+        }
+        let actual = self.panes[pane_idx].buf.undo_len();
+        let tracked = self.undo_history.iter().filter(|&&idx| idx == pane_idx).count();
+        if tracked > actual {
+            let mut to_drop = tracked - actual;
+            self.undo_history.retain(|&idx| {
+                if idx == pane_idx && to_drop > 0 {
+                    to_drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    fn undo_last(&mut self) -> bool {
+        while let Some(pane_idx) = self.undo_history.pop() {
+            if self.panes[pane_idx].undo() {
+                self.redo_history.push(pane_idx);
+                self.focused_pane = pane_idx;
+                self.needs_focus = true;
+                self.schedule_diff(Duration::ZERO);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn redo_last(&mut self) -> bool {
+        while let Some(pane_idx) = self.redo_history.pop() {
+            if self.panes[pane_idx].redo() {
+                self.undo_history.push(pane_idx);
+                self.focused_pane = pane_idx;
+                self.needs_focus = true;
+                self.schedule_diff(Duration::ZERO);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn apply_action(&mut self, action: HunkAction) -> bool {
+        if self.diff_stale() {
+            return false;
+        }
+        let (target_pane, prev_seq, changed) = match action {
             HunkAction::Replace {
                 pair,
                 chunk,
@@ -794,7 +891,8 @@ impl FileDiffTab {
                 let c = &self.view.pairs[pair][chunk];
                 let raw = self.panes[src].buf.line_range_raw(c.side(left_to_right).clone());
                 let dst_range = c.side(!left_to_right);
-                match action {
+                let prev_seq = self.panes[dst].buf.undo_seq();
+                let changed = match action {
                     HunkAction::Replace { .. } => self.panes[dst].apply_hunk(dst_range.clone(), &raw),
                     HunkAction::CopyUp { .. } => {
                         !raw.is_empty() && self.panes[dst].apply_hunk(dst_range.start..dst_range.start, &raw)
@@ -803,7 +901,8 @@ impl FileDiffTab {
                         !raw.is_empty() && self.panes[dst].apply_hunk(dst_range.end..dst_range.end, &raw)
                     }
                     HunkAction::Delete { .. } => unreachable!(),
-                }
+                };
+                (dst, prev_seq, changed)
             }
             HunkAction::Delete {
                 pair,
@@ -812,12 +911,18 @@ impl FileDiffTab {
             } => {
                 let pane_idx = if left_side { pair } else { pair + 1 };
                 let target = self.view.pairs[pair][chunk].side(left_side).clone();
-                !target.is_empty() && self.panes[pane_idx].apply_hunk(target, "")
+                let prev_seq = self.panes[pane_idx].buf.undo_seq();
+                let changed = !target.is_empty() && self.panes[pane_idx].apply_hunk(target, "");
+                (pane_idx, prev_seq, changed)
             }
         };
         if changed {
+            self.record_pane_edit(target_pane, prev_seq);
+            self.focused_pane = target_pane;
+            self.needs_focus = true;
             self.schedule_diff(Duration::ZERO);
         }
+        changed
     }
 
     fn ensure_inline_for_visible(&mut self, visible_ranges: &[Range<usize>]) {
@@ -1000,6 +1105,11 @@ impl FileDiffTab {
                 palette,
             );
             let pane_id = self.id.with(("pane", pane_idx));
+            if self.undo_history.last() != Some(&pane_idx) {
+                self.panes[pane_idx].buf.break_undo_coalescing();
+            }
+            let prev_rev = self.panes[pane_idx].buf.revision();
+            let prev_seq = self.panes[pane_idx].buf.undo_seq();
             let view = &self.view;
             let pane = &mut self.panes[pane_idx];
             let out = pane.show(
@@ -1013,6 +1123,9 @@ impl FileDiffTab {
                 focus_target == Some(pane_idx),
                 |row| view.decorate_row(pane_idx, row, stale, palette),
             );
+            if self.panes[pane_idx].buf.revision() != prev_rev {
+                self.record_pane_edit(pane_idx, prev_seq);
+            }
             if focus_target.is_none() && out.focused {
                 self.focused_pane = pane_idx;
             }
@@ -1069,8 +1182,8 @@ impl FileDiffTab {
                 self.panes[pair_idx + 1].move_cursor_to_line(right_line);
             }
         }
-        if let Some(action) = pending_action {
-            self.apply_action(action);
+        if pending_action.is_some_and(|action| self.apply_action(action)) {
+            ui.ctx().request_repaint();
         } else if any_edited {
             self.schedule_diff(EDIT_DIFF_DEBOUNCE);
         }
@@ -1086,8 +1199,8 @@ impl FileDiffTab {
         let mut step = 0i32;
 
         let focused = self.focused_pane.min(self.panes.len().saturating_sub(1));
-        let can_undo = !self.panes[focused].read_only && self.panes[focused].buf.can_undo();
-        let can_redo = !self.panes[focused].read_only && self.panes[focused].buf.can_redo();
+        let can_undo = self.can_undo();
+        let can_redo = self.can_redo();
         let can_save = self.panes[focused].can_save() && self.panes[focused].buf.is_dirty();
         let any_dirty = self.has_unsaved_changes();
         let has_files = self.sources.iter().any(Option::is_some);
@@ -1108,10 +1221,18 @@ impl FileDiffTab {
                 step = 1;
             }
             ui.separator();
-            if ui.add_enabled(can_undo, Button::new("Undo")).clicked() {
+            if ui
+                .add_enabled(can_undo, Button::new("Undo"))
+                .on_hover_text("Undo (Ctrl+Z)")
+                .clicked()
+            {
                 undo = true;
             }
-            if ui.add_enabled(can_redo, Button::new("Redo")).clicked() {
+            if ui
+                .add_enabled(can_redo, Button::new("Redo"))
+                .on_hover_text("Redo (Ctrl+Shift+Z / Ctrl+Y)")
+                .clicked()
+            {
                 redo = true;
             }
             if ui.add_enabled(can_save, Button::new("Save")).clicked() {
@@ -1201,17 +1322,11 @@ impl FileDiffTab {
             self.step_nav(step);
             self.needs_focus = true;
         }
-        if undo {
-            if self.panes[focused].undo() {
-                self.schedule_diff(Duration::ZERO);
-            }
-            self.needs_focus = true;
+        if undo && self.undo_last() {
+            ui.ctx().request_repaint();
         }
-        if redo {
-            if self.panes[focused].redo() {
-                self.schedule_diff(Duration::ZERO);
-            }
-            self.needs_focus = true;
+        if redo && self.redo_last() {
+            ui.ctx().request_repaint();
         }
         if save_one {
             self.save_focused();
@@ -1965,6 +2080,46 @@ fn mini_action_button(
     resp.clicked()
 }
 
+/// Drains all `Ctrl+Z` (undo) and `Ctrl+Shift+Z`/`Ctrl+Y` (redo) key presses in
+/// event order so rapid or held repeats are never collapsed into a single step.
+fn drain_undo_redo_shortcuts(ui: &Ui) -> Vec<bool> {
+    const CMD: Modifiers = Modifiers::COMMAND;
+    const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    let mut actions = Vec::new();
+    ui.input_mut(|i| {
+        i.events.retain(|event| {
+            let matched = match event {
+                egui::Event::Key {
+                    key: Key::Z,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } if modifiers.matches_exact(CMD) => Some(false),
+                egui::Event::Key {
+                    key: Key::Z,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } if modifiers.matches_exact(CMD_SHIFT) => Some(true),
+                egui::Event::Key {
+                    key: Key::Y,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } if modifiers.matches_exact(CMD) => Some(true),
+                _ => None,
+            };
+            if let Some(is_redo) = matched {
+                actions.push(is_redo);
+                false
+            } else {
+                true
+            }
+        });
+    });
+    actions
+}
+
 fn poll_tab_shortcut(ui: &Ui, find_input_focused: bool) -> Option<TabShortcut> {
     if crate::refresh_shortcut_pressed(ui) {
         return Some(TabShortcut::Refresh);
@@ -2162,5 +2317,228 @@ mod tests {
         ];
         let nav_items = vec![(0, 0), (1, 0)];
         assert_eq!(conflict_nav_clusters(3, &pairs, &nav_items), vec![(0, 1)]);
+    }
+
+    fn sync_diff_for_test(tab: &mut FileDiffTab) {
+        tab.next_generation += 1;
+        tab.min_generation = tab.next_generation;
+        let res = crate::diff_engine::compute_diff(
+            tab.next_generation,
+            &[tab.panes[0].buf.rope().clone(), tab.panes[1].buf.rope().clone()],
+            tab.current_revisions(),
+            tab.options,
+        );
+        tab.view.applied_generation = res.generation;
+        tab.diff_revisions = res.revisions;
+        tab.diff_options_applied = res.options;
+        tab.view.pairs = res.pairs;
+        tab.diff_pending = false;
+        tab.view.rebuild_nav_items(false);
+    }
+
+    fn make_two_way_tab(ctx: &egui::Context, left: &str, right: &str) -> FileDiffTab {
+        let specs = vec![
+            PaneSpec {
+                label: "L".into(),
+                path: None,
+                save_path: None,
+                source: PaneSource::Empty {
+                    notice: None,
+                    read_only: false,
+                },
+                reload_source: None,
+            },
+            PaneSpec {
+                label: "R".into(),
+                path: None,
+                save_path: None,
+                source: PaneSource::Empty {
+                    notice: None,
+                    read_only: false,
+                },
+                reload_source: None,
+            },
+        ];
+        let mut tab = FileDiffTab::new(
+            ctx,
+            1,
+            "L | R".into(),
+            specs,
+            &FileDiffSettings::default(),
+            ThemeId::Dark,
+        );
+        tab.panes[0].set_buffer(TextBuffer::from_str_content(left), None);
+        tab.panes[1].set_buffer(TextBuffer::from_str_content(right), None);
+        sync_diff_for_test(&mut tab);
+        tab
+    }
+
+    #[test]
+    fn middle_bar_hunk_actions_and_interleaved_edits_undo_and_redo_chronologically() {
+        let ctx = egui::Context::default();
+        let mut tab = make_two_way_tab(&ctx, "left_a\nsame\nleft_b\n", "right_a\nsame\nright_b\n");
+        tab.focused_pane = 0;
+
+        // Apply middle-bar Replace from Left -> Right (modifies pane 1 even though pane 0 was focused).
+        assert!(tab.apply_action(HunkAction::Replace {
+            pair: 0,
+            chunk: 0,
+            left_to_right: true,
+        }));
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "left_a\nsame\nright_b\n");
+        assert_eq!(tab.focused_pane, 1);
+        assert!(tab.can_undo());
+
+        sync_diff_for_test(&mut tab);
+
+        // Apply middle-bar Delete on Left pane (modifies pane 0).
+        assert!(tab.apply_action(HunkAction::Delete {
+            pair: 0,
+            chunk: 0,
+            left_side: true,
+        }));
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "left_a\nsame\n");
+        assert_eq!(tab.focused_pane, 0);
+
+        // Undo reverses pane 0 Delete first, then pane 1 Replace in exact reverse order.
+        assert!(tab.undo_last());
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "left_a\nsame\nleft_b\n");
+        assert_eq!(tab.focused_pane, 0);
+        assert!(tab.can_undo());
+        assert!(tab.can_redo());
+
+        assert!(tab.undo_last());
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "right_a\nsame\nright_b\n");
+        assert_eq!(tab.focused_pane, 1);
+        assert!(!tab.can_undo());
+        assert!(tab.can_redo());
+
+        // Redo reapplies pane 1 Replace, then pane 0 Delete.
+        assert!(tab.redo_last());
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "left_a\nsame\nright_b\n");
+        assert!(tab.redo_last());
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "left_a\nsame\n");
+        assert!(!tab.can_redo());
+    }
+
+    #[test]
+    fn ctrl_z_and_ctrl_y_work_after_middle_bar_action_without_editor_focus() {
+        let ctx = egui::Context::default();
+        let mut tab = make_two_way_tab(&ctx, "alpha\n", "beta\n");
+        let palette = Palette::dark();
+        let mut prefs = FileDiffSettings::default();
+        let opts = EditorViewOptions::default();
+
+        // Apply middle-bar action modifying right pane.
+        assert!(tab.apply_action(HunkAction::Replace {
+            pair: 0,
+            chunk: 0,
+            left_to_right: true,
+        }));
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "alpha\n");
+
+        // Clear any egui focus and send Ctrl+Z directly.
+        tab.needs_focus = false;
+        let undo_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(undo_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, true);
+            });
+        });
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "beta\n");
+        assert!(tab.can_redo());
+
+        // Send Ctrl+Y to redo.
+        let redo_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Y,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(redo_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, true);
+            });
+        });
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "alpha\n");
+    }
+
+    #[test]
+    fn undo_respects_find_focus_settings_modal_swap_and_interleaved_typing() {
+        let ctx = egui::Context::default();
+        let mut tab = make_two_way_tab(&ctx, "one\n", "two\n");
+        let palette = Palette::dark();
+        let mut prefs = FileDiffSettings::default();
+        let opts = EditorViewOptions::default();
+
+        // Interleaved edits across panes break coalescing so each pane step undoes separately.
+        let edit_pane = |tab: &mut FileDiffTab, pane_idx: usize, ch: &str| {
+            if tab.undo_history.last() != Some(&pane_idx) {
+                tab.panes[pane_idx].buf.break_undo_coalescing();
+            }
+            let prev_seq = tab.panes[pane_idx].buf.undo_seq();
+            let pos = tab.panes[pane_idx].cursor;
+            let c = tab.panes[pane_idx].buf.pos_to_char(pos);
+            tab.panes[pane_idx].cursor = tab.panes[pane_idx].buf.replace_chars(
+                c..c,
+                ch,
+                pos,
+                None,
+                crate::text_buf::EditGroup::InsertWord,
+            );
+            tab.record_pane_edit(pane_idx, prev_seq);
+        };
+
+        edit_pane(&mut tab, 0, "A");
+        edit_pane(&mut tab, 1, "B");
+        edit_pane(&mut tab, 0, "C");
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "ACone\n");
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "Btwo\n");
+
+        // Ctrl+Z while shortcuts are disabled (e.g. Settings open) must not touch buffers or history.
+        let ctrl_z = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(ctrl_z(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &palette, 13.0, 0, opts, false);
+            });
+        });
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "ACone\n");
+
+        // Swapping panes remaps undo_history targets cleanly.
+        tab.swap_two_panes();
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "ACone\n");
+        assert!(tab.undo_last());
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "Aone\n");
+        assert!(tab.undo_last());
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "two\n");
+        assert!(tab.undo_last());
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "one\n");
+
+        // No-op apply_hunk leaves redo_history intact.
+        assert!(tab.can_redo());
+        assert!(!tab.panes[1].apply_hunk(0..1, "one\n"));
+        assert!(tab.can_redo());
     }
 }

@@ -74,6 +74,7 @@ pub struct TextBuffer {
     rope: Rope,
     line_ending: LineEnding,
     revision: u64,
+    undo_seq: u64,
     undo: Vec<EditRecord>,
     redo: Vec<EditRecord>,
     undo_bytes: usize,
@@ -102,6 +103,7 @@ impl TextBuffer {
             rope,
             line_ending,
             revision: 1,
+            undo_seq: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             undo_bytes: 0,
@@ -339,6 +341,7 @@ impl TextBuffer {
             };
             self.undo_bytes += record.byte_len();
             self.undo.push(record);
+            self.undo_seq = self.undo_seq.wrapping_add(1);
             self.trim_undo_history();
         }
 
@@ -382,6 +385,7 @@ impl TextBuffer {
             self.rope.line_to_char(end)
         };
 
+        let prev_rev = self.revision;
         self.replace_chars(
             start_char..end_char,
             &text,
@@ -390,8 +394,10 @@ impl TextBuffer {
             EditGroup::Discrete,
         );
         let landing = self.clamp_pos(Pos { line: start, col: 0 });
-        if let Some(last) = self.undo.last_mut() {
-            last.cursor_after = landing;
+        if self.revision != prev_rev {
+            if let Some(last) = self.undo.last_mut() {
+                last.cursor_after = landing;
+            }
         }
         landing
     }
@@ -432,6 +438,33 @@ impl TextBuffer {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Monotonic counter incremented whenever a distinct `EditRecord` is pushed
+    /// (as opposed to coalescing into the top record).
+    pub fn undo_seq(&self) -> u64 {
+        self.undo_seq
+    }
+
+    pub fn clear_redo(&mut self) {
+        self.redo.clear();
+        if let Some(saved) = self.saved_undo_depth {
+            if saved > self.undo.len() {
+                self.saved_undo_depth = None;
+            }
+        }
+    }
+
+    /// Prevents the next edit from coalescing into the current top undo record so
+    /// interleaved edits across multiple diff panes stay strictly chronological.
+    pub fn break_undo_coalescing(&mut self) {
+        if let Some(last) = self.undo.last_mut() {
+            last.group = EditGroup::Discrete;
+        }
     }
 
     pub fn prev_word_pos(&self, pos: Pos) -> Pos {
