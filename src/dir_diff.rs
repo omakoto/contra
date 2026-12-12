@@ -450,7 +450,7 @@ fn compare_entry(
         (Some(lp), None) => Some(single_side_node(name, rel_path, &lp, true)),
         (None, Some(rp)) => Some(single_side_node(name, rel_path, &rp, false)),
         (Some(lp), Some(rp)) => {
-            let (lm, rm) = match (fs::symlink_metadata(&lp), fs::symlink_metadata(&rp)) {
+            let (lm, rm) = match (resolve_file_metadata(&lp), resolve_file_metadata(&rp)) {
                 (Ok(l), Ok(r)) => (l, r),
                 (Err(e), _) | (_, Err(e)) => {
                     return Some(DirNode {
@@ -549,8 +549,29 @@ fn compare_entry(
     }
 }
 
+fn resolve_file_metadata(path: &Path) -> io::Result<Metadata> {
+    // Follow symlinks targeting regular files so tools that stage working-tree symlinks
+    // (such as `git difftool -d` and `git-meld`) compare file contents, while keeping
+    // symlink metadata for directories (avoiding traversal cycles), special files, and
+    // dangling links while surfacing unexpected errors such as permission denied or loops.
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        match fs::metadata(path) {
+            Ok(target) if target.file_type().is_file() => return Ok(target),
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(meta)
+}
+
 fn single_side_node(name: String, rel_path: PathBuf, path: &Path, is_left: bool) -> DirNode {
-    match fs::symlink_metadata(path) {
+    match resolve_file_metadata(path) {
         Ok(meta) => {
             let is_dir = meta.file_type().is_dir();
             let size = meta.file_type().is_file().then_some(meta.len());
@@ -728,5 +749,53 @@ mod tests {
         assert_eq!(find("diff.txt").status, EntryStatus::Modified);
         assert_eq!(find("only_l.txt").status, EntryStatus::LeftOnly);
         assert_eq!(find("only_r.txt").status, EntryStatus::RightOnly);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_symlinks_to_regular_files_without_traversing_symlink_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        let targets = tempdir().unwrap();
+
+        let same_target = targets.path().join("same.txt");
+        let diff_target = targets.path().join("diff.txt");
+        let added_target = targets.path().join("added.txt");
+        fs::write(&same_target, "hello").unwrap();
+        fs::write(&diff_target, "updated!").unwrap();
+        fs::write(&added_target, "new").unwrap();
+
+        fs::write(left.path().join("same.txt"), "hello").unwrap();
+        symlink(&same_target, right.path().join("same.txt")).unwrap();
+
+        fs::write(left.path().join("diff.txt"), "old").unwrap();
+        symlink(&diff_target, right.path().join("diff.txt")).unwrap();
+
+        symlink(&added_target, right.path().join("added.txt")).unwrap();
+
+        fs::create_dir(left.path().join("dir_or_link")).unwrap();
+        symlink(right.path(), right.path().join("dir_or_link")).unwrap();
+
+        symlink(targets.path().join("missing_same"), left.path().join("dangling_same")).unwrap();
+        symlink(targets.path().join("missing_same"), right.path().join("dangling_same")).unwrap();
+        symlink(targets.path().join("missing_a"), left.path().join("dangling_diff")).unwrap();
+        symlink(targets.path().join("missing_b"), right.path().join("dangling_diff")).unwrap();
+
+        let nodes = compare_dirs_sync(left.path(), right.path(), DirCompareOptions::default());
+        let find = |name: &str| nodes.iter().find(|n| n.name == name).unwrap();
+
+        assert_eq!(find("same.txt").status, EntryStatus::Same);
+        assert_eq!(find("same.txt").right_size, Some(5));
+        assert_eq!(find("diff.txt").status, EntryStatus::Modified);
+        assert_eq!(find("diff.txt").left_size, Some(3));
+        assert_eq!(find("diff.txt").right_size, Some(8));
+        assert_eq!(find("added.txt").status, EntryStatus::RightOnly);
+        assert_eq!(find("added.txt").right_size, Some(3));
+        assert!(!find("dir_or_link").is_dir);
+        assert_eq!(find("dir_or_link").status, EntryStatus::TypeMismatch);
+        assert_eq!(find("dangling_same").status, EntryStatus::Same);
+        assert_eq!(find("dangling_diff").status, EntryStatus::Modified);
     }
 }

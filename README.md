@@ -6,7 +6,7 @@ A fast, pure-Rust desktop visual diff and merge tool inspired by Meld, built wit
 
 - **2-way file diff and merge** with side-by-side virtualized editing, curved cubic Bezier link maps, clickable copy (`→`/`←`) and delete (`×`) chunk actions (placed inline for single-line one-sided hunks), lazy token-level inline diff highlighting, cached outer diffmap overview strips, and piecewise-linear scroll locking.
 - **3-way file diff and merge** with concurrent pairwise diffing (`Left ↔ Middle` and `Middle ↔ Right`), overlapping/touching conflict highlighting on the middle pane (ignoring identical 1-to-1 convergent edits, including under whitespace-ignore mode), symmetric conflict cluster counts, and optional `-o`/`--output` save target for the middle pane.
-- **2-way directory comparison** powered by a cancellable parallel `rayon` walker with symlink safety (compares link targets without traversing symlinked dirs), Unix hard-link `(dev, ino)` short-circuiting, thread-local 64 KiB chunked byte comparison, an optional size+mtime fast check, `.git` skip toggle, lazy one-sided subdirectory expansion, status/name filters backed by descendant status bitmasks, and a virtualized tree view.
+- **2-way directory comparison** powered by a cancellable parallel `rayon` walker with symlink safety (follows symlinks to regular files; compares other symlinks by link target without traversing symlinked dirs), Unix hard-link `(dev, ino)` short-circuiting, thread-local 64 KiB chunked byte comparison, an optional size+mtime fast check, `.git` skip toggle, lazy one-sided subdirectory expansion, status/name filters backed by descendant status bitmasks, and a virtualized tree view.
 - **Git VCS view** backed by the `git` CLI (`git status --porcelain=v1 -z -uall` and `git cat-file blob`). Opening a directory lists changed entries with status/path filters; double-clicking (or pressing `Enter`) opens a 2-way `HEAD` vs. working-tree diff, or a 3-way merge tab (`:2:` ours / working tree / `:3:` theirs) for conflicted files. Opening a single tracked file opens its `HEAD` vs. working-tree diff directly.
 - **Large-file responsiveness**:
   - Background coalescing, debounced `imara-diff` worker (Histogram or Myers, plus whitespace-ignore toggle) using generation tags so stale or pre-reload diffs are dropped.
@@ -108,7 +108,7 @@ Equivalent `~/.gitconfig` snippet (double quotes must be backslash-escaped in IN
 	cmd = meldrs -L \"a/$MERGED\" -L \"b/$MERGED\" \"$LOCAL\" \"$REMOTE\"
 ```
 
-For directory diff mode, pass `--no-symlinks` (`git difftool -d --no-symlinks`): directory comparison checks entries without following symlinks, so Git's default `--symlinks` layout reports working-tree symlinks paired with temporary regular files as `Type mismatch`.
+Directory diff mode (`git difftool -d`) works with Git's default `--symlinks` layout because `meldrs` follows symlinks that target regular files without traversing symlinked directories.
 
 Optionally, configure `git mergetool` as well:
 
