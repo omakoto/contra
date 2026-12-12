@@ -49,6 +49,7 @@ pub struct Settings {
     pub tab_width: usize,
     pub insert_spaces_for_tabs: bool,
     pub highlight_current_line: bool,
+    pub syntax_highlight: bool,
     pub show_whitespace: bool,
     pub use_default_system_editor: bool,
     pub external_editor_command: String,
@@ -79,6 +80,7 @@ impl Default for Settings {
             tab_width: DEFAULT_TAB_WIDTH,
             insert_spaces_for_tabs: true,
             highlight_current_line: true,
+            syntax_highlight: true,
             show_whitespace: false,
             use_default_system_editor: true,
             external_editor_command: String::new(),
@@ -321,6 +323,7 @@ impl Settings {
             tab_width,
             insert_spaces_for_tabs,
             highlight_current_line,
+            syntax_highlight,
             show_whitespace,
             use_default_system_editor,
             external_editor_command,
@@ -377,6 +380,9 @@ impl Settings {
         }
         if *highlight_current_line != before.highlight_current_line {
             self.highlight_current_line = *highlight_current_line;
+        }
+        if *syntax_highlight != before.syntax_highlight {
+            self.syntax_highlight = *syntax_highlight;
         }
         if *show_whitespace != before.show_whitespace {
             self.show_whitespace = *show_whitespace;
@@ -513,6 +519,7 @@ mod tests {
             tab_width: 4,
             insert_spaces_for_tabs: false,
             highlight_current_line: false,
+            syntax_highlight: false,
             show_whitespace: true,
             use_default_system_editor: false,
             external_editor_command: "code -g {file}:{line}".into(),
@@ -581,6 +588,7 @@ mod tests {
         assert_eq!(loaded.tab_width, DEFAULT_TAB_WIDTH);
         assert!(loaded.insert_spaces_for_tabs);
         assert!(loaded.highlight_current_line);
+        assert!(loaded.syntax_highlight);
         assert!(!loaded.show_whitespace);
         assert!(loaded.use_default_system_editor);
         assert!(!loaded.trim_blank_lines);

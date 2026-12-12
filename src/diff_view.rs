@@ -48,6 +48,7 @@ pub struct DiffAppearance<'a> {
     pub wrap_lines: &'a mut bool,
     pub wrap_to_window: &'a mut bool,
     pub wrap_width: &'a mut usize,
+    pub syntax_highlight: &'a mut bool,
     pub font_catalog: &'a FontCatalogState,
 }
 
@@ -1868,6 +1869,7 @@ impl FileDiffTab {
         let mut opts = base;
         opts.wrap_lines = *appearance.wrap_lines;
         opts.wrap_width = *appearance.wrap_width;
+        opts.syntax_highlight = *appearance.syntax_highlight;
         if opts.wrap_lines && *appearance.wrap_to_window {
             let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
             let scrollbar_reserve = if ui.spacing().scroll.floating {
@@ -2094,7 +2096,9 @@ impl FileDiffTab {
             let ui_toggle_label = if self.ui_toolbar_open { "UI v" } else { "UI >" };
             if ui
                 .selectable_label(self.ui_toolbar_open, ui_toggle_label)
-                .on_hover_text("Show or hide UI toolbar (theme, diff colors, font, font size)")
+                .on_hover_text(
+                    "Show or hide UI toolbar (theme, diff colors, font, font size, syntax highlighting)",
+                )
                 .clicked()
             {
                 self.ui_toolbar_open = !self.ui_toolbar_open;
@@ -3472,6 +3476,9 @@ fn show_appearance_controls(
             .response
             .on_hover_text("Font size for diff text");
     });
+
+    ui.checkbox(appearance.syntax_highlight, "Syntax highlight")
+        .on_hover_text("Enable or disable language syntax highlighting in diff panes");
 }
 
 #[cfg(test)]
@@ -3486,6 +3493,7 @@ mod tests {
         wrap_lines: bool,
         wrap_to_window: bool,
         wrap_width: usize,
+        syntax_highlight: bool,
         font_catalog: FontCatalogState,
     }
 
@@ -3499,6 +3507,7 @@ mod tests {
                 wrap_lines: false,
                 wrap_to_window: false,
                 wrap_width: 100,
+                syntax_highlight: true,
                 font_catalog: FontCatalogState::default(),
             }
         }
@@ -3514,6 +3523,7 @@ mod tests {
                 wrap_lines: &mut self.wrap_lines,
                 wrap_to_window: &mut self.wrap_to_window,
                 wrap_width: &mut self.wrap_width,
+                syntax_highlight: &mut self.syntax_highlight,
                 font_catalog: &self.font_catalog,
             }
         }

@@ -342,6 +342,7 @@ fn show_editor_tab(
     ui.add_space(4.0);
     ui.checkbox(&mut settings.show_line_numbers, "Show line numbers");
     ui.checkbox(&mut settings.highlight_current_line, "Highlight current line");
+    ui.checkbox(&mut settings.syntax_highlight, "Syntax highlighting");
     ui.checkbox(&mut settings.show_whitespace, "Show whitespace");
     ui.horizontal(|ui| {
         ui.checkbox(&mut settings.wrap_lines, "Wrap lines");

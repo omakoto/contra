@@ -177,6 +177,7 @@ struct PrefsSnapshot {
     tab_width: usize,
     insert_spaces_for_tabs: bool,
     highlight_current_line: bool,
+    syntax_highlight: bool,
     show_whitespace: bool,
     use_default_system_editor: bool,
     external_editor_command: String,
@@ -305,6 +306,7 @@ impl MeldApp {
             tab_width: self.settings.tab_width,
             insert_spaces_for_tabs: self.settings.insert_spaces_for_tabs,
             highlight_current_line: self.settings.highlight_current_line,
+            syntax_highlight: self.settings.syntax_highlight,
             show_whitespace: self.settings.show_whitespace,
             use_default_system_editor: self.settings.use_default_system_editor,
             external_editor_command: self.settings.external_editor_command.clone(),
@@ -945,6 +947,7 @@ impl eframe::App for MeldApp {
             tab_width: self.settings.tab_width,
             insert_spaces_for_tabs: self.settings.insert_spaces_for_tabs,
             highlight_current_line: self.settings.highlight_current_line,
+            syntax_highlight: self.settings.syntax_highlight,
             show_whitespace: self.settings.show_whitespace,
         };
         let external_editor = self.settings.external_editor_config();
@@ -965,6 +968,7 @@ impl eframe::App for MeldApp {
                                 wrap_lines: &mut self.settings.wrap_lines,
                                 wrap_to_window: &mut self.settings.wrap_to_window,
                                 wrap_width: &mut self.settings.wrap_width,
+                                syntax_highlight: &mut self.settings.syntax_highlight,
                                 font_catalog: &self.font_catalog,
                             };
                             file_tab.show(

@@ -37,6 +37,7 @@ pub struct EditorViewOptions {
     pub tab_width: usize,
     pub insert_spaces_for_tabs: bool,
     pub highlight_current_line: bool,
+    pub syntax_highlight: bool,
     pub show_whitespace: bool,
 }
 
@@ -49,6 +50,7 @@ impl Default for EditorViewOptions {
             tab_width: DEFAULT_EDITOR_TAB_WIDTH,
             insert_spaces_for_tabs: true,
             highlight_current_line: true,
+            syntax_highlight: true,
             show_whitespace: false,
         }
     }
@@ -545,6 +547,7 @@ struct CacheEpoch {
     ppp_bits: u32,
     wrap_width: Option<usize>,
     tab_width: usize,
+    syntax_highlight: bool,
     show_whitespace: bool,
 }
 
@@ -614,6 +617,7 @@ impl EditorPane {
                 ppp_bits: 0,
                 wrap_width: None,
                 tab_width: DEFAULT_EDITOR_TAB_WIDTH,
+                syntax_highlight: true,
                 show_whitespace: false,
             },
             galley_cache: HashMap::new(),
@@ -1218,11 +1222,14 @@ impl EditorPane {
             ppp_bits: ui.ctx().pixels_per_point().to_bits(),
             wrap_width,
             tab_width,
+            syntax_highlight: view_opts.syntax_highlight,
             show_whitespace: view_opts.show_whitespace,
         };
         let line_count = self.buf.editor_line_count();
+        let syntax_caught_up =
+            !view_opts.syntax_highlight || self.syntax.is_caught_up_to(visible_lines.start);
         let all_cached = base_epoch == self.cache_epoch
-            && self.syntax.is_caught_up_to(visible_lines.start)
+            && syntax_caught_up
             && decorations.iter().enumerate().all(|(offset, deco)| {
                 let row = visible_lines.start + offset;
                 let hash = hash_row_decoration(&deco.inline_spans, self.search_span_for_row(row).as_ref());
@@ -1236,9 +1243,12 @@ impl EditorPane {
         if all_cached {
             return;
         }
-        let (syntax_rows, needs_more) =
+        let (syntax_rows, needs_more) = if view_opts.syntax_highlight {
             self.syntax
-                .highlight_visible(&self.buf, visible_lines.clone(), palette.editor_text);
+                .highlight_visible(&self.buf, visible_lines.clone(), palette.editor_text)
+        } else {
+            (Vec::new(), false)
+        };
         if needs_more {
             ui.ctx().request_repaint();
         }
@@ -2880,5 +2890,99 @@ mod tests {
         let out2 = run_pane_frame(&ctx, &mut pane, id, paste, false);
         assert!(out2.edited);
         assert_eq!(pane.buf.rope().to_string(), "ax\ry\rz\r\rb");
+    }
+
+    #[test]
+    fn disabling_syntax_highlight_clears_syntax_colors_and_invalidates_galley_cache() {
+        let ctx = egui::Context::default();
+        let id = Id::new("test_editor_syntax_toggle");
+        let path = Some(PathBuf::from("sample.rs"));
+        let mut pane = EditorPane::new("sample.rs".into(), path.clone(), path, false, ThemeId::Dark);
+        pane.set_buffer(
+            TextBuffer::from_str_content("fn main() { let x = 42; }\n"),
+            None,
+        );
+        let palette = Palette::dark();
+
+        let render = |pane: &mut EditorPane, syntax_highlight: bool| {
+            let opts = EditorViewOptions {
+                syntax_highlight,
+                ..EditorViewOptions::default()
+            };
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    pane.show(
+                        ui,
+                        id,
+                        &FontId::monospace(13.0),
+                        0,
+                        opts,
+                        &palette,
+                        rect,
+                        false,
+                        |_| RowDecoration::default(),
+                    );
+                });
+            });
+        };
+
+        render(&mut pane, true);
+        let highlighted_colors: Vec<Color32> = pane
+            .galley_cache
+            .get(&0)
+            .expect("line 0 galley should be cached")
+            .segments[&0]
+            .job
+            .sections
+            .iter()
+            .map(|s| s.format.color)
+            .collect();
+        assert!(
+            highlighted_colors.iter().any(|&c| c != palette.editor_text),
+            "expected syntax colors when syntax highlighting is enabled: {highlighted_colors:?}"
+        );
+
+        render(&mut pane, false);
+        let plain_colors: Vec<Color32> = pane
+            .galley_cache
+            .get(&0)
+            .expect("line 0 galley should be recached")
+            .segments[&0]
+            .job
+            .sections
+            .iter()
+            .map(|s| s.format.color)
+            .collect();
+        assert!(
+            !plain_colors.is_empty() && plain_colors.iter().all(|&c| c == palette.editor_text),
+            "expected plain editor text color when syntax highlighting is disabled: {plain_colors:?}"
+        );
+
+        // Editing while disabled and re-enabling must invalidate checkpoints and restore syntax colors.
+        let end = pane.buf.pos_to_char(Pos { line: 0, col: 0 });
+        pane.buf.replace_chars(
+            end..end,
+            "pub ",
+            Pos { line: 0, col: 0 },
+            None,
+            EditGroup::InsertWord,
+        );
+        render(&mut pane, false);
+        render(&mut pane, true);
+        let restored_colors: Vec<Color32> = pane
+            .galley_cache
+            .get(&0)
+            .expect("line 0 galley should be recached on re-enable")
+            .segments[&0]
+            .job
+            .sections
+            .iter()
+            .map(|s| s.format.color)
+            .collect();
+        assert!(
+            restored_colors.iter().any(|&c| c != palette.editor_text),
+            "expected syntax colors after editing while disabled and re-enabling: {restored_colors:?}"
+        );
     }
 }
