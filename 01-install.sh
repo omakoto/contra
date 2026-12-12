@@ -4,4 +4,4 @@
 set -euo pipefail
 
 CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-exec cargo install --path .
+exec cargo install --path . --locked
