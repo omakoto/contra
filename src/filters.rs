@@ -52,7 +52,7 @@ pub fn default_file_filters() -> Vec<FileFilterRule> {
 pub fn default_text_filters() -> Vec<TextFilterRule> {
     vec![
         TextFilterRule {
-            active: true,
+            active: false,
             name: "CVS/SVN keywords".into(),
             pattern: r"\$\w+(:[^\n$]+)?\$".into(),
         },
@@ -610,17 +610,29 @@ mod tests {
     }
 
     #[test]
-    fn all_default_text_filters_compile_cleanly() {
-        for rule in default_text_filters() {
+    fn all_default_text_filters_compile_cleanly_and_are_inactive_by_default() {
+        let defaults = default_text_filters();
+        for rule in &defaults {
+            assert!(
+                !rule.active,
+                "default text filter '{}' should be inactive by default",
+                rule.name
+            );
             validate_text_filter_pattern(&rule.pattern)
                 .unwrap_or_else(|e| panic!("default filter '{}' failed: {e}", rule.name));
         }
+        assert!(CompiledTextFilters::compile(&defaults).is_empty());
     }
 
     #[test]
     fn text_filters_replace_groups_only_and_preserve_newlines() {
-        // Default active rule: CVS/SVN keywords with capture group (:[^\n$]+)?
-        let compiled = CompiledTextFilters::compile(&default_text_filters());
+        // Activate the built-in CVS/SVN keywords rule to verify capture-group replacement (:[^\n$]+)?.
+        let mut cvs_rule = default_text_filters()
+            .into_iter()
+            .find(|r| r.name == "CVS/SVN keywords")
+            .expect("CVS/SVN keywords rule should exist in defaults");
+        cvs_rule.active = true;
+        let compiled = CompiledTextFilters::compile(&[cvs_rule]);
         assert_eq!(
             compiled.apply("// $Id: main.rs 42 2026-01-01 $\nlet x = 1;\n"),
             "// $Id$\nlet x = 1;\n"
