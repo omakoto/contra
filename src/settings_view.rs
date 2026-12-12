@@ -65,16 +65,23 @@ struct FontListState<'a> {
 }
 
 #[derive(Clone, Copy, Default)]
+pub struct SettingsDialogStatus {
+    pub defer_persist: bool,
+    pub defer_file_filters: bool,
+    pub defer_text_filters: bool,
+}
+
+#[derive(Clone, Copy, Default)]
 struct SectionInteraction {
-    input_active: bool,
-    slider_dragging: bool,
+    escape_blocked: bool,
+    editing_settings: bool,
 }
 
 impl SectionInteraction {
     fn merge(self, other: Self) -> Self {
         Self {
-            input_active: self.input_active || other.input_active,
-            slider_dragging: self.slider_dragging || other.slider_dragging,
+            escape_blocked: self.escape_blocked || other.escape_blocked,
+            editing_settings: self.editing_settings || other.editing_settings,
         }
     }
 }
@@ -160,11 +167,17 @@ impl SettingsDialog {
         }
     }
 
-    /// Renders the Settings dialog and returns `true` while any slider
-    /// is actively dragged so disk persistence can wait until the drag finishes.
-    pub fn show(&mut self, ctx: &egui::Context, settings: &mut Settings, palette: &Palette) -> bool {
+    /// Renders the Settings dialog and reports which expensive operations
+    /// (disk persistence or filter re-application) should wait until active
+    /// slider drags or text edits finish.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &mut Settings,
+        palette: &Palette,
+    ) -> SettingsDialogStatus {
         if !self.open {
-            return false;
+            return SettingsDialogStatus::default();
         }
         self.poll_font_scan();
         let popup_was_open = ctx.memory(|m| m.any_popup_open());
@@ -262,13 +275,22 @@ impl SettingsDialog {
             });
 
         let close_via_esc = !popup_was_open
-            && !interaction.input_active
+            && !interaction.escape_blocked
             && ctx.memory(|m| m.focused()).is_none()
             && ctx.input_mut(crate::escape_shortcut_pressed);
         if !keep_open || close_via_esc {
             self.open = false;
         }
-        interaction.slider_dragging
+        if !self.open {
+            return SettingsDialogStatus::default();
+        }
+        SettingsDialogStatus {
+            defer_persist: interaction.editing_settings,
+            defer_file_filters: self.active_tab == SettingsTab::FileFilters
+                && interaction.editing_settings,
+            defer_text_filters: self.active_tab == SettingsTab::TextFilters
+                && interaction.editing_settings,
+        }
     }
 
     fn show_font_section(
@@ -323,8 +345,8 @@ impl SettingsDialog {
                 FontSlot::Ui => show_ui_preview(ui, palette),
             }
             SectionInteraction {
-                input_active: filter_active || slider.input_active,
-                slider_dragging: slider.slider_dragging,
+                escape_blocked: filter_active || slider.escape_blocked,
+                editing_settings: slider.editing_settings,
             }
         })
         .inner
@@ -368,8 +390,8 @@ fn show_editor_tab(
                         .suffix(" cols"),
                 );
                 SectionInteraction {
-                    input_active: resp.has_focus() || resp.lost_focus(),
-                    slider_dragging: resp.dragged(),
+                    escape_blocked: resp.has_focus() || resp.lost_focus(),
+                    editing_settings: resp.dragged() || resp.has_focus(),
                 }
             })
             .inner
@@ -391,8 +413,8 @@ fn show_editor_tab(
             MIN_TAB_WIDTH..=MAX_TAB_WIDTH,
         ));
         interaction = interaction.merge(SectionInteraction {
-            input_active: resp.has_focus() || resp.lost_focus(),
-            slider_dragging: resp.dragged(),
+            escape_blocked: resp.has_focus() || resp.lost_focus(),
+            editing_settings: resp.dragged() || resp.has_focus(),
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
@@ -418,7 +440,7 @@ fn show_editor_tab(
         &mut settings.use_default_system_editor,
         "Use default system editor",
     );
-    let cmd_active = ui
+    let cmd_interaction = ui
         .add_enabled_ui(!settings.use_default_system_editor, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Editor command");
@@ -427,12 +449,15 @@ fn show_editor_tab(
                         .desired_width(f32::INFINITY)
                         .hint_text(editor_env_hint),
                 );
-                resp.has_focus() || resp.lost_focus()
+                SectionInteraction {
+                    escape_blocked: resp.has_focus() || resp.lost_focus(),
+                    editing_settings: resp.has_focus(),
+                }
             })
             .inner
         })
         .inner;
-    interaction.input_active |= cmd_active;
+    interaction = interaction.merge(cmd_interaction);
     ui.label(
         RichText::new(
             "Leave empty to use $EDITOR. Optional {file} and {line} placeholders are substituted; otherwise the file path is appended.",
@@ -463,7 +488,7 @@ fn show_file_filters_tab(
         .iter_mut()
         .map(|r| (&mut r.active, &mut r.name, &mut r.pattern, None))
         .collect();
-    let input_active = show_filter_table(ui, "file_filters", &mut rows, selected, palette);
+    let interaction = show_filter_table(ui, "file_filters", &mut rows, selected, palette);
 
     ui.add_space(6.0);
     let mut reset = false;
@@ -483,10 +508,7 @@ fn show_file_filters_tab(
         *selected = (!rules.is_empty()).then_some(0);
     }
 
-    SectionInteraction {
-        input_active,
-        slider_dragging: false,
-    }
+    interaction
 }
 
 fn show_text_filters_tab(
@@ -563,7 +585,7 @@ fn show_text_filters_tab(
         .zip(errors)
         .map(|(r, err)| (&mut r.active, &mut r.name, &mut r.pattern, err))
         .collect();
-    let input_active = show_filter_table(ui, "text_filters", &mut rows, selected, palette);
+    let interaction = show_filter_table(ui, "text_filters", &mut rows, selected, palette);
 
     ui.add_space(6.0);
     let mut reset = false;
@@ -583,10 +605,7 @@ fn show_text_filters_tab(
         *selected = (!settings.text_filters.is_empty()).then_some(0);
     }
 
-    SectionInteraction {
-        input_active,
-        slider_dragging: false,
-    }
+    interaction
 }
 
 fn show_filter_table(
@@ -595,8 +614,8 @@ fn show_filter_table(
     rows: &mut [(&mut bool, &mut String, &mut String, Option<String>)],
     selected: &mut Option<usize>,
     palette: &Palette,
-) -> bool {
-    let mut input_active = false;
+) -> SectionInteraction {
+    let mut interaction = SectionInteraction::default();
     if let Some(sel) = *selected {
         if sel >= rows.len() {
             *selected = (!rows.is_empty()).then_some(rows.len().saturating_sub(1));
@@ -653,8 +672,9 @@ fn show_filter_table(
                                         if name_resp.gained_focus() || name_resp.clicked() {
                                             *selected = Some(idx);
                                         }
-                                        input_active |=
+                                        interaction.escape_blocked |=
                                             name_resp.has_focus() || name_resp.lost_focus();
+                                        interaction.editing_settings |= name_resp.has_focus();
 
                                         let mut pat_edit =
                                             TextEdit::singleline(*pattern).desired_width(pattern_w);
@@ -665,8 +685,9 @@ fn show_filter_table(
                                         if pat_resp.gained_focus() || pat_resp.clicked() {
                                             *selected = Some(idx);
                                         }
-                                        input_active |=
+                                        interaction.escape_blocked |=
                                             pat_resp.has_focus() || pat_resp.lost_focus();
+                                        interaction.editing_settings |= pat_resp.has_focus();
                                         if let Some(msg) = err.as_deref() {
                                             pat_resp.on_hover_text(msg);
                                         }
@@ -688,7 +709,7 @@ fn show_filter_table(
                     }
                 });
         });
-    input_active
+    interaction
 }
 
 fn show_filter_list_controls<T>(
@@ -917,8 +938,8 @@ fn show_font_size_row(ui: &mut Ui, font_size: &mut f32, default_size: f32) -> Se
                 .suffix(" pt"),
         );
         SectionInteraction {
-            input_active: resp.has_focus() || resp.lost_focus(),
-            slider_dragging: resp.dragged(),
+            escape_blocked: resp.has_focus() || resp.lost_focus(),
+            editing_settings: resp.dragged() || resp.has_focus(),
         }
     })
     .inner
@@ -1080,4 +1101,74 @@ fn show_ui_preview(ui: &mut Ui, palette: &Palette) {
             ui.label("Toolbar buttons, menus, tabs, and dialogs update immediately.");
             ui.label(RichText::new("Secondary caption and status text").small().color(palette.muted));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_dialog_defers_filter_apply_and_persist_while_filter_text_is_focused() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let palette = Palette::dark();
+        let mut dialog = SettingsDialog {
+            open: true,
+            active_tab: SettingsTab::FileFilters,
+            ..SettingsDialog::default()
+        };
+
+        // Initial pass: no TextEdit focused -> nothing deferred.
+        let mut status = SettingsDialogStatus::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            status = dialog.show(ctx, &mut settings, &palette);
+        });
+        assert!(!status.defer_persist);
+        assert!(!status.defer_file_filters);
+        assert!(!status.defer_text_filters);
+
+        // Focus a file-filter text field by pressing Tab until an input gains focus.
+        let mut focused_input = false;
+        for _ in 0..20 {
+            let tab_input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(tab_input, |ctx| {
+                status = dialog.show(ctx, &mut settings, &palette);
+            });
+            if status.defer_file_filters && status.defer_persist {
+                focused_input = true;
+                break;
+            }
+        }
+        assert!(
+            focused_input,
+            "expected focusing a file-filter text field to set defer_file_filters and defer_persist"
+        );
+        assert!(!status.defer_text_filters);
+
+        // Pressing Enter blurs the singleline TextEdit, clearing deferral so edits apply & persist once.
+        let enter_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(enter_input, |ctx| {
+            status = dialog.show(ctx, &mut settings, &palette);
+        });
+        assert!(!status.defer_persist);
+        assert!(!status.defer_file_filters);
+    }
 }

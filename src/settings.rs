@@ -298,15 +298,122 @@ impl Settings {
         Ok(settings)
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    /// Applies only the fields changed between `before` and `after` onto `self`
+    /// so concurrent `meldrs` instances preserve each other's unrelated edits.
+    pub fn merge_diff(&mut self, before: &Self, after: &Self) {
+        let Self {
+            theme,
+            font_family,
+            font_size,
+            tree_font_family,
+            tree_font_size,
+            ui_font_family,
+            ui_font_size,
+            wrap_lines,
+            wrap_width,
+            show_line_numbers,
+            tab_width,
+            insert_spaces_for_tabs,
+            highlight_current_line,
+            show_whitespace,
+            use_default_system_editor,
+            external_editor_command,
+            file_filters,
+            trim_blank_lines,
+            text_filters,
+            window_size,
+            file_diff,
+            dir_diff,
+            git_vcs,
+        } = after;
+
+        if *theme != before.theme {
+            self.theme = *theme;
+        }
+        if *font_family != before.font_family {
+            self.font_family = font_family.clone();
+        }
+        if font_size.to_bits() != before.font_size.to_bits() {
+            self.font_size = *font_size;
+        }
+        if *tree_font_family != before.tree_font_family {
+            self.tree_font_family = tree_font_family.clone();
+        }
+        if tree_font_size.to_bits() != before.tree_font_size.to_bits() {
+            self.tree_font_size = *tree_font_size;
+        }
+        if *ui_font_family != before.ui_font_family {
+            self.ui_font_family = ui_font_family.clone();
+        }
+        if ui_font_size.to_bits() != before.ui_font_size.to_bits() {
+            self.ui_font_size = *ui_font_size;
+        }
+        if *wrap_lines != before.wrap_lines {
+            self.wrap_lines = *wrap_lines;
+        }
+        if *wrap_width != before.wrap_width {
+            self.wrap_width = *wrap_width;
+        }
+        if *show_line_numbers != before.show_line_numbers {
+            self.show_line_numbers = *show_line_numbers;
+        }
+        if *tab_width != before.tab_width {
+            self.tab_width = *tab_width;
+        }
+        if *insert_spaces_for_tabs != before.insert_spaces_for_tabs {
+            self.insert_spaces_for_tabs = *insert_spaces_for_tabs;
+        }
+        if *highlight_current_line != before.highlight_current_line {
+            self.highlight_current_line = *highlight_current_line;
+        }
+        if *show_whitespace != before.show_whitespace {
+            self.show_whitespace = *show_whitespace;
+        }
+        if *use_default_system_editor != before.use_default_system_editor {
+            self.use_default_system_editor = *use_default_system_editor;
+        }
+        if *external_editor_command != before.external_editor_command {
+            self.external_editor_command = external_editor_command.clone();
+        }
+        if *file_filters != before.file_filters {
+            self.file_filters = file_filters.clone();
+        }
+        if *trim_blank_lines != before.trim_blank_lines {
+            self.trim_blank_lines = *trim_blank_lines;
+        }
+        if *text_filters != before.text_filters {
+            self.text_filters = text_filters.clone();
+        }
+        if window_size[0].to_bits() != before.window_size[0].to_bits()
+            || window_size[1].to_bits() != before.window_size[1].to_bits()
+        {
+            self.window_size = *window_size;
+        }
+        self.file_diff.merge_diff(before.file_diff, *file_diff);
+        self.dir_diff.merge_diff(before.dir_diff, *dir_diff);
+        self.git_vcs.merge_diff(before.git_vcs, *git_vcs);
+    }
+
+    pub fn save_merged(&self, baseline: &Self) -> Result<(), String> {
         let Some(path) = settings_path() else {
             return Err(
                 "could not determine config directory (no absolute XDG_CONFIG_HOME or HOME set)"
                     .into(),
             );
         };
-        self.save_to_path(&path)
+        self.save_merged_to_path(&path, baseline)
             .map_err(|err| format!("failed to save {}: {err}", path.display()))
+    }
+
+    pub fn save_merged_to_path(&self, path: &Path, baseline: &Self) -> io::Result<()> {
+        let to_write = match Self::load_from_path(path) {
+            Ok(mut on_disk) => {
+                on_disk.merge_diff(baseline, self);
+                on_disk
+            }
+            Err(_) => self.clone(),
+        };
+        to_write.save_to_path(path)
     }
 
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
@@ -518,5 +625,32 @@ mod tests {
         );
         assert_eq!(settings_path_from(None, Some(rel)), None);
         assert_eq!(settings_path_from(None, None), None);
+    }
+
+    #[test]
+    fn save_merged_preserves_changes_from_other_instances() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let initial = Settings::default();
+        initial.save_to_path(&path).unwrap();
+
+        // Instance A changes theme and saves.
+        let mut instance_a = initial.clone();
+        instance_a.theme = ThemeId::SolarizedDark;
+        instance_a.file_diff.lock_scroll = false;
+        instance_a.save_merged_to_path(&path, &initial).unwrap();
+
+        // Instance B (started from `initial`) changes wrap_lines and window_size and saves.
+        let mut instance_b = initial.clone();
+        instance_b.wrap_lines = true;
+        instance_b.window_size = [1500.0, 900.0];
+        instance_b.save_merged_to_path(&path, &initial).unwrap();
+
+        let on_disk = Settings::load_from_path(&path).unwrap();
+        assert_eq!(on_disk.theme, ThemeId::SolarizedDark);
+        assert!(!on_disk.file_diff.lock_scroll);
+        assert!(on_disk.wrap_lines);
+        assert_eq!(on_disk.window_size, [1500.0, 900.0]);
     }
 }

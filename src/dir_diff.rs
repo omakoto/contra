@@ -1,10 +1,10 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -268,6 +268,15 @@ pub fn collect_changed_dir_paths(nodes: &[DirNode], out: &mut HashSet<PathBuf>) 
         if node.is_dir && matches!(node.status, EntryStatus::Modified | EntryStatus::Error(_)) {
             out.insert(node.rel_path.clone());
             collect_changed_dir_paths(&node.children, out);
+        }
+    }
+}
+
+pub fn collect_all_dir_paths(nodes: &[DirNode], out: &mut HashSet<PathBuf>) {
+    for node in nodes {
+        if node.is_dir {
+            out.insert(node.rel_path.clone());
+            collect_all_dir_paths(&node.children, out);
         }
     }
 }
@@ -794,8 +803,9 @@ fn nearest_existing_canonical_ancestor(path: &Path) -> Option<PathBuf> {
 }
 
 /// Copies a file, symlink, or directory tree from `src` to `dst`, replacing any
-/// existing entry at `dst`. Rejects self-overwrite, unsupported special files,
-/// and copying a directory into its own descendant (existing or not).
+/// existing entry at `dst` only after staging the copy in a sibling temporary path.
+/// Rejects self-overwrite, unsupported special files, copying a directory into its
+/// own descendant, and overwriting an ancestor directory that contains `src`.
 pub fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
     let src_meta = fs::symlink_metadata(src)
         .map_err(|err| format!("Failed to inspect source {}: {err}", src.display()))?;
@@ -806,7 +816,6 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
             src.display()
         ));
     }
-    // Validate source readability before touching or deleting an existing `dst`.
     if ft.is_file() {
         File::open(src)
             .map_err(|err| format!("Failed to open source {}: {err}", src.display()))?;
@@ -814,9 +823,9 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
         fs::read_dir(src)
             .map_err(|err| format!("Failed to read source directory {}: {err}", src.display()))?;
     }
-    if let (Some(src_id), Some(dst_id)) =
-        (canonical_entry_identity(src), canonical_entry_identity(dst))
-    {
+    let src_id = canonical_entry_identity(src);
+    let dst_id = canonical_entry_identity(dst);
+    if let (Some(src_id), Some(dst_id)) = (&src_id, &dst_id) {
         if src_id == dst_id {
             return Err("Source and destination refer to the same path.".into());
         }
@@ -835,18 +844,195 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
             }
         }
     }
-    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|err| {
-            format!(
-                "Failed to create parent directory {}: {err}",
-                parent.display()
-            )
+    let dst_meta = fs::symlink_metadata(dst).ok();
+    if dst_meta.as_ref().is_some_and(|m| m.file_type().is_dir()) {
+        if let (Some(src_id), Ok(dst_canon)) = (&src_id, fs::canonicalize(dst)) {
+            if src_id.starts_with(&dst_canon) {
+                return Err(format!(
+                    "Cannot overwrite directory {} because it contains source {}",
+                    dst.display(),
+                    src.display()
+                ));
+            }
+        }
+    }
+    let dst_parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dst_parent).map_err(|err| {
+        format!(
+            "Failed to create parent directory {}: {err}",
+            dst_parent.display()
+        )
+    })?;
+
+    // Stage the full copy into a sibling temporary path first so a mid-copy failure
+    // (disk full, deep permission error, unsupported special file) leaves `dst` intact.
+    let staged = stage_copy_sibling(src, dst_parent, &src_meta)?;
+    let dst_is_dir = dst_meta.as_ref().is_some_and(|m| m.file_type().is_dir());
+
+    #[cfg(unix)]
+    let can_atomic_replace = dst_meta.is_none() || (!ft.is_dir() && !dst_is_dir);
+    #[cfg(not(unix))]
+    let can_atomic_replace = dst_meta.is_none();
+
+    if can_atomic_replace {
+        if let Err(err) = fs::rename(&staged, dst) {
+            let _ = delete_entry(&staged);
+            return Err(format!(
+                "Failed to replace {} with copied entry: {err}",
+                dst.display()
+            ));
+        }
+        return Ok(());
+    }
+
+    // Replacing a directory (or replacing on Windows) cannot be done with a single
+    // rename; move `dst` aside to a sibling backup first and roll back if installing
+    // the staged entry fails.
+    let backup = match allocate_unused_sibling_path(dst_parent, "backup") {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = delete_entry(&staged);
+            return Err(err);
+        }
+    };
+    if let Err(err) = fs::rename(dst, &backup) {
+        let _ = delete_entry(&staged);
+        return Err(format!(
+            "Failed to stage replacement for {}: {err}",
+            dst.display()
+        ));
+    }
+    if let Err(err) = fs::rename(&staged, dst) {
+        let _ = fs::rename(&backup, dst);
+        let _ = delete_entry(&staged);
+        return Err(format!(
+            "Failed to install copied entry at {}: {err}",
+            dst.display()
+        ));
+    }
+    delete_entry(&backup)
+}
+
+fn next_temp_sibling_name(kind: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(".meldrs-{kind}-{pid}-{seq}")
+}
+
+fn allocate_unused_sibling_path(dir: &Path, kind: &str) -> Result<PathBuf, String> {
+    for _ in 0..64 {
+        let candidate = dir.join(next_temp_sibling_name(kind));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "Unable to allocate temporary {kind} path in {}",
+        dir.display()
+    ))
+}
+
+fn retry_sibling_create<T>(
+    dir: &Path,
+    kind: &str,
+    mut create: impl FnMut(&Path) -> io::Result<T>,
+) -> Result<(PathBuf, T), String> {
+    for _ in 0..64 {
+        let candidate = dir.join(next_temp_sibling_name(kind));
+        match create(&candidate) {
+            Ok(val) => return Ok((candidate, val)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "Failed to create temporary {kind} in {}: {err}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Unable to allocate temporary {kind} path in {}",
+        dir.display()
+    ))
+}
+
+fn stage_copy_sibling(src: &Path, dst_parent: &Path, src_meta: &Metadata) -> Result<PathBuf, String> {
+    let ft = src_meta.file_type();
+    if ft.is_file() {
+        let (candidate, mut tmp_file) = retry_sibling_create(dst_parent, "copy", |p| {
+            OpenOptions::new().write(true).create_new(true).open(p)
         })?;
+        // Consume `tmp_file` inside the block so the handle is closed before any error cleanup
+        // removes the file (required on Windows).
+        let result = (|| -> io::Result<()> {
+            let mut src_file = File::open(src)?;
+            io::copy(&mut src_file, &mut tmp_file)?;
+            tmp_file.sync_all()?;
+            tmp_file.set_permissions(src_meta.permissions())
+        })();
+        drop(tmp_file);
+        if let Err(err) = result {
+            let _ = fs::remove_file(&candidate);
+            return Err(format!(
+                "Failed to copy {} to temporary sibling: {err}",
+                src.display()
+            ));
+        }
+        return Ok(candidate);
     }
-    if fs::symlink_metadata(dst).is_ok() {
-        delete_entry(dst)?;
+    if ft.is_symlink() {
+        #[cfg(unix)]
+        {
+            let link_target = fs::read_link(src)
+                .map_err(|err| format!("Failed to read symlink {}: {err}", src.display()))?;
+            let (candidate, ()) = retry_sibling_create(dst_parent, "copy", |p| {
+                std::os::unix::fs::symlink(&link_target, p)
+            })?;
+            return Ok(candidate);
+        }
+        #[cfg(not(unix))]
+        {
+            let candidate = allocate_unused_sibling_path(dst_parent, "copy")?;
+            if let Err(err) = fs::copy(src, &candidate) {
+                let _ = fs::remove_file(&candidate);
+                return Err(format!("Failed to copy {}: {err}", src.display()));
+            }
+            return Ok(candidate);
+        }
     }
-    copy_entry_inner(src, dst, &src_meta)
+    if ft.is_dir() {
+        let (candidate, ()) = retry_sibling_create(dst_parent, "copy", |p| fs::create_dir(p))?;
+        if let Err(err) = copy_dir_contents(src, &candidate) {
+            let _ = delete_entry(&candidate);
+            return Err(err);
+        }
+        let _ = fs::set_permissions(&candidate, src_meta.permissions());
+        return Ok(candidate);
+    }
+    Err(format!(
+        "Cannot copy special file type at {}",
+        src.display()
+    ))
+}
+
+fn copy_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(src)
+        .map_err(|err| format!("Failed to read directory {}: {err}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            format!("Failed to read entry in {}: {err}", src.display())
+        })?;
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        let child_meta = fs::symlink_metadata(&child_src)
+            .map_err(|err| format!("Failed to inspect {}: {err}", child_src.display()))?;
+        copy_entry_inner(&child_src, &child_dst, &child_meta)?;
+    }
+    Ok(())
 }
 
 fn copy_entry_inner(src: &Path, dst: &Path, src_meta: &Metadata) -> Result<(), String> {
@@ -873,21 +1059,10 @@ fn copy_entry_inner(src: &Path, dst: &Path, src_meta: &Metadata) -> Result<(), S
         }
     }
     if ft.is_dir() {
-        fs::create_dir_all(dst)
+        fs::create_dir(dst)
             .map_err(|err| format!("Failed to create directory {}: {err}", dst.display()))?;
-        let entries = fs::read_dir(src)
-            .map_err(|err| format!("Failed to read directory {}: {err}", src.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| {
-                format!("Failed to read entry in {}: {err}", src.display())
-            })?;
-            let child_src = entry.path();
-            let child_dst = dst.join(entry.file_name());
-            let child_meta = fs::symlink_metadata(&child_src).map_err(|err| {
-                format!("Failed to inspect {}: {err}", child_src.display())
-            })?;
-            copy_entry_inner(&child_src, &child_dst, &child_meta)?;
-        }
+        copy_dir_contents(src, dst)?;
+        let _ = fs::set_permissions(dst, src_meta.permissions());
         return Ok(());
     }
     if ft.is_file() {
@@ -1087,5 +1262,52 @@ mod tests {
         delete_entry(&link_r).unwrap();
         assert!(fs::symlink_metadata(&link_r).is_err());
         assert!(target_dir.path().join("keep.txt").exists());
+    }
+
+    #[test]
+    fn copy_entry_rejects_ancestor_overwrite_and_preserves_dst_on_failure() {
+        let base = tempdir().unwrap();
+        // Nested comparison roots: overwriting /x/sub with /x/sub/sub must fail without deleting /x/sub.
+        let outer = base.path().join("sub");
+        let inner = outer.join("sub");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("keep.txt"), "precious").unwrap();
+
+        assert!(copy_entry(&inner, &outer).is_err());
+        assert_eq!(fs::read_to_string(inner.join("keep.txt")).unwrap(), "precious");
+
+        // Overwriting an ancestor directory with a file inside it must also fail cleanly.
+        assert!(copy_entry(&inner.join("keep.txt"), &outer).is_err());
+        assert_eq!(fs::read_to_string(inner.join("keep.txt")).unwrap(), "precious");
+
+        // Mid-copy failure inside a source directory must leave an existing destination intact.
+        #[cfg(unix)]
+        {
+            let src = base.path().join("src_with_fifo");
+            let dst = base.path().join("existing_dst");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("a.txt"), "new").unwrap();
+            let fifo = src.join("pipe");
+            let st = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo should be available on Unix");
+            assert!(st.success());
+
+            fs::create_dir_all(&dst).unwrap();
+            fs::write(dst.join("orig.txt"), "must survive").unwrap();
+
+            assert!(copy_entry(&src, &dst).is_err());
+            assert_eq!(fs::read_to_string(dst.join("orig.txt")).unwrap(), "must survive");
+            // No leftover staged temp directories in parent.
+            for entry in fs::read_dir(base.path()).unwrap() {
+                let name = entry.unwrap().file_name();
+                assert!(
+                    !name.to_string_lossy().starts_with(".meldrs-"),
+                    "leftover temp entry: {:?}",
+                    name
+                );
+            }
+        }
     }
 }

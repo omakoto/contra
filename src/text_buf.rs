@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ropey::{Rope, RopeSlice};
 
@@ -26,6 +26,7 @@ pub struct Pos {
 pub enum LineEnding {
     Lf,
     CrLf,
+    Cr,
 }
 
 impl LineEnding {
@@ -33,8 +34,87 @@ impl LineEnding {
         match self {
             Self::Lf => "\n",
             Self::CrLf => "\r\n",
+            Self::Cr => "\r",
         }
     }
+}
+
+/// Identifies a regular file's on-disk state so save operations can detect
+/// external modifications without re-reading the file contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+}
+
+impl FileStamp {
+    pub fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiskStamp {
+    #[default]
+    Untracked,
+    Missing,
+    Present(FileStamp),
+}
+
+impl DiskStamp {
+    pub fn from_path(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(meta) => FileStamp::from_metadata(&meta)
+                .map_or(Self::Untracked, Self::Present),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Self::Missing,
+            Err(_) => Self::Untracked,
+        }
+    }
+
+    pub fn differs_from_path(self, path: &Path) -> bool {
+        match (self, fs::metadata(path)) {
+            (Self::Untracked, _) => false,
+            (Self::Missing, Ok(_)) => true,
+            (Self::Missing, Err(_)) => false,
+            (Self::Present(expected), Ok(meta)) => {
+                FileStamp::from_metadata(&meta).is_none_or(|now| now != expected)
+            }
+            (Self::Present(_), Err(err)) if err.kind() == io::ErrorKind::NotFound => true,
+            (Self::Present(_), Err(_)) => false,
+        }
+    }
+}
+
+/// Describes the line range affected by the most recent buffer mutation so
+/// incremental layout caches can update without rescanning the entire rope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineEditSpan {
+    pub start_line: usize,
+    pub old_end_line: usize,
+    pub new_end_line: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +148,7 @@ pub struct LoadOutcome {
     pub buffer: TextBuffer,
     pub notice: Option<String>,
     pub read_only: bool,
+    pub disk_stamp: DiskStamp,
 }
 
 pub struct TextBuffer {
@@ -80,6 +161,7 @@ pub struct TextBuffer {
     undo_bytes: usize,
     saved_undo_depth: Option<usize>,
     dirty_syntax_from: Option<usize>,
+    last_edit: Option<(u64, LineEditSpan)>,
 }
 
 impl Default for TextBuffer {
@@ -109,6 +191,7 @@ impl TextBuffer {
             undo_bytes: 0,
             saved_undo_depth: Some(0),
             dirty_syntax_from: Some(0),
+            last_edit: None,
         }
     }
 
@@ -119,6 +202,7 @@ impl TextBuffer {
                 buffer: Self::new(),
                 notice: Some("Binary file (contains NUL bytes); display and editing disabled.".into()),
                 read_only: true,
+                disk_stamp: DiskStamp::Untracked,
             };
         }
         match std::str::from_utf8(bytes) {
@@ -126,6 +210,7 @@ impl TextBuffer {
                 buffer: Self::from_str_content(text),
                 notice: None,
                 read_only: false,
+                disk_stamp: DiskStamp::Untracked,
             },
             Err(_) => LoadOutcome {
                 buffer: Self::from_str_content(&String::from_utf8_lossy(bytes)),
@@ -133,12 +218,21 @@ impl TextBuffer {
                     "Invalid UTF-8 bytes detected; opened read-only with lossy decoding.".into(),
                 ),
                 read_only: true,
+                disk_stamp: DiskStamp::Untracked,
             },
         }
     }
 
     pub fn load_from_path(path: &Path) -> io::Result<LoadOutcome> {
         let mut file = File::open(path)?;
+        let meta = file.metadata().ok();
+        let disk_stamp = meta
+            .as_ref()
+            .and_then(FileStamp::from_metadata)
+            .map_or(DiskStamp::Untracked, DiskStamp::Present);
+        // Probe the first 8 KiB before reading the rest so large binary files bail early,
+        // and read non-binary streams in a single pass so FIFOs and process substitutions
+        // work even when the input contains invalid UTF-8.
         let mut probe = [0u8; BINARY_PROBE_BYTES];
         let read_len = read_chunk_full(&mut file, &mut probe)?;
         if probe[..read_len].contains(&0) {
@@ -146,22 +240,20 @@ impl TextBuffer {
                 buffer: Self::new(),
                 notice: Some("Binary file (contains NUL bytes); display and editing disabled.".into()),
                 read_only: true,
+                disk_stamp,
             });
         }
-        // Chain the probed prefix so non-seekable paths (FIFOs / process substitutions) load cleanly.
-        let reader = BufReader::new(Cursor::new(&probe[..read_len]).chain(file));
-        match Rope::from_reader(reader) {
-            Ok(rope) => Ok(LoadOutcome {
-                buffer: Self::from_rope(rope),
-                notice: None,
-                read_only: false,
-            }),
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                let raw = fs::read(path)?;
-                Ok(Self::from_bytes(&raw))
-            }
-            Err(err) => Err(err),
-        }
+        let reserve_hint = meta
+            .as_ref()
+            .filter(|m| m.file_type().is_file())
+            .map_or(read_len, |m| m.len().min(64 * 1024 * 1024) as usize)
+            .max(read_len);
+        let mut raw = Vec::with_capacity(reserve_hint);
+        raw.extend_from_slice(&probe[..read_len]);
+        file.read_to_end(&mut raw)?;
+        let mut outcome = Self::from_bytes(&raw);
+        outcome.disk_stamp = disk_stamp;
+        Ok(outcome)
     }
 
     pub fn save_to_path(&mut self, path: &Path) -> io::Result<()> {
@@ -180,6 +272,10 @@ impl TextBuffer {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn last_edit_span(&self) -> Option<(u64, LineEditSpan)> {
+        self.last_edit
     }
 
     pub fn line_ending(&self) -> LineEnding {
@@ -307,11 +403,7 @@ impl TextBuffer {
             return self.char_to_pos(start_char + inserted.chars().count());
         }
 
-        let affected_line = self.rope.char_to_line(start_char);
-        self.rope.remove(start_char..end_char);
-        if !inserted.is_empty() {
-            self.rope.insert(start_char, inserted);
-        }
+        self.apply_rope_edit(start_char, end_char, inserted);
         let inserted_chars = inserted.chars().count();
         let cursor_after = self.char_to_pos(start_char + inserted_chars);
         let now = Instant::now();
@@ -349,7 +441,6 @@ impl TextBuffer {
             self.trim_undo_history();
         }
 
-        self.bump_revision(affected_line);
         cursor_after
     }
 
@@ -409,30 +500,28 @@ impl TextBuffer {
     pub fn undo(&mut self) -> Option<(Pos, Option<Pos>)> {
         let record = self.undo.pop()?;
         self.undo_bytes = self.undo_bytes.saturating_sub(record.byte_len());
-        let affected_line = self.rope.char_to_line(record.start_char);
         let ins_chars = record.inserted.chars().count();
-        self.rope.remove(record.start_char..record.start_char + ins_chars);
-        if !record.deleted.is_empty() {
-            self.rope.insert(record.start_char, &record.deleted);
-        }
+        self.apply_rope_edit(
+            record.start_char,
+            record.start_char + ins_chars,
+            &record.deleted,
+        );
         let result = (record.cursor_before, record.anchor_before);
         self.redo.push(record);
-        self.bump_revision(affected_line);
         Some(result)
     }
 
     pub fn redo(&mut self) -> Option<(Pos, Option<Pos>)> {
         let record = self.redo.pop()?;
-        let affected_line = self.rope.char_to_line(record.start_char);
         let del_chars = record.deleted.chars().count();
-        self.rope.remove(record.start_char..record.start_char + del_chars);
-        if !record.inserted.is_empty() {
-            self.rope.insert(record.start_char, &record.inserted);
-        }
+        self.apply_rope_edit(
+            record.start_char,
+            record.start_char + del_chars,
+            &record.inserted,
+        );
         let result = (record.cursor_after, record.anchor_after);
         self.undo_bytes += record.byte_len();
         self.undo.push(record);
-        self.bump_revision(affected_line);
         Some(result)
     }
 
@@ -711,8 +800,36 @@ impl TextBuffer {
         }
     }
 
-    fn bump_revision(&mut self, affected_line: usize) {
+    fn apply_rope_edit(&mut self, start_char: usize, end_char: usize, inserted: &str) {
+        let old_line_count = self.editor_line_count();
+        let mut start_line = self.rope.char_to_line(start_char);
+        // Editing immediately after a CR can split or fuse a CRLF sequence on the preceding line.
+        if start_char > 0 && self.rope.char(start_char - 1) == '\r' {
+            start_line = start_line.saturating_sub(1);
+        }
+        let old_end_line = (self.rope.char_to_line(end_char) + 1).min(old_line_count);
+        self.rope.remove(start_char..end_char);
+        if !inserted.is_empty() {
+            self.rope.insert(start_char, inserted);
+        }
+        let new_line_count = self.editor_line_count();
+        let line_delta = new_line_count as isize - old_line_count as isize;
+        let new_end_line =
+            (old_end_line as isize + line_delta).clamp(start_line as isize, new_line_count as isize)
+                as usize;
+        self.bump_revision(
+            start_line,
+            LineEditSpan {
+                start_line,
+                old_end_line,
+                new_end_line,
+            },
+        );
+    }
+
+    fn bump_revision(&mut self, affected_line: usize, span: LineEditSpan) {
         self.revision = self.revision.wrapping_add(1);
+        self.last_edit = Some((self.revision, span));
         self.dirty_syntax_from = Some(match self.dirty_syntax_from {
             Some(prev) => prev.min(affected_line),
             None => affected_line,
@@ -750,17 +867,25 @@ fn rope_ends_with_eol(rope: &Rope) -> bool {
 }
 
 fn detect_line_ending(rope: &Rope) -> LineEnding {
-    let limit = rope.len_chars().min(EOL_PROBE_CHARS);
-    let mut prev_cr = false;
-    for ch in rope.slice(..limit).chars() {
-        if ch == '\n' {
-            return if prev_cr {
+    let total = rope.len_chars();
+    let limit = total.min(EOL_PROBE_CHARS);
+    // Peek one extra character past the probe window so a CRLF straddling the boundary
+    // is not misclassified as a lone CR.
+    let mut chars = rope.slice(..total.min(limit + 1)).chars().peekable();
+    for _ in 0..limit {
+        let Some(ch) = chars.next() else {
+            break;
+        };
+        if ch == '\r' {
+            return if chars.peek() == Some(&'\n') {
                 LineEnding::CrLf
             } else {
-                LineEnding::Lf
+                LineEnding::Cr
             };
         }
-        prev_cr = ch == '\r';
+        if ch == '\n' {
+            return LineEnding::Lf;
+        }
     }
     LineEnding::Lf
 }
@@ -1224,5 +1349,77 @@ mod tests {
         assert_eq!(uni.rope().to_string(), "İabc tea tea\n");
         assert!(text_matches_query("CAFÉ", "café", false));
         assert!(text_matches_query("İabc", "i\u{307}ABC", false));
+    }
+
+    #[test]
+    fn cr_only_files_detect_and_preserve_cr_line_endings() {
+        let mut buf = TextBuffer::from_str_content("first\rsecond");
+        assert_eq!(buf.line_ending(), LineEnding::Cr);
+        assert_eq!(buf.normalize_text_eols("a\r\nb\nc\rd"), "a\rb\rc\rd");
+        buf.replace_line_range(2..2, "third", Pos::default(), None);
+        assert_eq!(buf.rope().to_string(), "first\rsecond\rthird");
+
+        // A CRLF straddling the EOL_PROBE_CHARS boundary must still detect as CrLf.
+        let mut boundary = "a".repeat(EOL_PROBE_CHARS - 1);
+        boundary.push_str("\r\nnext");
+        let crlf_buf = TextBuffer::from_str_content(&boundary);
+        assert_eq!(crlf_buf.line_ending(), LineEnding::CrLf);
+    }
+
+    #[test]
+    fn disk_stamp_detects_modifications_creations_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+
+        let missing = DiskStamp::from_path(&path);
+        assert_eq!(missing, DiskStamp::Missing);
+        assert!(!missing.differs_from_path(&path));
+
+        fs::write(&path, "hello").unwrap();
+        assert!(missing.differs_from_path(&path));
+
+        let loaded = TextBuffer::load_from_path(&path).unwrap();
+        assert!(matches!(loaded.disk_stamp, DiskStamp::Present(_)));
+        assert!(!loaded.disk_stamp.differs_from_path(&path));
+
+        // Different size is immediately detected.
+        fs::write(&path, "hello world").unwrap();
+        assert!(loaded.disk_stamp.differs_from_path(&path));
+
+        // Atomic replacement of same length changes inode on Unix.
+        let stamp_before_atomic = DiskStamp::from_path(&path);
+        write_file_atomic(&path, false, |w| w.write_all(b"HELLO WORLD")).unwrap();
+        #[cfg(unix)]
+        assert!(stamp_before_atomic.differs_from_path(&path));
+
+        // Deletion is detected.
+        let stamp_before_del = DiskStamp::from_path(&path);
+        fs::remove_file(&path).unwrap();
+        assert!(stamp_before_del.differs_from_path(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_fifo_loads_in_single_pass_with_lossy_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("input.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should be available on Unix");
+        assert!(status.success());
+
+        let writer_path = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let mut f = File::create(&writer_path).unwrap();
+            f.write_all(b"alpha\xffbeta\n").unwrap();
+        });
+
+        let outcome = TextBuffer::load_from_path(&fifo).unwrap();
+        handle.join().unwrap();
+        assert!(outcome.read_only);
+        assert!(outcome.notice.is_some());
+        assert_eq!(outcome.disk_stamp, DiskStamp::Untracked);
+        assert_eq!(outcome.buffer.rope().to_string(), "alpha\u{FFFD}beta\n");
     }
 }

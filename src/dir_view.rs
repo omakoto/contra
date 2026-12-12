@@ -11,9 +11,9 @@ use eframe::egui::{
 };
 
 use crate::dir_diff::{
-    checked_child_path, collect_changed_dir_paths, copy_entry, delete_entry, flatten_tree,
-    populate_one_side_children, spawn_dir_scan, DirCompareOptions, DirCounts, DirFilter, DirNode,
-    DirScanHandle, EntryStatus, FlatDirRow,
+    checked_child_path, collect_all_dir_paths, collect_changed_dir_paths, copy_entry, delete_entry,
+    flatten_tree, populate_one_side_children, spawn_dir_scan, DirCompareOptions, DirCounts,
+    DirFilter, DirNode, DirScanHandle, EntryStatus, FlatDirRow,
 };
 use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledFileFilters, FileFilterRule};
@@ -77,8 +77,10 @@ pub struct DirDiffTab {
     counts: DirCounts,
     elapsed_ms: f32,
     expanded: HashSet<PathBuf>,
+    has_completed_initial_scan: bool,
     flat_rows: Vec<FlatDirRow>,
     selected_row: Option<usize>,
+    selected_path: Option<PathBuf>,
     scroll_y: f32,
     viewport_h: f32,
     last_row_stride: Option<f32>,
@@ -128,8 +130,10 @@ impl DirDiffTab {
             counts: DirCounts::default(),
             elapsed_ms: 0.0,
             expanded: HashSet::new(),
+            has_completed_initial_scan: false,
             flat_rows: Vec::new(),
             selected_row: None,
+            selected_path: None,
             scroll_y: 0.0,
             viewport_h: 400.0,
             last_row_stride: None,
@@ -164,6 +168,7 @@ impl DirDiffTab {
         self.nodes.clear();
         self.flat_rows.clear();
         self.selected_row = None;
+        self.selected_path = None;
         self.pending_confirm = None;
         self.status_message = Some("Swapped left and right directories.".into());
         self.restart_scan(ctx);
@@ -319,8 +324,23 @@ impl DirDiffTab {
             (None, true) => changed[0],
             (None, false) => *changed.last().unwrap(),
         };
-        self.selected_row = Some(target);
+        self.set_selected_row(Some(target));
         crate::scroll_row_into_view(target, self.scroll_y, self.viewport_h, row_stride)
+    }
+
+    fn set_selected_row(&mut self, row: Option<usize>) {
+        self.selected_row = row.filter(|&i| i < self.flat_rows.len());
+        self.selected_path = self
+            .selected_row
+            .and_then(|i| self.flat_rows.get(i))
+            .map(|r| r.rel_path.clone());
+    }
+
+    fn sync_selected_path_from_row(&mut self) {
+        self.selected_path = self
+            .selected_row
+            .and_then(|i| self.flat_rows.get(i))
+            .map(|r| r.rel_path.clone());
     }
 
     pub fn show_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
@@ -402,9 +422,12 @@ impl DirDiffTab {
         let mut closed = false;
         let mut open = true;
         let prompt = match (dst_is_dir, src_is_dir) {
-            (true, true) => format!("Overwrite existing directory {}?", rel_path.display()),
+            (true, true) => format!(
+                "Replace existing directory {}? All files currently in the destination directory (including files unique to it) will be permanently deleted.",
+                rel_path.display()
+            ),
             (true, false) => format!(
-                "Overwrite existing directory {} (and its contents) with file?",
+                "Replace existing directory {} and all its contents with file?",
                 rel_path.display()
             ),
             (false, true) => format!(
@@ -591,7 +614,10 @@ impl DirDiffTab {
 
     fn rebuild_flat(&mut self) {
         self.flat_rows = flatten_tree(&self.nodes, &self.expanded, &self.filter);
-        self.selected_row = self.selected_row.filter(|&i| i < self.flat_rows.len());
+        self.selected_row = self
+            .selected_path
+            .as_ref()
+            .and_then(|target| self.flat_rows.iter().position(|r| r.rel_path == *target));
     }
 
     fn poll_scan(&mut self, ctx: &egui::Context) {
@@ -606,8 +632,29 @@ impl DirDiffTab {
                 self.counts = result.counts;
                 self.elapsed_ms = result.elapsed_ms;
                 self.cancelled = result.cancelled;
-                self.expanded.clear();
-                collect_changed_dir_paths(&self.nodes, &mut self.expanded);
+                if !self.has_completed_initial_scan {
+                    self.has_completed_initial_scan = true;
+                    self.expanded.clear();
+                    collect_changed_dir_paths(&self.nodes, &mut self.expanded);
+                } else {
+                    // Preserve the user's expanded folders across rescans: re-populate
+                    // previously expanded one-sided subtrees top-down, then prune paths
+                    // that no longer exist as directories.
+                    let mut expanded_sorted: Vec<PathBuf> = self.expanded.iter().cloned().collect();
+                    expanded_sorted.sort_by_key(|p| p.components().count());
+                    for rel in &expanded_sorted {
+                        populate_one_side_children(
+                            &mut self.nodes,
+                            rel,
+                            &self.left_root,
+                            &self.right_root,
+                            &self.options.file_filters,
+                        );
+                    }
+                    let mut existing_dirs = HashSet::new();
+                    collect_all_dir_paths(&self.nodes, &mut existing_dirs);
+                    self.expanded.retain(|p| existing_dirs.contains(p));
+                }
                 self.rebuild_flat();
             }
             Err(TryRecvError::Empty) => {
@@ -826,6 +873,7 @@ impl DirDiffTab {
             None
         };
 
+        let prev_selected = self.selected_row;
         let pending_scroll_y = change_scroll_y
             .or_else(|| {
                 crate::handle_list_keyboard_nav(
@@ -839,6 +887,9 @@ impl DirDiffTab {
                 )
             })
             .or(rescaled_scroll_y);
+        if self.selected_row != prev_selected {
+            self.sync_selected_path_from_row();
+        }
         let no_mods = ui.input(|i| !i.modifiers.command && !i.modifiers.alt);
         if keys_active && no_mods {
             if let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)) {
@@ -935,15 +986,15 @@ impl DirDiffTab {
                         }
                     });
 
-                    if resp.clicked() {
-                        self.selected_row = Some(idx);
-                    }
                     if resp.double_clicked() {
                         if row.is_dir {
                             toggle_dir = Some(row.rel_path.clone());
                         } else {
                             open_action = self.action_for_row(row);
                         }
+                    }
+                    if resp.clicked() {
+                        self.set_selected_row(Some(idx));
                     }
                 }
             });
@@ -1161,5 +1212,81 @@ mod tests {
         assert!(!tab.has_modal_open());
         wait_for_scan(&ctx, &mut tab);
         assert!(!tab.flat_rows.is_empty());
+    }
+
+    #[test]
+    fn selection_tracks_rel_path_and_expanded_dirs_survive_rescans() {
+        let ctx = egui::Context::default();
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+
+        fs::create_dir_all(left.path().join("a_dir")).unwrap();
+        fs::create_dir_all(right.path().join("a_dir")).unwrap();
+        fs::write(left.path().join("a_dir/same_inside.txt"), "same").unwrap();
+        fs::write(right.path().join("a_dir/same_inside.txt"), "same").unwrap();
+        fs::create_dir_all(left.path().join("only_left_dir")).unwrap();
+        fs::write(left.path().join("only_left_dir/item.txt"), "x").unwrap();
+        fs::write(left.path().join("z_target.txt"), "l").unwrap();
+        fs::write(right.path().join("z_target.txt"), "r").unwrap();
+
+        let prefs = DirDiffSettings {
+            show_same: true,
+            ..DirDiffSettings::default()
+        };
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            2,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &prefs,
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        // Select z_target.txt by identity.
+        let z_idx = tab
+            .flat_rows
+            .iter()
+            .position(|r| r.rel_path == std::path::Path::new("z_target.txt"))
+            .unwrap();
+        tab.set_selected_row(Some(z_idx));
+
+        // Expand a_dir (a Same folder above z_target.txt) and one-sided only_left_dir.
+        tab.expanded.insert(PathBuf::from("a_dir"));
+        populate_one_side_children(
+            &mut tab.nodes,
+            std::path::Path::new("only_left_dir"),
+            &tab.left_root,
+            &tab.right_root,
+            &tab.options.file_filters,
+        );
+        tab.expanded.insert(PathBuf::from("only_left_dir"));
+        tab.rebuild_flat();
+
+        // Selection must follow z_target.txt to its new row index instead of staying at the old index.
+        let new_z_idx = tab.selected_row.unwrap();
+        assert!(new_z_idx > z_idx);
+        assert_eq!(tab.flat_rows[new_z_idx].rel_path, std::path::Path::new("z_target.txt"));
+
+        // Rescanning must keep both user-expanded folders (including re-populating lazy one-sided dir)
+        // and keep z_target.txt selected.
+        tab.restart_scan(&ctx);
+        wait_for_scan(&ctx, &mut tab);
+        assert!(tab.expanded.contains(&PathBuf::from("a_dir")));
+        assert!(tab.expanded.contains(&PathBuf::from("only_left_dir")));
+        assert!(tab
+            .flat_rows
+            .iter()
+            .any(|r| r.rel_path == std::path::Path::new("only_left_dir/item.txt")));
+        let after_rescan = tab.selected_row.unwrap();
+        assert_eq!(
+            tab.flat_rows[after_rescan].rel_path,
+            std::path::Path::new("z_target.txt")
+        );
+
+        // Filtering out Modified hides z_target.txt -> selected_row clears to None instead of drifting.
+        tab.filter.show_modified = false;
+        tab.rebuild_flat();
+        assert_eq!(tab.selected_row, None);
     }
 }

@@ -12,11 +12,13 @@ use crate::filters::{
     active_file_filter_patterns, active_text_filter_patterns, FileFilterRule, TextFilterRule,
 };
 use crate::fonts::{apply_ui_font_size, FontSlot, FontState};
-use crate::git_vcs::{find_repo_root, repo_relative_path, GitEntry, GitStatusKind};
+use crate::git_vcs::{
+    find_repo_root, git_blob_spec, repo_relative_path, GitEntry, GitStatusKind,
+};
 use crate::settings::{
     DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings, MIN_WINDOW_SIZE,
 };
-use crate::settings_view::SettingsDialog;
+use crate::settings_view::{SettingsDialog, SettingsDialogStatus};
 use crate::theme::{Palette, ThemeId};
 use crate::vcs_view::{GitOpenAction, GitVcsTab};
 
@@ -35,7 +37,7 @@ pub enum LaunchTarget {
     GitRepo(PathBuf),
     GitFile {
         repo_root: PathBuf,
-        rel_path: String,
+        rel_path: PathBuf,
         abs_path: PathBuf,
         label: Option<String>,
     },
@@ -193,6 +195,10 @@ pub struct MeldApp {
     tabs: Vec<TabEntry>,
     active: usize,
     settings: Settings,
+    saved_settings: Settings,
+    applied_file_filter_patterns: Vec<String>,
+    applied_text_filter_patterns: Vec<String>,
+    applied_trim_blank_lines: bool,
     settings_read_only: bool,
     settings_dialog: SettingsDialog,
     font_state: FontState,
@@ -240,11 +246,27 @@ impl MeldApp {
             }
         }
         font_state.install(ctx);
+        let saved_settings = loaded.settings.clone();
+        let applied_file_filter_patterns: Vec<String> =
+            active_file_filter_patterns(&loaded.settings.file_filters)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        let applied_text_filter_patterns: Vec<String> =
+            active_text_filter_patterns(&loaded.settings.text_filters)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        let applied_trim_blank_lines = loaded.settings.trim_blank_lines;
         let mut app = Self {
             next_id: 1,
             tabs: Vec::new(),
             active: 0,
             settings: loaded.settings,
+            saved_settings,
+            applied_file_filter_patterns,
+            applied_text_filter_patterns,
+            applied_trim_blank_lines,
             settings_read_only: loaded.load_failed,
             settings_dialog,
             font_state,
@@ -337,8 +359,11 @@ impl MeldApp {
         if self.settings_read_only {
             return;
         }
-        match self.settings.save() {
-            Ok(()) => self.window_size_dirty = false,
+        match self.settings.save_merged(&self.saved_settings) {
+            Ok(()) => {
+                self.saved_settings = self.settings.clone();
+                self.window_size_dirty = false;
+            }
             Err(err) => eprintln!("meldrs: warning: {err}"),
         }
     }
@@ -384,11 +409,12 @@ impl MeldApp {
     }
 
     fn has_modal_open(&self) -> bool {
-        let dir_modal = self.tabs.get(self.active).is_some_and(|entry| match &entry.kind {
+        let tab_modal = self.tabs.get(self.active).is_some_and(|entry| match &entry.kind {
+            Tab::FileDiff(file_tab) => file_tab.has_modal_open(),
             Tab::DirDiff(dir_tab) => dir_tab.has_modal_open(),
             _ => false,
         });
-        self.pending_close_id.is_some() || self.pending_quit || dir_modal
+        self.pending_close_id.is_some() || self.pending_quit || tab_modal
     }
 
     fn open_target(&mut self, ctx: &egui::Context, target: LaunchTarget) {
@@ -460,15 +486,16 @@ impl MeldApp {
                 abs_path,
                 label,
             } => {
-                let right_label = label.unwrap_or_else(|| rel_path.clone());
+                let rel_display = rel_path.display().to_string();
+                let right_label = label.unwrap_or_else(|| rel_display.clone());
                 let specs = vec![
                     PaneSpec {
-                        label: format!("HEAD:{rel_path}"),
+                        label: format!("HEAD:{rel_display}"),
                         path: None,
                         save_path: None,
                         source: PaneSource::GitBlob {
                             repo_root,
-                            spec: format!("HEAD:{rel_path}"),
+                            spec: git_blob_spec("HEAD:", &rel_path),
                             syntax_hint: abs_path.clone(),
                             missing_notice: "File does not exist in HEAD.".into(),
                         },
@@ -482,7 +509,7 @@ impl MeldApp {
                         reload_source: None,
                     },
                 ];
-                let tab = self.new_file_diff_tab(ctx, id, format!("HEAD <> {rel_path}"), specs);
+                let tab = self.new_file_diff_tab(ctx, id, format!("HEAD <> {rel_display}"), specs);
                 self.push_tab(id, Tab::FileDiff(Box::new(tab)));
             }
         }
@@ -521,7 +548,7 @@ impl MeldApp {
         let id = self.alloc_id();
         let GitOpenAction { repo_root, entry } = action;
         let abs_work = repo_root.join(&entry.rel_path);
-        let title = entry.rel_path.clone();
+        let title = entry.rel_path.display().to_string();
         let specs = git_entry_specs(repo_root, entry, abs_work);
         let tab = self.new_file_diff_tab(ctx, id, title, specs);
         self.push_tab(id, Tab::FileDiff(Box::new(tab)));
@@ -743,7 +770,10 @@ impl MeldApp {
                         self.force_close_tab(idx);
                     } else {
                         self.active = idx;
-                        self.focus_active_file_tab();
+                        if !self.has_modal_open() {
+                            self.focus_active_file_tab();
+                        }
+                        ctx.request_repaint();
                     }
                     self.pending_close_id = None;
                 }
@@ -777,7 +807,10 @@ impl MeldApp {
                     self.pending_quit = false;
                     if let Some(failed_idx) = first_failed {
                         self.active = failed_idx;
-                        self.focus_active_file_tab();
+                        if !self.has_modal_open() {
+                            self.focus_active_file_tab();
+                        }
+                        ctx.request_repaint();
                     } else {
                         self.allow_close = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -920,9 +953,10 @@ impl eframe::App for MeldApp {
                 }
             });
         });
-        if active_file_filter_patterns(&self.settings.file_filters)
-            != active_file_filter_patterns(&file_filters_before_tabs)
-        {
+        let patterns_after_tabs = active_file_filter_patterns(&self.settings.file_filters);
+        if patterns_after_tabs != active_file_filter_patterns(&file_filters_before_tabs) {
+            self.applied_file_filter_patterns =
+                patterns_after_tabs.into_iter().map(str::to_owned).collect();
             let filters = self.settings.file_filters.clone();
             for (idx, entry) in self.tabs.iter_mut().enumerate() {
                 if idx != self.active {
@@ -934,17 +968,14 @@ impl eframe::App for MeldApp {
         }
 
         let ws_before_dialog = self.settings.file_diff.ignore_whitespace;
-        let file_filters_before_dialog = self.settings.file_filters.clone();
-        let trim_before_dialog = self.settings.trim_blank_lines;
-        let text_filters_before_dialog = self.settings.text_filters.clone();
-        let slider_dragging = if !modal_open {
-            let dragging = self.settings_dialog.show(ctx, &mut self.settings, &palette);
+        let dialog_status = if !modal_open {
+            let status = self.settings_dialog.show(ctx, &mut self.settings, &palette);
             if settings_was_open && !self.settings_dialog.open {
                 self.focus_active_file_tab();
             }
-            dragging
+            status
         } else {
-            false
+            SettingsDialogStatus::default()
         };
         if self.settings.file_diff.ignore_whitespace != ws_before_dialog {
             let mode = self.settings.file_diff.ignore_whitespace;
@@ -954,25 +985,33 @@ impl eframe::App for MeldApp {
                 }
             }
         }
-        if self.settings.trim_blank_lines != trim_before_dialog
-            || active_text_filter_patterns(&self.settings.text_filters)
-                != active_text_filter_patterns(&text_filters_before_dialog)
-        {
-            let trim = self.settings.trim_blank_lines;
-            let filters = self.settings.text_filters.clone();
-            for entry in &mut self.tabs {
-                if let Tab::FileDiff(file_tab) = &mut entry.kind {
-                    file_tab.set_text_filter_options(trim, filters.clone());
+        if !dialog_status.defer_text_filters {
+            let current_text_patterns = active_text_filter_patterns(&self.settings.text_filters);
+            if self.settings.trim_blank_lines != self.applied_trim_blank_lines
+                || !patterns_eq(&current_text_patterns, &self.applied_text_filter_patterns)
+            {
+                self.applied_trim_blank_lines = self.settings.trim_blank_lines;
+                self.applied_text_filter_patterns =
+                    current_text_patterns.into_iter().map(str::to_owned).collect();
+                let trim = self.settings.trim_blank_lines;
+                let filters = self.settings.text_filters.clone();
+                for entry in &mut self.tabs {
+                    if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                        file_tab.set_text_filter_options(trim, filters.clone());
+                    }
                 }
             }
         }
-        if active_file_filter_patterns(&self.settings.file_filters)
-            != active_file_filter_patterns(&file_filters_before_dialog)
-        {
-            let filters = self.settings.file_filters.clone();
-            for entry in &mut self.tabs {
-                if let Tab::DirDiff(dir_tab) = &mut entry.kind {
-                    dir_tab.set_file_filters(ctx, &filters);
+        if !dialog_status.defer_file_filters {
+            let current_file_patterns = active_file_filter_patterns(&self.settings.file_filters);
+            if !patterns_eq(&current_file_patterns, &self.applied_file_filter_patterns) {
+                self.applied_file_filter_patterns =
+                    current_file_patterns.into_iter().map(str::to_owned).collect();
+                let filters = self.settings.file_filters.clone();
+                for entry in &mut self.tabs {
+                    if let Tab::DirDiff(dir_tab) = &mut entry.kind {
+                        dir_tab.set_file_filters(ctx, &filters);
+                    }
                 }
             }
         }
@@ -990,7 +1029,7 @@ impl eframe::App for MeldApp {
             self.prefs_dirty = true;
             ctx.request_repaint();
         }
-        if self.prefs_dirty && !slider_dragging {
+        if self.prefs_dirty && !dialog_status.defer_persist {
             self.persist_settings();
         }
 
@@ -1011,8 +1050,10 @@ impl eframe::App for MeldApp {
 
         if self.pending_close_id.is_none() && !self.pending_quit {
             if let Some(entry) = self.tabs.get_mut(self.active) {
-                if let Tab::DirDiff(dir_tab) = &mut entry.kind {
-                    dir_tab.show_modal(ctx, &palette);
+                match &mut entry.kind {
+                    Tab::FileDiff(file_tab) => file_tab.show_modal(ctx, &palette),
+                    Tab::DirDiff(dir_tab) => dir_tab.show_modal(ctx, &palette),
+                    _ => {}
                 }
             }
         }
@@ -1143,28 +1184,29 @@ fn git_entry_specs(repo_root: PathBuf, entry: GitEntry, abs_work: PathBuf) -> Ve
         }
     };
     if entry.kind == GitStatusKind::Conflicted {
-        let rel = entry.rel_path;
+        let rel = &entry.rel_path;
+        let rel_display = rel.display();
         return vec![
             PaneSpec {
-                label: format!("OURS (:2:{rel})"),
+                label: format!("OURS (:2:{rel_display})"),
                 path: None,
                 save_path: None,
                 source: PaneSource::GitBlob {
                     repo_root: repo_root.clone(),
-                    spec: format!(":2:{rel}"),
+                    spec: git_blob_spec(":2:", rel),
                     syntax_hint: abs_work.clone(),
                     missing_notice: "No 'ours' stage (:2:) blob.".into(),
                 },
                 reload_source: None,
             },
-            work_spec(format!("MERGED ({rel})")),
+            work_spec(format!("MERGED ({rel_display})")),
             PaneSpec {
-                label: format!("THEIRS (:3:{rel})"),
+                label: format!("THEIRS (:3:{rel_display})"),
                 path: None,
                 save_path: None,
                 source: PaneSource::GitBlob {
                     repo_root,
-                    spec: format!(":3:{rel}"),
+                    spec: git_blob_spec(":3:", rel),
                     syntax_hint: abs_work.clone(),
                     missing_notice: "No 'theirs' stage (:3:) blob.".into(),
                 },
@@ -1172,10 +1214,11 @@ fn git_entry_specs(repo_root: PathBuf, entry: GitEntry, abs_work: PathBuf) -> Ve
             },
         ];
     }
-    let head_path = entry.head_path().to_owned();
+    let head_path = entry.head_path();
+    let head_display = head_path.display();
     let head_spec = if matches!(entry.kind, GitStatusKind::Untracked) {
         PaneSpec {
-            label: format!("HEAD:{head_path} (untracked)"),
+            label: format!("HEAD:{head_display} (untracked)"),
             path: None,
             save_path: None,
             source: PaneSource::Empty {
@@ -1184,26 +1227,34 @@ fn git_entry_specs(repo_root: PathBuf, entry: GitEntry, abs_work: PathBuf) -> Ve
             },
             reload_source: Some(PaneSource::GitBlob {
                 repo_root,
-                spec: format!("HEAD:{head_path}"),
+                spec: git_blob_spec("HEAD:", head_path),
                 syntax_hint: abs_work.clone(),
                 missing_notice: "Untracked file (not in HEAD).".into(),
             }),
         }
     } else {
         PaneSpec {
-            label: format!("HEAD:{head_path}"),
+            label: format!("HEAD:{head_display}"),
             path: None,
             save_path: None,
             source: PaneSource::GitBlob {
                 repo_root,
-                spec: format!("HEAD:{head_path}"),
+                spec: git_blob_spec("HEAD:", head_path),
                 syntax_hint: abs_work.clone(),
                 missing_notice: "File does not exist in HEAD.".into(),
             },
             reload_source: None,
         }
     };
-    vec![head_spec, work_spec(entry.rel_path)]
+    vec![head_spec, work_spec(entry.rel_path.display().to_string())]
+}
+
+fn patterns_eq(current: &[&str], applied: &[String]) -> bool {
+    current.len() == applied.len()
+        && current
+            .iter()
+            .zip(applied)
+            .all(|(&cur, prev)| cur == prev.as_str())
 }
 
 fn step_user_zoom(base_scale: f32, current_user_zoom: f32, delta: f32) -> f32 {

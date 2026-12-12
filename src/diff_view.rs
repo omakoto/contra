@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -8,7 +9,7 @@ use std::time::Duration;
 use eframe::egui::epaint::{CubicBezierShape, Mesh, Vertex, WHITE_UV};
 use eframe::egui::{
     self, vec2, Align, Button, Color32, ComboBox, CursorIcon, FontId, Id, Key, Layout, Modifiers,
-    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Window,
 };
 use rayon::prelude::*;
 
@@ -23,7 +24,7 @@ use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledTextFilters, TextFilterRule};
 use crate::git_vcs::read_git_blob;
 use crate::settings::FileDiffSettings;
-use crate::text_buf::{LoadOutcome, TextBuffer};
+use crate::text_buf::{DiskStamp, LoadOutcome, TextBuffer};
 use crate::theme::{ChunkVisual, Palette, ThemeId};
 
 const LINK_MAP_WIDTH: f32 = 46.0;
@@ -45,13 +46,26 @@ pub enum PaneSource {
     File(PathBuf),
     GitBlob {
         repo_root: PathBuf,
-        spec: String,
+        spec: OsString,
         syntax_hint: PathBuf,
         missing_notice: String,
     },
     Empty {
         notice: Option<String>,
         read_only: bool,
+    },
+}
+
+struct SaveConflictEntry {
+    pane_idx: usize,
+    headline: String,
+    path_str: String,
+}
+
+enum FileDiffModal {
+    ConfirmReload,
+    ConfirmSaveConflict {
+        entries: Vec<SaveConflictEntry>,
     },
 }
 
@@ -235,6 +249,7 @@ pub struct FileDiffTab {
     find_case_sensitive: bool,
     find_not_found: bool,
     status_message: Option<String>,
+    pending_modal: Option<FileDiffModal>,
     pending_jump_first: bool,
 }
 
@@ -276,6 +291,11 @@ impl FileDiffTab {
                 PaneSource::Empty { notice, read_only } => {
                     pane.read_only = read_only;
                     pane.notice = notice;
+                    if !read_only {
+                        if let Some(save_p) = &pane.save_path {
+                            pane.disk_stamp = DiskStamp::from_path(save_p);
+                        }
+                    }
                     sources.push(spec.reload_source);
                 }
             }
@@ -347,6 +367,7 @@ impl FileDiffTab {
             find_case_sensitive: prefs.find_case_sensitive,
             find_not_found: false,
             status_message: None,
+            pending_modal: None,
             pending_jump_first: false,
         };
         if !tab.is_loading() {
@@ -391,6 +412,10 @@ impl FileDiffTab {
 
     pub fn has_unsaved_changes(&self) -> bool {
         self.panes.iter().any(|p| p.buf.is_dirty())
+    }
+
+    pub fn has_modal_open(&self) -> bool {
+        self.pending_modal.is_some()
     }
 
     pub fn request_focus(&mut self) {
@@ -443,17 +468,70 @@ impl FileDiffTab {
         self.diffmap_cache = [CachedDiffMap::default(), CachedDiffMap::default()];
     }
 
-    fn reload_files(&mut self, ctx: &egui::Context) {
+    fn request_reload(&mut self, ctx: &egui::Context) {
         if self.save_as_rx.is_some() {
             self.status_message = Some("Close the Save As dialog before reloading.".into());
             return;
         }
+        if !self.sources.iter().any(Option::is_some) {
+            return;
+        }
+        if self.has_unsaved_changes() {
+            self.pending_modal = Some(FileDiffModal::ConfirmReload);
+            ctx.request_repaint();
+            return;
+        }
+        self.reload_files(ctx);
+    }
+
+    fn reload_files(&mut self, ctx: &egui::Context) {
         let jobs: Vec<(usize, PaneSource)> = self
             .sources
             .iter()
             .enumerate()
             .filter_map(|(i, s)| s.clone().map(|src| (i, src)))
             .collect();
+        self.reload_jobs(ctx, jobs);
+    }
+
+    fn reload_conflict_panes(&mut self, ctx: &egui::Context, pane_indices: &[usize]) {
+        // Reload from `save_path` first so `--output` panes load the externally modified
+        // output file instead of silently reloading the original input file.
+        let jobs: Vec<(usize, PaneSource)> = pane_indices
+            .iter()
+            .copied()
+            .filter_map(|i| {
+                let src = self
+                    .panes
+                    .get(i)?
+                    .save_path
+                    .clone()
+                    .map(PaneSource::File)
+                    .or_else(|| self.sources.get(i).and_then(Option::clone))?;
+                Some((i, src))
+            })
+            .collect();
+        self.reload_jobs(ctx, jobs);
+    }
+
+    fn reload_jobs(&mut self, ctx: &egui::Context, mut jobs: Vec<(usize, PaneSource)>) {
+        if self.save_as_rx.is_some() {
+            self.status_message = Some("Close the Save As dialog before reloading.".into());
+            return;
+        }
+        // If another load is already in flight, include any other loading panes in the
+        // new batch so replacing `loader_rx` can never strand a pane in `loading = true`.
+        if self.is_loading() {
+            for (i, pane) in self.panes.iter_mut().enumerate() {
+                if pane.loading && !jobs.iter().any(|(idx, _)| *idx == i) {
+                    if let Some(src) = self.sources.get(i).and_then(Option::clone) {
+                        jobs.push((i, src));
+                    } else {
+                        pane.loading = false;
+                    }
+                }
+            }
+        }
         if jobs.is_empty() {
             return;
         }
@@ -463,6 +541,183 @@ impl FileDiffTab {
         }
         self.loader_rx = Some(spawn_file_loader(ctx.clone(), jobs));
         self.status_message = Some("Reloading files...".into());
+    }
+
+    fn build_save_conflict_entries(&self, pane_indices: &[usize]) -> Vec<SaveConflictEntry> {
+        pane_indices
+            .iter()
+            .filter_map(|&idx| self.panes.get(idx).map(|p| (idx, p)))
+            .map(|(pane_idx, pane)| {
+                let path_str = pane
+                    .save_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| pane.label.clone());
+                let reason = match pane.disk_stamp {
+                    DiskStamp::Missing => "created on disk since opening",
+                    DiskStamp::Present(_) => {
+                        if pane
+                            .save_path
+                            .as_ref()
+                            .is_some_and(|p| matches!(DiskStamp::from_path(p), DiskStamp::Missing))
+                        {
+                            "deleted on disk since opening"
+                        } else {
+                            "modified on disk since opening"
+                        }
+                    }
+                    DiskStamp::Untracked => "changed on disk",
+                };
+                SaveConflictEntry {
+                    pane_idx,
+                    headline: format!("{} ({reason})", pane.label),
+                    path_str,
+                }
+            })
+            .collect()
+    }
+
+    pub fn show_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(modal) = self.pending_modal.take() else {
+            return;
+        };
+        let esc_pressed = ctx.input_mut(crate::escape_shortcut_pressed);
+        match modal {
+            FileDiffModal::ConfirmReload => {
+                self.show_reload_confirm_modal(ctx, palette, esc_pressed);
+            }
+            FileDiffModal::ConfirmSaveConflict { entries } => {
+                self.show_save_conflict_modal(ctx, palette, entries, esc_pressed);
+            }
+        }
+    }
+
+    fn show_reload_confirm_modal(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        esc_pressed: bool,
+    ) {
+        let dirty_names: Vec<&str> = self
+            .panes
+            .iter()
+            .filter(|p| p.buf.is_dirty())
+            .map(|p| p.label.as_str())
+            .collect();
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        Window::new("Reload Files")
+            .id(self.id.with("confirm_reload"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Discard unsaved edits and reload from disk?");
+                if !dirty_names.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Modified: {}", dirty_names.join(", ")))
+                            .small()
+                            .color(palette.muted),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Discard & Reload").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            self.reload_files(ctx);
+            self.needs_focus = true;
+            ctx.request_repaint();
+        } else if cancel || !open || esc_pressed {
+            self.needs_focus = true;
+            ctx.request_repaint();
+        } else {
+            self.pending_modal = Some(FileDiffModal::ConfirmReload);
+        }
+    }
+
+    fn show_save_conflict_modal(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        entries: Vec<SaveConflictEntry>,
+        esc_pressed: bool,
+    ) {
+        let mut open = true;
+        let mut overwrite = false;
+        let mut reload = false;
+        let mut cancel = false;
+        Window::new("File Changed on Disk")
+            .id(self.id.with("confirm_save_conflict"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let prompt = if entries.len() == 1 {
+                    "The file has changed on disk since it was loaded in meldrs. Overwriting will discard the external changes."
+                } else {
+                    "One or more files have changed on disk since they were loaded in meldrs. Overwriting will discard the external changes."
+                };
+                ui.label(prompt);
+                for entry in &entries {
+                    ui.label(RichText::new(&entry.headline).strong());
+                    ui.label(RichText::new(&entry.path_str).small().color(palette.muted));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Overwrite").clicked() {
+                        overwrite = true;
+                    }
+                    if ui.button("Reload from Disk").clicked() {
+                        reload = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if overwrite {
+            let mut saved = 0usize;
+            let mut errors = Vec::new();
+            let mut last_saved_idx = None;
+            for entry in &entries {
+                if let Some(pane) = self.panes.get_mut(entry.pane_idx) {
+                    match pane.save() {
+                        Ok(()) => {
+                            saved += 1;
+                            last_saved_idx = Some(entry.pane_idx);
+                        }
+                        Err(err) => errors.push(err),
+                    }
+                }
+            }
+            self.status_message = Some(if !errors.is_empty() {
+                errors.join("; ")
+            } else if saved == 1 {
+                format!("Saved {}", self.panes[last_saved_idx.unwrap()].label)
+            } else {
+                format!("Saved {saved} file(s).")
+            });
+            self.needs_focus = true;
+            ctx.request_repaint();
+        } else if reload {
+            let pane_indices: Vec<usize> = entries.iter().map(|e| e.pane_idx).collect();
+            self.reload_conflict_panes(ctx, &pane_indices);
+            self.needs_focus = true;
+            ctx.request_repaint();
+        } else if cancel || !open || esc_pressed {
+            self.needs_focus = true;
+            ctx.request_repaint();
+        } else {
+            self.pending_modal = Some(FileDiffModal::ConfirmSaveConflict { entries });
+        }
     }
 
     fn poll_background(&mut self) {
@@ -479,11 +734,19 @@ impl FileDiffTab {
                             Ok(outcome) => {
                                 pane.read_only = item.force_read_only || outcome.read_only;
                                 pane.notice = outcome.notice;
+                                pane.disk_stamp = if pane.save_path.as_ref() == pane.path.as_ref() {
+                                    outcome.disk_stamp
+                                } else if let Some(save_p) = &pane.save_path {
+                                    DiskStamp::from_path(save_p)
+                                } else {
+                                    DiskStamp::Untracked
+                                };
                                 pane.set_buffer(outcome.buffer, item.syntax_hint.as_ref());
                             }
                             Err(err) => {
                                 pane.read_only = true;
                                 pane.notice = Some(err);
+                                pane.disk_stamp = DiskStamp::Untracked;
                                 pane.set_buffer(TextBuffer::new(), item.syntax_hint.as_ref());
                             }
                         }
@@ -597,8 +860,12 @@ impl FileDiffTab {
             return;
         }
         let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
-        if self.panes[idx].read_only {
-            self.status_message = Some(format!("{} is read-only.", self.panes[idx].label));
+        if !self.panes[idx].is_editable() {
+            self.status_message = Some(if self.panes[idx].loading {
+                format!("{} is still loading.", self.panes[idx].label)
+            } else {
+                format!("{} is read-only.", self.panes[idx].label)
+            });
             return;
         }
         let prev_seq = self.panes[idx].buf.undo_seq();
@@ -619,8 +886,12 @@ impl FileDiffTab {
             return;
         }
         let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
-        if self.panes[idx].read_only {
-            self.status_message = Some(format!("{} is read-only.", self.panes[idx].label));
+        if !self.panes[idx].is_editable() {
+            self.status_message = Some(if self.panes[idx].loading {
+                format!("{} is still loading.", self.panes[idx].label)
+            } else {
+                format!("{} is read-only.", self.panes[idx].label)
+            });
             return;
         }
         let prev_seq = self.panes[idx].buf.undo_seq();
@@ -695,7 +966,7 @@ impl FileDiffTab {
     }
 
     fn swap_left_and_right_panes(&mut self) {
-        if self.panes.len() < 2 || self.is_loading() {
+        if self.panes.len() < 2 || self.is_loading() || self.has_modal_open() {
             return;
         }
         let right = self.panes.len() - 1;
@@ -848,17 +1119,25 @@ impl FileDiffTab {
                 ui.ctx().request_repaint();
             }
             TabShortcut::FindNext(backwards) => self.run_find(backwards),
-            TabShortcut::Save => self.save_focused(),
+            TabShortcut::Save => {
+                self.save_focused();
+                if self.has_modal_open() {
+                    ui.ctx().request_repaint();
+                }
+            }
             TabShortcut::SaveAs => self.start_save_as(ui.ctx()),
             TabShortcut::SaveAll => {
                 self.save_all();
+                if self.has_modal_open() {
+                    ui.ctx().request_repaint();
+                }
             }
             TabShortcut::OpenExternal => {
                 let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
                 self.open_pane_external(idx, external_editor);
             }
             TabShortcut::StopAction => self.stop_current_action(),
-            TabShortcut::Refresh => self.reload_files(ui.ctx()),
+            TabShortcut::Refresh => self.request_reload(ui.ctx()),
             TabShortcut::StepChange(delta) => {
                 self.step_nav(delta);
                 ui.ctx().request_repaint();
@@ -927,6 +1206,11 @@ impl FileDiffTab {
         }
         if !self.panes[idx].can_save() {
             self.status_message = Some("Focused pane is read-only or has no file path.".into());
+            return;
+        }
+        if self.panes[idx].has_external_disk_change() {
+            let entries = self.build_save_conflict_entries(&[idx]);
+            self.pending_modal = Some(FileDiffModal::ConfirmSaveConflict { entries });
             return;
         }
         match self.panes[idx].save() {
@@ -1021,21 +1305,42 @@ impl FileDiffTab {
     }
 
     /// Attempts to save every dirty writable pane and returns `true` only when
-    /// no unsaved changes remain.
+    /// no unsaved changes remain. Opens a confirmation modal and returns `false`
+    /// if any dirty pane was modified on disk externally.
     pub fn save_all(&mut self) -> bool {
         let mut saved = 0usize;
         let mut errors = Vec::new();
-        for pane in &mut self.panes {
-            if pane.buf.is_dirty() && !pane.loading {
-                if !pane.can_save() {
-                    errors.push(format!("{} cannot be saved", pane.label));
-                    continue;
-                }
-                match pane.save() {
-                    Ok(()) => saved += 1,
-                    Err(err) => errors.push(err),
-                }
+        let mut conflicted = Vec::new();
+        for (idx, pane) in self.panes.iter_mut().enumerate() {
+            if !pane.buf.is_dirty() {
+                continue;
             }
+            if pane.loading {
+                errors.push(format!("{} is still loading", pane.label));
+                continue;
+            }
+            if !pane.can_save() {
+                errors.push(format!("{} cannot be saved", pane.label));
+                continue;
+            }
+            if pane.has_external_disk_change() {
+                conflicted.push(idx);
+                continue;
+            }
+            match pane.save() {
+                Ok(()) => saved += 1,
+                Err(err) => errors.push(err),
+            }
+        }
+        if !conflicted.is_empty() {
+            let entries = self.build_save_conflict_entries(&conflicted);
+            self.pending_modal = Some(FileDiffModal::ConfirmSaveConflict { entries });
+            self.status_message = Some(if !errors.is_empty() {
+                format!("{}; external disk change detected", errors.join("; "))
+            } else {
+                "External disk change detected; confirm overwrite or reload.".into()
+            });
+            return false;
         }
         if !errors.is_empty() {
             self.status_message = Some(errors.join("; "));
@@ -1053,14 +1358,14 @@ impl FileDiffTab {
         self.undo_history
             .iter()
             .rev()
-            .any(|&idx| !self.panes[idx].read_only && self.panes[idx].buf.can_undo())
+            .any(|&idx| self.panes[idx].is_editable() && self.panes[idx].buf.can_undo())
     }
 
     fn can_redo(&self) -> bool {
         self.redo_history
             .iter()
             .rev()
-            .any(|&idx| !self.panes[idx].read_only && self.panes[idx].buf.can_redo())
+            .any(|&idx| self.panes[idx].is_editable() && self.panes[idx].buf.can_redo())
     }
 
     /// Synchronizes the tab-wide chronological undo stack after `pane_idx` is
@@ -1520,7 +1825,9 @@ impl FileDiffTab {
         let focused = self.focused_pane.min(self.panes.len().saturating_sub(1));
         let can_undo = self.can_undo();
         let can_redo = self.can_redo();
-        let can_save = self.panes[focused].can_save() && self.panes[focused].buf.is_dirty();
+        let can_save = !self.panes[focused].loading
+            && self.panes[focused].can_save()
+            && self.panes[focused].buf.is_dirty();
         let any_dirty = self.has_unsaved_changes();
         let has_files = self.sources.iter().any(Option::is_some);
         let any_on_disk = self.panes.iter().any(|p| p.path.is_some());
@@ -1689,14 +1996,22 @@ impl FileDiffTab {
         }
         if save_one {
             self.save_focused();
-            self.needs_focus = true;
+            if self.has_modal_open() {
+                ui.ctx().request_repaint();
+            } else {
+                self.needs_focus = true;
+            }
         }
         if save_as {
             self.start_save_as(ui.ctx());
         }
         if save_all {
             self.save_all();
-            self.needs_focus = true;
+            if self.has_modal_open() {
+                ui.ctx().request_repaint();
+            } else {
+                self.needs_focus = true;
+            }
         }
         if let Some(target) = open_external {
             match target {
@@ -1705,8 +2020,10 @@ impl FileDiffTab {
             }
         }
         if reload {
-            self.reload_files(ui.ctx());
-            self.needs_focus = true;
+            self.request_reload(ui.ctx());
+            if !self.has_modal_open() {
+                self.needs_focus = true;
+            }
         }
         if options_changed {
             self.schedule_diff(Duration::ZERO);
@@ -1720,7 +2037,7 @@ impl FileDiffTab {
         let mut close = false;
         let mut any_input_focused = false;
         let focused_idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
-        let pane_ro = self.panes[focused_idx].read_only;
+        let pane_ro = !self.panes[focused_idx].is_editable();
 
         ui.horizontal(|ui| {
             ui.label(format!("Find in {}:", self.panes[focused_idx].label));
@@ -1867,8 +2184,8 @@ impl FileDiffTab {
         let r_idx = visible_chunk_indices(chunks, right_vis, false);
 
         let active_pc = self.view.active_nav.and_then(|n| self.view.nav_items.get(n).copied());
-        let left_ro = left_pane.read_only;
-        let right_ro = right_pane.read_only;
+        let left_ro = !left_pane.is_editable();
+        let right_ro = !right_pane.is_editable();
         let x0 = rect.left();
         let x1 = rect.right();
 
@@ -2355,6 +2672,7 @@ fn spawn_file_loader(ctx: egui::Context, jobs: Vec<(usize, PaneSource)>) -> Rece
                                 buffer: TextBuffer::new(),
                                 notice: Some(format!("File does not exist yet: {}", path.display())),
                                 read_only: false,
+                                disk_stamp: DiskStamp::Missing,
                             })
                         };
                         LoadedPane {
@@ -2376,6 +2694,7 @@ fn spawn_file_loader(ctx: egui::Context, jobs: Vec<(usize, PaneSource)>) -> Rece
                                 buffer: TextBuffer::new(),
                                 notice: Some(missing_notice),
                                 read_only: true,
+                                disk_stamp: DiskStamp::Untracked,
                             }),
                             Err(err) => Err(err),
                         };
@@ -3207,5 +3526,128 @@ mod tests {
         tab3.view.active_nav = Some(tab3.view.nav_items.len() - 1);
         send_key(&ctx, &mut tab3, &mut prefs, Modifiers::COMMAND, Key::I);
         assert_eq!(tab3.view.active_nav, Some(0));
+    }
+
+    #[test]
+    fn reload_confirms_dirty_edits_and_save_detects_external_disk_changes() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+        std::fs::write(&left_path, "left v1\n").unwrap();
+        std::fs::write(&right_path, "right v1\n").unwrap();
+
+        let specs = vec![
+            PaneSpec {
+                label: "left.txt".into(),
+                path: Some(left_path.clone()),
+                save_path: Some(left_path.clone()),
+                source: PaneSource::File(left_path.clone()),
+                reload_source: None,
+            },
+            PaneSpec {
+                label: "right.txt".into(),
+                path: Some(right_path.clone()),
+                save_path: Some(right_path.clone()),
+                source: PaneSource::File(right_path.clone()),
+                reload_source: None,
+            },
+        ];
+        let mut tab = FileDiffTab::new(
+            &ctx,
+            99,
+            "left.txt | right.txt".into(),
+            specs,
+            &FileDiffSettings::default(),
+            false,
+            Vec::new(),
+            ThemeId::Dark,
+        );
+        for _ in 0..80 {
+            tab.poll_background();
+            if !tab.is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!tab.is_loading());
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "left v1\n");
+
+        // Dirtying pane 0 causes request_reload to open a confirmation modal instead of discarding edits.
+        tab.panes[0].buf.replace_chars(
+            0..4,
+            "EDIT",
+            crate::text_buf::Pos::default(),
+            None,
+            crate::text_buf::EditGroup::Discrete,
+        );
+        assert!(tab.has_unsaved_changes());
+        tab.request_reload(&ctx);
+        assert!(tab.has_modal_open());
+        assert!(!tab.is_loading());
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "EDIT v1\n");
+
+        // Escape dismisses the reload modal without discarding edits.
+        let palette = Palette::dark();
+        let esc = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc.clone(), |ctx| {
+            tab.show_modal(ctx, &palette);
+        });
+        assert!(!tab.has_modal_open());
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "EDIT v1\n");
+
+        // Dirty pane still loading must cause save_all to report an error and return false.
+        tab.panes[0].loading = true;
+        assert!(!tab.save_all());
+        assert!(tab
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("still loading")));
+        tab.panes[0].loading = false;
+
+        // External on-disk change triggers save-conflict modal on both save_focused and save_all.
+        std::fs::write(&left_path, "external change on disk!\n").unwrap();
+        tab.focused_pane = 0;
+        tab.save_focused();
+        assert!(tab.has_modal_open());
+        assert_eq!(
+            std::fs::read_to_string(&left_path).unwrap(),
+            "external change on disk!\n"
+        );
+        let _ = ctx.run(esc.clone(), |ctx| {
+            tab.show_modal(ctx, &palette);
+        });
+        assert!(!tab.has_modal_open());
+
+        assert!(!tab.save_all());
+        assert!(tab.has_modal_open());
+        assert_eq!(
+            std::fs::read_to_string(&left_path).unwrap(),
+            "external change on disk!\n"
+        );
+
+        // When save_path differs from path (--output), reloading a save conflict loads save_path.
+        let out_path = dir.path().join("output.txt");
+        std::fs::write(&out_path, "external output content\n").unwrap();
+        tab.panes[0].save_path = Some(out_path.clone());
+        tab.reload_conflict_panes(&ctx, &[0]);
+        for _ in 0..80 {
+            tab.poll_background();
+            if !tab.is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!tab.is_loading());
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "external output content\n");
     }
 }

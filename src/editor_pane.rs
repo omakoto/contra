@@ -14,7 +14,8 @@ use eframe::egui::{
 
 use crate::syntax::{SyntaxCache, SyntaxRow};
 use crate::text_buf::{
-    char_to_byte_idx, floor_char_boundary, rope_slice_stripped, EditGroup, Pos, TextBuffer,
+    char_to_byte_idx, floor_char_boundary, rope_slice_stripped, DiskStamp, EditGroup, Pos,
+    TextBuffer,
 };
 use crate::theme::{Palette, ThemeId};
 
@@ -25,6 +26,7 @@ const ROW_PAD_Y: f32 = 2.0;
 const MAX_GALLEY_CACHE: usize = 256;
 const MAX_LINE_SEGMENTS_CACHE: usize = 256;
 const INITIAL_WIDTH_SAMPLE_LINES: usize = 4096;
+const WRAP_BLOCK_SIZE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EditorViewOptions {
@@ -61,14 +63,17 @@ impl EditorViewOptions {
     }
 }
 
-/// Caches cumulative visual-row offsets per logical line when hard line wrapping
-/// is enabled. When wrapping is disabled, all coordinate mappings run in O(1)
-/// with no allocation.
+/// Caches per-line visual row counts and a Fenwick tree of block sums when hard
+/// line wrapping is enabled so single-line edits run in O(log(lines / 64)) and
+/// coordinate queries run in O(log(lines / 64) + 64). When wrapping is disabled,
+/// all coordinate mappings run in O(1) with no allocation.
 struct WrapLayout {
     revision: u64,
     wrap_width: Option<usize>,
     tab_width: usize,
-    line_visual_starts: Vec<usize>,
+    line_rows: Vec<u32>,
+    block_tree: Vec<usize>,
+    total_vis_rows: usize,
 }
 
 impl Default for WrapLayout {
@@ -77,7 +82,9 @@ impl Default for WrapLayout {
             revision: 0,
             wrap_width: None,
             tab_width: DEFAULT_EDITOR_TAB_WIDTH,
-            line_visual_starts: Vec::new(),
+            line_rows: Vec::new(),
+            block_tree: Vec::new(),
+            total_vis_rows: 0,
         }
     }
 }
@@ -89,31 +96,82 @@ impl WrapLayout {
         if self.wrap_width == wrap_width
             && self.tab_width == tab_width
             && (wrap_width.is_none()
-                || (self.revision == buf.revision()
-                    && self.line_visual_starts.len() == line_count + 1))
+                || (self.revision == buf.revision() && self.line_rows.len() == line_count))
         {
             return;
         }
+        let Some(width) = wrap_width else {
+            self.revision = buf.revision();
+            self.wrap_width = None;
+            self.tab_width = tab_width;
+            self.line_rows.clear();
+            self.block_tree.clear();
+            self.total_vis_rows = 0;
+            return;
+        };
+
+        let can_incremental = self.wrap_width == wrap_width
+            && self.tab_width == tab_width
+            && !self.line_rows.is_empty()
+            && buf.revision() == self.revision.wrapping_add(1);
+        if can_incremental {
+            if let Some((edit_rev, span)) = buf.last_edit_span() {
+                if edit_rev == buf.revision()
+                    && span.start_line <= span.old_end_line
+                    && span.start_line <= span.new_end_line
+                    && span.old_end_line <= self.line_rows.len()
+                {
+                    let expected_len = self.line_rows.len()
+                        - (span.old_end_line - span.start_line)
+                        + (span.new_end_line - span.start_line);
+                    if expected_len == line_count {
+                        self.revision = buf.revision();
+                        if span.old_end_line == span.new_end_line {
+                            for line in span.start_line..span.new_end_line {
+                                let new_r = line_visual_rows(buf, line, width, tab_width);
+                                let old_r = self.line_rows[line];
+                                if new_r != old_r {
+                                    self.line_rows[line] = new_r;
+                                    let delta = new_r as isize - old_r as isize;
+                                    self.total_vis_rows =
+                                        (self.total_vis_rows as isize + delta) as usize;
+                                    fenwick_add(&mut self.block_tree, line / WRAP_BLOCK_SIZE, delta);
+                                }
+                            }
+                        } else {
+                            let replacement = (span.start_line..span.new_end_line)
+                                .map(|line| line_visual_rows(buf, line, width, tab_width));
+                            self.line_rows
+                                .splice(span.start_line..span.old_end_line, replacement);
+                            let (tree, total) = fenwick_build(&self.line_rows);
+                            self.block_tree = tree;
+                            self.total_vis_rows = total;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
         self.revision = buf.revision();
         self.wrap_width = wrap_width;
         self.tab_width = tab_width;
-        self.line_visual_starts.clear();
-        let Some(width) = wrap_width else {
-            return;
-        };
-        self.line_visual_starts.reserve(line_count + 1);
-        let mut total = 0usize;
-        self.line_visual_starts.push(0);
+        self.line_rows.clear();
+        self.line_rows.reserve(line_count);
         for line in 0..line_count {
-            let vis_len = line_visual_len(buf, line, tab_width);
-            total += vis_len.max(1).div_ceil(width);
-            self.line_visual_starts.push(total);
+            self.line_rows
+                .push(line_visual_rows(buf, line, width, tab_width));
         }
+        let (tree, total) = fenwick_build(&self.line_rows);
+        self.block_tree = tree;
+        self.total_vis_rows = total;
     }
 
     fn clear(&mut self) {
         self.revision = u64::MAX;
-        self.line_visual_starts.clear();
+        self.line_rows.clear();
+        self.block_tree.clear();
+        self.total_vis_rows = 0;
     }
 
     fn sync_current(&mut self, buf: &TextBuffer) {
@@ -130,24 +188,37 @@ impl WrapLayout {
             return 0..1;
         }
         let row_start = self.line_to_visual_start(row, line_count);
-        let row_end = self.line_to_visual_start(row + 1, line_count);
-        let seg_count = row_end.saturating_sub(row_start).max(1);
+        let seg_count = self
+            .line_rows
+            .get(row)
+            .copied()
+            .unwrap_or(1)
+            .max(1) as usize;
         let s0 = visible_vis.start.saturating_sub(row_start).min(seg_count);
         let s1 = visible_vis.end.saturating_sub(row_start).min(seg_count);
         s0..s1.max(s0)
     }
 
     fn total_visual_rows(&self, line_count: usize) -> usize {
-        if self.wrap_width.is_some() && !self.line_visual_starts.is_empty() {
-            *self.line_visual_starts.last().unwrap()
+        if self.wrap_width.is_some() && !self.line_rows.is_empty() {
+            self.total_vis_rows
         } else {
             line_count
         }
     }
 
     fn line_to_visual_start(&self, line: usize, line_count: usize) -> usize {
-        if self.wrap_width.is_some() && !self.line_visual_starts.is_empty() {
-            self.line_visual_starts[line.min(self.line_visual_starts.len() - 1)]
+        if self.wrap_width.is_some() && !self.line_rows.is_empty() {
+            let clamped = line.min(self.line_rows.len());
+            if clamped == self.line_rows.len() {
+                return self.total_vis_rows;
+            }
+            let block = clamped / WRAP_BLOCK_SIZE;
+            let mut sum = fenwick_prefix(&self.block_tree, block);
+            for &r in &self.line_rows[block * WRAP_BLOCK_SIZE..clamped] {
+                sum += r as usize;
+            }
+            sum
         } else {
             line.min(line_count)
         }
@@ -157,14 +228,27 @@ impl WrapLayout {
         if line_count == 0 {
             return (0, 0);
         }
-        if self.wrap_width.is_some() && self.line_visual_starts.len() > 1 {
-            let last_line = (self.line_visual_starts.len() - 2).min(line_count - 1);
-            let total = self.line_visual_starts[last_line + 1];
+        if self.wrap_width.is_some() && !self.line_rows.is_empty() {
+            let max_lines = self.line_rows.len().min(line_count);
+            let total = if max_lines == self.line_rows.len() {
+                self.total_vis_rows
+            } else {
+                self.line_to_visual_start(max_lines, line_count)
+            };
             let clamped = vis_row.min(total.saturating_sub(1));
-            let line = self.line_visual_starts[..=last_line]
-                .partition_point(|&start| start <= clamped)
-                .saturating_sub(1);
-            (line, clamped - self.line_visual_starts[line])
+            let (block, mut acc) = fenwick_find_block(&self.block_tree, clamped);
+            let start = (block * WRAP_BLOCK_SIZE).min(max_lines - 1);
+            let end = ((block + 1) * WRAP_BLOCK_SIZE).min(max_lines);
+            for line in start..end {
+                let rows = self.line_rows[line] as usize;
+                if acc + rows > clamped {
+                    return (line, clamped - acc);
+                }
+                acc += rows;
+            }
+            let last = max_lines - 1;
+            let last_rows = self.line_rows[last] as usize;
+            (last, last_rows.saturating_sub(1))
         } else {
             (vis_row.min(line_count - 1), 0)
         }
@@ -174,15 +258,15 @@ impl WrapLayout {
         if line_count == 0 {
             return 0.0;
         }
-        if self.wrap_width.is_some() && self.line_visual_starts.len() > 1 {
-            let total = *self.line_visual_starts.last().unwrap() as f32;
+        if self.wrap_width.is_some() && !self.line_rows.is_empty() {
+            let total = self.total_vis_rows as f32;
             let v = vis_row_f.clamp(0.0, total);
             if v >= total {
                 return line_count as f32;
             }
             let (line, _) = self.visual_row_to_line(v.floor() as usize, line_count);
-            let start = self.line_visual_starts[line] as f32;
-            let rows = (self.line_visual_starts[line + 1] - self.line_visual_starts[line]).max(1) as f32;
+            let start = self.line_to_visual_start(line, line_count) as f32;
+            let rows = self.line_rows[line].max(1) as f32;
             line as f32 + ((v - start) / rows).clamp(0.0, 1.0)
         } else {
             vis_row_f.clamp(0.0, line_count as f32)
@@ -193,17 +277,17 @@ impl WrapLayout {
         if line_count == 0 {
             return 0.0;
         }
-        if self.wrap_width.is_some() && self.line_visual_starts.len() > 1 {
+        if self.wrap_width.is_some() && !self.line_rows.is_empty() {
             if line_f <= 0.0 {
                 return 0.0;
             }
             if line_f >= line_count as f32 {
-                return *self.line_visual_starts.last().unwrap() as f32;
+                return self.total_vis_rows as f32;
             }
-            let idx = (line_f.floor() as usize).min(self.line_visual_starts.len() - 2);
+            let idx = (line_f.floor() as usize).min(self.line_rows.len() - 1);
             let frac = (line_f - idx as f32).clamp(0.0, 1.0);
-            let start = self.line_visual_starts[idx] as f32;
-            let rows = (self.line_visual_starts[idx + 1] - self.line_visual_starts[idx]) as f32;
+            let start = self.line_to_visual_start(idx, line_count) as f32;
+            let rows = self.line_rows[idx] as f32;
             start + frac * rows
         } else {
             line_f.clamp(0.0, line_count as f32)
@@ -222,6 +306,68 @@ impl WrapLayout {
             .min(line_count);
         start..end
     }
+}
+
+fn line_visual_rows(buf: &TextBuffer, line: usize, wrap_width: usize, tab_width: usize) -> u32 {
+    let vis_len = line_visual_len(buf, line, tab_width);
+    vis_len.max(1).div_ceil(wrap_width).min(u32::MAX as usize) as u32
+}
+
+fn fenwick_build(line_rows: &[u32]) -> (Vec<usize>, usize) {
+    let num_blocks = line_rows.len().div_ceil(WRAP_BLOCK_SIZE);
+    let mut tree = vec![0usize; num_blocks + 1];
+    let mut total = 0usize;
+    for (b, chunk) in line_rows.chunks(WRAP_BLOCK_SIZE).enumerate() {
+        let sum: usize = chunk.iter().map(|&r| r as usize).sum();
+        tree[b + 1] = sum;
+        total += sum;
+    }
+    for i in 1..=num_blocks {
+        let parent = i + (i & i.wrapping_neg());
+        if parent <= num_blocks {
+            tree[parent] += tree[i];
+        }
+    }
+    (tree, total)
+}
+
+fn fenwick_add(tree: &mut [usize], block: usize, delta: isize) {
+    let mut i = block + 1;
+    while i < tree.len() {
+        tree[i] = (tree[i] as isize + delta) as usize;
+        i += i & i.wrapping_neg();
+    }
+}
+
+fn fenwick_prefix(tree: &[usize], block_count: usize) -> usize {
+    let mut sum = 0usize;
+    let mut i = block_count.min(tree.len().saturating_sub(1));
+    while i > 0 {
+        sum += tree[i];
+        i &= i - 1;
+    }
+    sum
+}
+
+/// Returns `(block_idx, prefix_sum_before_block)` for the largest block whose
+/// starting visual row is `<= target`.
+fn fenwick_find_block(tree: &[usize], target: usize) -> (usize, usize) {
+    let n = tree.len().saturating_sub(1);
+    if n == 0 {
+        return (0, 0);
+    }
+    let mut idx = 0usize;
+    let mut acc = 0usize;
+    let mut step = n.next_power_of_two();
+    while step > 0 {
+        let next = idx + step;
+        if next < n && acc + tree[next] <= target {
+            acc += tree[next];
+            idx = next;
+        }
+        step >>= 1;
+    }
+    (idx, acc)
 }
 
 fn tab_advance(vis_col: usize, tab_width: usize) -> usize {
@@ -388,6 +534,7 @@ pub struct EditorPane {
     pub read_only: bool,
     pub notice: Option<String>,
     pub loading: bool,
+    pub disk_stamp: DiskStamp,
     pub cursor: Pos,
     pub anchor: Option<Pos>,
     desired_col: Option<usize>,
@@ -423,6 +570,7 @@ impl EditorPane {
             read_only,
             notice: None,
             loading: false,
+            disk_stamp: DiskStamp::Untracked,
             cursor: Pos::default(),
             anchor: None,
             desired_col: None,
@@ -504,11 +652,28 @@ impl EditorPane {
             .visible_logical_lines(vis_range, self.buf.editor_line_count())
     }
 
+    pub fn is_editable(&self) -> bool {
+        !self.read_only && !self.loading
+    }
+
     pub fn can_save(&self) -> bool {
         !self.read_only && self.save_path.is_some()
     }
 
+    pub fn has_external_disk_change(&self) -> bool {
+        if !self.can_save() || self.loading {
+            return false;
+        }
+        let Some(target) = &self.save_path else {
+            return false;
+        };
+        self.disk_stamp.differs_from_path(target)
+    }
+
     pub fn save(&mut self) -> Result<(), String> {
+        if self.loading {
+            return Err("Pane is still loading".into());
+        }
         if self.read_only {
             return Err("Pane is read-only".into());
         }
@@ -517,7 +682,9 @@ impl EditorPane {
         };
         self.buf
             .save_to_path(&target)
-            .map_err(|err| format!("Failed to save {}: {err}", target.display()))
+            .map_err(|err| format!("Failed to save {}: {err}", target.display()))?;
+        self.disk_stamp = DiskStamp::from_path(&target);
+        Ok(())
     }
 
     /// Saves the pane buffer to `target`. For writable panes this rebinds the
@@ -533,6 +700,7 @@ impl EditorPane {
         self.buf
             .save_to_path(&target)
             .map_err(|err| format!("Failed to save {}: {err}", target.display()))?;
+        self.disk_stamp = DiskStamp::from_path(&target);
         self.label = crate::path_display_name(&target);
         self.path = Some(target.clone());
         self.save_path = Some(target.clone());
@@ -552,7 +720,7 @@ impl EditorPane {
         replacement: &str,
         case_sensitive: bool,
     ) -> bool {
-        if self.read_only {
+        if !self.is_editable() {
             return false;
         }
         let Some((start, end)) = self.selection() else {
@@ -593,7 +761,7 @@ impl EditorPane {
         replacement: &str,
         case_sensitive: bool,
     ) -> usize {
-        if self.read_only {
+        if !self.is_editable() {
             return 0;
         }
         let prev_rev = self.buf.revision();
@@ -627,7 +795,7 @@ impl EditorPane {
     }
 
     pub fn undo(&mut self) -> bool {
-        if self.read_only {
+        if !self.is_editable() {
             return false;
         }
         let step = self.buf.undo();
@@ -635,7 +803,7 @@ impl EditorPane {
     }
 
     pub fn redo(&mut self) -> bool {
-        if self.read_only {
+        if !self.is_editable() {
             return false;
         }
         let step = self.buf.redo();
@@ -666,7 +834,7 @@ impl EditorPane {
     }
 
     pub fn apply_hunk(&mut self, range: Range<usize>, replacement: &str) -> bool {
-        if self.read_only {
+        if !self.is_editable() {
             return false;
         }
         let prev_rev = self.buf.revision();
@@ -869,7 +1037,7 @@ impl EditorPane {
                     m.set_focus_lock_filter(
                         id,
                         EventFilter {
-                            tab: !self.read_only,
+                            tab: self.is_editable(),
                             horizontal_arrows: true,
                             vertical_arrows: true,
                             escape: false,
@@ -1428,7 +1596,7 @@ impl EditorPane {
         let mut page_base_scroll = cur_scroll_y;
         for event in events {
             match event {
-                Event::Text(text) if !self.read_only => {
+                Event::Text(text) if self.is_editable() => {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
                         let group = if clean.chars().count() == 1
@@ -1443,13 +1611,8 @@ impl EditorPane {
                         out.edited = true;
                     }
                 }
-                Event::Paste(text) if !self.read_only => {
-                    let unix = text.replace("\r\n", "\n").replace('\r', "\n");
-                    let normalized = if self.buf.line_ending().as_str() == "\r\n" {
-                        unix.replace('\n', "\r\n")
-                    } else {
-                        unix
-                    };
+                Event::Paste(text) if self.is_editable() => {
+                    let normalized = self.buf.normalize_text_eols(&text);
                     self.insert_text(&normalized, EditGroup::Discrete);
                     out.edited = true;
                 }
@@ -1458,7 +1621,7 @@ impl EditorPane {
                         ui.ctx().copy_text(self.buf.slice_range(a, b));
                     }
                 }
-                Event::Cut if !self.read_only => {
+                Event::Cut if self.is_editable() => {
                     if let Some((a, b)) = self.selection() {
                         ui.ctx().copy_text(self.buf.slice_range(a, b));
                         self.delete_selection();
@@ -1575,12 +1738,12 @@ impl EditorPane {
                 };
                 self.move_cursor(target, mods.shift, true);
             }
-            Key::Enter if !self.read_only => {
+            Key::Enter if self.is_editable() => {
                 let eol = self.buf.line_ending().as_str();
                 self.insert_text(eol, EditGroup::Discrete);
                 out.edited = true;
             }
-            Key::Tab if !self.read_only => {
+            Key::Tab if self.is_editable() => {
                 if view_opts.insert_spaces_for_tabs {
                     let tab_width = view_opts.effective_tab_width();
                     let anchor_pos = self.selection().map_or(self.cursor, |(start, _)| start);
@@ -1593,10 +1756,10 @@ impl EditorPane {
                 }
                 out.edited = true;
             }
-            Key::Backspace if !self.read_only => {
+            Key::Backspace if self.is_editable() => {
                 out.edited |= self.backspace(cmd);
             }
-            Key::Delete if !self.read_only => {
+            Key::Delete if self.is_editable() => {
                 out.edited |= self.delete_forward(cmd);
             }
             _ => {}
@@ -2564,5 +2727,121 @@ mod tests {
         assert_eq!(vis, "a→  b·c");
         assert_eq!(map.raw_to_vis(2), 4);
         assert_eq!(ws_spans.len(), 2);
+    }
+
+    #[test]
+    fn incremental_wrap_layout_matches_full_rebuild_across_blocks_and_edits() {
+        let mut initial = String::new();
+        for i in 0..200 {
+            let repeat = (i % 7) * 5 + 3;
+            initial.push_str(&"x".repeat(repeat));
+            if i % 9 == 0 {
+                initial.push('\t');
+                initial.push_str("tail");
+            }
+            initial.push('\n');
+        }
+        let mut buf = TextBuffer::from_str_content(&initial);
+        let mut layout = WrapLayout::default();
+        let wrap_w = Some(10);
+        let tab_w = 4;
+        layout.sync(&buf, wrap_w, tab_w);
+
+        let verify = |buf: &TextBuffer, layout: &WrapLayout| {
+            let mut reference = WrapLayout::default();
+            reference.sync(buf, wrap_w, tab_w);
+            let lc = buf.editor_line_count();
+            assert_eq!(layout.total_visual_rows(lc), reference.total_visual_rows(lc));
+            for line in 0..=lc {
+                assert_eq!(
+                    layout.line_to_visual_start(line, lc),
+                    reference.line_to_visual_start(line, lc),
+                    "line_to_visual_start mismatch at line {line}"
+                );
+            }
+            for vis in 0..reference.total_visual_rows(lc) {
+                assert_eq!(
+                    layout.visual_row_to_line(vis, lc),
+                    reference.visual_row_to_line(vis, lc),
+                    "visual_row_to_line mismatch at vis {vis}"
+                );
+            }
+        };
+
+        verify(&buf, &layout);
+
+        // Single-line edit crossing wrap width inside block 0 and block 2.
+        let c0 = buf.pos_to_char(Pos { line: 3, col: 0 });
+        buf.replace_chars(c0..c0, "0123456789abcdefghij", Pos::default(), None, EditGroup::Discrete);
+        layout.sync(&buf, wrap_w, tab_w);
+        verify(&buf, &layout);
+
+        let c1 = buf.pos_to_char(Pos { line: 130, col: 2 });
+        buf.replace_chars(c1..c1 + 3, "Z", Pos::default(), None, EditGroup::Discrete);
+        layout.sync(&buf, wrap_w, tab_w);
+        verify(&buf, &layout);
+
+        // Multi-line insertion (Enter / paste) shifting block boundaries.
+        let c2 = buf.pos_to_char(Pos { line: 63, col: 1 });
+        buf.replace_chars(
+            c2..c2,
+            "\nshort\nthis is a much longer wrapped line\n",
+            Pos::default(),
+            None,
+            EditGroup::Discrete,
+        );
+        layout.sync(&buf, wrap_w, tab_w);
+        verify(&buf, &layout);
+
+        // Multi-line deletion merging across block boundary.
+        let d0 = buf.pos_to_char(Pos { line: 62, col: 2 });
+        let d1 = buf.pos_to_char(Pos { line: 67, col: 1 });
+        buf.replace_chars(d0..d1, "", Pos::default(), None, EditGroup::Discrete);
+        layout.sync(&buf, wrap_w, tab_w);
+        verify(&buf, &layout);
+
+        // Undo and redo stay exact incrementally.
+        while buf.undo().is_some() {
+            layout.sync(&buf, wrap_w, tab_w);
+            verify(&buf, &layout);
+        }
+        while buf.redo().is_some() {
+            layout.sync(&buf, wrap_w, tab_w);
+            verify(&buf, &layout);
+        }
+    }
+
+    #[test]
+    fn loading_pane_blocks_all_editing_and_cr_paste_preserves_cr() {
+        let ctx = egui::Context::default();
+        let id = Id::new("test_editor_loading_and_cr");
+        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
+        pane.set_buffer(TextBuffer::from_str_content("a\rb"), None);
+        pane.loading = true;
+        run_pane_frame(&ctx, &mut pane, id, RawInput::default(), true);
+        run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
+        let blocked = RawInput {
+            events: vec![
+                Event::Text("X".into()),
+                Event::Paste("p\nq".into()),
+                key_event(Key::Enter),
+                key_event(Key::Backspace),
+            ],
+            ..Default::default()
+        };
+        let out = run_pane_frame(&ctx, &mut pane, id, blocked, false);
+        assert!(!out.edited);
+        assert_eq!(pane.buf.rope().to_string(), "a\rb");
+        assert!(!pane.apply_hunk(0..1, "nope\r"));
+
+        pane.loading = false;
+        pane.cursor = Pos { line: 0, col: 1 };
+        let paste = RawInput {
+            events: vec![Event::Paste("x\r\ny\nz".into()), key_event(Key::Enter)],
+            ..Default::default()
+        };
+        let out2 = run_pane_frame(&ctx, &mut pane, id, paste, false);
+        assert!(out2.edited);
+        assert_eq!(pane.buf.rope().to_string(), "ax\ry\rz\r\rb");
     }
 }

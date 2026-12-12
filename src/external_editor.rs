@@ -11,6 +11,10 @@ pub struct ExternalEditorConfig {
 
 impl ExternalEditorConfig {
     pub fn open_file(&self, path: &Path, line_one_based: usize) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        if self.use_default_system_editor {
+            return open_with_shell_execute(path);
+        }
         let (program, args) = self.build_command(path, line_one_based)?;
         let mut child = Command::new(&program)
             .args(&args)
@@ -34,8 +38,13 @@ impl ExternalEditorConfig {
         path: &Path,
         line_one_based: usize,
     ) -> Result<(OsString, Vec<OsString>), String> {
+        #[cfg(not(target_os = "windows"))]
         if self.use_default_system_editor {
             return Ok(system_default_command(path));
+        }
+        #[cfg(target_os = "windows")]
+        if self.use_default_system_editor {
+            return Err("Windows default system editor is launched via ShellExecuteW.".into());
         }
         let configured = self.command.trim();
         let fallback_env;
@@ -74,22 +83,61 @@ fn safe_unix_path_arg(path: &Path) -> OsString {
     path.as_os_str().to_os_string()
 }
 
+#[cfg(target_os = "windows")]
+fn open_with_shell_execute(path: &Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    // Invoke ShellExecuteW directly instead of a shell command so metacharacters
+    // such as `&` or `|` in filenames are never interpreted by a command shell.
+    if path.as_os_str().encode_wide().any(|u| u == 0) {
+        return Err(format!(
+            "Refusing to open path containing NUL character: {}",
+            path.display()
+        ));
+    }
+    let to_wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+    let op = to_wide(OsStr::new("open"));
+    let file = to_wide(path.as_os_str());
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to open '{}' with system default editor (ShellExecuteW error {rc})",
+            path.display()
+        ))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 fn system_default_command(path: &Path) -> (OsString, Vec<OsString>) {
     #[cfg(target_os = "macos")]
     {
         (OsString::from("open"), vec![safe_unix_path_arg(path)])
-    }
-    #[cfg(target_os = "windows")]
-    {
-        (
-            OsString::from("cmd"),
-            vec![
-                OsString::from("/C"),
-                OsString::from("start"),
-                OsString::from(""),
-                path.as_os_str().to_os_string(),
-            ],
-        )
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {

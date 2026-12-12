@@ -82,14 +82,16 @@ impl GitVcsTab {
         if !path.exists() {
             self.status_message = Some(format!(
                 "{} does not exist in the working tree.",
-                entry.rel_path
+                entry.rel_path.display()
             ));
             return;
         }
         match external_editor.open_file(&path, 1) {
             Ok(()) => {
-                self.status_message =
-                    Some(format!("Opened {} in external editor.", entry.rel_path));
+                self.status_message = Some(format!(
+                    "Opened {} in external editor.",
+                    entry.rel_path.display()
+                ));
             }
             Err(err) => {
                 self.status_message = Some(err);
