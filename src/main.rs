@@ -244,9 +244,11 @@ fn parse_git_diff_cli(args: &[OsString]) -> Result<GitDiffRequest, String> {
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
-            // Preserve `--` as `git diff`'s pathspec delimiter unless a later `--` is
-            // already present (e.g. `meldrs --git-diff -- -w HEAD -- src/`).
-            if raw_diff_args.is_empty() && args[i + 1..].iter().any(|a| a == "--") {
+            // A leading `--` before any `git diff` arg separates `meldrs` flags from
+            // `git diff` args (e.g. `meldrs --git-diff -- HEAD^..HEAD` as invoked by
+            // `git-meld`); once `git diff` args have started, `--` is forwarded to
+            // `git diff` as its pathspec delimiter.
+            if raw_diff_args.is_empty() {
                 raw_diff_args.extend_from_slice(&args[i + 1..]);
             } else {
                 raw_diff_args.extend_from_slice(&args[i..]);
@@ -471,18 +473,61 @@ mod tests {
             other => panic!("expected Diff mode, got {other:?}"),
         }
 
-        // `meldrs -C <dir> --git-diff -- src/` (no flags before `--`) preserves `["--", "src/"]`.
-        let bare_pathspec_args: Vec<OsString> = vec![
+        // A leading `--` separates meldrs flags from `git diff` args (used by `git-meld` / `gg`
+        // for commit ranges like `meldrs --git-diff -- HEAD^..HEAD`), while a second `--`
+        // passes through to `git diff` as its pathspec delimiter.
+        let run_git_in_dir = |git_args: &[&str]| {
+            let status = Command::new("git")
+                .env("LC_ALL", "C")
+                .arg("-C")
+                .arg(dir.path())
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {git_args:?} failed");
+        };
+        run_git_in_dir(&["config", "user.email", "test@example.com"]);
+        run_git_in_dir(&["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("file.txt"), "v1\n").unwrap();
+        run_git_in_dir(&["add", "file.txt"]);
+        run_git_in_dir(&["commit", "-q", "-m", "c1"]);
+        std::fs::write(dir.path().join("file.txt"), "v2\n").unwrap();
+        run_git_in_dir(&["add", "file.txt"]);
+        run_git_in_dir(&["commit", "-q", "-m", "c2"]);
+
+        let commit_range_args: Vec<OsString> = vec![
             "meldrs".into(),
             "-C".into(),
             dir.path().as_os_str().to_os_string(),
             "--git-diff".into(),
             "--".into(),
+            "HEAD^..HEAD".into(),
+        ];
+        assert!(is_git_diff_invocation(&commit_range_args));
+        let commit_req = parse_git_diff_cli(&commit_range_args).unwrap();
+        assert_eq!(commit_req.left.label(), "HEAD^");
+        assert_eq!(commit_req.right.label(), "HEAD");
+        match &commit_req.mode {
+            GitDiffMode::Diff { raw_diff_args, .. } => {
+                assert_eq!(raw_diff_args, &vec![OsString::from("HEAD^..HEAD")]);
+            }
+            other => panic!("expected Diff mode, got {other:?}"),
+        }
+        let commit_entries = crate::git_vcs::run_git_scan(&commit_req).unwrap();
+        assert_eq!(commit_entries.len(), 1);
+        assert_eq!(commit_entries[0].rel_path, PathBuf::from("file.txt"));
+
+        let explicit_pathspec_args: Vec<OsString> = vec![
+            "meldrs".into(),
+            "-C".into(),
+            dir.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "--".into(),
+            "--".into(),
             "src/".into(),
         ];
-        assert!(is_git_diff_invocation(&bare_pathspec_args));
-        let bare_req = parse_git_diff_cli(&bare_pathspec_args).unwrap();
-        match bare_req.mode {
+        let explicit_req = parse_git_diff_cli(&explicit_pathspec_args).unwrap();
+        match explicit_req.mode {
             GitDiffMode::Diff { raw_diff_args, .. } => {
                 assert_eq!(
                     raw_diff_args,

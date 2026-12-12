@@ -98,7 +98,7 @@ fn validate_git_diff_args(args: &[OsString]) -> Result<(), String> {
         if s.starts_with('-') && s != "-" {
             if s == "--relative" || s.starts_with("--relative=") {
                 return Err(format!(
-                    "git diff flag '{s}' is not supported in meldrs (use '-- <path>' to scope to a subdirectory)."
+                    "git diff flag '{s}' is not supported in meldrs (pass a pathspec such as '.' or '-- -- <path>' to scope to a subdirectory)."
                 ));
             }
             if matches!(
@@ -1255,8 +1255,9 @@ fn run_git_diff_raw(
     validate_git_diff_args(raw_diff_args)?;
 
     // Pin `diff.relative=false` and place `--no-color`, `--no-ext-diff`, and
-    // `--no-relative` after user flags so `--raw` output stays uncolored and
-    // repository-root-relative regardless of user config or `--color` flags.
+    // `--no-relative` before user args so bare pathspecs (without `--`) stay valid
+    // while `diff.relative` / `diff.external` config is neutralized (`validate_git_diff_args`
+    // already rejects `--relative` and `--ext-diff` in `raw_diff_args`).
     let mut cmd = git_command(work_dir);
     cmd.args([
         "-c",
@@ -1264,6 +1265,9 @@ fn run_git_diff_raw(
         "diff",
         "-z",
         "--raw",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-relative",
         "--ignore-submodules",
     ]);
 
@@ -1275,20 +1279,16 @@ fn run_git_diff_raw(
         cmd.arg("--no-renames");
     }
 
-    let mut split_idx = None;
-    for (idx, arg) in raw_diff_args.iter().enumerate() {
-        if arg == "--" {
-            split_idx = Some(idx);
-            break;
-        }
-        if arg == "--no-rename-detection" {
-            continue;
+    let mut after_double_dash = false;
+    for arg in raw_diff_args {
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+            } else if arg == "--no-rename-detection" {
+                continue;
+            }
         }
         cmd.arg(arg);
-    }
-    cmd.args(["--no-color", "--no-ext-diff", "--no-relative"]);
-    if let Some(idx) = split_idx {
-        cmd.args(&raw_diff_args[idx..]);
     }
 
     let output = cmd
@@ -2218,6 +2218,31 @@ mod tests {
         let scoped_entries = run_git_scan(&scoped_req).unwrap();
         assert_eq!(scoped_entries.len(), 1);
         assert_eq!(scoped_entries[0].rel_path, Path::new("sub/a.txt"));
+
+        // Bare pathspecs without `--` (such as `.` or `HEAD sub/a.txt`) must also work.
+        let bare_dot_req = GitDiffRequest::from_diff_cli(
+            root.join("sub"),
+            vec![OsString::from(".")],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let bare_dot_entries = run_git_scan(&bare_dot_req).unwrap();
+        assert_eq!(bare_dot_entries.len(), 1);
+        assert_eq!(bare_dot_entries[0].rel_path, Path::new("sub/a.txt"));
+
+        let rev_and_path_req = GitDiffRequest::from_diff_cli(
+            root.to_path_buf(),
+            vec![OsString::from("HEAD"), OsString::from("sub/a.txt")],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let rev_and_path_entries = run_git_scan(&rev_and_path_req).unwrap();
+        assert_eq!(rev_and_path_entries.len(), 1);
+        assert_eq!(rev_and_path_entries[0].rel_path, Path::new("sub/a.txt"));
 
         assert!(GitDiffRequest::from_diff_cli(
             root.to_path_buf(),
