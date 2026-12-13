@@ -77,6 +77,7 @@ impl ThemeId {
         visuals.selection.stroke = egui::Stroke::new(1.0_f32, palette.editor_text);
         visuals.text_cursor.stroke.color = palette.cursor;
         visuals.error_fg_color = palette.status_error;
+        visuals.hyperlink_color = palette.status_modified;
         visuals.widgets.noninteractive.bg_fill = palette.gutter_bg;
         visuals.widgets.noninteractive.weak_bg_fill = palette.gutter_bg;
         visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, palette.gutter_border);

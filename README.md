@@ -183,12 +183,13 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 
 ## Settings
 
-Open the **Settings** dialog from the top-right tab bar (organized into 5 tabs):
+Open the **Settings** dialog from the top-right tab bar (organized into 6 tabs):
 - **UI**: Pre-made themes (`Dark`, `Light`, `Ocean Light`, `Solarized Dark`, `Solarized Light`, `Eighties Dark`, `Mocha Dark`, `High Contrast Dark`), configurable diff highlight color strength (`Subtle`, `Medium`, `Strong`), and separate font families and sizes (`8–32 pt`) for the **Editor** (monospace), **Tree view** (directory diff and Git status lists), and **UI** (tabs, toolbars, buttons, dialogs) with live previews. Theme, diff color strength, editor font, font size, and syntax highlighting are also selectable from an expandable `UI` toolbar in the diff view.
 - **Editor**: Line numbers on/off (default on), highlight current line (default on), syntax highlighting on/off (default on), show whitespace (`·` for spaces, `→` for tabs; default off), hard line wrapping on/off (default off) with dynamic "Wrap at window width" or configurable fixed wrap width (`10–1000` cols, default `100` — also selectable from the main diff toolbar), tab width (`1–32`, default `8`), insert spaces instead of tabs (default on), and external editor configuration ("Use default system editor" via `xdg-open`, or custom GUI command defaulting to `$VISUAL` / `$EDITOR` with optional `{file}`/`{line}` placeholders, falling back to the system default opener if only a terminal editor is set). Files can be opened externally from each pane header's `Ext` button or the diff toolbar's `Open External` menu.
 - **File Filters**: Configurable Meld-style shell wildcard + brace-expansion filename filter list (`Backups`, `OS-specific metadata`, `Version Control`, `Binaries`, `Media`) applied to directory comparisons and toggleable live from the directory toolbar's `Filters` menu.
 - **Text Filters**: 6 whitespace-ignore modes (`Don't ignore whitespace`, `Ignore trailing whitespace`, `Ignore leading whitespace`, `Ignore leading & trailing whitespace`, `Ignore whitespace changes`, `Ignore all whitespace` — also selectable per tab from the diff toolbar), blank-line change trimming ("Trim blank line differences from the start and end of changes"), and configurable regex text filters with Meld-style capture-group replacement (`CVS/SVN keywords`, `C++ comment`, `C comment`, `All whitespace`, `Leading whitespace`, `Trailing whitespace`, `Script comment`).
 - **Shortcuts**: Searchable reference list of all keyboard shortcuts.
+- **About**: Application version/build profile, license, repository link, platform info, settings file path, and core crate credits.
 
 Preferences are stored automatically at `$XDG_CONFIG_HOME/contra/settings.json` (falling back to `~/.config/contra/settings.json`).
 

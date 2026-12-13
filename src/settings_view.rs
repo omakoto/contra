@@ -29,7 +29,17 @@ enum SettingsTab {
     FileFilters,
     TextFilters,
     Shortcuts,
+    About,
 }
+
+const ABOUT_CREDITS: &[(&str, &str)] = &[
+    ("eframe / egui", "Immediate-mode Rust desktop GUI"),
+    ("ropey", "UTF-8 text rope buffer"),
+    ("imara-diff", "Histogram and Myers line diff engine"),
+    ("syntect", "Sublime Text grammar syntax highlighting"),
+    ("rayon", "Parallel directory comparison"),
+    ("clap / rfd / serde", "CLI parsing, native file dialogs, and settings"),
+];
 
 struct ShortcutEntry {
     keys: &'static str,
@@ -417,6 +427,7 @@ impl SettingsDialog {
                         SettingsTab::Shortcuts,
                         "Shortcuts",
                     );
+                    ui.selectable_value(&mut self.active_tab, SettingsTab::About, "About");
                 });
                 ui.separator();
                 ui.add_space(4.0);
@@ -462,6 +473,9 @@ impl SettingsDialog {
                         SettingsTab::Shortcuts => {
                             interaction =
                                 show_shortcuts_tab(ui, &mut self.shortcut_query, palette);
+                        }
+                        SettingsTab::About => {
+                            show_about_tab(ui, &self.config_path_label, palette);
                         }
                     });
 
@@ -979,6 +993,158 @@ fn show_shortcuts_tab(
         escape_blocked: filter_active,
         editing_settings: false,
     }
+}
+
+const ABOUT_COL_GAP: f32 = 12.0;
+
+fn show_about_row(
+    ui: &mut Ui,
+    left_col_w: f32,
+    right_col_w: f32,
+    add_left: impl FnOnce(&mut Ui) -> egui::Rect,
+    add_right: impl FnOnce(&mut Ui) -> egui::Rect,
+) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let mut left_rect = egui::Rect::NOTHING;
+    let mut right_rect = egui::Rect::NOTHING;
+    let row_resp = ui
+        .horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = ABOUT_COL_GAP;
+            ui.allocate_ui_with_layout(
+                vec2(left_col_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_min_width(left_col_w);
+                    ui.set_max_width(left_col_w);
+                    left_rect = add_left(ui);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(right_col_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_min_width(right_col_w);
+                    ui.set_max_width(right_col_w);
+                    right_rect = add_right(ui);
+                },
+            );
+        })
+        .response;
+    (row_resp.rect, left_rect, right_rect)
+}
+
+fn show_about_tab(
+    ui: &mut Ui,
+    config_path_label: &str,
+    palette: &Palette,
+) -> Vec<(egui::Rect, egui::Rect, egui::Rect)> {
+    let build_profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+
+    egui::Frame::NONE
+        .fill(palette.gutter_bg)
+        .stroke(Stroke::new(1.0_f32, palette.gutter_border))
+        .corner_radius(3.0)
+        .inner_margin(10.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(env!("CARGO_PKG_NAME")).heading().strong());
+                ui.label(
+                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(palette.muted),
+                );
+            });
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(env!("CARGO_PKG_DESCRIPTION")).wrap());
+        });
+
+    let avail_w = ui.available_width().max(260.0);
+    let meta_label_w = (avail_w * 0.28).clamp(96.0, 140.0);
+    let meta_val_w = (avail_w - meta_label_w - ABOUT_COL_GAP).max(140.0);
+    let credit_name_w = (avail_w * 0.36).clamp(110.0, 180.0);
+    let credit_desc_w = (avail_w - credit_name_w - ABOUT_COL_GAP).max(140.0);
+
+    let mut rows = Vec::new();
+    ui.add_space(10.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let version_text = format!("{} ({build_profile})", env!("CARGO_PKG_VERSION"));
+        rows.push(show_about_row(
+            ui,
+            meta_label_w,
+            meta_val_w,
+            |ui| ui.add(egui::Label::new(RichText::new("Version").strong()).wrap()).rect,
+            |ui| ui.add(egui::Label::new(&version_text).wrap()).rect,
+        ));
+        rows.push(show_about_row(
+            ui,
+            meta_label_w,
+            meta_val_w,
+            |ui| ui.add(egui::Label::new(RichText::new("License").strong()).wrap()).rect,
+            |ui| ui.add(egui::Label::new(env!("CARGO_PKG_LICENSE")).wrap()).rect,
+        ));
+        rows.push(show_about_row(
+            ui,
+            meta_label_w,
+            meta_val_w,
+            |ui| ui.add(egui::Label::new(RichText::new("Repository").strong()).wrap()).rect,
+            |ui| ui.hyperlink(env!("CARGO_PKG_REPOSITORY")).rect,
+        ));
+        let platform_text = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
+        rows.push(show_about_row(
+            ui,
+            meta_label_w,
+            meta_val_w,
+            |ui| ui.add(egui::Label::new(RichText::new("Platform").strong()).wrap()).rect,
+            |ui| ui.add(egui::Label::new(&platform_text).wrap()).rect,
+        ));
+        rows.push(show_about_row(
+            ui,
+            meta_label_w,
+            meta_val_w,
+            |ui| {
+                ui.add(egui::Label::new(RichText::new("Settings file").strong()).wrap())
+                    .rect
+            },
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(config_path_label)
+                            .monospace()
+                            .small()
+                            .color(palette.muted),
+                    )
+                    .wrap(),
+                )
+                .rect
+            },
+        ));
+    });
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+    ui.label(RichText::new("Built with").strong());
+    ui.add_space(4.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for &(name, summary) in ABOUT_CREDITS {
+            rows.push(show_about_row(
+                ui,
+                credit_name_w,
+                credit_desc_w,
+                |ui| ui.add(egui::Label::new(RichText::new(name).monospace()).wrap()).rect,
+                |ui| {
+                    ui.add(egui::Label::new(RichText::new(summary).color(palette.muted)).wrap())
+                        .rect
+                },
+            ));
+        }
+    });
+
+    rows
 }
 
 fn show_filter_table(
@@ -1693,6 +1859,98 @@ mod tests {
                         "ui_size={ui_size} row {idx} overlapped previous row: prev_bottom={prev_bottom}, top={}",
                         row_rect.top()
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn about_tab_renders_package_metadata_and_wraps_within_bounds() {
+        assert_eq!(env!("CARGO_PKG_NAME"), "contra");
+        assert!(!env!("CARGO_PKG_VERSION").trim().is_empty());
+        assert!(!env!("CARGO_PKG_DESCRIPTION").trim().is_empty());
+        assert!(!env!("CARGO_PKG_LICENSE").trim().is_empty());
+        assert!(!env!("CARGO_PKG_REPOSITORY").trim().is_empty());
+        assert!(!ABOUT_CREDITS.is_empty());
+        for &(name, summary) in ABOUT_CREDITS {
+            assert!(!name.trim().is_empty());
+            assert!(!summary.trim().is_empty());
+        }
+
+        let long_config_path =
+            "/home/example-user/.config/some-very-long-xdg-directory-name/contra/settings.json";
+        for width in [380.0_f32, 540.0_f32] {
+            for ui_size in [DEFAULT_UI_FONT_SIZE, 22.0_f32, 32.0_f32] {
+                let ctx = egui::Context::default();
+                ThemeId::Light.apply_to_ctx(&ctx);
+                crate::fonts::apply_ui_font_size(&ctx, ui_size);
+                let palette = Palette::for_theme(ThemeId::Light);
+                assert_eq!(
+                    ctx.style().visuals.hyperlink_color,
+                    palette.status_modified
+                );
+
+                // Verify SettingsDialog renders the About tab without deferring persistence.
+                let mut settings = Settings::default();
+                let font_catalog = FontCatalogState::default();
+                let mut dialog = SettingsDialog {
+                    open: true,
+                    active_tab: SettingsTab::About,
+                    config_path_label: long_config_path.into(),
+                    ..SettingsDialog::default()
+                };
+                let mut status = SettingsDialogStatus::default();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        vec2(width + 60.0, 1400.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input.clone(), |ctx| {
+                    status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+                });
+                assert!(!status.defer_persist);
+                assert!(!status.defer_file_filters);
+                assert!(!status.defer_text_filters);
+
+                // Verify every metadata and credit row stays inside the constrained panel width
+                // and never overlaps vertically, even with a long path and 32 pt UI text.
+                let mut panel_rect = egui::Rect::NOTHING;
+                let mut rows = Vec::new();
+                let panel_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        vec2(width, 2000.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(panel_input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        panel_rect = ui.max_rect();
+                        rows = show_about_tab(ui, long_config_path, &palette);
+                    });
+                });
+                assert_eq!(rows.len(), 5 + ABOUT_CREDITS.len());
+                for (idx, &(row_rect, left_rect, right_rect)) in rows.iter().enumerate() {
+                    assert!(
+                        left_rect.right() <= panel_rect.right() + 1.0
+                            && right_rect.right() <= panel_rect.right() + 1.0,
+                        "width={width} ui_size={ui_size} row {idx}: overflowed panel right {}: left={left_rect:?}, right={right_rect:?}",
+                        panel_rect.right()
+                    );
+                    assert!(
+                        left_rect.right() <= right_rect.left() + 0.5,
+                        "width={width} ui_size={ui_size} row {idx}: left col overlapped right col: left={left_rect:?}, right={right_rect:?}"
+                    );
+                    if idx > 0 {
+                        let prev_bottom = rows[idx - 1].0.bottom();
+                        assert!(
+                            row_rect.top() >= prev_bottom - 0.5,
+                            "width={width} ui_size={ui_size} row {idx}: overlapped previous row: prev_bottom={prev_bottom}, top={}",
+                            row_rect.top()
+                        );
+                    }
                 }
             }
         }
