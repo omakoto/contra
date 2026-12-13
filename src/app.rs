@@ -533,6 +533,7 @@ impl ContraApp {
                             spec: git_blob_spec("HEAD:", &rel_path),
                             syntax_hint: abs_path.clone(),
                             missing_notice: "File does not exist in HEAD.".into(),
+                            worktree_match: None,
                         },
                         reload_source: None,
                     },
@@ -1267,6 +1268,7 @@ fn build_git_pane_spec(
     path_in_side: &std::path::Path,
     present: bool,
     syntax_hint: &std::path::Path,
+    worktree_match: Option<PathBuf>,
 ) -> PaneSpec {
     match side {
         GitSide::Worktree => {
@@ -1300,6 +1302,7 @@ fn build_git_pane_spec(
                 spec: git_blob_spec(&prefix, path_in_side),
                 syntax_hint: syntax_hint.to_path_buf(),
                 missing_notice: missing_notice.clone(),
+                worktree_match,
             };
             let (source, reload_source) = if present {
                 (blob_source, None)
@@ -1328,7 +1331,14 @@ fn git_entry_specs(left: &GitSide, right: &GitSide, entry: &GitEntry) -> Vec<Pan
     if entry.kind == GitStatusKind::Conflicted && right.is_worktree() {
         let rel = &entry.rel_path;
         let rel_display = rel.display();
-        let mut merged = build_git_pane_spec(right, &entry.repo_root, rel, entry.right_present, &abs_work);
+        let mut merged = build_git_pane_spec(
+            right,
+            &entry.repo_root,
+            rel,
+            entry.right_present,
+            &abs_work,
+            None,
+        );
         merged.label = format!("MERGED ({rel_display})");
         return vec![
             PaneSpec {
@@ -1340,6 +1350,7 @@ fn git_entry_specs(left: &GitSide, right: &GitSide, entry: &GitEntry) -> Vec<Pan
                     spec: git_blob_spec(":2:", rel),
                     syntax_hint: abs_work.clone(),
                     missing_notice: "No 'ours' stage (:2:) blob.".into(),
+                    worktree_match: None,
                 },
                 reload_source: None,
             },
@@ -1353,6 +1364,7 @@ fn git_entry_specs(left: &GitSide, right: &GitSide, entry: &GitEntry) -> Vec<Pan
                     spec: git_blob_spec(":3:", rel),
                     syntax_hint: abs_work,
                     missing_notice: "No 'theirs' stage (:3:) blob.".into(),
+                    worktree_match: None,
                 },
                 reload_source: None,
             },
@@ -1366,13 +1378,18 @@ fn git_entry_specs(left: &GitSide, right: &GitSide, entry: &GitEntry) -> Vec<Pan
         entry.left_path(),
         entry.left_present,
         &left_hint,
+        None,
     );
+    let right_worktree_match =
+        (!right.is_worktree() && entry.right_present && !entry.right_is_symlink)
+            .then(|| abs_work.clone());
     let right_spec = build_git_pane_spec(
         right,
         &entry.repo_root,
         &entry.rel_path,
         entry.right_present,
         &abs_work,
+        right_worktree_match,
     );
     vec![left_spec, right_spec]
 }
@@ -1561,7 +1578,7 @@ mod tests {
     }
 
     #[test]
-    fn git_entry_specs_keeps_commit_diffs_read_only_and_pairs_renamed_paths() {
+    fn git_entry_specs_pairs_renamed_paths_and_sets_right_worktree_match() {
         let entry = GitEntry {
             repo_root: PathBuf::from("/repo"),
             tree_path: PathBuf::from("src/new.rs"),
@@ -1572,6 +1589,7 @@ mod tests {
             kind: GitStatusKind::Renamed,
             left_present: true,
             right_present: true,
+            right_is_symlink: false,
         };
         let left = GitSide::Tree {
             rev: "abc1234".into(),
@@ -1587,8 +1605,93 @@ mod tests {
         assert!(specs[0].save_path.is_none());
         assert_eq!(specs[1].label, "def5678:src/new.rs");
         assert!(specs[1].save_path.is_none());
-        assert!(matches!(specs[0].source, PaneSource::GitBlob { .. }));
-        assert!(matches!(specs[1].source, PaneSource::GitBlob { .. }));
+        assert!(matches!(
+            specs[0].source,
+            PaneSource::GitBlob {
+                worktree_match: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &specs[1].source,
+            PaneSource::GitBlob {
+                worktree_match: Some(p),
+                ..
+            } if p == std::path::Path::new("/repo/src/new.rs")
+        ));
+
+        // Added files on the right also allow worktree matching (both Tree and Index).
+        let added = GitEntry {
+            repo_root: PathBuf::from("/repo"),
+            tree_path: PathBuf::from("src/added.rs"),
+            rel_path: PathBuf::from("src/added.rs"),
+            orig_path: None,
+            status_code: "A".into(),
+            similarity: None,
+            kind: GitStatusKind::Added,
+            left_present: false,
+            right_present: true,
+            right_is_symlink: false,
+        };
+        let added_specs = git_entry_specs(&left, &GitSide::Index, &added);
+        assert!(matches!(
+            added_specs[0].source,
+            PaneSource::Empty { read_only: true, .. }
+        ));
+        assert!(matches!(
+            &added_specs[1].source,
+            PaneSource::GitBlob {
+                worktree_match: Some(p),
+                ..
+            } if p == std::path::Path::new("/repo/src/added.rs")
+        ));
+
+        // Deleted files and right-side symlinks never set worktree_match.
+        let deleted = GitEntry {
+            repo_root: PathBuf::from("/repo"),
+            tree_path: PathBuf::from("src/gone.rs"),
+            rel_path: PathBuf::from("src/gone.rs"),
+            orig_path: None,
+            status_code: "D".into(),
+            similarity: None,
+            kind: GitStatusKind::Deleted,
+            left_present: true,
+            right_present: false,
+            right_is_symlink: false,
+        };
+        let deleted_specs = git_entry_specs(&left, &right, &deleted);
+        assert!(matches!(
+            deleted_specs[1].source,
+            PaneSource::Empty { read_only: true, .. }
+        ));
+        assert!(matches!(
+            deleted_specs[1].reload_source,
+            Some(PaneSource::GitBlob {
+                worktree_match: None,
+                ..
+            })
+        ));
+
+        let symlink_entry = GitEntry {
+            repo_root: PathBuf::from("/repo"),
+            tree_path: PathBuf::from("link.txt"),
+            rel_path: PathBuf::from("link.txt"),
+            orig_path: None,
+            status_code: "T".into(),
+            similarity: None,
+            kind: GitStatusKind::Modified,
+            left_present: true,
+            right_present: true,
+            right_is_symlink: true,
+        };
+        let sym_specs = git_entry_specs(&left, &right, &symlink_entry);
+        assert!(matches!(
+            sym_specs[1].source,
+            PaneSource::GitBlob {
+                worktree_match: None,
+                ..
+            }
+        ));
     }
 
     #[test]

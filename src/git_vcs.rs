@@ -545,6 +545,9 @@ pub struct GitEntry {
     pub kind: GitStatusKind,
     pub left_present: bool,
     pub right_present: bool,
+    /// `true` when `git diff --raw` reported mode `120000` (symlink) on the right
+    /// side; always `false` for worktree-right `git status` / untracked entries.
+    pub right_is_symlink: bool,
 }
 
 impl GitEntry {
@@ -1336,6 +1339,7 @@ fn append_untracked_entries(
             kind: GitStatusKind::Untracked,
             left_present: false,
             right_present: !is_dir_entry,
+            right_is_symlink: false,
         });
     }
     Ok(())
@@ -1660,6 +1664,7 @@ pub fn parse_porcelain_z(repo_root: &Path, raw: &[u8]) -> Vec<GitEntry> {
             kind,
             left_present,
             right_present,
+            right_is_symlink: false,
         });
     }
     entries
@@ -1718,6 +1723,7 @@ fn parse_diff_raw_z_checked(
             ));
         }
         let is_submodule = fields[0] == "160000" || fields[1] == "160000";
+        let right_is_symlink = fields[1] == "120000";
         let status = fields[4];
 
         let make_tree_path = |rel: &Path| {
@@ -1758,6 +1764,7 @@ fn parse_diff_raw_z_checked(
                         },
                         left_present: true,
                         right_present: true,
+                        right_is_symlink,
                     },
                 );
             }
@@ -1792,6 +1799,7 @@ fn parse_diff_raw_z_checked(
                         kind,
                         left_present,
                         right_present,
+                        right_is_symlink,
                     },
                 );
             }
@@ -1930,6 +1938,7 @@ mod tests {
                 kind: GitStatusKind::Modified,
                 left_present: true,
                 right_present: true,
+                right_is_symlink: false,
             },
             GitEntry {
                 repo_root: root.clone(),
@@ -1941,6 +1950,7 @@ mod tests {
                 kind: GitStatusKind::Untracked,
                 left_present: false,
                 right_present: true,
+                right_is_symlink: false,
             },
             GitEntry {
                 repo_root: root,
@@ -1952,6 +1962,7 @@ mod tests {
                 kind: GitStatusKind::Deleted,
                 left_present: true,
                 right_present: false,
+                right_is_symlink: false,
             },
         ];
         let tree = build_git_tree(&entries);
@@ -2049,6 +2060,7 @@ mod tests {
             kind: GitStatusKind::Modified,
             left_present: true,
             right_present: true,
+            right_is_symlink: false,
         };
         assert!(delete_worktree_entries(&[&dir_entry]).is_err());
         assert!(root.join("src/keep.txt").exists());
@@ -2421,5 +2433,23 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].kind, GitStatusKind::Deleted);
         assert_eq!(entries[0].rel_path, Path::new("gone_file"));
+    }
+
+    #[test]
+    fn parse_diff_raw_z_tracks_right_side_symlink_mode() {
+        let raw = concat!(
+            ":100644 100644 1111111 2222222 M\0reg.txt\0",
+            ":000000 120000 0000000 3333333 A\0new_link\0",
+            ":100644 120000 4444444 5555555 T\0reg_to_link\0",
+            ":120000 100644 6666666 7777777 T\0link_to_reg\0",
+            ":120000 120000 8888888 9999999 R100\0old_link\0renamed_link\0",
+        );
+        let entries = parse_diff_raw_z(Path::new("/repo"), Path::new(""), raw.as_bytes());
+        assert_eq!(entries.len(), 5);
+        assert!(!entries[0].right_is_symlink);
+        assert!(entries[1].right_is_symlink);
+        assert!(entries[2].right_is_symlink);
+        assert!(!entries[3].right_is_symlink);
+        assert!(entries[4].right_is_symlink);
     }
 }

@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::Duration;
@@ -68,6 +70,10 @@ pub enum PaneSource {
         spec: OsString,
         syntax_hint: PathBuf,
         missing_notice: String,
+        /// Optional working-tree path to compare against the loaded blob; when it
+        /// is a regular file with byte-for-byte identical content, the pane binds
+        /// to this working-tree file as editable.
+        worktree_match: Option<PathBuf>,
     },
     Empty {
         notice: Option<String>,
@@ -93,6 +99,7 @@ struct LoadedPane {
     syntax_hint: Option<PathBuf>,
     outcome: Result<LoadOutcome, String>,
     force_read_only: bool,
+    bound_worktree: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -746,6 +753,7 @@ impl FileDiffTab {
             match rx.try_recv() {
                 Ok(loaded) => {
                     self.loader_rx = None;
+                    let mut any_bound_worktree = false;
                     for item in loaded {
                         let pane = &mut self.panes[item.index];
                         pane.loading = false;
@@ -753,6 +761,15 @@ impl FileDiffTab {
                         self.redo_history.retain(|&idx| idx != item.index);
                         match item.outcome {
                             Ok(outcome) => {
+                                if let Some(wt_path) = item.bound_worktree {
+                                    if pane.save_path.is_none() {
+                                        pane.label.push_str(" (Worktree)");
+                                    }
+                                    pane.path = Some(wt_path.clone());
+                                    pane.save_path = Some(wt_path.clone());
+                                    self.sources[item.index] = Some(PaneSource::File(wt_path));
+                                    any_bound_worktree = true;
+                                }
                                 pane.read_only = item.force_read_only || outcome.read_only;
                                 pane.notice = outcome.notice;
                                 pane.disk_stamp = if pane.save_path.as_ref() == pane.path.as_ref() {
@@ -770,6 +787,15 @@ impl FileDiffTab {
                                 pane.disk_stamp = DiskStamp::Untracked;
                                 pane.set_buffer(TextBuffer::new(), item.syntax_hint.as_ref());
                             }
+                        }
+                    }
+                    if any_bound_worktree
+                        && self.panes.len() == 2
+                        && self.panes[self.focused_pane].read_only
+                    {
+                        if let Some(editable_idx) = self.panes.iter().position(|p| !p.read_only) {
+                            self.focused_pane = editable_idx;
+                            self.needs_focus = true;
                         }
                     }
                     self.status_message = None;
@@ -2840,6 +2866,60 @@ fn rasterize_diffmap(
     runs
 }
 
+/// Returns the file's `DiskStamp` when `path` is a regular working-tree file
+/// whose raw bytes match `blob_bytes` identically.
+///
+/// Rejects symlinks, non-regular files, and files modified concurrently during
+/// comparison so the pane only binds to an exact, stable working-tree match.
+fn match_worktree_file(path: &Path, blob_bytes: &[u8]) -> Option<DiskStamp> {
+    let sym_meta = fs::symlink_metadata(path).ok()?;
+    if !sym_meta.file_type().is_file() || sym_meta.len() != blob_bytes.len() as u64 {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() != blob_bytes.len() as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if sym_meta.dev() != meta.dev() || sym_meta.ino() != meta.ino() {
+            return None;
+        }
+    }
+    let stamp = DiskStamp::from_metadata(&meta);
+    let mut buf = [0u8; 64 * 1024];
+    let mut offset = 0usize;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        let end = offset.checked_add(n)?;
+        if end > blob_bytes.len() || buf[..n] != blob_bytes[offset..end] {
+            return None;
+        }
+        offset = end;
+    }
+    if offset != blob_bytes.len() {
+        return None;
+    }
+    let after_meta = file.metadata().ok()?;
+    if DiskStamp::from_metadata(&after_meta) != stamp {
+        return None;
+    }
+    // Re-stat the path itself so an atomic rename/delete/symlink swap after open is rejected.
+    let after_path_meta = fs::symlink_metadata(path).ok()?;
+    if !after_path_meta.file_type().is_file() || DiskStamp::from_metadata(&after_path_meta) != stamp
+    {
+        return None;
+    }
+    Some(stamp)
+}
+
 fn spawn_file_loader(ctx: egui::Context, jobs: Vec<(usize, PaneSource)>) -> Receiver<Vec<LoadedPane>> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
@@ -2865,6 +2945,7 @@ fn spawn_file_loader(ctx: egui::Context, jobs: Vec<(usize, PaneSource)>) -> Rece
                             syntax_hint: Some(path),
                             outcome,
                             force_read_only: false,
+                            bound_worktree: None,
                         }
                     }
                     PaneSource::GitBlob {
@@ -2872,9 +2953,24 @@ fn spawn_file_loader(ctx: egui::Context, jobs: Vec<(usize, PaneSource)>) -> Rece
                         spec,
                         syntax_hint,
                         missing_notice,
+                        worktree_match,
                     } => {
+                        let mut force_read_only = true;
+                        let mut bound_worktree = None;
                         let outcome = match read_git_blob(&repo_root, &spec) {
-                            Ok(Some(bytes)) => Ok(TextBuffer::from_bytes(&bytes)),
+                            Ok(Some(bytes)) => {
+                                let mut outcome = TextBuffer::from_bytes(&bytes);
+                                if !outcome.read_only {
+                                    if let Some(wt_path) = worktree_match {
+                                        if let Some(stamp) = match_worktree_file(&wt_path, &bytes) {
+                                            outcome.disk_stamp = stamp;
+                                            force_read_only = false;
+                                            bound_worktree = Some(wt_path);
+                                        }
+                                    }
+                                }
+                                Ok(outcome)
+                            }
                             Ok(None) => Ok(LoadOutcome {
                                 buffer: TextBuffer::new(),
                                 notice: Some(missing_notice),
@@ -2887,7 +2983,8 @@ fn spawn_file_loader(ctx: egui::Context, jobs: Vec<(usize, PaneSource)>) -> Rece
                             index,
                             syntax_hint: Some(syntax_hint),
                             outcome,
-                            force_read_only: true,
+                            force_read_only,
+                            bound_worktree,
                         }
                     }
                     PaneSource::Empty { .. } => unreachable!("empty pane sources are not queued for async loading"),
@@ -4316,5 +4413,274 @@ mod tests {
         let shrunk_cols = run_at(&mut tab, &mut appearance, 760.0);
         assert_eq!(shrunk_cols, narrow_cols);
         assert_eq!(tab.panes[0].scroll_x, 0.0);
+    }
+
+    fn run_git_test(dir: &Path, args: &[&str]) {
+        #[cfg(windows)]
+        let null_config = "NUL";
+        #[cfg(not(windows))]
+        let null_config = "/dev/null";
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", null_config)
+            .args(args)
+            .status()
+            .expect("git command should run");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn wait_for_tab_load(tab: &mut FileDiffTab) {
+        for _ in 0..200 {
+            tab.poll_background();
+            if !tab.is_loading() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for FileDiffTab background load");
+    }
+
+    #[test]
+    fn git_blob_right_pane_binds_to_matching_worktree_for_edited_new_and_staged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git_test(root, &["init", "-q"]);
+        run_git_test(root, &["config", "user.email", "test@example.com"]);
+        run_git_test(root, &["config", "user.name", "Test"]);
+
+        std::fs::write(root.join("edited.txt"), "v1\n").unwrap();
+        std::fs::write(root.join("diverged.txt"), "base\n").unwrap();
+        std::fs::write(root.join("staged.txt"), "stage base\n").unwrap();
+        std::fs::write(root.join("bin.dat"), b"old\x00bin").unwrap();
+        std::fs::write(root.join("latin1.txt"), b"old\xfftext\n").unwrap();
+        run_git_test(root, &["add", "."]);
+        run_git_test(root, &["commit", "-q", "-m", "initial"]);
+
+        std::fs::write(root.join("edited.txt"), "v2\n").unwrap();
+        std::fs::write(root.join("added.txt"), "brand new\n").unwrap();
+        std::fs::write(root.join("empty.txt"), "").unwrap();
+        std::fs::write(root.join("diverged.txt"), "committed\n").unwrap();
+        std::fs::write(root.join("bin.dat"), b"new\x00bin").unwrap();
+        std::fs::write(root.join("latin1.txt"), b"new\xfftext\n").unwrap();
+        run_git_test(root, &["add", "."]);
+        run_git_test(root, &["commit", "-q", "-m", "second"]);
+
+        // Diverge one file in the working tree and stage another matching the working tree.
+        std::fs::write(root.join("diverged.txt"), "worktree edit\n").unwrap();
+        std::fs::write(root.join("staged.txt"), "staged and matching\n").unwrap();
+        run_git_test(root, &["add", "staged.txt"]);
+
+        let ctx = egui::Context::default();
+        let make_blob_spec = |label: &str, spec: &str, rel: &str, wt_match: bool| PaneSpec {
+            label: label.into(),
+            path: None,
+            save_path: None,
+            source: PaneSource::GitBlob {
+                repo_root: root.to_path_buf(),
+                spec: OsString::from(spec),
+                syntax_hint: root.join(rel),
+                missing_notice: "Missing".into(),
+                worktree_match: wt_match.then(|| root.join(rel)),
+            },
+            reload_source: None,
+        };
+
+        // 1. Edited file matching worktree binds as editable, focuses right pane, saves, and survives reload.
+        let mut edited_tab = FileDiffTab::new(
+            &ctx,
+            201,
+            "edited.txt".into(),
+            vec![
+                make_blob_spec("HEAD~1:edited.txt", "HEAD~1:edited.txt", "edited.txt", false),
+                make_blob_spec("HEAD:edited.txt", "HEAD:edited.txt", "edited.txt", true),
+            ],
+            &FileDiffSettings::default(),
+            false,
+            Vec::new(),
+            ThemeId::Dark,
+        );
+        wait_for_tab_load(&mut edited_tab);
+        assert!(edited_tab.panes[0].read_only);
+        assert!(!edited_tab.panes[1].read_only);
+        assert_eq!(edited_tab.focused_pane, 1);
+        assert_eq!(edited_tab.panes[1].label, "HEAD:edited.txt (Worktree)");
+        assert_eq!(edited_tab.panes[1].save_path.as_deref(), Some(root.join("edited.txt").as_path()));
+        assert!(!edited_tab.panes[1].has_external_disk_change());
+
+        edited_tab.panes[1].buf.replace_chars(
+            0..2,
+            "v3",
+            crate::text_buf::Pos::default(),
+            None,
+            crate::text_buf::EditGroup::Discrete,
+        );
+        assert!(edited_tab.save_all());
+        assert_eq!(std::fs::read_to_string(root.join("edited.txt")).unwrap(), "v3\n");
+
+        // Reload keeps the pane bound to the working tree with the saved content.
+        edited_tab.reload_files(&ctx);
+        wait_for_tab_load(&mut edited_tab);
+        assert!(!edited_tab.panes[1].read_only);
+        assert_eq!(edited_tab.panes[1].label, "HEAD:edited.txt (Worktree)");
+        assert_eq!(edited_tab.panes[1].buf.rope().to_string(), "v3\n");
+
+        // External disk edits are detected via the captured DiskStamp.
+        std::fs::write(root.join("edited.txt"), "external edit\n").unwrap();
+        assert!(edited_tab.panes[1].has_external_disk_change());
+
+        // 2. Newly added file matching worktree also binds as editable.
+        let mut added_tab = FileDiffTab::new(
+            &ctx,
+            202,
+            "added.txt".into(),
+            vec![
+                PaneSpec {
+                    label: "HEAD~1:added.txt".into(),
+                    path: None,
+                    save_path: None,
+                    source: PaneSource::Empty {
+                        notice: Some("File does not exist in HEAD~1.".into()),
+                        read_only: true,
+                    },
+                    reload_source: None,
+                },
+                make_blob_spec("HEAD:added.txt", "HEAD:added.txt", "added.txt", true),
+            ],
+            &FileDiffSettings::default(),
+            false,
+            Vec::new(),
+            ThemeId::Dark,
+        );
+        wait_for_tab_load(&mut added_tab);
+        assert!(added_tab.panes[0].read_only);
+        assert!(!added_tab.panes[1].read_only);
+        assert_eq!(added_tab.focused_pane, 1);
+        assert_eq!(added_tab.panes[1].label, "HEAD:added.txt (Worktree)");
+        added_tab.panes[1].buf.replace_chars(
+            0..5,
+            "BRAND",
+            crate::text_buf::Pos::default(),
+            None,
+            crate::text_buf::EditGroup::Discrete,
+        );
+        assert!(added_tab.save_all());
+        assert_eq!(std::fs::read_to_string(root.join("added.txt")).unwrap(), "BRAND new\n");
+
+        // 3. Staged (--cached) file matching worktree binds as editable, tracks its initial
+        // DiskStamp before any save/reload, and preserves binding across pane swap.
+        let mut staged_tab = FileDiffTab::new(
+            &ctx,
+            203,
+            "staged.txt".into(),
+            vec![
+                make_blob_spec("HEAD:staged.txt", "HEAD:staged.txt", "staged.txt", false),
+                make_blob_spec("INDEX:staged.txt", ":staged.txt", "staged.txt", true),
+            ],
+            &FileDiffSettings::default(),
+            false,
+            Vec::new(),
+            ThemeId::Dark,
+        );
+        wait_for_tab_load(&mut staged_tab);
+        assert!(staged_tab.panes[0].read_only);
+        assert!(!staged_tab.panes[1].read_only);
+        assert_eq!(staged_tab.focused_pane, 1);
+        assert_eq!(staged_tab.panes[1].label, "INDEX:staged.txt (Worktree)");
+        assert!(!staged_tab.panes[1].has_external_disk_change());
+        std::fs::write(root.join("staged.txt"), "external modification\n").unwrap();
+        assert!(staged_tab.panes[1].has_external_disk_change());
+        staged_tab.swap_left_and_right_panes();
+        assert!(!staged_tab.panes[0].read_only);
+        assert!(staged_tab.panes[1].read_only);
+        assert_eq!(staged_tab.focused_pane, 0);
+        assert_eq!(staged_tab.panes[0].label, "INDEX:staged.txt (Worktree)");
+
+        // 4. Empty (0-byte) newly added file matching worktree binds as editable.
+        let mut empty_tab = FileDiffTab::new(
+            &ctx,
+            204,
+            "empty.txt".into(),
+            vec![
+                PaneSpec {
+                    label: "HEAD~1:empty.txt".into(),
+                    path: None,
+                    save_path: None,
+                    source: PaneSource::Empty {
+                        notice: Some("File does not exist in HEAD~1.".into()),
+                        read_only: true,
+                    },
+                    reload_source: None,
+                },
+                make_blob_spec("HEAD:empty.txt", "HEAD:empty.txt", "empty.txt", true),
+            ],
+            &FileDiffSettings::default(),
+            false,
+            Vec::new(),
+            ThemeId::Dark,
+        );
+        wait_for_tab_load(&mut empty_tab);
+        assert!(!empty_tab.panes[1].read_only);
+        assert_eq!(empty_tab.panes[1].label, "HEAD:empty.txt (Worktree)");
+
+        // 5. Diverged file stays read-only, then upgrades to editable on reload once worktree matches.
+        let mut diverged_tab = FileDiffTab::new(
+            &ctx,
+            205,
+            "diverged.txt".into(),
+            vec![
+                make_blob_spec("HEAD~1:diverged.txt", "HEAD~1:diverged.txt", "diverged.txt", false),
+                make_blob_spec("HEAD:diverged.txt", "HEAD:diverged.txt", "diverged.txt", true),
+            ],
+            &FileDiffSettings::default(),
+            false,
+            Vec::new(),
+            ThemeId::Dark,
+        );
+        wait_for_tab_load(&mut diverged_tab);
+        assert!(diverged_tab.panes[1].read_only);
+        assert!(diverged_tab.panes[1].save_path.is_none());
+        assert_eq!(diverged_tab.panes[1].label, "HEAD:diverged.txt");
+
+        std::fs::write(root.join("diverged.txt"), "committed\n").unwrap();
+        diverged_tab.reload_files(&ctx);
+        wait_for_tab_load(&mut diverged_tab);
+        assert!(!diverged_tab.panes[1].read_only);
+        assert_eq!(diverged_tab.panes[1].label, "HEAD:diverged.txt (Worktree)");
+        assert_eq!(diverged_tab.focused_pane, 1);
+
+        // 6. Binary and invalid UTF-8 files matching worktree remain read-only and unbound.
+        for (id, name) in [(206, "bin.dat"), (207, "latin1.txt")] {
+            let mut ro_tab = FileDiffTab::new(
+                &ctx,
+                id,
+                name.into(),
+                vec![
+                    make_blob_spec(&format!("HEAD~1:{name}"), &format!("HEAD~1:{name}"), name, false),
+                    make_blob_spec(&format!("HEAD:{name}"), &format!("HEAD:{name}"), name, true),
+                ],
+                &FileDiffSettings::default(),
+                false,
+                Vec::new(),
+                ThemeId::Dark,
+            );
+            wait_for_tab_load(&mut ro_tab);
+            assert!(ro_tab.panes[1].read_only, "{name} should stay read-only");
+            assert!(ro_tab.panes[1].save_path.is_none(), "{name} should stay unbound");
+            assert_eq!(ro_tab.panes[1].label, format!("HEAD:{name}"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn match_worktree_file_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, "same bytes\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(match_worktree_file(&target, b"same bytes\n").is_some());
+        assert!(match_worktree_file(&link, b"same bytes\n").is_none());
     }
 }

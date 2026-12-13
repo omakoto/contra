@@ -1231,6 +1231,7 @@ mod tests {
             kind,
             left_present,
             right_present,
+            right_is_symlink: false,
         }
     }
 

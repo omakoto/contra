@@ -85,10 +85,13 @@ pub enum DiskStamp {
 }
 
 impl DiskStamp {
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        FileStamp::from_metadata(meta).map_or(Self::Untracked, Self::Present)
+    }
+
     pub fn from_path(path: &Path) -> Self {
         match fs::metadata(path) {
-            Ok(meta) => FileStamp::from_metadata(&meta)
-                .map_or(Self::Untracked, Self::Present),
+            Ok(meta) => Self::from_metadata(&meta),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Self::Missing,
             Err(_) => Self::Untracked,
         }
@@ -228,8 +231,7 @@ impl TextBuffer {
         let meta = file.metadata().ok();
         let disk_stamp = meta
             .as_ref()
-            .and_then(FileStamp::from_metadata)
-            .map_or(DiskStamp::Untracked, DiskStamp::Present);
+            .map_or(DiskStamp::Untracked, DiskStamp::from_metadata);
         // Probe the first 8 KiB before reading the rest so large binary files bail early,
         // and read non-binary streams in a single pass so FIFOs and process substitutions
         // work even when the input contains invalid UTF-8.
