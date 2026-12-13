@@ -865,7 +865,7 @@ impl DiffWorker {
         let (tx, rx) = mpsc::channel();
         let worker_shared = Arc::clone(&shared);
         thread::Builder::new()
-            .name("meldrs-diff".into())
+            .name("contra-diff".into())
             .spawn(move || worker_loop(worker_shared, tx, ctx))
             .expect("failed to spawn diff worker thread");
         Self { shared, rx }

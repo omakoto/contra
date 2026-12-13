@@ -1,4 +1,4 @@
-# meldrs
+# contra
 
 A fast, pure-Rust desktop visual diff and merge tool inspired by Meld, built with `eframe`/`egui` (`glow`) and a custom virtualized `ropey`-backed text editor.
 
@@ -7,7 +7,7 @@ A fast, pure-Rust desktop visual diff and merge tool inspired by Meld, built wit
 - **2-way file diff and merge** with side-by-side virtualized editing, curved cubic Bezier link maps, clickable copy (`→`/`←`) and delete (`×`) chunk actions (placed inline for single-line one-sided hunks), lazy token-level inline diff highlighting, cached outer diffmap overview strips, and piecewise-linear scroll locking.
 - **3-way file diff and merge** with concurrent pairwise diffing (`Left ↔ Middle` and `Middle ↔ Right`), overlapping/touching conflict highlighting on the middle pane (ignoring identical 1-to-1 convergent edits, including under whitespace-ignore mode), symmetric conflict cluster counts, and optional `-o`/`--output` save target for the middle pane.
 - **2-way directory comparison** powered by a cancellable parallel `rayon` walker with symlink safety (follows symlinks to regular files; compares other symlinks by link target without traversing symlinked dirs), Unix hard-link `(dev, ino)` short-circuiting, thread-local 64 KiB chunked byte comparison, an optional size+mtime fast check, configurable shell-glob/brace file filters (filtering `.git` and other VCS directories by default via the `Version Control` preset), lazy one-sided subdirectory expansion, status/name filters backed by descendant status bitmasks, and a virtualized tree view.
-- **Git VCS & native commit diff view** backed by the `git` CLI (`git status --porcelain=v1 -z -uall`, `git diff -z --raw`, and `git cat-file blob`) with **no temporary directory extraction**. Displays changes in a collapsible directory tree with rename/copy pairing, live refresh (`Ctrl+R`/`F5`), working-tree Revert/Delete actions (with Yes/No confirmation defaulting to No), and a right-click context menu. Supports `meldrs <repo>` (status vs. `HEAD`), `meldrs <file>` (`HEAD` vs. working tree), and `meldrs --git-diff` for arbitrary commit ranges (`A..B`, `A...B`), `--cached`/`--staged`, `--include-untracked`, and `--all-submodules`.
+- **Git VCS & native commit diff view** backed by the `git` CLI (`git status --porcelain=v1 -z -uall`, `git diff -z --raw`, and `git cat-file blob`) with **no temporary directory extraction**. Displays changes in a collapsible directory tree with rename/copy pairing, live refresh (`Ctrl+R`/`F5`), working-tree Revert/Delete actions (with Yes/No confirmation defaulting to No), and a right-click context menu. Supports `contra <repo>` (status vs. `HEAD`), `contra <file>` (`HEAD` vs. working tree), and `contra --git-diff` for arbitrary commit ranges (`A..B`, `A...B`), `--cached`/`--staged`, `--include-untracked`, and `--all-submodules`.
 - **Large-file responsiveness**:
   - Background coalescing, debounced `imara-diff` worker (Histogram or Myers, plus configurable whitespace-ignore modes, blank-line trimming, and regex text filters) using generation tags so stale or pre-reload diffs are dropped.
   - O(1) persistent `ropey::Rope` snapshots handed to the worker without copying full buffers on the UI thread.
@@ -21,12 +21,12 @@ A fast, pure-Rust desktop visual diff and merge tool inspired by Meld, built wit
 
 ## How to install
 
-Requires Rust `1.86+` and standard Linux X11/Wayland/OpenGL runtime libraries (`libGL`/`libEGL`, `libxkbcommon`). Cargo installs the binary into `~/.cargo/bin/meldrs`.
+Requires Rust `1.86+` and standard Linux X11/Wayland/OpenGL runtime libraries (`libGL`/`libEGL`, `libxkbcommon`). Cargo installs the binary into `~/.cargo/bin/contra`.
 
 Directly from GitHub:
 
 ```bash
-cargo install --git https://github.com/omakoto/meldrs --locked
+cargo install --git https://github.com/omakoto/contra --locked
 ```
 
 From a local clone:
@@ -41,13 +41,13 @@ cargo install --path . --locked
 cargo build --release
 ```
 
-The release binary is written to `target/release/meldrs`.
+The release binary is written to `target/release/contra`.
 
 ## Usage
 
 ```text
-meldrs [OPTIONS] [PATH]...
-meldrs [-C <DIR>] --git-diff [--repo <DIR>] [--include-untracked] [--all-submodules] [--no-rename-detection] [--] [GIT_DIFF_ARGS...]
+contra [OPTIONS] [PATH]...
+contra [-C <DIR>] --git-diff [--repo <DIR>] [--include-untracked] [--all-submodules] [--no-rename-detection] [--] [GIT_DIFF_ARGS...]
 
 Options:
   -L, --label <LABEL>     Custom pane label (repeatable, matched positionally)
@@ -65,73 +65,73 @@ Examples:
 
 ```bash
 # Empty launcher window
-meldrs
+contra
 
 # 2-way file diff
-meldrs left.rs right.rs
+contra left.rs right.rs
 
 # 3-way file merge writing middle-pane saves to merged.rs
-meldrs local.rs base.rs remote.rs -o merged.rs
+contra local.rs base.rs remote.rs -o merged.rs
 
 # 2-way directory comparison
-meldrs dir_a dir_b
+contra dir_a dir_b
 
 # Git repository status view, single-file diff against HEAD, or native commit/range diff
-meldrs .
-meldrs src/main.rs
-meldrs --git-diff HEAD~1..HEAD
-meldrs --git-diff --include-untracked HEAD
-meldrs --git-diff --all-submodules
+contra .
+contra src/main.rs
+contra --git-diff HEAD~1..HEAD
+contra --git-diff --include-untracked HEAD
+contra --git-diff --all-submodules
 ```
 
 ## Git Integration
 
-Ensure `meldrs` is installed on your `PATH` (for example via `./01-install.sh` into `~/.cargo/bin/meldrs`), or substitute its full binary path below.
+Ensure `contra` is installed on your `PATH` (for example via `./01-install.sh` into `~/.cargo/bin/contra`), or substitute its full binary path below.
 
 ### 1. `git difftool` (recommended)
 
-Keeps plain `git diff` in the terminal and registers `meldrs` for `git difftool`:
+Keeps plain `git diff` in the terminal and registers `contra` for `git difftool`:
 
 ```bash
-git config --global diff.tool meldrs
+git config --global diff.tool contra
 git config --global difftool.prompt false
-git config --global difftool.meldrs.cmd 'meldrs -L "a/$MERGED" -L "b/$MERGED" "$LOCAL" "$REMOTE"'
+git config --global difftool.contra.cmd 'contra -L "a/$MERGED" -L "b/$MERGED" "$LOCAL" "$REMOTE"'
 ```
 
 Equivalent `~/.gitconfig` snippet (double quotes must be backslash-escaped in INI values):
 
 ```ini
 [diff]
-	tool = meldrs
+	tool = contra
 [difftool]
 	prompt = false
-[difftool "meldrs"]
-	cmd = meldrs -L \"a/$MERGED\" -L \"b/$MERGED\" \"$LOCAL\" \"$REMOTE\"
+[difftool "contra"]
+	cmd = contra -L \"a/$MERGED\" -L \"b/$MERGED\" \"$LOCAL\" \"$REMOTE\"
 ```
 
-Directory diff mode (`git difftool -d`) works with Git's default `--symlinks` layout because `meldrs` follows symlinks that target regular files without traversing symlinked directories.
+Directory diff mode (`git difftool -d`) works with Git's default `--symlinks` layout because `contra` follows symlinks that target regular files without traversing symlinked directories.
 
 Optionally, configure `git mergetool` as well:
 
 ```bash
-git config --global merge.tool meldrs
-git config --global mergetool.meldrs.cmd 'meldrs -o "$MERGED" -L "LOCAL" -L "BASE" -L "REMOTE" "$LOCAL" "$BASE" "$REMOTE"'
+git config --global merge.tool contra
+git config --global mergetool.contra.cmd 'contra -o "$MERGED" -L "LOCAL" -L "BASE" -L "REMOTE" "$LOCAL" "$BASE" "$REMOTE"'
 ```
 
 ### 2. `git diff` (`GIT_EXTERNAL_DIFF` / `diff.external`)
 
-`meldrs` does not directly parse Git's 7-argument external diff invocation (`path old-file old-hex old-mode new-file new-hex new-mode`), so wrap it with `sh -c`.
+`contra` does not directly parse Git's 7-argument external diff invocation (`path old-file old-hex old-mode new-file new-hex new-mode`), so wrap it with `sh -c`.
 
 One-off invocation:
 
 ```bash
-GIT_EXTERNAL_DIFF='sh -c '\''exec meldrs -L "a/$1" -L "b/$1" "$2" "$5"'\'' --' git diff
+GIT_EXTERNAL_DIFF='sh -c '\''exec contra -L "a/$1" -L "b/$1" "$2" "$5"'\'' --' git diff
 ```
 
 Global config (overrides terminal `git diff` unless `--no-ext-diff` is passed, and opens changed files sequentially):
 
 ```bash
-git config --global diff.external 'sh -c '\''exec meldrs -L "a/$1" -L "b/$1" "$2" "$5"'\'' --'
+git config --global diff.external 'sh -c '\''exec contra -L "a/$1" -L "b/$1" "$2" "$5"'\'' --'
 ```
 
 ## Shortcuts
@@ -146,7 +146,7 @@ Matches Meld's default accelerators for implemented actions:
 
 ## Syntax Highlighting
 
-No external syntax files are required. `syntect` is compiled with `default-fancy`, embedding Sublime Text's default grammar set and built-in syntax themes paired with each pre-made `meldrs` theme directly in the binary.
+No external syntax files are required. `syntect` is compiled with `default-fancy`, embedding Sublime Text's default grammar set and built-in syntax themes paired with each pre-made `contra` theme directly in the binary.
 
 ## Project Layout
 
@@ -163,7 +163,7 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 - `src/diff_view.rs` — Shared 2- and 3-way diff view, toolbar, find & replace bar, cubic Bezier link map, outer diffmaps, and scroll lock synchronization.
 - `src/dir_diff.rs` / `src/dir_view.rs` — Parallel 2-way directory scanner and virtualized tree UI.
 - `src/git_vcs.rs` / `src/vcs_view.rs` — Async `git` status/diff/blob helpers (including `--git-diff` ranges, submodules, and revert/delete actions) and virtualized tree UI.
-- `src/settings.rs` / `src/settings_view.rs` — XDG JSON settings load/save (`$XDG_CONFIG_HOME/meldrs/settings.json`, fallback `~/.config/meldrs/settings.json`) and live Settings dialog.
+- `src/settings.rs` / `src/settings_view.rs` — XDG JSON settings load/save (`$XDG_CONFIG_HOME/contra/settings.json`, fallback `~/.config/contra/settings.json`) and live Settings dialog.
 - `src/theme.rs` — Pre-made color themes and harmonized `egui` visuals.
 
 ## Known Gaps & Limitations
@@ -179,7 +179,7 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
   - Non-Git VCS backends and interactive hunk staging are not implemented.
   - **TODO**: Revisit optionally making the right pane editable (bound to the working-tree file) during historical commit-to-commit or `--cached` diffs when the file's content in that revision is byte-for-byte identical to the current working tree (currently historical/staged diffs are strictly read-only).
 - **Meld CLI parity**: Flags such as `--newtab`, `--auto-compare`, `--auto-merge`, `--comparison-file`, and `--diff` are not implemented.
-- **Runtime GUI verification**: Initial implementation was verified with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release`, and `meldrs --help`; interactive desktop rendering and scrolling should be exercised manually across X11/Wayland setups.
+- **Runtime GUI verification**: Initial implementation was verified with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release`, and `contra --help`; interactive desktop rendering and scrolling should be exercised manually across X11/Wayland setups.
 
 ## Settings
 
@@ -190,5 +190,5 @@ Open the **Settings** dialog from the top-right tab bar (organized into 5 tabs):
 - **Text Filters**: 6 whitespace-ignore modes (`Don't ignore whitespace`, `Ignore trailing whitespace`, `Ignore leading whitespace`, `Ignore leading & trailing whitespace`, `Ignore whitespace changes`, `Ignore all whitespace` — also selectable per tab from the diff toolbar), blank-line change trimming ("Trim blank line differences from the start and end of changes"), and configurable regex text filters with Meld-style capture-group replacement (`CVS/SVN keywords`, `C++ comment`, `C comment`, `All whitespace`, `Leading whitespace`, `Trailing whitespace`, `Script comment`).
 - **Shortcuts**: Searchable reference list of all keyboard shortcuts.
 
-Preferences are stored automatically at `$XDG_CONFIG_HOME/meldrs/settings.json` (falling back to `~/.config/meldrs/settings.json`).
+Preferences are stored automatically at `$XDG_CONFIG_HOME/contra/settings.json` (falling back to `~/.config/contra/settings.json`).
 

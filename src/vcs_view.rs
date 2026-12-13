@@ -373,8 +373,8 @@ impl GitVcsTab {
         let left = self.request.left.clone();
         let ctx_clone = ctx.clone();
         let thread_name = match kind {
-            GitConfirmKind::Revert => "meldrs-git-revert",
-            GitConfirmKind::Delete => "meldrs-git-delete",
+            GitConfirmKind::Revert => "contra-git-revert",
+            GitConfirmKind::Delete => "contra-git-delete",
         };
         let (tx, rx) = mpsc::channel();
         match thread::Builder::new()

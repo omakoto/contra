@@ -150,7 +150,7 @@ pub fn spawn_dir_scan(
     let cancel_bg = Arc::clone(&cancel);
 
     thread::Builder::new()
-        .name("meldrs-dir-scan".into())
+        .name("contra-dir-scan".into())
         .spawn(move || {
             let started = Instant::now();
             let nodes = match scan_pair(
@@ -920,7 +920,7 @@ fn next_temp_sibling_name(kind: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!(".meldrs-{kind}-{pid}-{seq}")
+    format!(".contra-{kind}-{pid}-{seq}")
 }
 
 fn allocate_unused_sibling_path(dir: &Path, kind: &str) -> Result<PathBuf, String> {
@@ -1303,7 +1303,7 @@ mod tests {
             for entry in fs::read_dir(base.path()).unwrap() {
                 let name = entry.unwrap().file_name();
                 assert!(
-                    !name.to_string_lossy().starts_with(".meldrs-"),
+                    !name.to_string_lossy().starts_with(".contra-"),
                     "leftover temp entry: {:?}",
                     name
                 );

@@ -682,9 +682,9 @@ impl FileDiffTab {
             .open(&mut open)
             .show(ctx, |ui| {
                 let prompt = if entries.len() == 1 {
-                    "The file has changed on disk since it was loaded in meldrs. Overwriting will discard the external changes."
+                    "The file has changed on disk since it was loaded in contra. Overwriting will discard the external changes."
                 } else {
-                    "One or more files have changed on disk since they were loaded in meldrs. Overwriting will discard the external changes."
+                    "One or more files have changed on disk since they were loaded in contra. Overwriting will discard the external changes."
                 };
                 ui.label(prompt);
                 for entry in &entries {
@@ -1285,7 +1285,7 @@ impl FileDiffTab {
             let (tx, rx) = mpsc::channel();
             let ctx_clone = ctx.clone();
             if let Err(err) = thread::Builder::new()
-                .name("meldrs-save-as".into())
+                .name("contra-save-as".into())
                 .spawn(move || {
                     let _ = tx.send(build_dialog().save_file());
                     ctx_clone.request_repaint();
@@ -1559,7 +1559,7 @@ impl FileDiffTab {
         match external_editor.open_file(&path, line) {
             Ok(()) => {
                 self.status_message = Some(if dirty {
-                    format!("Opened {label} in external editor (note: unsaved edits in meldrs)")
+                    format!("Opened {label} in external editor (note: unsaved edits in contra)")
                 } else {
                     format!("Opened {label} in external editor")
                 });
@@ -2843,7 +2843,7 @@ fn rasterize_diffmap(
 fn spawn_file_loader(ctx: egui::Context, jobs: Vec<(usize, PaneSource)>) -> Receiver<Vec<LoadedPane>> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
-        .name("meldrs-loader".into())
+        .name("contra-loader".into())
         .spawn(move || {
             let results = jobs
                 .into_par_iter()

@@ -58,7 +58,7 @@ fn scan_short_flag_cluster(s: &str) -> Result<bool, String> {
                 format!("'-{ch}' (in '{s}')")
             };
             return Err(format!(
-                "git diff flag {label} changes diff output format and is not supported in meldrs."
+                "git diff flag {label} changes diff output format and is not supported in contra."
             ));
         }
         if matches!(ch, 'R' | 'c' | 'm' | '0' | '1' | '2' | '3') {
@@ -68,7 +68,7 @@ fn scan_short_flag_cluster(s: &str) -> Result<bool, String> {
                 format!("'-{ch}' (in '{s}')")
             };
             return Err(format!(
-                "git diff flag {label} changes compared diff sides and is not supported in meldrs."
+                "git diff flag {label} changes compared diff sides and is not supported in contra."
             ));
         }
         if matches!(ch, 'S' | 'G' | 'O' | 'I' | 'l') {
@@ -98,7 +98,7 @@ fn validate_git_diff_args(args: &[OsString]) -> Result<(), String> {
         if s.starts_with('-') && s != "-" {
             if s == "--relative" || s.starts_with("--relative=") {
                 return Err(format!(
-                    "git diff flag '{s}' is not supported in meldrs (pass a pathspec such as '.' or '-- -- <path>' to scope to a subdirectory)."
+                    "git diff flag '{s}' is not supported in contra (pass a pathspec such as '.' or '-- -- <path>' to scope to a subdirectory)."
                 ));
             }
             if matches!(
@@ -140,7 +140,7 @@ fn validate_git_diff_args(args: &[OsString]) -> Result<(), String> {
                 || s.starts_with("--output-indicator-")
             {
                 return Err(format!(
-                    "git diff flag '{s}' changes diff output format and is not supported in meldrs."
+                    "git diff flag '{s}' changes diff output format and is not supported in contra."
                 ));
             }
             if matches!(
@@ -156,7 +156,7 @@ fn validate_git_diff_args(args: &[OsString]) -> Result<(), String> {
             ) || s.starts_with("--diff-merges=")
             {
                 return Err(format!(
-                    "git diff flag '{s}' changes compared diff sides and is not supported in meldrs."
+                    "git diff flag '{s}' changes compared diff sides and is not supported in contra."
                 ));
             }
             if !s.starts_with("--") {
@@ -205,9 +205,9 @@ impl GitSide {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitDiffMode {
-    /// Working-tree `git status --porcelain=v1 -z -uall` (`meldrs <repo>`).
+    /// Working-tree `git status --porcelain=v1 -z -uall` (`contra <repo>`).
     Status,
-    /// Explicit `git diff` invocation (`meldrs --git-diff ...`).
+    /// Explicit `git diff` invocation (`contra --git-diff ...`).
     Diff {
         work_dir: PathBuf,
         raw_diff_args: Vec<OsString>,
@@ -1083,7 +1083,7 @@ pub fn repo_relative_path(repo_root: &Path, file_path: &Path) -> Result<PathBuf,
 pub fn spawn_git_scan(ctx: egui::Context, request: GitDiffRequest) -> Receiver<GitScanResult> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
-        .name("meldrs-git-scan".into())
+        .name("contra-git-scan".into())
         .spawn(move || {
             let started = Instant::now();
             let header_summary = resolve_header_summary(&request);

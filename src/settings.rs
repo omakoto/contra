@@ -271,7 +271,7 @@ impl Settings {
             },
             Err(err) => {
                 eprintln!(
-                    "meldrs: warning: {err}; using defaults and leaving existing settings file untouched"
+                    "contra: warning: {err}; using defaults and leaving existing settings file untouched"
                 );
                 LoadedSettings {
                     settings: Self::default(),
@@ -323,7 +323,7 @@ impl Settings {
     }
 
     /// Applies only the fields changed between `before` and `after` onto `self`
-    /// so concurrent `meldrs` instances preserve each other's unrelated edits.
+    /// so concurrent `contra` instances preserve each other's unrelated edits.
     pub fn merge_diff(&mut self, before: &Self, after: &Self) {
         let Self {
             theme,
@@ -511,7 +511,7 @@ fn settings_path_from(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathB
                 .filter(|p| p.is_absolute())
                 .map(|p| p.join(".config"))
         })?;
-    Some(base.join("meldrs").join("settings.json"))
+    Some(base.join("contra").join("settings.json"))
 }
 
 #[cfg(test)]
@@ -661,11 +661,11 @@ mod tests {
         let rel = OsStr::new("relative/dir");
         assert_eq!(
             settings_path_from(Some(xdg), Some(home)),
-            Some(PathBuf::from("/xdg/meldrs/settings.json"))
+            Some(PathBuf::from("/xdg/contra/settings.json"))
         );
         assert_eq!(
             settings_path_from(Some(rel), Some(home)),
-            Some(PathBuf::from("/home/alice/.config/meldrs/settings.json"))
+            Some(PathBuf::from("/home/alice/.config/contra/settings.json"))
         );
         assert_eq!(settings_path_from(None, Some(rel)), None);
         assert_eq!(settings_path_from(None, None), None);

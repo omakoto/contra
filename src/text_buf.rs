@@ -1209,7 +1209,7 @@ fn create_sibling_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".meldrs-tmp-{pid}-{seq}"));
+        let candidate = dir.join(format!(".contra-tmp-{pid}-{seq}"));
         match OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,

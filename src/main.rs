@@ -23,7 +23,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use eframe::egui;
 
-use crate::app::{LaunchTarget, MeldApp};
+use crate::app::{ContraApp, LaunchTarget};
 use crate::git_vcs::GitDiffRequest;
 use crate::settings::{Settings, MIN_WINDOW_SIZE};
 
@@ -236,7 +236,7 @@ pub fn scroll_row_into_view(
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "meldrs", version, about = "Fast Rust visual diff and merge tool")]
+#[command(name = "contra", version, about = "Fast Rust visual diff and merge tool")]
 struct Cli {
     /// Custom pane label (repeatable, matched positionally to input paths).
     #[arg(short = 'L', long = "label", value_name = "LABEL")]
@@ -307,7 +307,7 @@ fn strip_os_prefix(arg: &OsStr, prefix: &[u8]) -> Option<OsString> {
 
 /// Parses `--git-diff` mode directly from raw OS arguments so hyphenated `git diff`
 /// flags (such as `-w`, `-C`, `--cached`, or `--diff-filter=M`) pass through untouched.
-/// Short `-C <DIR>` / `-C<DIR>` is treated as `meldrs`'s repository path flag only when
+/// Short `-C <DIR>` / `-C<DIR>` is treated as `contra`'s repository path flag only when
 /// it appears before `--git-diff` (matching `git -C <dir> diff -C ...`), while `--repo`
 /// is accepted anywhere before `--`.
 fn parse_git_diff_cli(args: &[OsString]) -> Result<GitDiffRequest, String> {
@@ -322,8 +322,8 @@ fn parse_git_diff_cli(args: &[OsString]) -> Result<GitDiffRequest, String> {
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
-            // A leading `--` before any `git diff` arg separates `meldrs` flags from
-            // `git diff` args (e.g. `meldrs --git-diff -- HEAD^..HEAD` as invoked by
+            // A leading `--` before any `git diff` arg separates `contra` flags from
+            // `git diff` args (e.g. `contra --git-diff -- HEAD^..HEAD` as invoked by
             // `git-meld`); once `git diff` args have started, `--` is forwarded to
             // `git diff` as its pathspec delimiter.
             if raw_diff_args.is_empty() {
@@ -415,7 +415,7 @@ fn main() -> ExitCode {
         match parse_git_diff_cli(&raw_args) {
             Ok(req) => LaunchTarget::GitDiff(req),
             Err(err) => {
-                eprintln!("meldrs: {err}");
+                eprintln!("contra: {err}");
                 return ExitCode::from(2);
             }
         }
@@ -426,13 +426,13 @@ fn main() -> ExitCode {
             || cli.no_rename_detection
             || cli.repo.is_some()
         {
-            eprintln!("meldrs: --include-untracked, --all-submodules, --no-rename-detection, and -C/--repo require --git-diff.");
+            eprintln!("contra: --include-untracked, --all-submodules, --no-rename-detection, and -C/--repo require --git-diff.");
             return ExitCode::from(2);
         }
         match LaunchTarget::from_cli(cli.paths, cli.labels, cli.output) {
             Ok(target) => target,
             Err(err) => {
-                eprintln!("meldrs: {err}");
+                eprintln!("contra: {err}");
                 return ExitCode::from(2);
             }
         }
@@ -441,18 +441,18 @@ fn main() -> ExitCode {
     let loaded_settings = Settings::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("meldrs")
+            .with_title("contra")
             .with_inner_size(loaded_settings.settings.window_size)
             .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
     };
 
     match eframe::run_native(
-        "meldrs",
+        "contra",
         options,
         Box::new(move |cc| {
             let base_scale = dpi::detect_base_scale(cc);
-            Ok(Box::new(MeldApp::new(
+            Ok(Box::new(ContraApp::new(
                 &cc.egui_ctx,
                 target,
                 loaded_settings,
@@ -462,7 +462,7 @@ fn main() -> ExitCode {
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("meldrs: failed to start window: {err}");
+            eprintln!("contra: failed to start window: {err}");
             ExitCode::FAILURE
         }
     }
@@ -487,7 +487,7 @@ mod tests {
         assert!(st.success());
 
         // Help after `--git-diff` falls back to clap help instead of `git diff --help`.
-        let help_args: Vec<OsString> = ["meldrs", "--git-diff", "--help"]
+        let help_args: Vec<OsString> = ["contra", "--git-diff", "--help"]
             .into_iter()
             .map(OsString::from)
             .collect();
@@ -496,7 +496,7 @@ mod tests {
         // `-C <dir>` before `--git-diff` selects the repository directory, and `-w` before
         // `--git-diff` is forwarded into `raw_diff_args`.
         let args: Vec<OsString> = vec![
-            "meldrs".into(),
+            "contra".into(),
             "-C".into(),
             dir.path().as_os_str().to_os_string(),
             "-w".into(),
@@ -525,7 +525,7 @@ mod tests {
         // `--repo <dir>` after `--git-diff` selects the repository directory, while `-C`
         // and `-C50%` after `--git-diff` are forwarded to `git diff` for copy detection.
         let copy_args: Vec<OsString> = vec![
-            "meldrs".into(),
+            "contra".into(),
             "--git-diff".into(),
             "--repo".into(),
             dir.path().as_os_str().to_os_string(),
@@ -551,8 +551,8 @@ mod tests {
             other => panic!("expected Diff mode, got {other:?}"),
         }
 
-        // A leading `--` separates meldrs flags from `git diff` args (used by `git-meld` / `gg`
-        // for commit ranges like `meldrs --git-diff -- HEAD^..HEAD`), while a second `--`
+        // A leading `--` separates contra flags from `git diff` args (used by `git-meld` / `gg`
+        // for commit ranges like `contra --git-diff -- HEAD^..HEAD`), while a second `--`
         // passes through to `git diff` as its pathspec delimiter.
         let run_git_in_dir = |git_args: &[&str]| {
             let status = Command::new("git")
@@ -574,7 +574,7 @@ mod tests {
         run_git_in_dir(&["commit", "-q", "-m", "c2"]);
 
         let commit_range_args: Vec<OsString> = vec![
-            "meldrs".into(),
+            "contra".into(),
             "-C".into(),
             dir.path().as_os_str().to_os_string(),
             "--git-diff".into(),
@@ -596,7 +596,7 @@ mod tests {
         assert_eq!(commit_entries[0].rel_path, PathBuf::from("file.txt"));
 
         let explicit_pathspec_args: Vec<OsString> = vec![
-            "meldrs".into(),
+            "contra".into(),
             "-C".into(),
             dir.path().as_os_str().to_os_string(),
             "--git-diff".into(),
@@ -617,13 +617,13 @@ mod tests {
 
         // Empty `--repo=`, non-existent `-C`, and missing `-C` argument before `--git-diff`
         // fail at CLI parse time.
-        let empty_repo: Vec<OsString> = ["meldrs", "--git-diff", "--repo="]
+        let empty_repo: Vec<OsString> = ["contra", "--git-diff", "--repo="]
             .into_iter()
             .map(OsString::from)
             .collect();
         assert!(parse_git_diff_cli(&empty_repo).is_err());
 
-        let missing_c_arg: Vec<OsString> = ["meldrs", "-C", "--git-diff"]
+        let missing_c_arg: Vec<OsString> = ["contra", "-C", "--git-diff"]
             .into_iter()
             .map(OsString::from)
             .collect();
@@ -631,7 +631,7 @@ mod tests {
 
         let bad_dir = dir.path().join("does_not_exist");
         let bad_repo: Vec<OsString> = vec![
-            "meldrs".into(),
+            "contra".into(),
             "-C".into(),
             bad_dir.into_os_string(),
             "--git-diff".into(),

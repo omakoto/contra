@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build (if needed) and launch the release meldrs binary, forwarding all arguments while preserving the caller's working directory.
+# Build (if needed) and launch the release contra binary, forwarding all arguments while preserving the caller's working directory.
 
 set -euo pipefail
 

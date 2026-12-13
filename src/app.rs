@@ -195,7 +195,7 @@ const MIN_EFFECTIVE_ZOOM: f32 = 0.2;
 const MAX_EFFECTIVE_ZOOM: f32 = 5.0;
 const USER_ZOOM_STEP: f32 = 0.1;
 
-pub struct MeldApp {
+pub struct ContraApp {
     next_id: u64,
     tabs: Vec<TabEntry>,
     active: usize,
@@ -220,7 +220,7 @@ pub struct MeldApp {
     is_maximized: bool,
 }
 
-impl MeldApp {
+impl ContraApp {
     pub fn new(
         ctx: &egui::Context,
         initial: LaunchTarget,
@@ -247,7 +247,7 @@ impl MeldApp {
         for slot in FontSlot::ALL {
             if let Some(family) = loaded.settings.font_family(slot).as_deref() {
                 if let Err(err) = font_state.load_slot(slot, Some(family), None) {
-                    eprintln!("meldrs: warning: {err}");
+                    eprintln!("contra: warning: {err}");
                     settings_dialog.set_font_error(slot, Some(err));
                 }
             }
@@ -393,7 +393,7 @@ impl MeldApp {
                 self.saved_settings = self.settings.clone();
                 self.window_size_dirty = false;
             }
-            Err(err) => eprintln!("meldrs: warning: {err}"),
+            Err(err) => eprintln!("contra: warning: {err}"),
         }
     }
 
@@ -931,7 +931,7 @@ fn show_confirm_dialog(
     choice
 }
 
-impl eframe::App for MeldApp {
+impl eframe::App for ContraApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
@@ -1172,7 +1172,7 @@ fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter: bool) -> O
     ui.add_space(24.0);
     ui.vertical_centered(|ui| {
         ui.set_max_width(560.0);
-        ui.heading("meldrs — New Comparison");
+        ui.heading("contra — New Comparison");
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.selectable_value(&mut state.mode, LauncherMode::TwoWayFile, "2-way File");
@@ -1413,13 +1413,13 @@ mod tests {
     }
 
     #[test]
-    fn meld_app_initializes_zoom_factor_to_base_scale() {
+    fn contra_app_initializes_zoom_factor_to_base_scale() {
         let ctx = egui::Context::default();
         let loaded = LoadedSettings {
             settings: Settings::default(),
             load_failed: false,
         };
-        let _app = MeldApp::new(&ctx, LaunchTarget::Empty, loaded, 1.5);
+        let _app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.5);
         assert_eq!(ctx.zoom_factor(), 1.5);
         assert!(!ctx.options(|o| o.zoom_with_keyboard));
 
@@ -1429,7 +1429,7 @@ mod tests {
                 settings: Settings::default(),
                 load_failed: false,
             };
-            let _app = MeldApp::new(&ctx, LaunchTarget::Empty, loaded, invalid);
+            let _app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, invalid);
             assert_eq!(ctx.zoom_factor(), 1.0);
         }
     }
@@ -1441,9 +1441,9 @@ mod tests {
             settings: Settings::default(),
             load_failed: false,
         };
-        let mut app = MeldApp::new(&ctx, LaunchTarget::Empty, loaded, 1.5);
+        let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.5);
 
-        let send_ctrl_key = |ctx: &egui::Context, app: &mut MeldApp, key: Key| {
+        let send_ctrl_key = |ctx: &egui::Context, app: &mut ContraApp, key: Key| {
             let input = egui::RawInput {
                 events: vec![egui::Event::Key {
                     key,
@@ -1481,7 +1481,7 @@ mod tests {
             settings: Settings::default(),
             load_failed: false,
         };
-        let mut app = MeldApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+        let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
         let id2 = app.alloc_id();
         app.push_tab(id2, Tab::Launcher(LauncherState::default()));
         let id3 = app.alloc_id();
@@ -1489,7 +1489,7 @@ mod tests {
         let ids: Vec<u64> = app.tabs.iter().map(|t| t.id).collect();
         assert_eq!(app.active, 2);
 
-        let send = |ctx: &egui::Context, app: &mut MeldApp, modifiers: Modifiers, key: Key| {
+        let send = |ctx: &egui::Context, app: &mut ContraApp, modifiers: Modifiers, key: Key| {
             let input = egui::RawInput {
                 events: vec![egui::Event::Key {
                     key,
@@ -1600,7 +1600,7 @@ mod tests {
         let right_path = dir.path().join("right.txt");
 
         let ctx = egui::Context::default();
-        let mut app = MeldApp::new(
+        let mut app = ContraApp::new(
             &ctx,
             LaunchTarget::Files {
                 paths: vec![left_path, right_path],
@@ -1613,7 +1613,7 @@ mod tests {
             },
             1.0,
         );
-        let run_frame = |ctx: &egui::Context, app: &mut MeldApp, events: Vec<egui::Event>| {
+        let run_frame = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,

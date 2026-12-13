@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and install the meldrs binary into Cargo's bin directory (~/.cargo/bin).
+# Build and install the contra binary into Cargo's bin directory (~/.cargo/bin).
 
 set -euo pipefail
 

@@ -391,7 +391,7 @@ impl SettingsDialog {
         let mut interaction = SectionInteraction::default();
 
         Window::new("Settings")
-            .id(Id::new("meldrs_settings_window"))
+            .id(Id::new("contra_settings_window"))
             .collapsible(false)
             .resizable(false)
             .default_width(580.0)

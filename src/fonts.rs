@@ -11,10 +11,10 @@ use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, Ui};
 
 use crate::settings::{DEFAULT_UI_FONT_SIZE, MIN_FONT_SIZE};
 
-const CUSTOM_MONO_FONT_KEY: &str = "meldrs_user_mono";
-const CUSTOM_TREE_FONT_KEY: &str = "meldrs_user_tree";
-const CUSTOM_UI_FONT_KEY: &str = "meldrs_user_ui";
-const TREE_FONT_FAMILY: &str = "meldrs_tree";
+const CUSTOM_MONO_FONT_KEY: &str = "contra_user_mono";
+const CUSTOM_TREE_FONT_KEY: &str = "contra_user_tree";
+const CUSTOM_UI_FONT_KEY: &str = "contra_user_ui";
+const TREE_FONT_FAMILY: &str = "contra_tree";
 const FC_NUL_FORMAT: &str = "%{index}\\0%{family}\\0%{style}\\0%{file}\\0";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,7 +255,7 @@ pub fn tree_arrow_width(ui: &Ui, font: &FontId) -> f32 {
 pub fn spawn_font_scan(ctx: egui::Context) -> Receiver<Result<FontCatalog, String>> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
-        .name("meldrs-font-scan".into())
+        .name("contra-font-scan".into())
         .spawn(move || {
             let result = (|| {
                 let monospace = query_fc_list(":mono:scalable=true:color=false")?;
