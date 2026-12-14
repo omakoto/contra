@@ -278,6 +278,7 @@ pub struct FileDiffTab {
     status_message: Option<String>,
     pending_modal: Option<FileDiffModal>,
     pending_jump_first: bool,
+    paths_rebound: bool,
 }
 
 impl FileDiffTab {
@@ -397,6 +398,7 @@ impl FileDiffTab {
             status_message: None,
             pending_modal: None,
             pending_jump_first: false,
+            paths_rebound: false,
         };
         if !tab.is_loading() {
             tab.schedule_diff(Duration::ZERO);
@@ -1336,6 +1338,7 @@ impl FileDiffTab {
             Ok(rebound) => {
                 if rebound {
                     self.sources[pane_idx] = Some(PaneSource::File(target));
+                    self.paths_rebound = true;
                     self.rebuild_title();
                     self.status_message = Some(format!("Saved {}", self.panes[pane_idx].label));
                 } else {
@@ -1623,6 +1626,18 @@ impl FileDiffTab {
 
     pub fn is_ui_toolbar_open(&self) -> bool {
         self.ui_toolbar_open
+    }
+
+    /// Returns `true` once after a writable pane is rebound to a new file path via Save As.
+    pub fn take_paths_rebound(&mut self) -> bool {
+        std::mem::take(&mut self.paths_rebound)
+    }
+
+    pub fn pane_paths(&self) -> Vec<PathBuf> {
+        self.panes
+            .iter()
+            .filter_map(|p| p.path.clone())
+            .collect()
     }
 
     pub fn set_status_message(&mut self, msg: impl Into<String>) {

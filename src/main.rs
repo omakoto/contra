@@ -439,9 +439,10 @@ fn main() -> ExitCode {
     };
 
     let loaded_settings = Settings::load();
+    let initial_title = target.window_title();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("contra")
+            .with_title(initial_title)
             .with_inner_size(loaded_settings.settings.window_size)
             .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use eframe::egui::{
     self, Align, Button, CentralPanel, Key, Layout, Modifiers, RichText, TextEdit, TopBottomPanel,
@@ -103,11 +103,37 @@ impl LaunchTarget {
             _ => Err("Expected 0 to 3 paths.".into()),
         }
     }
+
+    pub fn window_title(&self) -> String {
+        let cwd = std::env::current_dir().ok();
+        let home = home_dir();
+        self.window_title_with_env(cwd.as_deref(), home.as_deref())
+    }
+
+    fn window_title_with_env(&self, cwd: Option<&Path>, home: Option<&Path>) -> String {
+        let dir = match self {
+            Self::Empty => None,
+            Self::Files { paths, .. } => common_parent_of_files(paths, cwd),
+            Self::Dirs { left, right } => {
+                let norm = [normalize_path(left, cwd), normalize_path(right, cwd)];
+                common_parent_of_dirs(&norm)
+            }
+            Self::GitRepo(root) | Self::GitFile { repo_root: root, .. } => {
+                Some(normalize_path(root, cwd))
+            }
+            Self::GitDiff(req) => Some(normalize_path(&req.repo_root, cwd)),
+        };
+        format_window_title(dir.as_deref(), home)
+    }
 }
 
 struct TabEntry {
     id: u64,
     kind: Tab,
+    window_title: String,
+    /// When `true`, `window_title` is pinned to a Git repository root and is not
+    /// recomputed from individual pane paths after Save As.
+    fixed_window_title: bool,
 }
 
 enum Tab {
@@ -191,6 +217,7 @@ struct PrefsSnapshot {
     git_vcs: GitVcsSettings,
 }
 
+const BASE_WINDOW_TITLE: &str = "contra";
 const MIN_EFFECTIVE_ZOOM: f32 = 0.2;
 const MAX_EFFECTIVE_ZOOM: f32 = 5.0;
 const USER_ZOOM_STEP: f32 = 0.1;
@@ -218,6 +245,7 @@ pub struct ContraApp {
     allow_close: bool,
     is_fullscreen: bool,
     is_maximized: bool,
+    last_window_title: String,
 }
 
 impl ContraApp {
@@ -288,8 +316,10 @@ impl ContraApp {
             allow_close: false,
             is_fullscreen: false,
             is_maximized: false,
+            last_window_title: String::new(),
         };
         app.open_target(ctx, initial);
+        app.last_window_title = app.active_window_title().to_owned();
         app
     }
 
@@ -432,9 +462,40 @@ impl ContraApp {
         id
     }
 
-    fn push_tab(&mut self, id: u64, kind: Tab) {
-        self.tabs.push(TabEntry { id, kind });
+    fn push_tab(&mut self, id: u64, kind: Tab, window_title: String, fixed_window_title: bool) {
+        self.tabs.push(TabEntry {
+            id,
+            kind,
+            window_title,
+            fixed_window_title,
+        });
         self.active = self.tabs.len() - 1;
+    }
+
+    fn push_launcher_tab(&mut self) {
+        let id = self.alloc_id();
+        self.push_tab(
+            id,
+            Tab::Launcher(LauncherState::default()),
+            BASE_WINDOW_TITLE.into(),
+            true,
+        );
+    }
+
+    fn active_window_title(&self) -> &str {
+        self.tabs
+            .get(self.active)
+            .map_or(BASE_WINDOW_TITLE, |entry| entry.window_title.as_str())
+    }
+
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let title = self.active_window_title();
+        if title != self.last_window_title {
+            let owned = title.to_owned();
+            self.last_window_title = owned.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(owned));
+            ctx.request_repaint();
+        }
     }
 
     fn has_modal_open(&self) -> bool {
@@ -449,8 +510,11 @@ impl ContraApp {
 
     fn open_target(&mut self, ctx: &egui::Context, target: LaunchTarget) {
         let id = self.alloc_id();
+        let window_title = target.window_title();
         match target {
-            LaunchTarget::Empty => self.push_tab(id, Tab::Launcher(LauncherState::default())),
+            LaunchTarget::Empty => {
+                self.push_tab(id, Tab::Launcher(LauncherState::default()), window_title, true)
+            }
             LaunchTarget::Files {
                 paths,
                 labels,
@@ -493,7 +557,7 @@ impl ContraApp {
                 }
                 let title = names.join(" | ");
                 let tab = self.new_file_diff_tab(ctx, id, title, specs);
-                self.push_tab(id, Tab::FileDiff(Box::new(tab)));
+                self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, false);
             }
             LaunchTarget::Dirs { left, right } => {
                 let tab = DirDiffTab::new(
@@ -504,16 +568,16 @@ impl ContraApp {
                     &self.settings.dir_diff,
                     &self.settings.file_filters,
                 );
-                self.push_tab(id, Tab::DirDiff(Box::new(tab)));
+                self.push_tab(id, Tab::DirDiff(Box::new(tab)), window_title, true);
             }
             LaunchTarget::GitRepo(root) => {
                 let req = GitDiffRequest::status(root);
                 let tab = GitVcsTab::new(ctx, id, req, &self.settings.git_vcs);
-                self.push_tab(id, Tab::GitVcs(Box::new(tab)));
+                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
             }
             LaunchTarget::GitDiff(request) => {
                 let tab = GitVcsTab::new(ctx, id, request, &self.settings.git_vcs);
-                self.push_tab(id, Tab::GitVcs(Box::new(tab)));
+                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
             }
             LaunchTarget::GitFile {
                 repo_root,
@@ -546,13 +610,20 @@ impl ContraApp {
                     },
                 ];
                 let tab = self.new_file_diff_tab(ctx, id, format!("HEAD <> {rel_display}"), specs);
-                self.push_tab(id, Tab::FileDiff(Box::new(tab)));
+                self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, true);
             }
         }
     }
 
     fn open_dir_action(&mut self, ctx: &egui::Context, action: DirOpenAction) {
         let id = self.alloc_id();
+        let present_paths: Vec<PathBuf> = action
+            .left
+            .iter()
+            .chain(action.right.iter())
+            .cloned()
+            .collect();
+        let window_title = window_title_for_files(&present_paths);
         let rel = action.rel_path.display().to_string();
         let make_spec = |opt: Option<PathBuf>, side_tag: &str| -> PaneSpec {
             match opt {
@@ -577,16 +648,17 @@ impl ContraApp {
         };
         let specs = vec![make_spec(action.left, "L"), make_spec(action.right, "R")];
         let tab = self.new_file_diff_tab(ctx, id, rel, specs);
-        self.push_tab(id, Tab::FileDiff(Box::new(tab)));
+        self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, false);
     }
 
     fn open_git_action(&mut self, ctx: &egui::Context, action: GitOpenAction) {
         let id = self.alloc_id();
         let GitOpenAction { left, right, entry } = action;
+        let window_title = window_title_for_dir(&entry.repo_root);
         let title = entry.tree_path.display().to_string();
         let specs = git_entry_specs(&left, &right, &entry);
         let tab = self.new_file_diff_tab(ctx, id, title, specs);
-        self.push_tab(id, Tab::FileDiff(Box::new(tab)));
+        self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, true);
     }
 
     fn request_close_tab(&mut self, index: usize) {
@@ -657,8 +729,7 @@ impl ContraApp {
         match action {
             Some(WinAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Some(WinAction::NewTab) => {
-                let id = self.alloc_id();
-                self.push_tab(id, Tab::Launcher(LauncherState::default()));
+                self.push_launcher_tab();
             }
             Some(WinAction::CloseTab) => self.request_close_tab(self.active),
             Some(WinAction::ToggleFullscreen) => {
@@ -738,12 +809,7 @@ impl ContraApp {
         }
         self.tabs.remove(index);
         if self.tabs.is_empty() {
-            let id = self.alloc_id();
-            self.tabs.push(TabEntry {
-                id,
-                kind: Tab::Launcher(LauncherState::default()),
-            });
-            self.active = 0;
+            self.push_launcher_tab();
         } else if index < self.active {
             self.active -= 1;
         } else if self.active >= self.tabs.len() {
@@ -805,8 +871,7 @@ impl ContraApp {
             self.request_close_tab(idx);
         }
         if add_launcher {
-            let id = self.alloc_id();
-            self.push_tab(id, Tab::Launcher(LauncherState::default()));
+            self.push_launcher_tab();
         }
     }
 
@@ -1010,7 +1075,10 @@ impl eframe::App for ContraApp {
                                 editor_view_opts,
                                 &external_editor,
                                 tab_shortcuts_enabled,
-                            )
+                            );
+                            if file_tab.take_paths_rebound() && !entry.fixed_window_title {
+                                entry.window_title = window_title_for_files(&file_tab.pane_paths());
+                            }
                         }
                         Tab::DirDiff(dir_tab) => {
                             dir_action = dir_tab.show(
@@ -1159,6 +1227,7 @@ impl eframe::App for ContraApp {
         }
         self.show_unsaved_dialog(ctx);
         self.handle_zoom_shortcuts(ctx);
+        self.sync_window_title(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1394,6 +1463,143 @@ fn git_entry_specs(left: &GitSide, right: &GitSide, entry: &GitEntry) -> Vec<Pan
     vec![left_spec, right_spec]
 }
 
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
+/// Lexically resolves `path` against `cwd` (when relative) and collapses `.` / `..`
+/// components without requiring the path to exist on disk or dereferencing symlinks.
+fn normalize_path(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => parts.push(comp),
+            },
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                parts.push(comp);
+            }
+        }
+    }
+    if parts.is_empty() {
+        PathBuf::from(".")
+    } else {
+        parts.iter().collect()
+    }
+}
+
+fn common_parent_of_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    fn components_of(p: &Path) -> Vec<Component<'_>> {
+        p.components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect()
+    }
+    let mut iter = dirs.iter();
+    let first = iter.next()?;
+    let mut prefix = components_of(first);
+    let mut all_relative_non_parent =
+        !matches!(prefix.first(), Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir));
+    for dir in iter {
+        let comps = components_of(dir);
+        if matches!(
+            comps.first(),
+            Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
+        ) {
+            all_relative_non_parent = false;
+        }
+        let common_len = prefix
+            .iter()
+            .zip(comps.iter())
+            .take_while(|(a, b)| **a == **b)
+            .count();
+        prefix.truncate(common_len);
+        if prefix.is_empty() && !all_relative_non_parent {
+            return None;
+        }
+    }
+    if prefix.is_empty() {
+        all_relative_non_parent.then(|| PathBuf::from("."))
+    } else {
+        Some(prefix.iter().collect())
+    }
+}
+
+fn common_parent_of_files(paths: &[PathBuf], cwd: Option<&Path>) -> Option<PathBuf> {
+    let parents: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| {
+            let norm = normalize_path(p, cwd);
+            let parent = norm.parent().unwrap_or(&norm);
+            if parent.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                parent.to_path_buf()
+            }
+        })
+        .collect();
+    common_parent_of_dirs(&parents)
+}
+
+fn format_window_title(dir: Option<&Path>, home: Option<&Path>) -> String {
+    let Some(dir) = dir else {
+        return BASE_WINDOW_TITLE.into();
+    };
+    let display = if let Some(home) = home.filter(|h| h.is_absolute()) {
+        let norm_home = normalize_path(home, None);
+        if norm_home.parent().is_some() {
+            if let Ok(rel) = dir.strip_prefix(&norm_home) {
+                if rel.as_os_str().is_empty() {
+                    "~".into()
+                } else {
+                    Path::new("~").join(rel).display().to_string()
+                }
+            } else {
+                dir.display().to_string()
+            }
+        } else {
+            dir.display().to_string()
+        }
+    } else {
+        dir.display().to_string()
+    };
+    format!("{BASE_WINDOW_TITLE} [{display}]")
+}
+
+fn window_title_for_dir(dir: &Path) -> String {
+    let cwd = std::env::current_dir().ok();
+    let home = home_dir();
+    let norm = normalize_path(dir, cwd.as_deref());
+    format_window_title(Some(&norm), home.as_deref())
+}
+
+fn window_title_for_files(paths: &[PathBuf]) -> String {
+    let cwd = std::env::current_dir().ok();
+    let home = home_dir();
+    let dir = common_parent_of_files(paths, cwd.as_deref());
+    format_window_title(dir.as_deref(), home.as_deref())
+}
+
 fn patterns_eq(current: &[&str], applied: &[String]) -> bool {
     current.len() == applied.len()
         && current
@@ -1499,10 +1705,8 @@ mod tests {
             load_failed: false,
         };
         let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
-        let id2 = app.alloc_id();
-        app.push_tab(id2, Tab::Launcher(LauncherState::default()));
-        let id3 = app.alloc_id();
-        app.push_tab(id3, Tab::Launcher(LauncherState::default()));
+        app.push_launcher_tab();
+        app.push_launcher_tab();
         let ids: Vec<u64> = app.tabs.iter().map(|t| t.id).collect();
         assert_eq!(app.active, 2);
 
@@ -1785,5 +1989,242 @@ mod tests {
         // Confirm the pane actually had focus and accepts ordinary text on the next frame.
         run_frame(&ctx, &mut app, vec![egui::Event::Text("q".into())]);
         assert!(app.tabs[0].kind.has_unsaved());
+    }
+
+    #[test]
+    fn window_title_formats_git_repo_and_nearest_common_parent_dirs() {
+        let cwd = Path::new("/home/omakoto/src/meldrs");
+        let home = Path::new("/home/omakoto");
+
+        assert_eq!(
+            LaunchTarget::Empty.window_title_with_env(Some(cwd), Some(home)),
+            "contra"
+        );
+        assert_eq!(
+            LaunchTarget::GitRepo(PathBuf::from("/home/omakoto/src/meldrs"))
+                .window_title_with_env(Some(cwd), Some(home)),
+            "contra [~/src/meldrs]"
+        );
+        assert_eq!(
+            LaunchTarget::GitDiff(GitDiffRequest::status(PathBuf::from("/android/main/f/b")))
+                .window_title_with_env(Some(cwd), Some(home)),
+            "contra [/android/main/f/b]"
+        );
+        assert_eq!(
+            LaunchTarget::GitFile {
+                repo_root: PathBuf::from("/home/omakoto"),
+                rel_path: PathBuf::from("notes.txt"),
+                abs_path: PathBuf::from("/home/omakoto/notes.txt"),
+                label: None,
+            }
+            .window_title_with_env(Some(cwd), Some(home)),
+            "contra [~]"
+        );
+
+        // Sibling directories inside and outside HOME (avoiding false prefix match on home name).
+        assert_eq!(
+            LaunchTarget::Dirs {
+                left: PathBuf::from("."),
+                right: PathBuf::from("../other"),
+            }
+            .window_title_with_env(Some(cwd), Some(home)),
+            "contra [~/src]"
+        );
+        assert_eq!(
+            LaunchTarget::Dirs {
+                left: PathBuf::from("/home/omakoto2/a"),
+                right: PathBuf::from("/home/omakoto2/b"),
+            }
+            .window_title_with_env(Some(cwd), Some(home)),
+            "contra [/home/omakoto2]"
+        );
+
+        // Files in same dir, nested subdirs, 3-way, and sharing only root `/`.
+        assert_eq!(
+            LaunchTarget::Files {
+                paths: vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")],
+                labels: Vec::new(),
+                output: None,
+            }
+            .window_title_with_env(Some(cwd), Some(home)),
+            "contra [~/src/meldrs]"
+        );
+        assert_eq!(
+            LaunchTarget::Files {
+                paths: vec![
+                    PathBuf::from("/home/omakoto/proj/src/a.rs"),
+                    PathBuf::from("/home/omakoto/proj/tests/b.rs"),
+                    PathBuf::from("/home/omakoto/proj/benches/c.rs"),
+                ],
+                labels: Vec::new(),
+                output: None,
+            }
+            .window_title_with_env(Some(cwd), Some(home)),
+            "contra [~/proj]"
+        );
+        assert_eq!(
+            LaunchTarget::Files {
+                paths: vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/var/b.txt")],
+                labels: Vec::new(),
+                output: None,
+            }
+            .window_title_with_env(Some(cwd), Some(home)),
+            "contra [/]"
+        );
+
+        // Edge cases: HOME=/ does not abbreviate paths, trailing slash on HOME, home=None,
+        // `..` clamped above `/`, and relative `.` vs `sub` when cwd is unavailable.
+        assert_eq!(
+            format_window_title(Some(Path::new("/etc/foo")), Some(Path::new("/"))),
+            "contra [/etc/foo]"
+        );
+        assert_eq!(
+            format_window_title(
+                Some(Path::new("/home/omakoto/src")),
+                Some(Path::new("/home/omakoto/"))
+            ),
+            "contra [~/src]"
+        );
+        assert_eq!(
+            format_window_title(Some(Path::new("/home/omakoto/src")), None),
+            "contra [/home/omakoto/src]"
+        );
+        assert_eq!(
+            normalize_path(Path::new("/../../tmp/a"), None),
+            PathBuf::from("/tmp/a")
+        );
+        assert_eq!(
+            LaunchTarget::Files {
+                paths: vec![PathBuf::from("a.txt"), PathBuf::from("sub/b.txt")],
+                labels: Vec::new(),
+                output: None,
+            }
+            .window_title_with_env(None, Some(home)),
+            "contra [.]"
+        );
+        assert_eq!(
+            LaunchTarget::Dirs {
+                left: PathBuf::from("."),
+                right: PathBuf::from("sub"),
+            }
+            .window_title_with_env(None, Some(home)),
+            "contra [.]"
+        );
+    }
+
+    #[test]
+    fn sync_window_title_updates_viewport_only_when_active_tab_title_changes() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let left_path = dir.path().join("a.txt");
+        let right_path = dir.path().join("b.txt");
+        let loaded = LoadedSettings {
+            settings: Settings::default(),
+            load_failed: false,
+        };
+        let mut app = ContraApp::new(
+            &ctx,
+            LaunchTarget::Files {
+                paths: vec![left_path, right_path],
+                labels: Vec::new(),
+                output: None,
+            },
+            loaded,
+            1.0,
+        );
+        let expected_files_title = window_title_for_dir(dir.path());
+        assert_eq!(app.active_window_title(), expected_files_title);
+
+        let collect_title_cmds = |ctx: &egui::Context, app: &mut ContraApp| -> Vec<String> {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                app.sync_window_title(ctx);
+            });
+            output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| {
+                    v.commands
+                        .iter()
+                        .filter_map(|cmd| match cmd {
+                            egui::ViewportCommand::Title(t) => Some(t.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Initial title matches startup ViewportBuilder title, so no redundant command is emitted.
+        assert!(collect_title_cmds(&ctx, &mut app).is_empty());
+
+        // Switching to a new launcher tab emits `"contra"`.
+        app.push_launcher_tab();
+        assert_eq!(collect_title_cmds(&ctx, &mut app), vec!["contra".to_owned()]);
+        // Staying on the same tab emits nothing.
+        assert!(collect_title_cmds(&ctx, &mut app).is_empty());
+
+        // Opening a two-sided and single-sided dir action computes the right parent dir title.
+        let sub_a = dir.path().join("dir_a/sub");
+        let sub_b = dir.path().join("dir_b/sub");
+        app.open_dir_action(
+            &ctx,
+            DirOpenAction {
+                rel_path: PathBuf::from("sub/f.txt"),
+                left: Some(sub_a.join("f.txt")),
+                right: Some(sub_b.join("f.txt")),
+            },
+        );
+        assert_eq!(
+            collect_title_cmds(&ctx, &mut app),
+            vec![expected_files_title.clone()]
+        );
+        app.open_dir_action(
+            &ctx,
+            DirOpenAction {
+                rel_path: PathBuf::from("sub/only.txt"),
+                left: Some(sub_a.join("only.txt")),
+                right: None,
+            },
+        );
+        assert_eq!(
+            collect_title_cmds(&ctx, &mut app),
+            vec![window_title_for_dir(&sub_a)]
+        );
+
+        // Opening a git action uses the entry's repo_root (e.g. submodule root).
+        let submod_root = dir.path().join("submod");
+        app.open_git_action(
+            &ctx,
+            GitOpenAction {
+                left: GitSide::Tree {
+                    rev: "HEAD".into(),
+                    label: "HEAD".into(),
+                },
+                right: GitSide::Worktree,
+                entry: GitEntry {
+                    repo_root: submod_root.clone(),
+                    tree_path: PathBuf::from("submod/file.rs"),
+                    rel_path: PathBuf::from("file.rs"),
+                    orig_path: None,
+                    status_code: "M".into(),
+                    similarity: None,
+                    kind: GitStatusKind::Modified,
+                    left_present: true,
+                    right_present: true,
+                    right_is_symlink: false,
+                },
+            },
+        );
+        assert_eq!(
+            collect_title_cmds(&ctx, &mut app),
+            vec![window_title_for_dir(&submod_root)]
+        );
+
+        // Closing every tab falls back to a fresh Launcher tab and restores `"contra"`.
+        while app.tabs.len() > 1 {
+            app.force_close_tab(app.tabs.len() - 1);
+        }
+        app.force_close_tab(0);
+        assert_eq!(collect_title_cmds(&ctx, &mut app), vec!["contra".to_owned()]);
     }
 }
