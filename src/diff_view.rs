@@ -352,11 +352,7 @@ impl FileDiffTab {
             trim_blank_lines,
             text_filters,
         };
-        let focused_pane = if pane_count == 3 {
-            1
-        } else {
-            panes.iter().position(|p| !p.read_only).unwrap_or(0)
-        };
+        let focused_pane = default_focused_pane(&panes);
         let mut tab = Self {
             id: Id::new(("file_diff_tab", id_seed)),
             title,
@@ -830,7 +826,7 @@ impl FileDiffTab {
                         && self.panes.len() == 2
                         && self.panes[self.focused_pane].read_only
                     {
-                        if let Some(editable_idx) = self.panes.iter().position(|p| !p.read_only) {
+                        if let Some(editable_idx) = self.panes.iter().rposition(|p| !p.read_only) {
                             self.focused_pane = editable_idx;
                             self.needs_focus = true;
                         }
@@ -3412,6 +3408,20 @@ fn poll_tab_shortcut(ui: &Ui, find_input_focused: bool) -> Option<TabShortcut> {
     })
 }
 
+/// Selects the initial focused pane for a diff tab: the middle (merged) pane
+/// for 3-way diffs, or the rightmost editable pane (falling back to the right
+/// pane when all panes are read-only) for 2-way diffs.
+fn default_focused_pane(panes: &[EditorPane]) -> usize {
+    if panes.len() == 3 {
+        1
+    } else {
+        panes
+            .iter()
+            .rposition(|p| !p.read_only)
+            .unwrap_or_else(|| panes.len().saturating_sub(1))
+    }
+}
+
 /// Resolves `(src_pane, dst_pane)` matching Meld's `filediff.py` push/pull/copy rules.
 fn action_panes_for_chunk_shortcut(
     pane_count: usize,
@@ -4833,7 +4843,11 @@ mod tests {
         assert!(diverged_tab.panes[1].read_only);
         assert!(diverged_tab.panes[1].save_path.is_none());
         assert_eq!(diverged_tab.panes[1].label, "HEAD:diverged.txt");
+        assert_eq!(diverged_tab.focused_pane, 1);
 
+        // Move focus to the read-only left pane before reloading so worktree binding
+        // is verified to shift focus back to the newly editable right pane.
+        diverged_tab.focused_pane = 0;
         std::fs::write(root.join("diverged.txt"), "committed\n").unwrap();
         diverged_tab.reload_files(&ctx);
         wait_for_tab_load(&mut diverged_tab);
@@ -5188,5 +5202,92 @@ mod tests {
         assert!(!tab.is_loading());
         assert_eq!(tab.panes[1].syntax.syntax_name(), "Rust");
         assert_eq!(tab.panes[1].syntax.detected_syntax_name(), "JSON");
+    }
+
+    #[test]
+    fn default_focused_pane_prefers_right_pane_in_two_way_and_middle_in_three_way() {
+        let ctx = egui::Context::default();
+        let make_tab = |id: u64, read_only_flags: &[bool]| {
+            let specs = read_only_flags
+                .iter()
+                .enumerate()
+                .map(|(i, &read_only)| PaneSpec {
+                    label: format!("P{i}"),
+                    path: None,
+                    save_path: None,
+                    source: PaneSource::Empty {
+                        notice: None,
+                        read_only,
+                    },
+                    reload_source: None,
+                })
+                .collect();
+            FileDiffTab::new(
+                &ctx,
+                id,
+                "focus test".into(),
+                specs,
+                &FileDiffSettings::default(),
+                false,
+                Vec::new(),
+                &[],
+                ThemeId::Dark,
+            )
+        };
+
+        // 2-way: both editable -> right pane (1).
+        let mut both_editable = make_tab(401, &[false, false]);
+        assert_eq!(both_editable.focused_pane, 1);
+
+        // Rendering the first frames grants keyboard focus to the right pane.
+        let mut prefs = FileDiffSettings::default();
+        let mut appearance = TestAppearance::default();
+        let palette = Palette::dark();
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let mut run_frame = |raw: egui::RawInput, tab: &mut FileDiffTab| {
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(
+                        ui,
+                        &mut prefs,
+                        &mut diff_appearance,
+                        &palette,
+                        0,
+                        EditorViewOptions::default(),
+                        &ext,
+                        true,
+                    );
+                });
+            });
+        };
+        run_frame(egui::RawInput::default(), &mut both_editable);
+        run_frame(egui::RawInput::default(), &mut both_editable);
+        run_frame(
+            egui::RawInput {
+                events: vec![egui::Event::Text("x".into())],
+                ..Default::default()
+            },
+            &mut both_editable,
+        );
+        assert_eq!(both_editable.focused_pane, 1);
+        assert_eq!(both_editable.panes[0].buf.rope().to_string(), "");
+        assert_eq!(both_editable.panes[1].buf.rope().to_string(), "x");
+
+        // 2-way: left read-only, right editable -> right pane (1).
+        assert_eq!(make_tab(402, &[true, false]).focused_pane, 1);
+
+        // 2-way: both read-only -> right pane (1).
+        assert_eq!(make_tab(403, &[true, true]).focused_pane, 1);
+
+        // 2-way: left editable, right read-only -> only editable pane (0).
+        assert_eq!(make_tab(404, &[false, true]).focused_pane, 0);
+
+        // 3-way: middle (merged) pane (1) regardless of side editability.
+        assert_eq!(make_tab(405, &[false, false, false]).focused_pane, 1);
+        assert_eq!(make_tab(406, &[true, false, true]).focused_pane, 1);
     }
 }

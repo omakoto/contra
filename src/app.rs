@@ -1984,7 +1984,7 @@ mod tests {
             });
         };
 
-        // Run initial frames so the editable left pane finishes loading and acquires focus.
+        // Run initial frames so the editable right pane finishes loading and acquires focus.
         run_frame(&ctx, &mut app, Vec::new());
         run_frame(&ctx, &mut app, Vec::new());
 
