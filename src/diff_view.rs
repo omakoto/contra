@@ -2542,7 +2542,7 @@ impl FileDiffTab {
                 right_scroll,
                 row_h,
             );
-            let visual = chunk_visual(chunk, true);
+            let visual = link_chunk_visual(chunk);
             let active = active_pc == Some((pair_idx, chunk_idx));
             draw_bezier_ribbon(
                 &painter,
@@ -3235,6 +3235,19 @@ fn chunk_visual(chunk: &DiffChunk, left_side: bool) -> ChunkVisual {
         (ChunkKind::Insert, false) | (ChunkKind::Delete, true) => ChunkVisual::Insert,
         (ChunkKind::Insert, true) | (ChunkKind::Delete, false) => ChunkVisual::Delete,
         (ChunkKind::Replace, _) => ChunkVisual::Replace,
+    }
+}
+
+/// Maps a diff chunk to its link-map ribbon color. Both one-sided insertions and
+/// deletions connect to the green highlight on whichever pane holds the lines,
+/// so the middle link ribbon uses `ChunkVisual::Insert` in both directions.
+fn link_chunk_visual(chunk: &DiffChunk) -> ChunkVisual {
+    if chunk.conflict {
+        return ChunkVisual::Conflict;
+    }
+    match chunk.kind {
+        ChunkKind::Insert | ChunkKind::Delete => ChunkVisual::Insert,
+        ChunkKind::Replace => ChunkVisual::Replace,
     }
 }
 
@@ -5507,5 +5520,20 @@ mod tests {
             loaded[0].outcome.is_err(),
             "inaccessible file must surface an error rather than opening as a new editable file"
         );
+    }
+
+    #[test]
+    fn link_chunk_visual_uses_insert_green_for_both_one_sided_directions() {
+        let make = |kind: ChunkKind, conflict: bool| DiffChunk {
+            left: 0..usize::from(kind != ChunkKind::Insert),
+            right: 0..usize::from(kind != ChunkKind::Delete),
+            kind,
+            conflict,
+        };
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Insert, false)), ChunkVisual::Insert);
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Delete, false)), ChunkVisual::Insert);
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Replace, false)), ChunkVisual::Replace);
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Insert, true)), ChunkVisual::Conflict);
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Replace, true)), ChunkVisual::Conflict);
     }
 }
