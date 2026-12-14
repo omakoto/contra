@@ -1,8 +1,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Key, Layout, Modifiers, RichText, TextEdit, TopBottomPanel,
-    Ui, Window,
+    self, Align, Button, CentralPanel, Key, Layout, Modifiers, RichText, ScrollArea, TextEdit,
+    TopBottomPanel, Ui, Window,
 };
 
 use crate::diff_view::{DiffAppearance, FileDiffTab, PaneSource, PaneSpec};
@@ -1314,87 +1314,110 @@ impl eframe::App for ContraApp {
 
 fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter: bool) -> Option<LaunchTarget> {
     let mut launch = None;
-    ui.add_space(24.0);
-    ui.vertical_centered(|ui| {
-        ui.set_max_width(560.0);
-        ui.heading("contra — New Comparison");
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut state.mode, LauncherMode::TwoWayFile, "2-way File");
-            ui.selectable_value(&mut state.mode, LauncherMode::ThreeWayFile, "3-way File");
-            ui.selectable_value(&mut state.mode, LauncherMode::TwoWayDir, "Directory Diff");
-            ui.selectable_value(&mut state.mode, LauncherMode::GitRepo, "Git Repository");
-        });
-        ui.add_space(12.0);
-
-        match state.mode {
-            LauncherMode::TwoWayFile => {
-                path_row(ui, "Left file:", &mut state.path_a);
-                path_row(ui, "Right file:", &mut state.path_b);
-            }
-            LauncherMode::ThreeWayFile => {
-                path_row(ui, "Left file:", &mut state.path_a);
-                path_row(ui, "Middle / Base:", &mut state.path_b);
-                path_row(ui, "Right file:", &mut state.path_c);
-                path_row(ui, "Output (optional):", &mut state.output);
-            }
-            LauncherMode::TwoWayDir => {
-                path_row(ui, "Left folder:", &mut state.path_a);
-                path_row(ui, "Right folder:", &mut state.path_b);
-            }
-            LauncherMode::GitRepo => {
-                path_row(ui, "Repo path:", &mut state.path_a);
-            }
-        }
-
-        ui.add_space(12.0);
-        let submit =
-            ui.button("Compare").clicked() || (allow_enter && ui.input(|i| i.key_pressed(Key::Enter)));
-        if submit {
-            let trimmed = |s: &str| PathBuf::from(s.trim());
-            let result = match state.mode {
-                LauncherMode::TwoWayFile => {
-                    LaunchTarget::from_cli(vec![trimmed(&state.path_a), trimmed(&state.path_b)], vec![], None)
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(560.0);
+                if crate::icon::show_app_icon(ui, 56.0).is_some() {
+                    ui.add_space(10.0);
                 }
-                LauncherMode::ThreeWayFile => {
-                    let out = (!state.output.trim().is_empty()).then(|| trimmed(&state.output));
-                    LaunchTarget::from_cli(
-                        vec![trimmed(&state.path_a), trimmed(&state.path_b), trimmed(&state.path_c)],
-                        vec![],
-                        out,
-                    )
-                }
-                LauncherMode::TwoWayDir => {
-                    let l = trimmed(&state.path_a);
-                    let r = trimmed(&state.path_b);
-                    if !l.is_dir() || !r.is_dir() {
-                        Err("Both paths must be existing directories.".into())
-                    } else {
-                        Ok(LaunchTarget::Dirs { left: l, right: r })
+                ui.heading("contra — New Comparison");
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut state.mode, LauncherMode::TwoWayFile, "2-way File");
+                    ui.selectable_value(
+                        &mut state.mode,
+                        LauncherMode::ThreeWayFile,
+                        "3-way File",
+                    );
+                    ui.selectable_value(
+                        &mut state.mode,
+                        LauncherMode::TwoWayDir,
+                        "Directory Diff",
+                    );
+                    ui.selectable_value(&mut state.mode, LauncherMode::GitRepo, "Git Repository");
+                });
+                ui.add_space(12.0);
+
+                match state.mode {
+                    LauncherMode::TwoWayFile => {
+                        path_row(ui, "Left file:", &mut state.path_a);
+                        path_row(ui, "Right file:", &mut state.path_b);
+                    }
+                    LauncherMode::ThreeWayFile => {
+                        path_row(ui, "Left file:", &mut state.path_a);
+                        path_row(ui, "Middle / Base:", &mut state.path_b);
+                        path_row(ui, "Right file:", &mut state.path_c);
+                        path_row(ui, "Output (optional):", &mut state.output);
+                    }
+                    LauncherMode::TwoWayDir => {
+                        path_row(ui, "Left folder:", &mut state.path_a);
+                        path_row(ui, "Right folder:", &mut state.path_b);
+                    }
+                    LauncherMode::GitRepo => {
+                        path_row(ui, "Repo path:", &mut state.path_a);
                     }
                 }
-                LauncherMode::GitRepo => {
-                    let p = if state.path_a.trim().is_empty() {
-                        PathBuf::from(".")
-                    } else {
-                        trimmed(&state.path_a)
+
+                ui.add_space(12.0);
+                let submit = ui.button("Compare").clicked()
+                    || (allow_enter && ui.input(|i| i.key_pressed(Key::Enter)));
+                if submit {
+                    let trimmed = |s: &str| PathBuf::from(s.trim());
+                    let result = match state.mode {
+                        LauncherMode::TwoWayFile => LaunchTarget::from_cli(
+                            vec![trimmed(&state.path_a), trimmed(&state.path_b)],
+                            vec![],
+                            None,
+                        ),
+                        LauncherMode::ThreeWayFile => {
+                            let out = (!state.output.trim().is_empty())
+                                .then(|| trimmed(&state.output));
+                            LaunchTarget::from_cli(
+                                vec![
+                                    trimmed(&state.path_a),
+                                    trimmed(&state.path_b),
+                                    trimmed(&state.path_c),
+                                ],
+                                vec![],
+                                out,
+                            )
+                        }
+                        LauncherMode::TwoWayDir => {
+                            let l = trimmed(&state.path_a);
+                            let r = trimmed(&state.path_b);
+                            if !l.is_dir() || !r.is_dir() {
+                                Err("Both paths must be existing directories.".into())
+                            } else {
+                                Ok(LaunchTarget::Dirs { left: l, right: r })
+                            }
+                        }
+                        LauncherMode::GitRepo => {
+                            let p = if state.path_a.trim().is_empty() {
+                                PathBuf::from(".")
+                            } else {
+                                trimmed(&state.path_a)
+                            };
+                            LaunchTarget::from_cli(vec![p], vec![], None)
+                        }
                     };
-                    LaunchTarget::from_cli(vec![p], vec![], None)
+                    match result {
+                        Ok(target) => {
+                            state.error = None;
+                            launch = Some(target);
+                        }
+                        Err(err) => state.error = Some(err),
+                    }
                 }
-            };
-            match result {
-                Ok(target) => {
-                    state.error = None;
-                    launch = Some(target);
+                if let Some(err) = &state.error {
+                    ui.add_space(8.0);
+                    ui.colored_label(ui.visuals().error_fg_color, err);
                 }
-                Err(err) => state.error = Some(err),
-            }
-        }
-        if let Some(err) = &state.error {
-            ui.add_space(8.0);
-            ui.colored_label(ui.visuals().error_fg_color, err);
-        }
-    });
+            });
+            ui.add_space(16.0);
+        });
     launch
 }
 
@@ -2619,5 +2642,51 @@ mod tests {
 
         let shutdown_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
         assert!(!root_viewport_cmds(&shutdown_out).contains(&egui::ViewportCommand::CancelClose));
+    }
+
+    #[test]
+    fn launcher_tab_paints_embedded_app_icon() {
+        let ctx = egui::Context::default();
+        let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+        let out = run_app_frame(&ctx, &mut app, Vec::new(), false);
+        let app_icon_id = crate::icon::ui_texture(&ctx)
+            .expect("app icon texture should be cached")
+            .id();
+        let icon_rect = crate::icon::find_texture_bounds(&out.shapes, app_icon_id)
+            .expect("Launcher tab should paint the embedded app icon");
+        assert!((icon_rect.width() - 56.0).abs() <= 1.0);
+        assert!((icon_rect.height() - 56.0).abs() <= 1.0);
+        assert!(icon_rect.left() >= 0.0 && icon_rect.right() <= 1000.0);
+        let heading_center = find_label_center(&out.shapes, "contra — New Comparison")
+            .expect("Launcher heading should be visible");
+        assert!(
+            icon_rect.bottom() <= heading_center.y,
+            "Launcher icon should appear above the heading: icon={icon_rect:?}, heading={heading_center:?}"
+        );
+
+        // Verify Launcher stays functional in ThreeWayFile mode at MIN_WINDOW_SIZE with large UI fonts.
+        crate::fonts::apply_ui_font_size(&ctx, 32.0);
+        if let Tab::Launcher(state) = &mut app.tabs[0].kind {
+            state.mode = LauncherMode::ThreeWayFile;
+        }
+        let min_rect = egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(
+                crate::settings::MIN_WINDOW_SIZE[0],
+                crate::settings::MIN_WINDOW_SIZE[1],
+            ),
+        );
+        let compact_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(min_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                app.update_ui(ctx);
+            },
+        );
+        let compact_icon = crate::icon::find_texture_bounds(&compact_out.shapes, app_icon_id)
+            .expect("Launcher icon should render at MIN_WINDOW_SIZE");
+        assert!(compact_icon.left() >= 0.0 && compact_icon.right() <= min_rect.right() + 1.0);
     }
 }

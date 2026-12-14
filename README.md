@@ -29,7 +29,13 @@ Directly from GitHub:
 cargo install --git https://github.com/omakoto/contra --locked
 ```
 
-From a local clone:
+From a local clone (installs `~/.cargo/bin/contra` plus Linux `.desktop` entry and `hicolor` app icons):
+
+```bash
+./01-install.sh
+```
+
+Or binary only via Cargo:
 
 ```bash
 cargo install --path . --locked
@@ -160,6 +166,7 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 - `src/external_editor.rs` — System default (`xdg-open`/`open`) and custom `$VISUAL`/`$EDITOR` launcher with `{file}`/`{line}` placeholders.
 - `src/filters.rs` — Shell-glob/brace filename filters for directory comparison and regex/capture-group text filters for file comparison.
 - `src/fonts.rs` — System font discovery (`fc-list`), `egui` font family installation for editor, tree views, and UI chrome with bundled glyph fallback, and UI text-style scaling.
+- `src/icon.rs` — Embedded PNG app icon decoding, GPU texture caching, and Wayland/Freedesktop `APP_ID` (`assets/contra.svg`, `assets/contra.png`, `assets/contra.desktop`).
 - `src/diff_view.rs` — Shared 2- and 3-way diff view, toolbar, find & replace bar, cubic Bezier link map, outer diffmaps, and scroll lock synchronization.
 - `src/dir_diff.rs` / `src/dir_view.rs` — Parallel 2-way directory scanner and virtualized tree UI.
 - `src/git_vcs.rs` / `src/vcs_view.rs` — Async `git` status/diff/blob helpers (including `--git-diff` ranges, submodules, and revert/delete actions) and virtualized tree UI.
