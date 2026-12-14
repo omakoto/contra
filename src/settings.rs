@@ -15,6 +15,7 @@ use crate::filters::{
     default_file_filters, default_text_filters, FileFilterRule, TextFilterRule,
 };
 use crate::fonts::FontSlot;
+use crate::syntax::FiletypeMappingRule;
 use crate::text_buf::write_file_atomic;
 use crate::theme::{DiffColorStrength, ThemeId};
 
@@ -56,6 +57,7 @@ pub struct Settings {
     pub file_filters: Vec<FileFilterRule>,
     pub trim_blank_lines: bool,
     pub text_filters: Vec<TextFilterRule>,
+    pub filetype_mappings: Vec<FiletypeMappingRule>,
     pub window_size: [f32; 2],
     pub file_diff: FileDiffSettings,
     pub dir_diff: DirDiffSettings,
@@ -87,6 +89,7 @@ impl Default for Settings {
             file_filters: default_file_filters(),
             trim_blank_lines: false,
             text_filters: default_text_filters(),
+            filetype_mappings: Vec::new(),
             window_size: DEFAULT_WINDOW_SIZE,
             file_diff: FileDiffSettings::default(),
             dir_diff: DirDiffSettings::default(),
@@ -348,6 +351,7 @@ impl Settings {
             file_filters,
             trim_blank_lines,
             text_filters,
+            filetype_mappings,
             window_size,
             file_diff,
             dir_diff,
@@ -419,6 +423,9 @@ impl Settings {
         }
         if *text_filters != before.text_filters {
             self.text_filters = text_filters.clone();
+        }
+        if *filetype_mappings != before.filetype_mappings {
+            self.filetype_mappings = filetype_mappings.clone();
         }
         if window_size[0].to_bits() != before.window_size[0].to_bits()
             || window_size[1].to_bits() != before.window_size[1].to_bits()
@@ -554,6 +561,11 @@ mod tests {
                 name: "Comments".into(),
                 pattern: r"//.*".into(),
             }],
+            filetype_mappings: vec![FiletypeMappingRule {
+                active: true,
+                pattern: "*.bp BUILD".into(),
+                syntax: "Python".into(),
+            }],
             window_size: [1600.0, 950.0],
             file_diff: FileDiffSettings {
                 algorithm: DiffAlgorithmChoice::Myers,
@@ -614,6 +626,7 @@ mod tests {
         assert!(!loaded.trim_blank_lines);
         assert_eq!(loaded.file_filters, default_file_filters());
         assert_eq!(loaded.text_filters, default_text_filters());
+        assert!(loaded.filetype_mappings.is_empty());
         assert_eq!(loaded.window_size, [DEFAULT_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]]);
         assert_eq!(loaded.file_diff.ignore_whitespace, WhitespaceMode::All);
         assert!(loaded.file_diff.show_inline);
@@ -679,10 +692,15 @@ mod tests {
         let initial = Settings::default();
         initial.save_to_path(&path).unwrap();
 
-        // Instance A changes theme and saves.
+        // Instance A changes theme, lock_scroll, and filetype_mappings and saves.
         let mut instance_a = initial.clone();
         instance_a.theme = ThemeId::SolarizedDark;
         instance_a.file_diff.lock_scroll = false;
+        instance_a.filetype_mappings = vec![FiletypeMappingRule {
+            active: true,
+            pattern: "*.bp".into(),
+            syntax: "Python".into(),
+        }];
         instance_a.save_merged_to_path(&path, &initial).unwrap();
 
         // Instance B (started from `initial`) changes wrap_lines and window_size and saves.
@@ -694,6 +712,7 @@ mod tests {
         let on_disk = Settings::load_from_path(&path).unwrap();
         assert_eq!(on_disk.theme, ThemeId::SolarizedDark);
         assert!(!on_disk.file_diff.lock_scroll);
+        assert_eq!(on_disk.filetype_mappings, instance_a.filetype_mappings);
         assert!(on_disk.wrap_lines);
         assert_eq!(on_disk.window_size, [1500.0, 900.0]);
     }

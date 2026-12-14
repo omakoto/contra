@@ -28,6 +28,10 @@ use crate::filters::{CompiledTextFilters, TextFilterRule};
 use crate::fonts::{FontCatalogState, FontSlot};
 use crate::git_vcs::read_git_blob;
 use crate::settings::{FileDiffSettings, DEFAULT_UI_FONT_SIZE};
+use crate::syntax::{
+    selectable_syntaxes, CompiledFiletypeMappings, FiletypeMappingRule, SyntaxSelection,
+    PLAIN_TEXT_SYNTAX_NAME,
+};
 use crate::text_buf::{DiskStamp, LoadOutcome, TextBuffer};
 use crate::theme::{ChunkVisual, DiffColorStrength, Palette, ThemeId};
 
@@ -245,6 +249,8 @@ pub struct FileDiffTab {
     diff_worker: DiffWorker,
     options: DiffOptions,
     compiled_text_filters: CompiledTextFilters,
+    filetype_mappings: CompiledFiletypeMappings,
+    syntax_selection: SyntaxSelection,
     lock_scroll: bool,
     show_overview_map: bool,
     view: DiffPresentation,
@@ -291,9 +297,11 @@ impl FileDiffTab {
         prefs: &FileDiffSettings,
         trim_blank_lines: bool,
         text_filters: Vec<TextFilterRule>,
+        filetype_mappings: &[FiletypeMappingRule],
         theme_id: ThemeId,
     ) -> Self {
         let pane_count = specs.len();
+        let compiled_filetype_mappings = CompiledFiletypeMappings::compile(filetype_mappings);
         let mut panes = Vec::with_capacity(pane_count);
         let mut sources = Vec::with_capacity(pane_count);
         let mut file_jobs = Vec::new();
@@ -308,6 +316,7 @@ impl FileDiffTab {
                 spec.path.clone(),
                 spec.save_path,
                 initial_ro,
+                &compiled_filetype_mappings,
                 theme_id,
             );
             match spec.source {
@@ -358,6 +367,8 @@ impl FileDiffTab {
             diff_worker: DiffWorker::new(ctx.clone()),
             options: options.clone(),
             compiled_text_filters,
+            filetype_mappings: compiled_filetype_mappings,
+            syntax_selection: SyntaxSelection::Auto,
             lock_scroll: prefs.lock_scroll,
             show_overview_map: true,
             view: DiffPresentation {
@@ -437,6 +448,20 @@ impl FileDiffTab {
             if !self.is_loading() {
                 self.schedule_diff(EDIT_DIFF_DEBOUNCE);
             }
+        }
+    }
+
+    pub fn set_filetype_mappings(&mut self, rules: &[FiletypeMappingRule]) {
+        self.filetype_mappings = CompiledFiletypeMappings::compile(rules);
+        for pane in &mut self.panes {
+            pane.refresh_syntax_target(&self.filetype_mappings);
+        }
+    }
+
+    pub fn set_syntax_selection(&mut self, selection: SyntaxSelection) {
+        self.syntax_selection = selection;
+        for pane in &mut self.panes {
+            pane.set_syntax_selection(selection);
         }
     }
 
@@ -781,13 +806,23 @@ impl FileDiffTab {
                                 } else {
                                     DiskStamp::Untracked
                                 };
-                                pane.set_buffer(outcome.buffer, item.syntax_hint.as_ref());
+                                pane.set_buffer(
+                                    outcome.buffer,
+                                    item.syntax_hint.as_ref(),
+                                    &self.filetype_mappings,
+                                );
+                                pane.set_syntax_selection(self.syntax_selection);
                             }
                             Err(err) => {
                                 pane.read_only = true;
                                 pane.notice = Some(err);
                                 pane.disk_stamp = DiskStamp::Untracked;
-                                pane.set_buffer(TextBuffer::new(), item.syntax_hint.as_ref());
+                                pane.set_buffer(
+                                    TextBuffer::new(),
+                                    item.syntax_hint.as_ref(),
+                                    &self.filetype_mappings,
+                                );
+                                pane.set_syntax_selection(self.syntax_selection);
                             }
                         }
                     }
@@ -1131,8 +1166,13 @@ impl FileDiffTab {
         })
     }
 
-    fn handle_shortcuts(&mut self, ui: &Ui, external_editor: &ExternalEditorConfig) {
-        if !ui.is_enabled() {
+    fn handle_shortcuts(
+        &mut self,
+        ui: &Ui,
+        external_editor: &ExternalEditorConfig,
+        popup_was_open: bool,
+    ) {
+        if !ui.is_enabled() || popup_was_open || ui.ctx().memory(|m| m.any_popup_open()) {
             return;
         }
         if !self.find_input_focused {
@@ -1334,7 +1374,7 @@ impl FileDiffTab {
             self.status_message = Some("Skipped Save As because the pane is reloading.".into());
             return;
         }
-        match pane.save_as(target.clone()) {
+        match pane.save_as(target.clone(), &self.filetype_mappings) {
             Ok(rebound) => {
                 if rebound {
                     self.sources[pane_idx] = Some(PaneSource::File(target));
@@ -1666,6 +1706,9 @@ impl FileDiffTab {
         if pane_count < 2 {
             return;
         }
+        // Snapshot popup state before toolbar/header ComboBoxes run so dismissing a popup with
+        // Escape or keyboard selection never leaks into tab shortcuts or a focused EditorPane.
+        let popup_was_open = ui.ctx().memory(|m| m.any_popup_open());
         self.poll_background();
         let prefs_before = self.prefs();
 
@@ -1674,12 +1717,14 @@ impl FileDiffTab {
             self.show_ui_toolbar(ui, appearance, palette);
         }
         if self.find_open {
-            self.show_find_bar(ui, palette, shortcuts_enabled);
+            let find_shortcuts =
+                shortcuts_enabled && !popup_was_open && !ui.ctx().memory(|m| m.any_popup_open());
+            self.show_find_bar(ui, palette, find_shortcuts);
         } else {
             self.find_input_focused = false;
         }
         if shortcuts_enabled {
-            self.handle_shortcuts(ui, external_editor);
+            self.handle_shortcuts(ui, external_editor, popup_was_open);
         }
         prefs.merge_diff(prefs_before, self.prefs());
         ui.separator();
@@ -1800,17 +1845,38 @@ impl FileDiffTab {
         }
         let header_focused = focus_target.unwrap_or(self.focused_pane);
         let mut open_external_pane: Option<usize> = None;
+        let mut picked_syntax: Option<SyntaxSelection> = None;
+        let mut editor_rects: Vec<Rect> = Vec::with_capacity(pane_count);
         for (pane_idx, &area) in pane_rects.iter().enumerate() {
-            let (editor_rect, ext_clicked) = show_pane_header(
+            let header = show_pane_header(
                 ui,
+                self.id,
+                pane_idx,
                 &self.panes[pane_idx],
                 pane_idx == header_focused,
+                *appearance.syntax_highlight,
                 area,
                 palette,
             );
-            if ext_clicked {
+            editor_rects.push(header.editor_rect);
+            if header.ext_clicked {
                 open_external_pane = Some(pane_idx);
             }
+            if let Some(sel) = header.picked_syntax {
+                picked_syntax = Some(sel);
+            }
+        }
+        let mut effective_view_opts = effective_view_opts;
+        if let Some(sel) = picked_syntax {
+            self.set_syntax_selection(sel);
+            if !matches!(sel, SyntaxSelection::PlainText) && !*appearance.syntax_highlight {
+                *appearance.syntax_highlight = true;
+                effective_view_opts.syntax_highlight = true;
+            }
+            ui.ctx().request_repaint();
+        }
+        let editor_keyboard_enabled = !popup_was_open && !ui.ctx().memory(|m| m.any_popup_open());
+        for (pane_idx, editor_rect) in editor_rects.into_iter().enumerate() {
             let pane_id = self.id.with(("pane", pane_idx));
             if self.undo_history.last() != Some(&pane_idx) {
                 self.panes[pane_idx].buf.break_undo_coalescing();
@@ -1828,6 +1894,7 @@ impl FileDiffTab {
                 palette,
                 editor_rect,
                 focus_target == Some(pane_idx),
+                editor_keyboard_enabled,
                 |row| view.decorate_row(pane_idx, row, stale, palette),
             );
             if self.panes[pane_idx].buf.revision() != prev_rev {
@@ -2674,14 +2741,97 @@ fn pane_side_name(pane_count: usize, idx: usize) -> &'static str {
     }
 }
 
+struct PaneHeaderOutput {
+    editor_rect: Rect,
+    ext_clicked: bool,
+    picked_syntax: Option<SyntaxSelection>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_pane_syntax_combo(
+    ui: &mut Ui,
+    tab_id: Id,
+    pane_idx: usize,
+    pane: &EditorPane,
+    syntax_highlight: bool,
+    pane_width: f32,
+    palette: &Palette,
+) -> Option<SyntaxSelection> {
+    let mut picked_syntax = None;
+    let active_name = pane.syntax.syntax_name();
+    let combo_label = if syntax_highlight {
+        active_name.to_owned()
+    } else {
+        format!("{active_name} (off)")
+    };
+    let mut combo_rich = RichText::new(combo_label).small();
+    if !syntax_highlight {
+        combo_rich = combo_rich.color(palette.muted);
+    }
+    let combo_w = (118.0 * toolbar_ui_scale(ui)).min((pane_width * 0.36).max(68.0));
+    let current_sel = pane.syntax.selection();
+    let detected_name = pane.syntax.detected_syntax_name();
+    let syntax_tooltip = if !syntax_highlight {
+        "Syntax highlighting is disabled (selecting Auto or a language enables it). Applies to all panes in this tab."
+            .to_owned()
+    } else if current_sel == SyntaxSelection::Auto {
+        format!("Syntax: {active_name} (auto-detected). Click to change for all panes in this tab.")
+    } else {
+        format!("Syntax: {active_name} (manual). Click to change for all panes in this tab.")
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.y = 1.0;
+        ComboBox::from_id_salt(tab_id.with(("pane_syntax", pane_idx)))
+            .selected_text(combo_rich)
+            .width(combo_w)
+            .height(320.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                let auto_label = format!("Auto ({detected_name})");
+                if ui
+                    .selectable_label(current_sel == SyntaxSelection::Auto, auto_label)
+                    .clicked()
+                {
+                    picked_syntax = Some(SyntaxSelection::Auto);
+                }
+                if ui
+                    .selectable_label(
+                        current_sel == SyntaxSelection::PlainText,
+                        PLAIN_TEXT_SYNTAX_NAME,
+                    )
+                    .clicked()
+                {
+                    picked_syntax = Some(SyntaxSelection::PlainText);
+                }
+                ui.separator();
+                for info in selectable_syntaxes() {
+                    let target = SyntaxSelection::Syntax(info.index);
+                    if ui.selectable_label(current_sel == target, info.name).clicked() {
+                        picked_syntax = Some(target);
+                    }
+                }
+            })
+            .response
+            .on_hover_text(syntax_tooltip);
+    });
+    picked_syntax
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_pane_header(
     ui: &mut Ui,
+    tab_id: Id,
+    pane_idx: usize,
     pane: &EditorPane,
     focused: bool,
+    syntax_highlight: bool,
     area: Rect,
     palette: &Palette,
-) -> (Rect, bool) {
-    let header_h = 24.0;
+) -> PaneHeaderOutput {
+    let small_h = ui.text_style_height(&egui::TextStyle::Small);
+    let header_h = (small_h + 10.0)
+        .max(ui.spacing().interact_size.y + 6.0)
+        .max(24.0);
     let header_rect = Rect::from_min_size(area.min, vec2(area.width(), header_h));
     ui.painter().rect_filled(header_rect, 0.0, palette.gutter_bg);
     ui.painter().rect_stroke(
@@ -2693,49 +2843,62 @@ fn show_pane_header(
     let mut header_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(header_rect.shrink2(vec2(6.0, 0.0)))
-            .layout(Layout::left_to_right(Align::Center)),
+            .layout(Layout::right_to_left(Align::Center)),
     );
-    let mut title = String::new();
-    if pane.buf.is_dirty() {
-        title.push('*');
-    }
-    title.push_str(&pane.label);
-    if let (Some(src), Some(dst)) = (&pane.path, &pane.save_path) {
-        if src != dst {
-            title.push_str(&format!(" -> {}", crate::path_display_name(dst)));
-        }
-    }
-    let mut rich = RichText::new(title).small();
-    if focused {
-        rich = rich.strong();
-    }
-    let label_resp = header_ui.add(egui::Label::new(rich).truncate());
-    if let Some(path) = &pane.path {
-        label_resp.on_hover_text(path.display().to_string());
-    }
-    if pane.read_only {
-        header_ui.label(RichText::new("[RO]").small().color(palette.muted));
-    }
+    header_ui.set_clip_rect(header_rect.intersect(ui.clip_rect()));
     let mut ext_clicked = false;
-    header_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let has_path = pane.path.is_some();
-        let ext_resp = ui
-            .add_enabled(has_path, Button::new(RichText::new("Ext").small()).small())
-            .on_hover_text("Open file in external editor")
-            .on_disabled_hover_text("No file on disk to open externally");
-        if ext_resp.clicked() {
-            ext_clicked = true;
+
+    let has_path = pane.path.is_some();
+    let ext_resp = header_ui
+        .add_enabled(has_path, Button::new(RichText::new("Ext").small()).small())
+        .on_hover_text("Open file in external editor")
+        .on_disabled_hover_text("No file on disk to open externally");
+    if ext_resp.clicked() {
+        ext_clicked = true;
+    }
+
+    let picked_syntax = show_pane_syntax_combo(
+        &mut header_ui,
+        tab_id,
+        pane_idx,
+        pane,
+        syntax_highlight,
+        area.width(),
+        palette,
+    );
+
+    header_ui.label(
+        RichText::new(format!(
+            "Ln {}, Col {}",
+            pane.cursor.line + 1,
+            pane.cursor.col + 1,
+        ))
+        .small()
+        .color(palette.muted),
+    );
+
+    header_ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        if pane.read_only {
+            ui.label(RichText::new("[RO]").small().color(palette.muted));
         }
-        ui.label(
-            RichText::new(format!(
-                "Ln {}, Col {}  |  {}",
-                pane.cursor.line + 1,
-                pane.cursor.col + 1,
-                pane.syntax.syntax_name()
-            ))
-            .small()
-            .color(palette.muted),
-        );
+        let mut title = String::new();
+        if pane.buf.is_dirty() {
+            title.push('*');
+        }
+        title.push_str(&pane.label);
+        if let (Some(src), Some(dst)) = (&pane.path, &pane.save_path) {
+            if src != dst {
+                title.push_str(&format!(" -> {}", crate::path_display_name(dst)));
+            }
+        }
+        let mut rich = RichText::new(title).small();
+        if focused {
+            rich = rich.strong();
+        }
+        let label_resp = ui.add(egui::Label::new(rich).truncate());
+        if let Some(path) = &pane.path {
+            label_resp.on_hover_text(path.display().to_string());
+        }
     });
 
     let mut top = header_rect.max.y;
@@ -2754,7 +2917,11 @@ fn show_pane_header(
         );
         top = banner_rect.max.y;
     }
-    (Rect::from_min_max(Pos2::new(area.min.x, top), area.max), ext_clicked)
+    PaneHeaderOutput {
+        editor_rect: Rect::from_min_max(Pos2::new(area.min.x, top), area.max),
+        ext_clicked,
+        picked_syntax,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3752,10 +3919,12 @@ mod tests {
             &FileDiffSettings::default(),
             false,
             Vec::new(),
+            &[],
             ThemeId::Dark,
         );
-        tab.panes[0].set_buffer(TextBuffer::from_str_content(left), None);
-        tab.panes[1].set_buffer(TextBuffer::from_str_content(right), None);
+        let empty_mappings = CompiledFiletypeMappings::default();
+        tab.panes[0].set_buffer(TextBuffer::from_str_content(left), None, &empty_mappings);
+        tab.panes[1].set_buffer(TextBuffer::from_str_content(right), None, &empty_mappings);
         sync_diff_for_test(&mut tab);
         tab
     }
@@ -4117,11 +4286,13 @@ mod tests {
             &prefs,
             false,
             Vec::new(),
+            &[],
             ThemeId::Dark,
         );
-        tab3.panes[0].set_buffer(TextBuffer::from_str_content("left1\nsame\nleft2\n"), None);
-        tab3.panes[1].set_buffer(TextBuffer::from_str_content("mid1\nsame\nmid2\n"), None);
-        tab3.panes[2].set_buffer(TextBuffer::from_str_content("right1\nsame\nright2\n"), None);
+        let empty_mappings = CompiledFiletypeMappings::default();
+        tab3.panes[0].set_buffer(TextBuffer::from_str_content("left1\nsame\nleft2\n"), None, &empty_mappings);
+        tab3.panes[1].set_buffer(TextBuffer::from_str_content("mid1\nsame\nmid2\n"), None, &empty_mappings);
+        tab3.panes[2].set_buffer(TextBuffer::from_str_content("right1\nsame\nright2\n"), None, &empty_mappings);
         let (_stx, srx) = mpsc::channel();
         tab3.save_as_rx = Some((0, srx));
         tab3.focused_pane = 0;
@@ -4180,6 +4351,7 @@ mod tests {
             &FileDiffSettings::default(),
             false,
             Vec::new(),
+            &[],
             ThemeId::Dark,
         );
         for _ in 0..80 {
@@ -4513,6 +4685,7 @@ mod tests {
             &FileDiffSettings::default(),
             false,
             Vec::new(),
+            &[],
             ThemeId::Dark,
         );
         wait_for_tab_load(&mut edited_tab);
@@ -4565,6 +4738,7 @@ mod tests {
             &FileDiffSettings::default(),
             false,
             Vec::new(),
+            &[],
             ThemeId::Dark,
         );
         wait_for_tab_load(&mut added_tab);
@@ -4595,6 +4769,7 @@ mod tests {
             &FileDiffSettings::default(),
             false,
             Vec::new(),
+            &[],
             ThemeId::Dark,
         );
         wait_for_tab_load(&mut staged_tab);
@@ -4632,6 +4807,7 @@ mod tests {
             &FileDiffSettings::default(),
             false,
             Vec::new(),
+            &[],
             ThemeId::Dark,
         );
         wait_for_tab_load(&mut empty_tab);
@@ -4650,6 +4826,7 @@ mod tests {
             &FileDiffSettings::default(),
             false,
             Vec::new(),
+            &[],
             ThemeId::Dark,
         );
         wait_for_tab_load(&mut diverged_tab);
@@ -4677,6 +4854,7 @@ mod tests {
                 &FileDiffSettings::default(),
                 false,
                 Vec::new(),
+                &[],
                 ThemeId::Dark,
             );
             wait_for_tab_load(&mut ro_tab);
@@ -4697,5 +4875,318 @@ mod tests {
 
         assert!(match_worktree_file(&target, b"same bytes\n").is_some());
         assert!(match_worktree_file(&link, b"same bytes\n").is_none());
+    }
+
+    #[test]
+    fn pane_syntax_selection_syncs_all_panes_and_respects_live_filetype_mappings() {
+        let ctx = egui::Context::default();
+        let specs = vec![
+            PaneSpec {
+                label: "left.rs".into(),
+                path: Some(PathBuf::from("left.rs")),
+                save_path: None,
+                source: PaneSource::Empty {
+                    notice: None,
+                    read_only: false,
+                },
+                reload_source: None,
+            },
+            PaneSpec {
+                label: "right.bp".into(),
+                path: Some(PathBuf::from("right.bp")),
+                save_path: None,
+                source: PaneSource::Empty {
+                    notice: None,
+                    read_only: false,
+                },
+                reload_source: None,
+            },
+        ];
+        let mut tab = FileDiffTab::new(
+            &ctx,
+            301,
+            "left.rs | right.bp".into(),
+            specs,
+            &FileDiffSettings::default(),
+            false,
+            Vec::new(),
+            &[],
+            ThemeId::Dark,
+        );
+        let empty_mappings = CompiledFiletypeMappings::default();
+        tab.panes[0].set_buffer(TextBuffer::from_str_content("fn main() {}\n"), None, &empty_mappings);
+        tab.panes[1].set_buffer(TextBuffer::from_str_content("cc_binary { name: \"a\" }\n"), None, &empty_mappings);
+
+        assert_eq!(tab.panes[0].syntax.syntax_name(), "Rust");
+        assert_eq!(tab.panes[1].syntax.syntax_name(), PLAIN_TEXT_SYNTAX_NAME);
+
+        // Live custom filetype mapping updates panes in Auto mode immediately.
+        tab.set_filetype_mappings(&[FiletypeMappingRule {
+            active: true,
+            pattern: "*.bp".into(),
+            syntax: "JSON".into(),
+        }]);
+        assert_eq!(tab.panes[0].syntax.syntax_name(), "Rust");
+        assert_eq!(tab.panes[1].syntax.syntax_name(), "JSON");
+
+        // Selecting a syntax syncs both panes together.
+        let py_idx = selectable_syntaxes()
+            .iter()
+            .find(|s| s.name == "Python")
+            .expect("Python syntax should exist")
+            .index;
+        tab.set_syntax_selection(SyntaxSelection::Syntax(py_idx));
+        assert_eq!(tab.panes[0].syntax.syntax_name(), "Python");
+        assert_eq!(tab.panes[1].syntax.syntax_name(), "Python");
+
+        // Live mapping changes do not override an active manual selection.
+        tab.set_filetype_mappings(&[FiletypeMappingRule {
+            active: true,
+            pattern: "*.bp".into(),
+            syntax: "YAML".into(),
+        }]);
+        assert_eq!(tab.panes[0].syntax.syntax_name(), "Python");
+        assert_eq!(tab.panes[1].syntax.syntax_name(), "Python");
+        assert_eq!(tab.panes[1].syntax.detected_syntax_name(), "YAML");
+
+        // Switching to Plain Text syncs all panes to Plain Text.
+        tab.set_syntax_selection(SyntaxSelection::PlainText);
+        assert_eq!(tab.panes[0].syntax.syntax_name(), PLAIN_TEXT_SYNTAX_NAME);
+        assert_eq!(tab.panes[1].syntax.syntax_name(), PLAIN_TEXT_SYNTAX_NAME);
+
+        // Switching back to Auto restores each pane's own detected syntax (with updated mappings).
+        tab.set_syntax_selection(SyntaxSelection::Auto);
+        assert_eq!(tab.panes[0].syntax.syntax_name(), "Rust");
+        assert_eq!(tab.panes[1].syntax.syntax_name(), "YAML");
+
+        // Rendering the diff view with pane headers (including with syntax_highlight = false) succeeds cleanly.
+        let mut prefs = FileDiffSettings::default();
+        let mut appearance = TestAppearance {
+            syntax_highlight: false,
+            ..TestAppearance::default()
+        };
+        let palette = Palette::dark();
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let syntax_highlight = appearance.syntax_highlight;
+                let mut diff_appearance = appearance.borrow();
+                tab.show(
+                    ui,
+                    &mut prefs,
+                    &mut diff_appearance,
+                    &palette,
+                    0,
+                    EditorViewOptions {
+                        syntax_highlight,
+                        ..EditorViewOptions::default()
+                    },
+                    &ext,
+                    true,
+                );
+            });
+        });
+
+        // Save As rebinds path and updates detected syntax using active custom mappings.
+        let dir = tempfile::tempdir().unwrap();
+        let saved_path = dir.path().join("renamed.bp");
+        tab.apply_save_as(0, saved_path.clone());
+        assert_eq!(tab.panes[0].syntax.syntax_name(), "YAML");
+        // Under manual override, Save As updates detected_syntax_name without losing override.
+        tab.set_syntax_selection(SyntaxSelection::Syntax(py_idx));
+        let saved_rs = dir.path().join("renamed.rs");
+        tab.apply_save_as(0, saved_rs);
+        assert_eq!(tab.panes[0].syntax.syntax_name(), "Python");
+        assert_eq!(tab.panes[0].syntax.detected_syntax_name(), "Rust");
+    }
+
+    #[test]
+    fn open_popup_blocks_editor_keyboard_and_escape_shortcut_and_header_scales_with_ui_font() {
+        let ctx = egui::Context::default();
+        let mut tab = make_two_way_tab(&ctx, "hello\n", "world\n");
+        tab.find_open = true;
+        tab.focused_pane = 0;
+
+        let mut prefs = FileDiffSettings::default();
+        let mut appearance = TestAppearance::default();
+        let palette = Palette::dark();
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let run_frame = |ctx: &egui::Context,
+                         tab: &mut FileDiffTab,
+                         prefs: &mut FileDiffSettings,
+                         appearance: &mut TestAppearance,
+                         raw: egui::RawInput| {
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let syntax_highlight = appearance.syntax_highlight;
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(
+                        ui,
+                        prefs,
+                        &mut diff_appearance,
+                        &palette,
+                        0,
+                        EditorViewOptions {
+                            syntax_highlight,
+                            ..EditorViewOptions::default()
+                        },
+                        &ext,
+                        true,
+                    );
+                });
+            });
+        };
+
+        // Initial frames establish focus on pane 0.
+        run_frame(&ctx, &mut tab, &mut prefs, &mut appearance, egui::RawInput::default());
+        run_frame(&ctx, &mut tab, &mut prefs, &mut appearance, egui::RawInput::default());
+
+        // Simulate an open dropdown popup (e.g. syntax ComboBox): typing and Escape must not
+        // edit the focused buffer or close the find bar.
+        let fake_popup_id = Id::new("test_syntax_popup");
+        ctx.memory_mut(|m| m.open_popup(fake_popup_id));
+        let blocked_input = egui::RawInput {
+            events: vec![
+                egui::Event::Text("X".into()),
+                egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        run_frame(&ctx, &mut tab, &mut prefs, &mut appearance, blocked_input);
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "hello\n");
+        assert!(tab.find_open, "Escape while a popup was open must not close the find bar");
+        ctx.memory_mut(|m| m.close_popup());
+
+        // Verify pane header height scales cleanly with large UI font sizes and clips narrow widths.
+        let large_ctx = egui::Context::default();
+        crate::fonts::apply_ui_font_size(&large_ctx, 28.0);
+        let mut editor_rect = Rect::NOTHING;
+        let narrow_area = Rect::from_min_size(Pos2::ZERO, vec2(280.0, 200.0));
+        let _ = large_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(narrow_area),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = show_pane_header(
+                        ui,
+                        Id::new("hdr_test"),
+                        0,
+                        &tab.panes[0],
+                        true,
+                        true,
+                        narrow_area,
+                        &palette,
+                    );
+                    editor_rect = out.editor_rect;
+                });
+            },
+        );
+        assert!(
+            editor_rect.top() > 28.0,
+            "expected pane header height to scale beyond 24px at 28pt UI font, got {}",
+            editor_rect.top()
+        );
+    }
+
+    #[test]
+    fn git_blob_pane_uses_syntax_hint_for_live_mappings_and_preserves_manual_selection_on_reload() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("Android.bp");
+        std::fs::write(&file_path, "cc_binary { name: \"demo\" }\n").unwrap();
+
+        let specs = vec![
+            PaneSpec {
+                label: "HEAD:Android.bp".into(),
+                path: None,
+                save_path: None,
+                source: PaneSource::Empty {
+                    notice: None,
+                    read_only: true,
+                },
+                reload_source: None,
+            },
+            PaneSpec {
+                label: "Android.bp".into(),
+                path: Some(file_path.clone()),
+                save_path: Some(file_path.clone()),
+                source: PaneSource::File(file_path.clone()),
+                reload_source: None,
+            },
+        ];
+        let mut tab = FileDiffTab::new(
+            &ctx,
+            302,
+            "Android.bp".into(),
+            specs,
+            &FileDiffSettings::default(),
+            false,
+            Vec::new(),
+            &[],
+            ThemeId::Dark,
+        );
+        for _ in 0..80 {
+            tab.poll_background();
+            if !tab.is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!tab.is_loading());
+        // Simulate a GitBlob pane with path == None and syntax_hint == Some("Android.bp").
+        let empty = CompiledFiletypeMappings::default();
+        tab.panes[0].set_buffer(
+            TextBuffer::from_str_content("cc_binary { name: \"old\" }\n"),
+            Some(&file_path),
+            &empty,
+        );
+        assert_eq!(tab.panes[0].path, None);
+        assert_eq!(tab.panes[0].syntax.syntax_name(), PLAIN_TEXT_SYNTAX_NAME);
+
+        // Live custom filetype mapping resolves the GitBlob pane via its preserved syntax_hint.
+        tab.set_filetype_mappings(&[FiletypeMappingRule {
+            active: true,
+            pattern: "*.bp".into(),
+            syntax: "JSON".into(),
+        }]);
+        assert_eq!(tab.panes[0].syntax.syntax_name(), "JSON");
+        assert_eq!(tab.panes[1].syntax.syntax_name(), "JSON");
+
+        // Manual syntax override survives async file reload.
+        let rust_idx = selectable_syntaxes()
+            .iter()
+            .find(|s| s.name == "Rust")
+            .expect("Rust syntax should exist")
+            .index;
+        tab.set_syntax_selection(SyntaxSelection::Syntax(rust_idx));
+        tab.reload_files(&ctx);
+        for _ in 0..80 {
+            tab.poll_background();
+            if !tab.is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!tab.is_loading());
+        assert_eq!(tab.panes[1].syntax.syntax_name(), "Rust");
+        assert_eq!(tab.panes[1].syntax.detected_syntax_name(), "JSON");
     }
 }

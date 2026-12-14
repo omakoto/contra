@@ -89,9 +89,27 @@ pub fn default_text_filters() -> Vec<TextFilterRule> {
     ]
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledGlob(Vec<GlobToken>);
+
+impl CompiledGlob {
+    pub(crate) fn parse(pattern: &str) -> Self {
+        Self(parse_glob(pattern))
+    }
+
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        self.matches_chars(&chars)
+    }
+
+    fn matches_chars(&self, chars: &[char]) -> bool {
+        glob_matches(&self.0, chars)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CompiledFileFilters {
-    patterns: Vec<Vec<GlobToken>>,
+    patterns: Vec<CompiledGlob>,
 }
 
 impl CompiledFileFilters {
@@ -101,7 +119,7 @@ impl CompiledFileFilters {
             for token in rule.pattern.split_whitespace() {
                 for expanded in expand_braces(token) {
                     if !expanded.is_empty() {
-                        patterns.push(parse_glob(&expanded));
+                        patterns.push(CompiledGlob::parse(&expanded));
                     }
                 }
             }
@@ -118,7 +136,7 @@ impl CompiledFileFilters {
             return false;
         }
         let chars: Vec<char> = name.chars().collect();
-        self.patterns.iter().any(|pat| glob_matches(pat, &chars))
+        self.patterns.iter().any(|pat| pat.matches_chars(&chars))
     }
 }
 
@@ -136,7 +154,7 @@ enum ClassItem {
     Range(char, char),
 }
 
-fn expand_braces(pattern: &str) -> Vec<String> {
+pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
     let mut results = Vec::new();
     expand_braces_inner(pattern, &mut results);
     results

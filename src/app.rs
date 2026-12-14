@@ -20,6 +20,7 @@ use crate::settings::{
     DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings, MIN_WINDOW_SIZE,
 };
 use crate::settings_view::{SettingsDialog, SettingsDialogStatus};
+use crate::syntax::FiletypeMappingRule;
 use crate::theme::{DiffColorStrength, Palette, ThemeId};
 use crate::vcs_view::{GitOpenAction, GitVcsTab};
 
@@ -212,6 +213,7 @@ struct PrefsSnapshot {
     file_filters: Vec<FileFilterRule>,
     trim_blank_lines: bool,
     text_filters: Vec<TextFilterRule>,
+    filetype_mappings: Vec<FiletypeMappingRule>,
     file_diff: FileDiffSettings,
     dir_diff: DirDiffSettings,
     git_vcs: GitVcsSettings,
@@ -231,6 +233,7 @@ pub struct ContraApp {
     applied_file_filter_patterns: Vec<String>,
     applied_text_filter_patterns: Vec<String>,
     applied_trim_blank_lines: bool,
+    applied_filetype_mappings: Vec<FiletypeMappingRule>,
     settings_read_only: bool,
     settings_dialog: SettingsDialog,
     font_catalog: FontCatalogState,
@@ -293,6 +296,7 @@ impl ContraApp {
                 .map(str::to_owned)
                 .collect();
         let applied_trim_blank_lines = loaded.settings.trim_blank_lines;
+        let applied_filetype_mappings = loaded.settings.filetype_mappings.clone();
         let mut app = Self {
             next_id: 1,
             tabs: Vec::new(),
@@ -302,6 +306,7 @@ impl ContraApp {
             applied_file_filter_patterns,
             applied_text_filter_patterns,
             applied_trim_blank_lines,
+            applied_filetype_mappings,
             settings_read_only: loaded.load_failed,
             settings_dialog,
             font_catalog: FontCatalogState::default(),
@@ -347,6 +352,7 @@ impl ContraApp {
             file_filters: self.settings.file_filters.clone(),
             trim_blank_lines: self.settings.trim_blank_lines,
             text_filters: self.settings.text_filters.clone(),
+            filetype_mappings: self.settings.filetype_mappings.clone(),
             file_diff: self.settings.file_diff,
             dir_diff: self.settings.dir_diff,
             git_vcs: self.settings.git_vcs,
@@ -368,6 +374,7 @@ impl ContraApp {
             &self.settings.file_diff,
             self.settings.trim_blank_lines,
             self.settings.text_filters.clone(),
+            &self.settings.filetype_mappings,
             self.settings.theme,
         )
     }
@@ -1181,6 +1188,20 @@ impl eframe::App for ContraApp {
                     }
                 }
             }
+        }
+        if !dialog_status.defer_filetype_mappings
+            && self.settings.filetype_mappings != self.applied_filetype_mappings
+        {
+            self.applied_filetype_mappings = self.settings.filetype_mappings.clone();
+            let mappings = self.settings.filetype_mappings.clone();
+            for entry in &mut self.tabs {
+                if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                    file_tab.set_filetype_mappings(&mappings);
+                }
+            }
+            // Refresh open diff views immediately because set_filetype_mappings runs synchronously
+            // after CentralPanel has already rendered this frame.
+            ctx.request_repaint();
         }
 
         if self.settings.theme != prefs_before.theme {

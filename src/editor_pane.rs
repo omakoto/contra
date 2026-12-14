@@ -12,7 +12,7 @@ use eframe::egui::{
     Modifiers, PointerButton, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui,
 };
 
-use crate::syntax::{SyntaxCache, SyntaxRow};
+use crate::syntax::{CompiledFiletypeMappings, SyntaxCache, SyntaxRow, SyntaxSelection};
 use crate::text_buf::{
     char_to_byte_idx, floor_char_boundary, rope_slice_stripped, DiskStamp, EditGroup, Pos,
     TextBuffer,
@@ -554,6 +554,7 @@ struct CacheEpoch {
 pub struct EditorPane {
     pub buf: TextBuffer,
     pub syntax: SyntaxCache,
+    syntax_hint: Option<PathBuf>,
     pub label: String,
     pub path: Option<PathBuf>,
     pub save_path: Option<PathBuf>,
@@ -584,12 +585,15 @@ impl EditorPane {
         path: Option<PathBuf>,
         save_path: Option<PathBuf>,
         read_only: bool,
+        mappings: &CompiledFiletypeMappings,
         theme_id: ThemeId,
     ) -> Self {
-        let syntax = SyntaxCache::new(path.as_deref(), None, theme_id);
+        let syntax = SyntaxCache::new(path.as_deref(), None, mappings, theme_id);
+        let syntax_hint = path.clone();
         Self {
             buf: TextBuffer::new(),
             syntax,
+            syntax_hint,
             label,
             path,
             save_path,
@@ -626,13 +630,19 @@ impl EditorPane {
         }
     }
 
-    pub fn set_buffer(&mut self, buf: TextBuffer, syntax_hint: Option<&PathBuf>) {
+    pub fn set_buffer(
+        &mut self,
+        buf: TextBuffer,
+        syntax_hint: Option<&PathBuf>,
+        mappings: &CompiledFiletypeMappings,
+    ) {
         let first_line = (buf.editor_line_count() > 0).then(|| buf.line_text(0).into_owned());
         self.estimated_max_cols = buf.estimate_max_line_cols(INITIAL_WIDTH_SAMPLE_LINES).max(40);
         self.max_line_px = 0.0;
         self.buf = buf;
-        let hint = syntax_hint.or(self.path.as_ref()).map(PathBuf::as_path);
-        self.syntax.set_target(hint, first_line.as_deref());
+        self.syntax_hint = syntax_hint.cloned().or_else(|| self.path.clone());
+        self.syntax
+            .set_target(self.syntax_hint.as_deref(), first_line.as_deref(), mappings);
         self.syntax.invalidate_from(0);
         self.cursor = Pos::default();
         self.anchor = None;
@@ -641,6 +651,24 @@ impl EditorPane {
         self.wrap_layout.clear();
         self.wrap_layout.sync_current(&self.buf);
         self.galley_cache.clear();
+    }
+
+    pub fn refresh_syntax_target(&mut self, mappings: &CompiledFiletypeMappings) {
+        let first_line = (self.buf.editor_line_count() > 0).then(|| self.buf.line_text(0).into_owned());
+        let prev_epoch = self.syntax.epoch();
+        let hint = self.syntax_hint.as_deref().or(self.path.as_deref());
+        self.syntax.set_target(hint, first_line.as_deref(), mappings);
+        if self.syntax.epoch() != prev_epoch {
+            self.galley_cache.clear();
+        }
+    }
+
+    pub fn set_syntax_selection(&mut self, selection: SyntaxSelection) {
+        let prev_epoch = self.syntax.epoch();
+        self.syntax.set_selection(selection);
+        if self.syntax.epoch() != prev_epoch {
+            self.galley_cache.clear();
+        }
     }
 
     pub fn sync_wrap_layout(&mut self, view_opts: EditorViewOptions) {
@@ -717,7 +745,11 @@ impl EditorPane {
     /// Saves the pane buffer to `target`. For writable panes this rebinds the
     /// pane's path, label, and syntax highlighter; for read-only panes it writes
     /// a copy without mutating the pane's read-only state.
-    pub fn save_as(&mut self, target: PathBuf) -> Result<bool, String> {
+    pub fn save_as(
+        &mut self,
+        target: PathBuf,
+        mappings: &CompiledFiletypeMappings,
+    ) -> Result<bool, String> {
         if self.read_only {
             self.buf
                 .write_copy_to_path(&target)
@@ -731,9 +763,10 @@ impl EditorPane {
         self.label = crate::path_display_name(&target);
         self.path = Some(target.clone());
         self.save_path = Some(target.clone());
+        self.syntax_hint = Some(target.clone());
         let first_line = (self.buf.editor_line_count() > 0).then(|| self.buf.line_text(0).into_owned());
         self.syntax
-            .set_target(Some(target.as_path()), first_line.as_deref());
+            .set_target(Some(target.as_path()), first_line.as_deref(), mappings);
         self.syntax.invalidate_from(0);
         self.galley_cache.clear();
         Ok(true)
@@ -925,6 +958,7 @@ impl EditorPane {
         palette: &Palette,
         rect: Rect,
         request_focus: bool,
+        keyboard_enabled: bool,
         mut decorate: impl FnMut(usize) -> RowDecoration,
     ) -> PaneRenderOutput {
         self.syntax.set_theme(palette.id);
@@ -1067,8 +1101,15 @@ impl EditorPane {
                     wrap_width,
                 );
             }
-            // Skip keyboard events on the frame focus arrives via Tab or UI activation so that key is not inserted into the buffer.
-            if out.focused && ui.is_enabled() && (!gained_focus_now || pointer_activated) {
+            // Skip keyboard events while a popup is open or on the frame focus arrives via Tab
+            // or UI activation so popup keys and activation keys are not inserted into the buffer.
+            let popup_open = ui.ctx().memory(|m| m.any_popup_open());
+            if out.focused
+                && ui.is_enabled()
+                && keyboard_enabled
+                && !popup_open
+                && (!gained_focus_now || pointer_activated)
+            {
                 ui.memory_mut(|m| {
                     m.set_focus_lock_filter(
                         id,
@@ -2450,6 +2491,7 @@ mod tests {
                     &palette,
                     rect,
                     request_focus,
+                    true,
                     |_| RowDecoration::default(),
                 ));
             });
@@ -2488,8 +2530,9 @@ mod tests {
     fn click_retains_focus_and_edits_without_space_or_enter_moving_caret() {
         let ctx = egui::Context::default();
         let id = Id::new("test_editor_pane");
-        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
-        pane.set_buffer(TextBuffer::new(), None);
+        let mappings = CompiledFiletypeMappings::default();
+        let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+        pane.set_buffer(TextBuffer::new(), None, &mappings);
 
         // Initial frame to establish layout geometry.
         run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
@@ -2546,9 +2589,10 @@ mod tests {
     fn page_down_and_page_up_scroll_full_page() {
         let ctx = egui::Context::default();
         let id = Id::new("test_editor_paging");
-        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
+        let mappings = CompiledFiletypeMappings::default();
+        let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
         let content: String = (0..200).map(|i| format!("line {i}\n")).collect();
-        pane.set_buffer(TextBuffer::from_str_content(&content), None);
+        pane.set_buffer(TextBuffer::from_str_content(&content), None, &mappings);
 
         run_pane_frame(&ctx, &mut pane, id, RawInput::default(), true);
         let down = RawInput {
@@ -2575,8 +2619,13 @@ mod tests {
     fn same_frame_tap_moves_caret_and_programmatic_focus_ignores_activation_key() {
         let ctx = egui::Context::default();
         let id = Id::new("test_editor_tap");
-        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
-        pane.set_buffer(TextBuffer::from_str_content("first line\nsecond line\nthird line\n"), None);
+        let mappings = CompiledFiletypeMappings::default();
+        let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+        pane.set_buffer(
+            TextBuffer::from_str_content("first line\nsecond line\nthird line\n"),
+            None,
+            &mappings,
+        );
 
         let first_out = run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
         let line_two_pos = Pos2::new(100.0, first_out.row_height * 2.5);
@@ -2604,8 +2653,8 @@ mod tests {
 
         let ctx2 = egui::Context::default();
         let id2 = Id::new("test_editor_focus_key");
-        let mut pane2 = EditorPane::new("test2".into(), None, None, false, ThemeId::Dark);
-        pane2.set_buffer(TextBuffer::from_str_content("keep"), None);
+        let mut pane2 = EditorPane::new("test2".into(), None, None, false, &mappings, ThemeId::Dark);
+        pane2.set_buffer(TextBuffer::from_str_content("keep"), None, &mappings);
         let activate = RawInput {
             events: vec![key_event(Key::Enter), Event::Text(" ".into())],
             ..Default::default()
@@ -2620,11 +2669,13 @@ mod tests {
     fn hard_wrap_computes_visual_rows_navigation_and_fractional_line_inverse() {
         let ctx = egui::Context::default();
         let id = Id::new("test_editor_wrap");
-        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
+        let mappings = CompiledFiletypeMappings::default();
+        let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
         // Line 0: 25 chars -> 3 visual rows at width 10; Line 1: 10 chars -> 1 visual row; Line 2: 5 chars -> 1 visual row.
         pane.set_buffer(
             TextBuffer::from_str_content("0123456789abcdefghij12345\nexact10chr\nshort"),
             None,
+            &mappings,
         );
         let opts = EditorViewOptions {
             wrap_lines: true,
@@ -2694,8 +2745,9 @@ mod tests {
         // Wrap-straddling tab: 8 ASCII chars + '\t' (vis cols 8..12) + "xy" (vis cols 12..14) at width 10.
         let ctx = egui::Context::default();
         let id = Id::new("test_editor_wrap_tab");
-        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
-        pane.set_buffer(TextBuffer::from_str_content("12345678\txy\nnext"), None);
+        let mappings = CompiledFiletypeMappings::default();
+        let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+        pane.set_buffer(TextBuffer::from_str_content("12345678\txy\nnext"), None, &mappings);
         let opts = EditorViewOptions {
             wrap_lines: true,
             wrap_width: 10,
@@ -2726,8 +2778,8 @@ mod tests {
         assert_eq!(pane.cursor, Pos { line: 0, col: 9 });
 
         // Same-frame edit creating a new wrapped segment followed immediately by ArrowDown.
-        let mut pane2 = EditorPane::new("test2".into(), None, None, false, ThemeId::Dark);
-        pane2.set_buffer(TextBuffer::from_str_content("short"), None);
+        let mut pane2 = EditorPane::new("test2".into(), None, None, false, &mappings, ThemeId::Dark);
+        pane2.set_buffer(TextBuffer::from_str_content("short"), None, &mappings);
         let id2 = Id::new("test_editor_same_frame_wrap");
         run_pane_frame_with_opts(&ctx, &mut pane2, id2, RawInput::default(), true, opts);
         let edit_then_down = RawInput {
@@ -2747,8 +2799,9 @@ mod tests {
     fn tab_width_insert_spaces_and_show_whitespace_work_together() {
         let ctx = egui::Context::default();
         let id = Id::new("test_editor_spaces");
-        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
-        pane.set_buffer(TextBuffer::from_str_content("ab"), None);
+        let mappings = CompiledFiletypeMappings::default();
+        let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+        pane.set_buffer(TextBuffer::from_str_content("ab"), None, &mappings);
         pane.cursor = Pos { line: 0, col: 2 };
         let opts = EditorViewOptions {
             tab_width: 8,
@@ -2862,8 +2915,9 @@ mod tests {
     fn loading_pane_blocks_all_editing_and_cr_paste_preserves_cr() {
         let ctx = egui::Context::default();
         let id = Id::new("test_editor_loading_and_cr");
-        let mut pane = EditorPane::new("test".into(), None, None, false, ThemeId::Dark);
-        pane.set_buffer(TextBuffer::from_str_content("a\rb"), None);
+        let mappings = CompiledFiletypeMappings::default();
+        let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+        pane.set_buffer(TextBuffer::from_str_content("a\rb"), None, &mappings);
         pane.loading = true;
         run_pane_frame(&ctx, &mut pane, id, RawInput::default(), true);
         run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
@@ -2897,10 +2951,13 @@ mod tests {
         let ctx = egui::Context::default();
         let id = Id::new("test_editor_syntax_toggle");
         let path = Some(PathBuf::from("sample.rs"));
-        let mut pane = EditorPane::new("sample.rs".into(), path.clone(), path, false, ThemeId::Dark);
+        let mappings = CompiledFiletypeMappings::default();
+        let mut pane =
+            EditorPane::new("sample.rs".into(), path.clone(), path, false, &mappings, ThemeId::Dark);
         pane.set_buffer(
             TextBuffer::from_str_content("fn main() { let x = 42; }\n"),
             None,
+            &mappings,
         );
         let palette = Palette::dark();
 
@@ -2921,6 +2978,7 @@ mod tests {
                         &palette,
                         rect,
                         false,
+                        true,
                         |_| RowDecoration::default(),
                     );
                 });

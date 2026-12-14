@@ -19,6 +19,10 @@ use crate::settings::{
     DEFAULT_WRAP_WIDTH, MAX_FONT_SIZE, MAX_TAB_WIDTH, MAX_WRAP_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
     MIN_WRAP_WIDTH,
 };
+use crate::syntax::{
+    is_plain_text_name, selectable_syntaxes, supported_filetypes, validate_filetype_mapping_syntax,
+    FiletypeEntry, FiletypeMappingRule, PLAIN_TEXT_SYNTAX_NAME,
+};
 use crate::theme::{ChunkVisual, DiffColorStrength, Palette, ThemeId};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -28,6 +32,7 @@ enum SettingsTab {
     Editor,
     FileFilters,
     TextFilters,
+    SupportedFiletypes,
     Shortcuts,
     About,
 }
@@ -299,6 +304,7 @@ pub struct SettingsDialogStatus {
     pub defer_persist: bool,
     pub defer_file_filters: bool,
     pub defer_text_filters: bool,
+    pub defer_filetype_mappings: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -322,9 +328,11 @@ pub struct SettingsDialog {
     font_tab: FontSlot,
     font_errors: [Option<String>; 3],
     font_queries: [String; 3],
+    filetype_query: String,
     shortcut_query: String,
     selected_file_filter: Option<usize>,
     selected_text_filter: Option<usize>,
+    selected_filetype_mapping: Option<usize>,
     text_regex_validation_cache: HashMap<String, Option<String>>,
     editor_env_hint: String,
     config_path_label: String,
@@ -352,9 +360,11 @@ impl Default for SettingsDialog {
             font_tab: FontSlot::Editor,
             font_errors: [None, None, None],
             font_queries: [String::new(), String::new(), String::new()],
+            filetype_query: String::new(),
             shortcut_query: String::new(),
             selected_file_filter: Some(0),
             selected_text_filter: Some(0),
+            selected_filetype_mapping: None,
             text_regex_validation_cache: HashMap::new(),
             editor_env_hint,
             config_path_label,
@@ -424,6 +434,11 @@ impl SettingsDialog {
                     );
                     ui.selectable_value(
                         &mut self.active_tab,
+                        SettingsTab::SupportedFiletypes,
+                        "Supported filetypes",
+                    );
+                    ui.selectable_value(
+                        &mut self.active_tab,
                         SettingsTab::Shortcuts,
                         "Shortcuts",
                     );
@@ -467,6 +482,15 @@ impl SettingsDialog {
                                 settings,
                                 &mut self.selected_text_filter,
                                 &mut self.text_regex_validation_cache,
+                                palette,
+                            );
+                        }
+                        SettingsTab::SupportedFiletypes => {
+                            interaction = show_supported_filetypes_tab(
+                                ui,
+                                &mut settings.filetype_mappings,
+                                &mut self.selected_filetype_mapping,
+                                &mut self.filetype_query,
                                 palette,
                             );
                         }
@@ -516,6 +540,8 @@ impl SettingsDialog {
             defer_file_filters: self.active_tab == SettingsTab::FileFilters
                 && interaction.editing_settings,
             defer_text_filters: self.active_tab == SettingsTab::TextFilters
+                && interaction.editing_settings,
+            defer_filetype_mappings: self.active_tab == SettingsTab::SupportedFiletypes
                 && interaction.editing_settings,
         }
     }
@@ -847,6 +873,363 @@ fn show_text_filters_tab(
         *selected = (!settings.text_filters.is_empty()).then_some(0);
     }
 
+    interaction
+}
+
+fn filetype_matches_query(entry: &FiletypeEntry, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if entry.name.to_lowercase().contains(&q) {
+        return true;
+    }
+    let ext_q = q
+        .strip_prefix("*.")
+        .or_else(|| q.strip_prefix('.'))
+        .unwrap_or(&q);
+    entry.file_extensions.iter().any(|ext| {
+        let lower = ext.to_lowercase();
+        lower.contains(&q) || (!ext_q.is_empty() && lower.contains(ext_q))
+    })
+}
+
+fn format_filetype_extensions(exts: &[String]) -> String {
+    if exts.is_empty() {
+        "(no default extensions)".into()
+    } else {
+        exts.join(", ")
+    }
+}
+
+fn show_filetype_row(
+    ui: &mut Ui,
+    entry: &FiletypeEntry,
+    striped: bool,
+    name_col_w: f32,
+    ext_col_w: f32,
+    palette: &Palette,
+) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let inner_w = name_col_w + SHORTCUT_COL_GAP + ext_col_w;
+    let row_fill = if striped {
+        ui.visuals().faint_bg_color
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let mut name_rect = egui::Rect::NOTHING;
+    let mut ext_rect = egui::Rect::NOTHING;
+    let ext_text = format_filetype_extensions(entry.file_extensions);
+    let ext_color = if entry.file_extensions.is_empty() {
+        palette.muted
+    } else {
+        palette.status_modified
+    };
+    let row_resp = egui::Frame::NONE
+        .fill(row_fill)
+        .corner_radius(2.0)
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = SHORTCUT_COL_GAP;
+                ui.allocate_ui_with_layout(
+                    vec2(name_col_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_min_width(name_col_w);
+                        ui.set_max_width(name_col_w);
+                        name_rect = ui.add(egui::Label::new(entry.name).wrap()).rect;
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(ext_col_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_min_width(ext_col_w);
+                        ui.set_max_width(ext_col_w);
+                        ext_rect = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&ext_text).monospace().color(ext_color),
+                                )
+                                .wrap(),
+                            )
+                            .rect;
+                    },
+                );
+            });
+        })
+        .response;
+    (row_resp.rect, name_rect, ext_rect)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_custom_filetype_mapping_row(
+    ui: &mut Ui,
+    idx: usize,
+    rule: &mut FiletypeMappingRule,
+    selected: &mut Option<usize>,
+    active_w: f32,
+    pattern_w: f32,
+    syntax_w: f32,
+    row_h: f32,
+    palette: &Palette,
+) -> SectionInteraction {
+    let mut interaction = SectionInteraction::default();
+    let is_selected = *selected == Some(idx);
+    let syntax_err = validate_filetype_mapping_syntax(&rule.syntax).err();
+    let row_resp = egui::Frame::NONE
+        .fill(if is_selected {
+            palette.active_line_tint
+        } else {
+            egui::Color32::TRANSPARENT
+        })
+        .inner_margin(egui::Margin::symmetric(2, 2))
+        .show(ui, |ui| {
+            ui.push_id(("filetype_mapping", idx), |ui| {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(active_w, row_h),
+                        Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        |ui| {
+                            if ui.checkbox(&mut rule.active, "").clicked() {
+                                *selected = Some(idx);
+                            }
+                        },
+                    );
+                    let pat_resp = ui.add(
+                        TextEdit::singleline(&mut rule.pattern)
+                            .desired_width(pattern_w)
+                            .hint_text("*.bp BUILD"),
+                    );
+                    if pat_resp.gained_focus() || pat_resp.clicked() {
+                        *selected = Some(idx);
+                    }
+                    interaction.escape_blocked |= pat_resp.has_focus() || pat_resp.lost_focus();
+                    interaction.editing_settings |= pat_resp.has_focus();
+
+                    let selected_label = if rule.syntax.trim().is_empty() {
+                        "Select syntax..."
+                    } else {
+                        rule.syntax.as_str()
+                    };
+                    let mut selected_rich = RichText::new(selected_label);
+                    if syntax_err.is_some() {
+                        selected_rich = selected_rich.color(palette.status_error);
+                    }
+                    let combo_resp = ComboBox::from_id_salt(("filetype_mapping_syntax", idx))
+                        .selected_text(selected_rich)
+                        .width(syntax_w)
+                        .height(260.0)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            let is_plain = is_plain_text_name(&rule.syntax);
+                            if ui
+                                .selectable_label(is_plain, PLAIN_TEXT_SYNTAX_NAME)
+                                .clicked()
+                            {
+                                rule.syntax = PLAIN_TEXT_SYNTAX_NAME.into();
+                                *selected = Some(idx);
+                            }
+                            ui.separator();
+                            for info in selectable_syntaxes() {
+                                let chosen = rule.syntax.trim().eq_ignore_ascii_case(info.name);
+                                if ui.selectable_label(chosen, info.name).clicked() {
+                                    rule.syntax = info.name.into();
+                                    *selected = Some(idx);
+                                }
+                            }
+                        })
+                        .response;
+                    if combo_resp.clicked() {
+                        *selected = Some(idx);
+                    }
+                    if let Some(msg) = syntax_err.as_deref() {
+                        combo_resp.on_hover_text(msg);
+                    }
+                });
+                if let Some(msg) = syntax_err.as_deref() {
+                    ui.label(RichText::new(msg).small().color(palette.status_error));
+                }
+            });
+        });
+    if row_resp.response.contains_pointer() && ui.input(|i| i.pointer.primary_clicked()) {
+        *selected = Some(idx);
+    }
+    interaction
+}
+
+fn show_custom_filetype_mappings_table(
+    ui: &mut Ui,
+    rules: &mut [FiletypeMappingRule],
+    selected: &mut Option<usize>,
+    palette: &Palette,
+) -> SectionInteraction {
+    let mut interaction = SectionInteraction::default();
+    if let Some(sel) = *selected {
+        if sel >= rules.len() {
+            *selected = (!rules.is_empty()).then_some(rules.len().saturating_sub(1));
+        }
+    }
+    let total_w = ui.available_width().max(360.0);
+    let body_font = TextStyle::Body.resolve(ui.style());
+    let header_h = ui.text_style_height(&TextStyle::Body).max(18.0);
+    let active_label_w = ui
+        .fonts(|f| {
+            f.layout_no_wrap("Active".to_owned(), body_font, ui.visuals().text_color())
+                .size()
+                .x
+        })
+        .ceil();
+    let active_w = (active_label_w + 10.0).max(46.0);
+    let spacing = ui.spacing().item_spacing.x;
+    let rem_w = (total_w - active_w - spacing * 2.0 - 24.0).max(200.0);
+    let syntax_w = (rem_w * 0.44).clamp(110.0, 210.0);
+    let pattern_w = (rem_w - syntax_w).max(90.0);
+
+    egui::Frame::group(ui.style())
+        .inner_margin(4.0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(2.0);
+                ui.add_sized(
+                    [active_w, header_h],
+                    egui::Label::new(RichText::new("Active").strong()),
+                );
+                ui.add_sized(
+                    [pattern_w, header_h],
+                    egui::Label::new(RichText::new("Pattern").strong()),
+                );
+                ui.label(RichText::new("Syntax").strong());
+            });
+            ui.separator();
+            ScrollArea::vertical()
+                .id_salt(("filetype_mappings", "scroll"))
+                .max_height(155.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if rules.is_empty() {
+                        ui.label(
+                            RichText::new("No custom mappings yet. Click '+' to add one.")
+                                .small()
+                                .color(palette.muted),
+                        );
+                        return;
+                    }
+                    let row_h = ui.spacing().interact_size.y.max(header_h);
+                    for (idx, rule) in rules.iter_mut().enumerate() {
+                        interaction = interaction.merge(show_custom_filetype_mapping_row(
+                            ui,
+                            idx,
+                            rule,
+                            selected,
+                            active_w,
+                            pattern_w,
+                            syntax_w,
+                            row_h,
+                            palette,
+                        ));
+                    }
+                });
+        });
+    interaction
+}
+
+fn show_supported_filetypes_tab(
+    ui: &mut Ui,
+    rules: &mut Vec<FiletypeMappingRule>,
+    selected: &mut Option<usize>,
+    query_buf: &mut String,
+    palette: &Palette,
+) -> SectionInteraction {
+    ui.label(RichText::new("Custom filetype mappings").strong());
+    ui.label(
+        RichText::new(
+            "Map extensions, filenames, or shell wildcards to a syntax language (e.g. *.bp, .star, BUILD, *.{mk,mak}). Checked in order before built-in rules.",
+        )
+        .small()
+        .color(palette.muted),
+    );
+    ui.add_space(6.0);
+
+    let mut interaction = show_custom_filetype_mappings_table(ui, rules, selected, palette);
+
+    ui.add_space(6.0);
+    let mut clear_all = false;
+    show_ordered_list_controls(
+        ui,
+        rules,
+        selected,
+        "Add custom filetype mapping",
+        "Remove selected mapping",
+        || FiletypeMappingRule {
+            active: true,
+            pattern: String::new(),
+            syntax: PLAIN_TEXT_SYNTAX_NAME.into(),
+        },
+        "Clear all",
+        !rules.is_empty(),
+        &mut clear_all,
+    );
+    if clear_all {
+        rules.clear();
+        *selected = None;
+    }
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+
+    let all_entries = supported_filetypes();
+    let filtered: Vec<&FiletypeEntry> = all_entries
+        .iter()
+        .filter(|entry| filetype_matches_query(entry, query_buf))
+        .collect();
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Built-in filetypes").strong());
+        let count_label = if query_buf.trim().is_empty() {
+            format!("({} languages)", all_entries.len())
+        } else {
+            format!("({} of {} languages)", filtered.len(), all_entries.len())
+        };
+        ui.label(RichText::new(count_label).small().color(palette.muted));
+    });
+    ui.add_space(4.0);
+
+    let mut filter_active = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !query_buf.is_empty() && ui.button("Clear").clicked() {
+                query_buf.clear();
+            }
+            let resp = ui.add(
+                TextEdit::singleline(query_buf)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Filter by language or extension (e.g. rust, .py, Makefile)..."),
+            );
+            filter_active = resp.has_focus() || resp.lost_focus();
+        });
+    });
+    ui.add_space(6.0);
+
+    let avail_w = ui.available_width().max(320.0);
+    let inner_w = (avail_w - 12.0).max(300.0);
+    let name_col_w = (inner_w * 0.38).clamp(130.0, 210.0);
+    let ext_col_w = (inner_w - name_col_w - SHORTCUT_COL_GAP).max(120.0);
+
+    if filtered.is_empty() {
+        ui.label(RichText::new("No matching filetypes.").color(palette.muted));
+    } else {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (row_idx, entry) in filtered.iter().enumerate() {
+                show_filetype_row(ui, entry, row_idx % 2 == 1, name_col_w, ext_col_w, palette);
+            }
+        });
+    }
+
+    interaction.escape_blocked |= filter_active;
     interaction
 }
 
@@ -1258,19 +1641,40 @@ fn show_filter_list_controls<T>(
     make_new: impl FnOnce() -> T,
     reset: &mut bool,
 ) {
+    show_ordered_list_controls(
+        ui,
+        items,
+        selected,
+        "Add filter",
+        "Remove selected filter",
+        make_new,
+        "Reset defaults",
+        true,
+        reset,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_ordered_list_controls<T>(
+    ui: &mut Ui,
+    items: &mut Vec<T>,
+    selected: &mut Option<usize>,
+    add_tooltip: &str,
+    remove_tooltip: &str,
+    make_new: impl FnOnce() -> T,
+    right_button_label: &str,
+    right_button_enabled: bool,
+    right_clicked: &mut bool,
+) {
     ui.horizontal(|ui| {
-        if ui
-            .button("+")
-            .on_hover_text("Add filter")
-            .clicked()
-        {
+        if ui.button("+").on_hover_text(add_tooltip).clicked() {
             items.push(make_new());
             *selected = Some(items.len() - 1);
         }
         let can_remove = selected.is_some_and(|i| i < items.len());
         if ui
             .add_enabled(can_remove, Button::new("-"))
-            .on_hover_text("Remove selected filter")
+            .on_hover_text(remove_tooltip)
             .clicked()
         {
             if let Some(idx) = *selected {
@@ -1306,8 +1710,11 @@ fn show_filter_list_controls<T>(
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Reset defaults").clicked() {
-                *reset = true;
+            if ui
+                .add_enabled(right_button_enabled, Button::new(right_button_label))
+                .clicked()
+            {
+                *right_clicked = true;
             }
         });
     });
@@ -1954,5 +2361,192 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn supported_filetypes_tab_filters_entries_and_renders_without_overlap() {
+        let entries = supported_filetypes();
+        let rust = entries.iter().find(|e| e.name == "Rust").expect("Rust entry");
+        assert!(filetype_matches_query(rust, ""));
+        assert!(filetype_matches_query(rust, "rust"));
+        assert!(filetype_matches_query(rust, ".rs"));
+        assert!(filetype_matches_query(rust, "*.RS"));
+        assert!(!filetype_matches_query(rust, "*.py"));
+
+        for ui_size in [DEFAULT_UI_FONT_SIZE, 22.0_f32] {
+            let ctx = egui::Context::default();
+            crate::fonts::apply_ui_font_size(&ctx, ui_size);
+            let palette = Palette::for_theme(ThemeId::Light);
+            let sample = &entries[..entries.len().min(12)];
+            let mut rows = Vec::new();
+            let mut panel_rect = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    vec2(540.0, 1400.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel_rect = ui.max_rect();
+                    let avail_w = ui.available_width().max(320.0);
+                    let inner_w = (avail_w - 12.0).max(300.0);
+                    let name_col_w = (inner_w * 0.38).clamp(130.0, 210.0);
+                    let ext_col_w = (inner_w - name_col_w - SHORTCUT_COL_GAP).max(120.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (idx, entry) in sample.iter().enumerate() {
+                        rows.push(show_filetype_row(
+                            ui,
+                            entry,
+                            idx % 2 == 1,
+                            name_col_w,
+                            ext_col_w,
+                            &palette,
+                        ));
+                    }
+                });
+            });
+            assert_eq!(rows.len(), sample.len());
+            for (idx, &(row_rect, name_rect, ext_rect)) in rows.iter().enumerate() {
+                assert!(
+                    name_rect.right() <= ext_rect.left() + 0.5,
+                    "ui_size={ui_size} row {idx}: name overlapped ext: {name_rect:?} vs {ext_rect:?}"
+                );
+                assert!(
+                    ext_rect.right() <= panel_rect.right() + 1.0,
+                    "ui_size={ui_size} row {idx}: ext overflowed panel right {}",
+                    panel_rect.right()
+                );
+                if idx > 0 {
+                    let prev_bottom = rows[idx - 1].0.bottom();
+                    assert!(
+                        row_rect.top() >= prev_bottom - 0.5,
+                        "ui_size={ui_size} row {idx}: overlapped previous row"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supported_filetypes_tab_defers_apply_while_mapping_pattern_is_focused() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        settings.filetype_mappings.push(FiletypeMappingRule {
+            active: true,
+            pattern: "*.bp".into(),
+            syntax: "Python".into(),
+        });
+        let palette = Palette::dark();
+        let font_catalog = FontCatalogState::default();
+        let mut dialog = SettingsDialog {
+            open: true,
+            active_tab: SettingsTab::SupportedFiletypes,
+            selected_filetype_mapping: Some(0),
+            ..SettingsDialog::default()
+        };
+
+        let mut status = SettingsDialogStatus::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+        });
+        assert!(!status.defer_persist);
+        assert!(!status.defer_filetype_mappings);
+
+        let mut focused = false;
+        for _ in 0..20 {
+            let tab_input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(tab_input, |ctx| {
+                status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+            });
+            if status.defer_filetype_mappings && status.defer_persist {
+                focused = true;
+                break;
+            }
+        }
+        assert!(
+            focused,
+            "expected focusing custom filetype pattern input to set defer_filetype_mappings and defer_persist"
+        );
+
+        let enter_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(enter_input, |ctx| {
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+        });
+        assert!(!status.defer_persist);
+        assert!(!status.defer_filetype_mappings);
+
+        // Unknown and empty syntax names render error cues cleanly without closing on Escape while focused.
+        settings.filetype_mappings.push(FiletypeMappingRule {
+            active: true,
+            pattern: "*.weird".into(),
+            syntax: "NotALanguage".into(),
+        });
+        settings.filetype_mappings.push(FiletypeMappingRule {
+            active: true,
+            pattern: "*.blank".into(),
+            syntax: String::new(),
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+        });
+        assert!(dialog.open);
+
+        // Re-focus a text input and press Escape: the input blurs, and the Settings window stays open.
+        for _ in 0..20 {
+            let tab_input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(tab_input, |ctx| {
+                status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+            });
+            if status.defer_filetype_mappings {
+                break;
+            }
+        }
+        assert!(status.defer_filetype_mappings);
+        let esc_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc_input, |ctx| {
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+        });
+        assert!(
+            dialog.open,
+            "Escape while editing a filetype mapping pattern must blur the input instead of closing Settings"
+        );
     }
 }
