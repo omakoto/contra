@@ -20,8 +20,8 @@ use crate::diff_engine::{
     ChunkKind, DiffAlgorithmChoice, DiffChunk, DiffOptions, DiffWorker, InlineDiff, WhitespaceMode,
 };
 use crate::editor_pane::{
-    editor_row_height, gutter_width_for_lines, wrap_cols_for_pane_width, EditorPane,
-    EditorViewOptions, PaneRenderOutput, RowDecoration,
+    editor_row_height, gutter_width_for_lines, wrap_cols_for_pane_width, EditorContextAction,
+    EditorContextMenuState, EditorPane, EditorViewOptions, PaneRenderOutput, RowDecoration,
 };
 use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledTextFilters, TextFilterRule};
@@ -285,6 +285,7 @@ pub struct FileDiffTab {
     pending_modal: Option<FileDiffModal>,
     pending_jump_first: bool,
     paths_rebound: bool,
+    editor_context_menu_open: bool,
 }
 
 impl FileDiffTab {
@@ -321,6 +322,9 @@ impl FileDiffTab {
             );
             match spec.source {
                 src @ (PaneSource::File(_) | PaneSource::GitBlob { .. }) => {
+                    if let PaneSource::GitBlob { syntax_hint, .. } = &src {
+                        pane.set_syntax_hint(Some(syntax_hint.clone()));
+                    }
                     pane.loading = true;
                     sources.push(Some(src.clone()));
                     file_jobs.push((index, src));
@@ -406,6 +410,7 @@ impl FileDiffTab {
             pending_modal: None,
             pending_jump_first: false,
             paths_rebound: false,
+            editor_context_menu_open: false,
         };
         if !tab.is_loading() {
             tab.schedule_diff(Duration::ZERO);
@@ -1702,9 +1707,10 @@ impl FileDiffTab {
         if pane_count < 2 {
             return;
         }
-        // Snapshot popup state before toolbar/header ComboBoxes run so dismissing a popup with
-        // Escape or keyboard selection never leaks into tab shortcuts or a focused EditorPane.
-        let popup_was_open = ui.ctx().memory(|m| m.any_popup_open());
+        // Snapshot popup/context-menu state before toolbar/header ComboBoxes run so dismissing
+        // a popup or context menu with Escape or selection never leaks into tab shortcuts or editors.
+        let popup_was_open =
+            ui.ctx().memory(|m| m.any_popup_open()) || self.editor_context_menu_open;
         self.poll_background();
         let prefs_before = self.prefs();
 
@@ -1872,6 +1878,12 @@ impl FileDiffTab {
             ui.ctx().request_repaint();
         }
         let editor_keyboard_enabled = !popup_was_open && !ui.ctx().memory(|m| m.any_popup_open());
+        let menu_state = EditorContextMenuState {
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+        };
+        let mut any_context_menu_open = false;
+        let mut context_action: Option<(usize, EditorContextAction)> = None;
         for (pane_idx, editor_rect) in editor_rects.into_iter().enumerate() {
             let pane_id = self.id.with(("pane", pane_idx));
             if self.undo_history.last() != Some(&pane_idx) {
@@ -1881,7 +1893,7 @@ impl FileDiffTab {
             let prev_seq = self.panes[pane_idx].buf.undo_seq();
             let view = &self.view;
             let pane = &mut self.panes[pane_idx];
-            let out = pane.show(
+            let mut out = pane.show(
                 ui,
                 pane_id,
                 &font_id,
@@ -1891,6 +1903,7 @@ impl FileDiffTab {
                 editor_rect,
                 focus_target == Some(pane_idx),
                 editor_keyboard_enabled,
+                menu_state,
                 |row| view.decorate_row(pane_idx, row, stale, palette),
             );
             if self.panes[pane_idx].buf.revision() != prev_rev {
@@ -1899,11 +1912,16 @@ impl FileDiffTab {
             if focus_target.is_none() && out.focused {
                 self.focused_pane = pane_idx;
             }
+            any_context_menu_open |= out.context_menu_open;
+            if let Some(action) = out.context_action.take() {
+                context_action = Some((pane_idx, action));
+            }
             any_edited |= out.edited;
             self.last_viewport_h = out.viewport_rect.height().max(est_row_h);
             self.last_row_height = out.row_height;
             outputs.push(out);
         }
+        self.editor_context_menu_open = any_context_menu_open;
 
         let mut pending_action = None;
         let mut clicked_nav = None;
@@ -1954,6 +1972,30 @@ impl FileDiffTab {
         }
         if let Some(pane_idx) = open_external_pane {
             self.open_pane_external(pane_idx, external_editor);
+        }
+        if let Some((pane_idx, action)) = context_action {
+            match action {
+                EditorContextAction::Undo => {
+                    if self.undo_last() {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                EditorContextAction::Redo => {
+                    if self.redo_last() {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                EditorContextAction::CopiedFileName(name) => {
+                    self.status_message = Some(format!("Copied file name: {name}"));
+                    self.focused_pane = pane_idx;
+                    self.needs_focus = true;
+                }
+                EditorContextAction::CopiedFullPath(path) => {
+                    self.status_message = Some(format!("Copied full path: {path}"));
+                    self.focused_pane = pane_idx;
+                    self.needs_focus = true;
+                }
+            }
         }
         if pending_action.is_some_and(|action| self.apply_action(action)) {
             ui.ctx().request_repaint();
@@ -5289,5 +5331,140 @@ mod tests {
         // 3-way: middle (merged) pane (1) regardless of side editability.
         assert_eq!(make_tab(405, &[false, false, false]).focused_pane, 1);
         assert_eq!(make_tab(406, &[true, false, true]).focused_pane, 1);
+    }
+
+    #[test]
+    fn editor_context_menu_integrates_undo_redo_paths_and_escape_gating() {
+        let ctx = egui::Context::default();
+        let mut tab = make_two_way_tab(&ctx, "left text\n", "right text\n");
+        tab.panes[1].path = Some(PathBuf::from("/tmp/example/right.rs"));
+        tab.panes[1].anchor = Some(crate::text_buf::Pos { line: 0, col: 0 });
+        tab.panes[1].cursor = crate::text_buf::Pos { line: 0, col: 5 };
+        tab.find_open = true;
+
+        let mut prefs = FileDiffSettings::default();
+        let mut appearance = TestAppearance::default();
+        let palette = Palette::dark();
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+        let mut run_frame = |tab: &mut FileDiffTab, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut diff_appearance = appearance.borrow();
+                        tab.show(
+                            ui,
+                            &mut prefs,
+                            &mut diff_appearance,
+                            &palette,
+                            0,
+                            EditorViewOptions::default(),
+                            &ext,
+                            true,
+                        );
+                    });
+                },
+            )
+        };
+        let click_events = |pos: Pos2, button: egui::PointerButton| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        let find_label = |shapes: &[egui::epaint::ClippedShape], label: &str| -> Option<Pos2> {
+            fn visit(shape: &egui::epaint::Shape, label: &str) -> Option<Pos2> {
+                match shape {
+                    egui::epaint::Shape::Text(ts) if ts.galley.text() == label => {
+                        Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+                    }
+                    egui::epaint::Shape::Vec(list) => list.iter().find_map(|s| visit(s, label)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| visit(&cs.shape, label))
+        };
+
+        let _ = run_frame(&mut tab, Vec::new());
+        let right_pane_pos = Pos2::new(720.0, 220.0);
+
+        // Right-click opens editor context menu; Escape closes it without closing the Find bar.
+        let _ = run_frame(&mut tab, click_events(right_pane_pos, egui::PointerButton::Secondary));
+        assert!(tab.editor_context_menu_open);
+        let full = run_frame(&mut tab, Vec::new());
+        assert!(find_label(&full.shapes, "Cut").is_some());
+        let _ = run_frame(
+            &mut tab,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!tab.editor_context_menu_open);
+        assert!(tab.find_open, "Escape dismissing editor context menu must not close Find bar");
+
+        // Context menu Cut records into FileDiffTab undo_history, and Undo/Redo reverse & reapply it.
+        let full = run_frame(&mut tab, click_events(right_pane_pos, egui::PointerButton::Secondary));
+        let cut_pos = find_label(&full.shapes, "Cut").unwrap();
+        let _ = run_frame(&mut tab, click_events(cut_pos, egui::PointerButton::Primary));
+        assert_eq!(tab.panes[1].buf.rope().to_string(), " text\n");
+        assert!(tab.can_undo());
+
+        let full = run_frame(&mut tab, click_events(right_pane_pos, egui::PointerButton::Secondary));
+        let undo_pos = find_label(&full.shapes, "Undo").unwrap();
+        let _ = run_frame(&mut tab, click_events(undo_pos, egui::PointerButton::Primary));
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "right text\n");
+        assert!(tab.can_redo());
+
+        let full = run_frame(&mut tab, click_events(right_pane_pos, egui::PointerButton::Secondary));
+        let redo_pos = find_label(&full.shapes, "Redo").unwrap();
+        let _ = run_frame(&mut tab, click_events(redo_pos, egui::PointerButton::Primary));
+        assert_eq!(tab.panes[1].buf.rope().to_string(), " text\n");
+
+        // Copy File Name and Copy File Full Path copy to clipboard and report status message.
+        let full = run_frame(&mut tab, click_events(right_pane_pos, egui::PointerButton::Secondary));
+        let name_pos = find_label(&full.shapes, "Copy File Name").unwrap();
+        let out_name = run_frame(&mut tab, click_events(name_pos, egui::PointerButton::Primary));
+        assert!(out_name
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "right.rs")));
+        assert_eq!(tab.status_message.as_deref(), Some("Copied file name: right.rs"));
+
+        let full = run_frame(&mut tab, click_events(right_pane_pos, egui::PointerButton::Secondary));
+        let path_pos = find_label(&full.shapes, "Copy File Full Path").unwrap();
+        let out_path = run_frame(&mut tab, click_events(path_pos, egui::PointerButton::Primary));
+        assert!(out_path
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "/tmp/example/right.rs")));
+        assert_eq!(
+            tab.status_message.as_deref(),
+            Some("Copied full path: /tmp/example/right.rs")
+        );
     }
 }

@@ -17,7 +17,7 @@ mod theme;
 mod vcs_view;
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -31,6 +31,39 @@ pub fn path_display_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Lexically resolves `path` against `cwd` (when relative) and collapses `.` / `..`
+/// components without requiring the path to exist on disk or dereferencing symlinks.
+pub fn normalize_path(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => parts.push(comp),
+            },
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                parts.push(comp);
+            }
+        }
+    }
+    if parts.is_empty() {
+        PathBuf::from(".")
+    } else {
+        parts.iter().collect()
+    }
 }
 
 /// Returns `true` for keys that can produce a companion `Event::Text` on key press.

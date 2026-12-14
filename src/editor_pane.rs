@@ -3,13 +3,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::text::{CCursor, LayoutJob, TextFormat};
 use eframe::egui::{
-    self, vec2, Align2, Color32, CursorIcon, Event, EventFilter, FontId, Galley, Id, Key,
+    self, vec2, Align2, Button, Color32, CursorIcon, Event, EventFilter, FontId, Galley, Id, Key,
     Modifiers, PointerButton, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui,
+    ViewportCommand,
 };
 
 use crate::syntax::{CompiledFiletypeMappings, SyntaxCache, SyntaxRow, SyntaxSelection};
@@ -499,9 +500,36 @@ pub struct RowDecoration {
     pub inline_spans: Vec<(Range<usize>, Color32)>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditorContextMenuState {
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditorContextAction {
+    Undo,
+    Redo,
+    CopiedFileName(String),
+    CopiedFullPath(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingContextAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    CopyFileName,
+    CopyFullPath,
+}
+
 pub struct PaneRenderOutput {
     pub edited: bool,
     pub focused: bool,
+    pub context_menu_open: bool,
+    pub context_action: Option<EditorContextAction>,
     pub viewport_rect: Rect,
     pub used_scroll_y: f32,
     pub row_height: f32,
@@ -576,6 +604,7 @@ pub struct EditorPane {
     cache_epoch: CacheEpoch,
     galley_cache: HashMap<usize, CachedLine>,
     pending_scroll_to_cursor: bool,
+    pending_paste_frames: u8,
     pub search_match: Option<(Pos, Pos)>,
 }
 
@@ -626,6 +655,7 @@ impl EditorPane {
             },
             galley_cache: HashMap::new(),
             pending_scroll_to_cursor: false,
+            pending_paste_frames: 0,
             search_match: None,
         }
     }
@@ -661,6 +691,50 @@ impl EditorPane {
         if self.syntax.epoch() != prev_epoch {
             self.galley_cache.clear();
         }
+    }
+
+    pub fn set_syntax_hint(&mut self, hint: Option<PathBuf>) {
+        self.syntax_hint = hint;
+    }
+
+    pub fn effective_path(&self) -> Option<&Path> {
+        self.path.as_deref().or(self.syntax_hint.as_deref())
+    }
+
+    fn normalized_path_for_copy(&self, cwd: Option<&Path>) -> Option<PathBuf> {
+        let p = self.effective_path()?;
+        let owned_cwd;
+        let resolved_cwd = match cwd {
+            Some(c) => Some(c),
+            None if p.is_relative() => {
+                owned_cwd = std::env::current_dir().ok();
+                owned_cwd.as_deref()
+            }
+            None => None,
+        };
+        Some(crate::normalize_path(p, resolved_cwd))
+    }
+
+    pub fn file_name_for_copy(&self) -> Option<String> {
+        self.normalized_path_for_copy(None)
+            .map(|p| crate::path_display_name(&p))
+    }
+
+    #[cfg(test)]
+    fn file_name_for_copy_with_cwd(&self, cwd: Option<&Path>) -> Option<String> {
+        self.normalized_path_for_copy(cwd)
+            .map(|p| crate::path_display_name(&p))
+    }
+
+    pub fn full_path_for_copy(&self) -> Option<String> {
+        self.normalized_path_for_copy(None)
+            .map(|p| p.display().to_string())
+    }
+
+    #[cfg(test)]
+    fn full_path_for_copy_with_cwd(&self, cwd: Option<&Path>) -> Option<String> {
+        self.normalized_path_for_copy(cwd)
+            .map(|p| p.display().to_string())
     }
 
     pub fn set_syntax_selection(&mut self, selection: SyntaxSelection) {
@@ -959,6 +1033,7 @@ impl EditorPane {
         rect: Rect,
         request_focus: bool,
         keyboard_enabled: bool,
+        context_menu: EditorContextMenuState,
         mut decorate: impl FnMut(usize) -> RowDecoration,
     ) -> PaneRenderOutput {
         self.syntax.set_theme(palette.id);
@@ -1021,6 +1096,8 @@ impl EditorPane {
         let mut out = PaneRenderOutput {
             edited: false,
             focused: ui.memory(|m| m.has_focus(id)),
+            context_menu_open: false,
+            context_action: None,
             viewport_rect: scroll_outer,
             used_scroll_y: self.scroll_y,
             row_height,
@@ -1070,17 +1147,41 @@ impl EditorPane {
                 &decorations,
             );
 
+            let menu_was_open = response.context_menu_opened();
             let primary_just_pressed = ui.input(|i| i.pointer.button_pressed(PointerButton::Primary));
             let primary_down_started = response.is_pointer_button_down_on() && primary_just_pressed;
             let primary_clicked_same_frame =
                 response.clicked_by(PointerButton::Primary) && primary_just_pressed;
             let primary_place_caret = primary_down_started || primary_clicked_same_frame;
+            let secondary_clicked = response.secondary_clicked();
             let pointer_activated = primary_place_caret
                 || response.clicked_by(PointerButton::Primary)
-                || response.drag_started_by(PointerButton::Primary);
+                || response.drag_started_by(PointerButton::Primary)
+                || secondary_clicked;
             if ui.is_enabled() && !was_focused && (request_focus || pointer_activated) {
                 response.request_focus();
             }
+
+            let mut menu_action = None;
+            if ui.is_enabled() {
+                response.context_menu(|ui| {
+                    menu_action = self.show_context_menu(ui, context_menu);
+                });
+            } else if menu_was_open {
+                // Close any open context menu when a modal disables the editor so egui's
+                // shared menu state does not reopen it once the modal is dismissed.
+                response.context_menu(|ui| ui.close_menu());
+                ui.ctx().request_repaint();
+            }
+            let menu_is_open = response.context_menu_opened();
+            let dismissed_by_escape = menu_was_open
+                && !menu_is_open
+                && ui.is_enabled()
+                && ui.input_mut(crate::escape_shortcut_pressed);
+            if menu_action.is_some() || dismissed_by_escape {
+                response.request_focus();
+            }
+            out.context_menu_open = menu_is_open;
             out.focused = response.has_focus();
             let gained_focus_now = (!was_focused && out.focused) || response.gained_focus();
             if gained_focus_now {
@@ -1088,7 +1189,7 @@ impl EditorPane {
                 ui.ctx().request_repaint();
             }
 
-            if ui.is_enabled() {
+            if ui.is_enabled() && !menu_was_open {
                 self.handle_pointer(
                     ui,
                     &response,
@@ -1101,28 +1202,44 @@ impl EditorPane {
                     wrap_width,
                 );
             }
-            // Skip keyboard events while a popup is open or on the frame focus arrives via Tab
-            // or UI activation so popup keys and activation keys are not inserted into the buffer.
-            let popup_open = ui.ctx().memory(|m| m.any_popup_open());
-            if out.focused
-                && ui.is_enabled()
-                && keyboard_enabled
-                && !popup_open
-                && (!gained_focus_now || pointer_activated)
-            {
-                ui.memory_mut(|m| {
-                    m.set_focus_lock_filter(
-                        id,
-                        EventFilter {
-                            tab: self.is_editable(),
-                            horizontal_arrows: true,
-                            vertical_arrows: true,
-                            escape: false,
-                        },
-                    );
-                });
-                let view_h = viewport.height().max(row_height);
-                self.handle_keyboard(ui, row_height, view_h, cur_scroll_y, view_opts, &mut out);
+
+            let mut paste_requested_now = false;
+            if let Some(action) = menu_action {
+                paste_requested_now = self.apply_context_action(ui, action, &mut out);
+            }
+
+            // Skip keyboard events while a popup or context menu is open or on the frame focus
+            // arrives via Tab or UI activation so popup/activation keys are not inserted into the buffer.
+            let popup_open =
+                ui.ctx().memory(|m| m.any_popup_open()) || menu_was_open || menu_is_open;
+            let mut pasted = false;
+            if out.focused && ui.is_enabled() && keyboard_enabled && !popup_open {
+                if !gained_focus_now || pointer_activated {
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            id,
+                            EventFilter {
+                                tab: self.is_editable(),
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                escape: false,
+                            },
+                        );
+                    });
+                    let view_h = viewport.height().max(row_height);
+                    pasted = self.handle_keyboard(ui, row_height, view_h, cur_scroll_y, view_opts, &mut out);
+                } else if self.pending_paste_frames > 0 && self.is_editable() {
+                    // Process a context-menu paste even if focus returned to the pane on this frame.
+                    pasted = self.consume_paste_events(ui, &mut out);
+                }
+            }
+            if !paste_requested_now && self.pending_paste_frames > 0 {
+                if pasted || !out.focused || !self.is_editable() || !ui.is_enabled() {
+                    self.pending_paste_frames = 0;
+                } else {
+                    self.pending_paste_frames -= 1;
+                    ui.ctx().request_repaint();
+                }
             }
 
             if out.edited {
@@ -1671,6 +1788,133 @@ impl EditorPane {
         self.buf.clamp_pos(Pos { line, col })
     }
 
+    fn copy_selection(&self, ctx: &egui::Context) {
+        if let Some((a, b)) = self.selection() {
+            ctx.copy_text(self.buf.slice_range(a, b));
+        }
+    }
+
+    fn cut_selection(&mut self, ctx: &egui::Context) -> bool {
+        if !self.is_editable() {
+            return false;
+        }
+        if let Some((a, b)) = self.selection() {
+            ctx.copy_text(self.buf.slice_range(a, b));
+            self.delete_selection();
+            return true;
+        }
+        false
+    }
+
+    fn paste_text(&mut self, text: &str) -> bool {
+        if !self.is_editable() {
+            return false;
+        }
+        let normalized = self.buf.normalize_text_eols(text);
+        self.insert_text(&normalized, EditGroup::Discrete);
+        true
+    }
+
+    fn show_context_menu(
+        &self,
+        ui: &mut Ui,
+        menu_state: EditorContextMenuState,
+    ) -> Option<PendingContextAction> {
+        let mut action = None;
+        let has_selection = self.selection().is_some();
+        let editable = self.is_editable();
+        let has_path = self.effective_path().is_some();
+
+        let mut item = |ui: &mut Ui,
+                        enabled: bool,
+                        label: &str,
+                        shortcut: Option<&str>,
+                        act: PendingContextAction| {
+            let mut btn = Button::new(label);
+            if let Some(sc) = shortcut {
+                btn = btn.shortcut_text(sc);
+            }
+            if ui.add_enabled(enabled, btn).clicked() {
+                action = Some(act);
+                ui.close_menu();
+            }
+        };
+
+        item(ui, menu_state.can_undo, "Undo", Some("Ctrl+Z"), PendingContextAction::Undo);
+        item(ui, menu_state.can_redo, "Redo", Some("Ctrl+Shift+Z"), PendingContextAction::Redo);
+        ui.separator();
+        item(ui, editable && has_selection, "Cut", Some("Ctrl+X"), PendingContextAction::Cut);
+        item(ui, !self.loading && has_selection, "Copy", Some("Ctrl+C"), PendingContextAction::Copy);
+        item(ui, editable, "Paste", Some("Ctrl+V"), PendingContextAction::Paste);
+        ui.separator();
+        item(ui, has_path, "Copy File Name", None, PendingContextAction::CopyFileName);
+        item(ui, has_path, "Copy File Full Path", None, PendingContextAction::CopyFullPath);
+
+        action
+    }
+
+    fn apply_context_action(
+        &mut self,
+        ui: &Ui,
+        action: PendingContextAction,
+        out: &mut PaneRenderOutput,
+    ) -> bool {
+        match action {
+            PendingContextAction::Undo => {
+                out.context_action = Some(EditorContextAction::Undo);
+            }
+            PendingContextAction::Redo => {
+                out.context_action = Some(EditorContextAction::Redo);
+            }
+            PendingContextAction::Cut => {
+                if self.cut_selection(ui.ctx()) {
+                    out.edited = true;
+                }
+            }
+            PendingContextAction::Copy => {
+                self.copy_selection(ui.ctx());
+            }
+            PendingContextAction::Paste => {
+                if self.is_editable() {
+                    // eframe's native backend queues ActionRequested::Paste after
+                    // handle_viewport_output and drains it on the following frame, so
+                    // keep repainting briefly until Event::Paste arrives.
+                    self.pending_paste_frames = 3;
+                    ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
+                    ui.ctx().request_repaint();
+                    return true;
+                }
+            }
+            PendingContextAction::CopyFileName => {
+                if let Some(name) = self.file_name_for_copy() {
+                    ui.ctx().copy_text(name.clone());
+                    out.context_action = Some(EditorContextAction::CopiedFileName(name));
+                }
+            }
+            PendingContextAction::CopyFullPath => {
+                if let Some(path) = self.full_path_for_copy() {
+                    ui.ctx().copy_text(path.clone());
+                    out.context_action = Some(EditorContextAction::CopiedFullPath(path));
+                }
+            }
+        }
+        false
+    }
+
+    fn consume_paste_events(&mut self, ui: &Ui, out: &mut PaneRenderOutput) -> bool {
+        let events = ui.input(|i| i.events.clone());
+        let mut pasted = false;
+        for event in events {
+            if let Event::Paste(text) = event {
+                if self.paste_text(&text) {
+                    out.edited = true;
+                    pasted = true;
+                }
+            }
+        }
+        pasted
+    }
+
     fn handle_keyboard(
         &mut self,
         ui: &Ui,
@@ -1679,9 +1923,10 @@ impl EditorPane {
         cur_scroll_y: f32,
         view_opts: EditorViewOptions,
         out: &mut PaneRenderOutput,
-    ) {
+    ) -> bool {
         let events = ui.input(|i| i.events.clone());
         let mut page_base_scroll = cur_scroll_y;
+        let mut pasted = false;
         for event in events {
             match event {
                 Event::Text(text) if self.is_editable() => {
@@ -1700,19 +1945,16 @@ impl EditorPane {
                     }
                 }
                 Event::Paste(text) if self.is_editable() => {
-                    let normalized = self.buf.normalize_text_eols(&text);
-                    self.insert_text(&normalized, EditGroup::Discrete);
-                    out.edited = true;
-                }
-                Event::Copy => {
-                    if let Some((a, b)) = self.selection() {
-                        ui.ctx().copy_text(self.buf.slice_range(a, b));
+                    if self.paste_text(&text) {
+                        out.edited = true;
+                        pasted = true;
                     }
                 }
+                Event::Copy => {
+                    self.copy_selection(ui.ctx());
+                }
                 Event::Cut if self.is_editable() => {
-                    if let Some((a, b)) = self.selection() {
-                        ui.ctx().copy_text(self.buf.slice_range(a, b));
-                        self.delete_selection();
+                    if self.cut_selection(ui.ctx()) {
                         out.edited = true;
                     }
                 }
@@ -1733,6 +1975,7 @@ impl EditorPane {
                 _ => {}
             }
         }
+        pasted
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2492,6 +2735,7 @@ mod tests {
                     rect,
                     request_focus,
                     true,
+                    EditorContextMenuState::default(),
                     |_| RowDecoration::default(),
                 ));
             });
@@ -2979,6 +3223,7 @@ mod tests {
                         rect,
                         false,
                         true,
+                        EditorContextMenuState::default(),
                         |_| RowDecoration::default(),
                     );
                 });
@@ -3042,5 +3287,384 @@ mod tests {
             restored_colors.iter().any(|&c| c != palette.editor_text),
             "expected syntax colors after editing while disabled and re-enabling: {restored_colors:?}"
         );
+    }
+
+    fn find_text_center_in_shapes(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Pos2> {
+        fn visit(shape: &egui::epaint::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(ts) if ts.galley.text() == label => {
+                    Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+                }
+                egui::epaint::Shape::Vec(list) => list.iter().find_map(|s| visit(s, label)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| visit(&cs.shape, label))
+    }
+
+    fn pointer_click_input(pos: Pos2, button: PointerButton) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+            events: vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn context_menu_handles_copy_cut_paste_paths_and_read_only_gating() {
+        let mappings = CompiledFiletypeMappings::default();
+
+        // Path resolution covers absolute, relative, GitBlob syntax_hint, and absent panes.
+        let mut rel_pane = EditorPane::new(
+            "foo.rs".into(),
+            Some(PathBuf::from("sub/../src/foo.rs")),
+            None,
+            false,
+            &mappings,
+            ThemeId::Dark,
+        );
+        let cwd = Path::new("/workspace/repo");
+        assert_eq!(rel_pane.file_name_for_copy_with_cwd(Some(cwd)).as_deref(), Some("foo.rs"));
+        assert_eq!(
+            rel_pane.full_path_for_copy_with_cwd(Some(cwd)).as_deref(),
+            Some("/workspace/repo/src/foo.rs")
+        );
+
+        let mut blob_pane = EditorPane::new("HEAD:bar.rs".into(), None, None, true, &mappings, ThemeId::Dark);
+        assert_eq!(blob_pane.file_name_for_copy(), None);
+        assert_eq!(blob_pane.full_path_for_copy(), None);
+        blob_pane.set_syntax_hint(Some(PathBuf::from("/workspace/repo/src/bar.rs")));
+        assert_eq!(blob_pane.file_name_for_copy().as_deref(), Some("bar.rs"));
+        assert_eq!(
+            blob_pane.full_path_for_copy().as_deref(),
+            Some("/workspace/repo/src/bar.rs")
+        );
+
+        // End-to-end context menu interaction on an editable pane.
+        let ctx = egui::Context::default();
+        let id = Id::new("ctx_menu_pane");
+        rel_pane.path = Some(PathBuf::from("/workspace/repo/src/foo.rs"));
+        rel_pane.set_buffer(TextBuffer::from_str_content("hello world\n"), None, &mappings);
+        rel_pane.anchor = Some(Pos { line: 0, col: 0 });
+        rel_pane.cursor = Pos { line: 0, col: 5 };
+
+        let run_frame = |pane: &mut EditorPane, raw: RawInput, menu_state: EditorContextMenuState| {
+            let mut pane_out = None;
+            let full = ctx.run(raw, |ctx| {
+                let palette = Palette::dark();
+                let font_id = FontId::monospace(13.0);
+                CentralPanel::default().show(ctx, |ui| {
+                    let rect = Rect::from_min_size(Pos2::ZERO, vec2(450.0, 350.0));
+                    pane_out = Some(pane.show(
+                        ui,
+                        id,
+                        &font_id,
+                        0,
+                        EditorViewOptions::default(),
+                        &palette,
+                        rect,
+                        false,
+                        true,
+                        menu_state,
+                        |_| RowDecoration::default(),
+                    ));
+                });
+            });
+            (full, pane_out.unwrap())
+        };
+
+        let base_input = || RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+            ..Default::default()
+        };
+        let menu_state = EditorContextMenuState {
+            can_undo: true,
+            can_redo: true,
+        };
+        let _ = run_frame(&mut rel_pane, base_input(), menu_state);
+
+        // Right-click opens context menu without clearing the selection, and blocks typing.
+        let (full, out) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+            menu_state,
+        );
+        assert!(out.context_menu_open);
+        assert!(out.focused);
+        assert_eq!(rel_pane.selection(), Some((Pos { line: 0, col: 0 }, Pos { line: 0, col: 5 })));
+
+        // Typing while the context menu is open must not alter the buffer.
+        let mut typed = base_input();
+        typed.events.push(Event::Text("Z".into()));
+        let (full_menu, out_menu) = run_frame(&mut rel_pane, typed, menu_state);
+        assert!(out_menu.context_menu_open);
+        assert_eq!(rel_pane.buf.rope().to_string(), "hello world\n");
+
+        // All 7 expected menu labels are rendered in order (Undo..Copy File Full Path).
+        let mut last_y = -1.0_f32;
+        for label in [
+            "Undo",
+            "Redo",
+            "Cut",
+            "Copy",
+            "Paste",
+            "Copy File Name",
+            "Copy File Full Path",
+        ] {
+            let pos = find_text_center_in_shapes(&full_menu.shapes, label)
+                .unwrap_or_else(|| panic!("menu item '{label}' should be visible"));
+            assert!(pos.y > last_y, "menu item '{label}' should appear below previous item");
+            last_y = pos.y;
+        }
+        let _ = full;
+
+        // Click "Copy": copies selected text without modifying buffer.
+        let copy_pos = find_text_center_in_shapes(&full_menu.shapes, "Copy").unwrap();
+        let (full_copy, out_copy) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(copy_pos, PointerButton::Primary),
+            menu_state,
+        );
+        assert!(!out_copy.context_menu_open);
+        assert!(!out_copy.edited);
+        assert!(full_copy
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "hello")));
+
+        // Re-open menu and click "Cut": copies selection and deletes it.
+        let (full_open, _) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+            menu_state,
+        );
+        let cut_pos = find_text_center_in_shapes(&full_open.shapes, "Cut").unwrap();
+        let (full_cut, out_cut) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(cut_pos, PointerButton::Primary),
+            menu_state,
+        );
+        assert!(out_cut.edited);
+        assert_eq!(rel_pane.buf.rope().to_string(), " world\n");
+        assert!(full_cut
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "hello")));
+
+        // Re-open menu and click "Paste" using a realistic 2-frame press/release click:
+        // verifies focus restoration, RequestPaste emission, and delayed Event::Paste delivery.
+        let (full_open, _) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+            menu_state,
+        );
+        let paste_pos = find_text_center_in_shapes(&full_open.shapes, "Paste").unwrap();
+        let mut paste_press = base_input();
+        paste_press.events.push(Event::PointerMoved(paste_pos));
+        paste_press.events.push(Event::PointerButton {
+            pos: paste_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_frame(&mut rel_pane, paste_press, menu_state);
+        let mut paste_release = base_input();
+        paste_release.events.push(Event::PointerMoved(paste_pos));
+        paste_release.events.push(Event::PointerButton {
+            pos: paste_pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        let (full_paste, out_paste_click) = run_frame(&mut rel_pane, paste_release, menu_state);
+        assert!(out_paste_click.focused);
+        let requested_paste = full_paste
+            .viewport_output
+            .values()
+            .any(|vo| vo.commands.iter().any(|c| matches!(c, ViewportCommand::RequestPaste)));
+        assert!(requested_paste, "Paste menu item should emit ViewportCommand::RequestPaste");
+        assert!(rel_pane.pending_paste_frames > 0);
+        // Simulate eframe's 1-frame delay before Event::Paste arrives.
+        let _ = run_frame(&mut rel_pane, base_input(), menu_state);
+        assert!(rel_pane.pending_paste_frames > 0);
+        let mut paste_event = base_input();
+        paste_event.events.push(Event::Paste("HELLO".into()));
+        let (_, out_pasted) = run_frame(&mut rel_pane, paste_event, menu_state);
+        assert!(out_pasted.edited);
+        assert_eq!(rel_pane.pending_paste_frames, 0);
+        assert_eq!(rel_pane.buf.rope().to_string(), "HELLO world\n");
+
+        // Pressing Escape to dismiss the context menu restores focus to the pane and consumes Escape.
+        let _ = run_frame(
+            &mut rel_pane,
+            pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+            menu_state,
+        );
+        let mut esc_input = base_input();
+        esc_input.events.push(Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let (_, out_esc) = run_frame(&mut rel_pane, esc_input, menu_state);
+        assert!(!out_esc.context_menu_open);
+        assert!(out_esc.focused, "Escape dismissing context menu must keep pane focused");
+        assert!(
+            !ctx.input(|i| i.key_pressed(Key::Escape)),
+            "Escape dismissing context menu must be consumed so modals/dialogs behind it stay open"
+        );
+
+        // Disabling the UI (e.g. a modal opening) closes any open context menu cleanly.
+        let (_, out_before_modal) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+            menu_state,
+        );
+        assert!(out_before_modal.context_menu_open);
+        let mut modal_closed_menu = false;
+        let _ = ctx.run(base_input(), |ctx| {
+            let palette = Palette::dark();
+            let font_id = FontId::monospace(13.0);
+            CentralPanel::default().show(ctx, |ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    let rect = Rect::from_min_size(Pos2::ZERO, vec2(450.0, 350.0));
+                    let out = rel_pane.show(
+                        ui,
+                        id,
+                        &font_id,
+                        0,
+                        EditorViewOptions::default(),
+                        &palette,
+                        rect,
+                        false,
+                        true,
+                        menu_state,
+                        |_| RowDecoration::default(),
+                    );
+                    modal_closed_menu = !out.context_menu_open;
+                });
+            });
+        });
+        assert!(modal_closed_menu, "disabling UI must close any open editor context menu");
+        let (_, out_after_modal) = run_frame(&mut rel_pane, base_input(), menu_state);
+        assert!(
+            !out_after_modal.context_menu_open,
+            "context menu must not reopen after UI is re-enabled"
+        );
+
+        // Re-open menu and click "Copy File Name" and "Copy File Full Path".
+        let (full_open, _) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+            menu_state,
+        );
+        let name_pos = find_text_center_in_shapes(&full_open.shapes, "Copy File Name").unwrap();
+        let (full_name, out_name) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(name_pos, PointerButton::Primary),
+            menu_state,
+        );
+        assert_eq!(
+            out_name.context_action,
+            Some(EditorContextAction::CopiedFileName("foo.rs".into()))
+        );
+        assert!(full_name
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "foo.rs")));
+
+        let (full_open, _) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+            menu_state,
+        );
+        let path_pos = find_text_center_in_shapes(&full_open.shapes, "Copy File Full Path").unwrap();
+        let (full_path, out_path) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(path_pos, PointerButton::Primary),
+            menu_state,
+        );
+        assert_eq!(
+            out_path.context_action,
+            Some(EditorContextAction::CopiedFullPath("/workspace/repo/src/foo.rs".into()))
+        );
+        assert!(full_path
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "/workspace/repo/src/foo.rs")));
+
+        // Read-only pane disables Cut and Paste while still allowing Copy.
+        rel_pane.read_only = true;
+        rel_pane.anchor = Some(Pos { line: 0, col: 0 });
+        rel_pane.cursor = Pos { line: 0, col: 5 };
+        let (full_open, _) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+            menu_state,
+        );
+        let ro_cut_pos = find_text_center_in_shapes(&full_open.shapes, "Cut").unwrap();
+        let (_, out_ro_cut) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(ro_cut_pos, PointerButton::Primary),
+            menu_state,
+        );
+        assert!(!out_ro_cut.edited);
+        assert_eq!(rel_pane.buf.rope().to_string(), "HELLO world\n");
+
+        let (full_open, _) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+            menu_state,
+        );
+        let ro_paste_pos = find_text_center_in_shapes(&full_open.shapes, "Paste").unwrap();
+        let (full_ro_paste, _) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(ro_paste_pos, PointerButton::Primary),
+            menu_state,
+        );
+        assert!(
+            !full_ro_paste
+                .viewport_output
+                .values()
+                .any(|vo| vo.commands.iter().any(|c| matches!(c, ViewportCommand::RequestPaste))),
+            "Paste must be disabled on read-only panes"
+        );
+
+        let (full_open, _) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+            menu_state,
+        );
+        let ro_copy_pos = find_text_center_in_shapes(&full_open.shapes, "Copy").unwrap();
+        let (full_ro_copy, _) = run_frame(
+            &mut rel_pane,
+            pointer_click_input(ro_copy_pos, PointerButton::Primary),
+            menu_state,
+        );
+        assert!(full_ro_copy
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "HELLO")));
     }
 }

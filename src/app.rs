@@ -23,6 +23,7 @@ use crate::settings_view::{SettingsDialog, SettingsDialogStatus};
 use crate::syntax::FiletypeMappingRule;
 use crate::theme::{DiffColorStrength, Palette, ThemeId};
 use crate::vcs_view::{GitOpenAction, GitVcsTab};
+use crate::normalize_path;
 
 #[derive(Clone, Debug)]
 pub enum LaunchTarget {
@@ -1494,39 +1495,6 @@ fn home_dir() -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         std::env::var_os("HOME").map(PathBuf::from)
-    }
-}
-
-/// Lexically resolves `path` against `cwd` (when relative) and collapses `.` / `..`
-/// components without requiring the path to exist on disk or dereferencing symlinks.
-fn normalize_path(path: &Path, cwd: Option<&Path>) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Some(base) = cwd {
-        base.join(path)
-    } else {
-        path.to_path_buf()
-    };
-    let mut parts: Vec<Component<'_>> = Vec::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => match parts.last() {
-                Some(Component::Normal(_)) => {
-                    parts.pop();
-                }
-                Some(Component::RootDir) => {}
-                _ => parts.push(comp),
-            },
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                parts.push(comp);
-            }
-        }
-    }
-    if parts.is_empty() {
-        PathBuf::from(".")
-    } else {
-        parts.iter().collect()
     }
 }
 
