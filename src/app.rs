@@ -668,14 +668,17 @@ impl ContraApp {
         self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, true);
     }
 
-    fn request_close_tab(&mut self, index: usize) {
+    fn request_close_tab(&mut self, ctx: &egui::Context, index: usize) {
+        if self.allow_close {
+            return;
+        }
         let Some(entry) = self.tabs.get(index) else {
             return;
         };
         if entry.kind.has_unsaved() {
             self.pending_close_id = Some(entry.id);
         } else {
-            self.force_close_tab(index);
+            self.force_close_tab(ctx, index);
         }
     }
 
@@ -738,7 +741,7 @@ impl ContraApp {
             Some(WinAction::NewTab) => {
                 self.push_launcher_tab();
             }
-            Some(WinAction::CloseTab) => self.request_close_tab(self.active),
+            Some(WinAction::CloseTab) => self.request_close_tab(ctx, self.active),
             Some(WinAction::ToggleFullscreen) => {
                 let current = ctx
                     .input(|i| i.viewport().fullscreen)
@@ -810,14 +813,26 @@ impl ContraApp {
         }
     }
 
-    fn force_close_tab(&mut self, index: usize) {
+    fn close_window(&mut self, ctx: &egui::Context) {
+        self.pending_close_id = None;
+        self.pending_quit = false;
+        self.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn force_close_tab(&mut self, ctx: &egui::Context, index: usize) {
         if index >= self.tabs.len() {
             return;
         }
+        if self.tabs.len() == 1 {
+            // Closing the last tab exits the application; keep the tab in place
+            // until eframe finishes shutting down so closing frames do not flash
+            // empty or reset the window title.
+            self.close_window(ctx);
+            return;
+        }
         self.tabs.remove(index);
-        if self.tabs.is_empty() {
-            self.push_launcher_tab();
-        } else if index < self.active {
+        if index < self.active {
             self.active -= 1;
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
@@ -826,9 +841,10 @@ impl ContraApp {
     }
 
     fn show_tab_bar(&mut self, ctx: &egui::Context) {
+        let mut select_idx = None;
         let mut close_idx = None;
         let mut add_launcher = false;
-        let mut switched_tab = false;
+        let mut toggle_settings = false;
         let modal_open = self.has_modal_open();
         TopBottomPanel::top("tab_bar").show(ctx, |ui| {
             ui.add_enabled_ui(!modal_open, |ui| {
@@ -836,8 +852,7 @@ impl ContraApp {
                     for (i, entry) in self.tabs.iter().enumerate() {
                         let selected = i == self.active;
                         if ui.selectable_label(selected, entry.kind.title()).clicked() {
-                            self.active = i;
-                            switched_tab = true;
+                            select_idx = Some(i);
                         }
                         if ui
                             .add(Button::new("×").frame(false))
@@ -859,30 +874,52 @@ impl ContraApp {
                             )
                             .clicked()
                         {
-                            if self.settings_dialog.open {
-                                self.settings_dialog.open = false;
-                                switched_tab = true;
-                            } else {
-                                self.font_catalog.retry_if_failed(ctx);
-                                self.settings_dialog.open();
-                            }
+                            toggle_settings = true;
                         }
                     });
                 });
             });
         });
-        if switched_tab {
-            self.focus_active_file_tab();
+        if !self.allow_close {
+            let mut switched_tab = false;
+            if let Some(idx) = select_idx {
+                self.active = idx;
+                switched_tab = true;
+            }
+            if toggle_settings {
+                if self.settings_dialog.open {
+                    self.settings_dialog.open = false;
+                    switched_tab = true;
+                } else {
+                    self.font_catalog.retry_if_failed(ctx);
+                    self.settings_dialog.open();
+                }
+            }
+            if switched_tab {
+                self.focus_active_file_tab();
+            }
+            if let Some(idx) = close_idx {
+                self.request_close_tab(ctx, idx);
+            }
+            if add_launcher && !self.allow_close {
+                self.push_launcher_tab();
+            }
         }
-        if let Some(idx) = close_idx {
-            self.request_close_tab(idx);
-        }
-        if add_launcher {
-            self.push_launcher_tab();
+    }
+
+    fn complete_pending_tab_close(&mut self, ctx: &egui::Context, index: usize) {
+        self.force_close_tab(ctx, index);
+        if self.pending_quit {
+            if self.tabs.iter().any(|t| t.kind.has_unsaved()) {
+                ctx.request_repaint();
+            } else {
+                self.close_window(ctx);
+            }
         }
     }
 
     fn show_unsaved_dialog(&mut self, ctx: &egui::Context) {
+        let closing_from_modal = self.pending_close_id.is_some() || self.pending_quit;
         if let Some(tab_id) = self.pending_close_id {
             let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
                 self.pending_close_id = None;
@@ -899,20 +936,21 @@ impl ContraApp {
                         Tab::FileDiff(tab) => tab.save_all(),
                         _ => true,
                     };
+                    self.pending_close_id = None;
                     if saved {
-                        self.force_close_tab(idx);
+                        self.complete_pending_tab_close(ctx, idx);
                     } else {
+                        self.pending_quit = false;
                         self.active = idx;
                         if !self.has_modal_open() {
                             self.focus_active_file_tab();
                         }
                         ctx.request_repaint();
                     }
-                    self.pending_close_id = None;
                 }
                 Some(ConfirmChoice::Discard) => {
-                    self.force_close_tab(idx);
                     self.pending_close_id = None;
+                    self.complete_pending_tab_close(ctx, idx);
                 }
                 Some(ConfirmChoice::Cancel) => {
                     self.pending_close_id = None;
@@ -922,45 +960,51 @@ impl ContraApp {
                 None => {}
             }
         } else if self.pending_quit {
-            match show_confirm_dialog(
-                ctx,
-                "One or more tabs have unsaved edits. Quit anyway?",
-                "Save All & Quit",
-                "Discard & Quit",
-            ) {
-                Some(ConfirmChoice::Save) => {
-                    let mut first_failed = None;
-                    for (idx, entry) in self.tabs.iter_mut().enumerate() {
-                        if let Tab::FileDiff(file_tab) = &mut entry.kind {
-                            if !file_tab.save_all() && first_failed.is_none() {
-                                first_failed = Some(idx);
+            if !self.tabs.iter().any(|t| t.kind.has_unsaved()) {
+                self.close_window(ctx);
+            } else {
+                match show_confirm_dialog(
+                    ctx,
+                    "One or more tabs have unsaved edits. Quit anyway?",
+                    "Save All & Quit",
+                    "Discard & Quit",
+                ) {
+                    Some(ConfirmChoice::Save) => {
+                        let mut first_failed = None;
+                        for (idx, entry) in self.tabs.iter_mut().enumerate() {
+                            if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                                if !file_tab.save_all() && first_failed.is_none() {
+                                    first_failed = Some(idx);
+                                }
                             }
                         }
-                    }
-                    self.pending_quit = false;
-                    if let Some(failed_idx) = first_failed {
-                        self.active = failed_idx;
-                        if !self.has_modal_open() {
-                            self.focus_active_file_tab();
+                        self.pending_quit = false;
+                        if let Some(failed_idx) = first_failed {
+                            self.active = failed_idx;
+                            if !self.has_modal_open() {
+                                self.focus_active_file_tab();
+                            }
+                            ctx.request_repaint();
+                        } else {
+                            self.close_window(ctx);
                         }
-                        ctx.request_repaint();
-                    } else {
-                        self.allow_close = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
+                    Some(ConfirmChoice::Discard) => {
+                        self.close_window(ctx);
+                    }
+                    Some(ConfirmChoice::Cancel) => {
+                        self.pending_quit = false;
+                        self.focus_active_file_tab();
+                        ctx.request_repaint();
+                    }
+                    None => {}
                 }
-                Some(ConfirmChoice::Discard) => {
-                    self.pending_quit = false;
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Some(ConfirmChoice::Cancel) => {
-                    self.pending_quit = false;
-                    self.focus_active_file_tab();
-                    ctx.request_repaint();
-                }
-                None => {}
             }
+        }
+        if closing_from_modal && self.allow_close {
+            // Keep Settings hidden during the final shutdown frames after it was
+            // already suppressed behind the unsaved-changes confirmation modal.
+            self.settings_dialog.open = false;
         }
     }
 }
@@ -1004,8 +1048,8 @@ fn show_confirm_dialog(
     choice
 }
 
-impl eframe::App for ContraApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl ContraApp {
+    fn update_ui(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
             && self.tabs.iter().any(|t| t.kind.has_unsaved())
@@ -1014,7 +1058,7 @@ impl eframe::App for ContraApp {
             self.pending_quit = true;
         }
 
-        if !self.has_modal_open() {
+        if !self.has_modal_open() && !self.allow_close {
             self.handle_window_shortcuts(ctx);
         }
 
@@ -1037,7 +1081,7 @@ impl eframe::App for ContraApp {
             self.font_catalog.ensure_scan_started(ctx);
         }
         self.font_catalog.poll();
-        let tab_shortcuts_enabled = !modal_open && !settings_was_open;
+        let tab_shortcuts_enabled = !modal_open && !settings_was_open && !self.allow_close;
         let mut dir_action = None;
         let mut git_action = None;
         let mut launched = None;
@@ -1221,19 +1265,21 @@ impl eframe::App for ContraApp {
             self.persist_settings();
         }
 
-        if let Some(target) = launched {
-            let replace_idx = self.active;
-            self.open_target(ctx, target);
-            if matches!(self.tabs.get(replace_idx).map(|e| &e.kind), Some(Tab::Launcher(_))) {
-                self.tabs.remove(replace_idx);
-                self.active = self.tabs.len() - 1;
+        if !self.allow_close {
+            if let Some(target) = launched {
+                let replace_idx = self.active;
+                self.open_target(ctx, target);
+                if matches!(self.tabs.get(replace_idx).map(|e| &e.kind), Some(Tab::Launcher(_))) {
+                    self.tabs.remove(replace_idx);
+                    self.active = self.tabs.len() - 1;
+                }
             }
-        }
-        if let Some(action) = dir_action {
-            self.open_dir_action(ctx, action);
-        }
-        if let Some(action) = git_action {
-            self.open_git_action(ctx, action);
+            if let Some(action) = dir_action {
+                self.open_dir_action(ctx, action);
+            }
+            if let Some(action) = git_action {
+                self.open_git_action(ctx, action);
+            }
         }
 
         if self.pending_close_id.is_none() && !self.pending_quit {
@@ -1247,8 +1293,16 @@ impl eframe::App for ContraApp {
             }
         }
         self.show_unsaved_dialog(ctx);
-        self.handle_zoom_shortcuts(ctx);
+        if !self.allow_close {
+            self.handle_zoom_shortcuts(ctx);
+        }
         self.sync_window_title(ctx);
+    }
+}
+
+impl eframe::App for ContraApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2207,11 +2261,363 @@ mod tests {
             vec![window_title_for_dir(&submod_root)]
         );
 
-        // Closing every tab falls back to a fresh Launcher tab and restores `"contra"`.
+        // Closing non-last tabs restores the remaining tab's title; closing the last
+        // tab requests window close without resetting the title to `"contra"`.
         while app.tabs.len() > 1 {
-            app.force_close_tab(app.tabs.len() - 1);
+            app.force_close_tab(&ctx, app.tabs.len() - 1);
         }
-        app.force_close_tab(0);
-        assert_eq!(collect_title_cmds(&ctx, &mut app), vec!["contra".to_owned()]);
+        assert_eq!(
+            collect_title_cmds(&ctx, &mut app),
+            vec![expected_files_title]
+        );
+        let close_output = ctx.run(egui::RawInput::default(), |ctx| {
+            app.force_close_tab(ctx, 0);
+            app.sync_window_title(ctx);
+        });
+        assert!(app.allow_close);
+        assert!(root_viewport_cmds(&close_output)
+            .contains(&egui::ViewportCommand::Close));
+        assert!(!root_viewport_cmds(&close_output)
+            .iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::Title(_))));
+    }
+
+    fn test_loaded_settings() -> LoadedSettings {
+        LoadedSettings {
+            settings: Settings::default(),
+            load_failed: true,
+        }
+    }
+
+    fn key_press_event(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn primary_click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn run_app_frame(
+        ctx: &egui::Context,
+        app: &mut ContraApp,
+        events: Vec<egui::Event>,
+        close_requested: bool,
+    ) -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        if close_requested {
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        ctx.run(input, |ctx| {
+            app.update_ui(ctx);
+        })
+    }
+
+    fn root_viewport_cmds(output: &egui::FullOutput) -> &[egui::ViewportCommand] {
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn find_label_center(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<egui::Pos2> {
+        fn visit(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(ts) if ts.galley.text() == label => {
+                    Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+                }
+                egui::epaint::Shape::Vec(list) => list.iter().find_map(|s| visit(s, label)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| visit(&cs.shape, label))
+    }
+
+    #[test]
+    fn closing_last_clean_tab_closes_app_via_shortcut_and_tab_bar_button() {
+        // Closing a single Launcher tab with Ctrl+W closes the app cleanly.
+        let ctx = egui::Context::default();
+        let mut launcher_app =
+            ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+        let out = run_app_frame(
+            &ctx,
+            &mut launcher_app,
+            vec![key_press_event(Key::W, Modifiers::COMMAND)],
+            false,
+        );
+        assert!(launcher_app.allow_close);
+        assert!(root_viewport_cmds(&out).contains(&egui::ViewportCommand::Close));
+        let confirm_out = run_app_frame(&ctx, &mut launcher_app, Vec::new(), true);
+        assert!(!root_viewport_cmds(&confirm_out).contains(&egui::ViewportCommand::CancelClose));
+
+        // With two tabs open, closing the first tab keeps the app open; clicking the
+        // remaining tab's close button closes the app.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx2 = egui::Context::default();
+        let mut app = ContraApp::new(
+            &ctx2,
+            LaunchTarget::Files {
+                paths: vec![dir.path().join("a.txt"), dir.path().join("b.txt")],
+                labels: Vec::new(),
+                output: None,
+            },
+            test_loaded_settings(),
+            1.0,
+        );
+        app.push_launcher_tab();
+        assert_eq!(app.tabs.len(), 2);
+
+        let first_close = run_app_frame(
+            &ctx2,
+            &mut app,
+            vec![key_press_event(Key::W, Modifiers::COMMAND)],
+            false,
+        );
+        assert_eq!(app.tabs.len(), 1);
+        assert!(!app.allow_close);
+        assert!(!root_viewport_cmds(&first_close).contains(&egui::ViewportCommand::Close));
+
+        let close_btn = find_label_center(&first_close.shapes, "×")
+            .expect("tab bar close button should be rendered");
+        let last_close = run_app_frame(&ctx2, &mut app, primary_click_events(close_btn), false);
+        assert!(app.allow_close);
+        assert!(root_viewport_cmds(&last_close).contains(&egui::ViewportCommand::Close));
+        let confirm_out = run_app_frame(&ctx2, &mut app, Vec::new(), true);
+        assert!(!root_viewport_cmds(&confirm_out).contains(&egui::ViewportCommand::CancelClose));
+    }
+
+    #[test]
+    fn closing_last_dirty_tab_prompts_and_handles_cancel_failed_save_and_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+        std::fs::write(&left_path, "left\n").unwrap();
+        std::fs::write(&right_path, "right\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = ContraApp::new(
+            &ctx,
+            LaunchTarget::Files {
+                paths: vec![left_path, right_path.clone()],
+                labels: Vec::new(),
+                output: None,
+            },
+            test_loaded_settings(),
+            1.0,
+        );
+        let mut loaded = false;
+        for _ in 0..200 {
+            let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+            if matches!(&app.tabs[0].kind, Tab::FileDiff(tab) if !tab.is_loading()) {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(loaded, "file diff tab should finish loading");
+        // Run one extra frame so the loaded editable right pane acquires focus.
+        let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+        let _ = run_app_frame(&ctx, &mut app, vec![egui::Event::Text("X".into())], false);
+        assert!(app.tabs[0].kind.has_unsaved());
+
+        // Ctrl+W on the last dirty tab opens confirmation instead of closing.
+        let prompt_out = run_app_frame(
+            &ctx,
+            &mut app,
+            vec![key_press_event(Key::W, Modifiers::COMMAND)],
+            false,
+        );
+        assert!(app.pending_close_id.is_some());
+        assert!(!app.allow_close);
+        assert!(!root_viewport_cmds(&prompt_out).contains(&egui::ViewportCommand::Close));
+
+        // Escape cancels closing and keeps the tab and app open.
+        let cancel_out = run_app_frame(
+            &ctx,
+            &mut app,
+            vec![key_press_event(Key::Escape, Modifiers::NONE)],
+            false,
+        );
+        assert!(app.pending_close_id.is_none());
+        assert!(!app.allow_close);
+        assert!(!root_viewport_cmds(&cancel_out).contains(&egui::ViewportCommand::Close));
+
+        // External disk modification makes "Save & Close" fail and open a conflict modal
+        // without closing the app (even if an OS close request also set pending_quit).
+        std::fs::write(&right_path, "modified externally on disk!\n").unwrap();
+        let _ = run_app_frame(
+            &ctx,
+            &mut app,
+            vec![key_press_event(Key::W, Modifiers::COMMAND)],
+            false,
+        );
+        // Send an overlapping OS close request while the tab-close modal is open.
+        let prompt_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+        assert!(app.pending_close_id.is_some());
+        assert!(app.pending_quit);
+        let save_pos = find_label_center(&prompt_out.shapes, "Save & Close")
+            .expect("Save & Close button should be visible");
+        let failed_save_out =
+            run_app_frame(&ctx, &mut app, primary_click_events(save_pos), false);
+        assert!(app.pending_close_id.is_none());
+        assert!(!app.pending_quit);
+        assert!(!app.allow_close);
+        assert!(app.has_modal_open());
+        assert!(!root_viewport_cmds(&failed_save_out).contains(&egui::ViewportCommand::Close));
+
+        // Dismiss the conflict modal, trigger tab close again, then send an OS close request
+        // while the tab-close prompt is open and confirm Discard closes the app cleanly
+        // without triggering a second quit prompt.
+        let _ = run_app_frame(
+            &ctx,
+            &mut app,
+            vec![key_press_event(Key::Escape, Modifiers::NONE)],
+            false,
+        );
+        assert!(!app.has_modal_open());
+        let _ = run_app_frame(
+            &ctx,
+            &mut app,
+            vec![key_press_event(Key::W, Modifiers::COMMAND)],
+            false,
+        );
+        let prompt_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+        assert!(app.pending_close_id.is_some());
+        assert!(app.pending_quit);
+        let discard_pos = find_label_center(&prompt_out.shapes, "Discard")
+            .expect("Discard button should be visible");
+        let discard_out = run_app_frame(&ctx, &mut app, primary_click_events(discard_pos), false);
+        assert!(app.allow_close);
+        assert!(app.pending_close_id.is_none());
+        assert!(!app.pending_quit);
+        assert!(root_viewport_cmds(&discard_out).contains(&egui::ViewportCommand::Close));
+
+        let shutdown_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+        assert!(!root_viewport_cmds(&shutdown_out).contains(&egui::ViewportCommand::CancelClose));
+        assert!(!app.pending_quit);
+    }
+
+    #[test]
+    fn closing_last_dirty_tab_with_save_and_close_saves_then_closes_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+
+        let ctx = egui::Context::default();
+        let mut app = ContraApp::new(
+            &ctx,
+            LaunchTarget::Files {
+                paths: vec![left_path, right_path.clone()],
+                labels: Vec::new(),
+                output: None,
+            },
+            test_loaded_settings(),
+            1.0,
+        );
+        // Non-existent files open synchronously; run two frames so the right pane gets focus.
+        let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+        let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+        let _ = run_app_frame(&ctx, &mut app, vec![egui::Event::Text("saved!".into())], false);
+        assert!(app.tabs[0].kind.has_unsaved());
+
+        let _ = run_app_frame(
+            &ctx,
+            &mut app,
+            vec![key_press_event(Key::W, Modifiers::COMMAND)],
+            false,
+        );
+        // Run one follow-up frame so the newly opened egui::Window finishes its initial sizing pass.
+        let prompt_out = run_app_frame(&ctx, &mut app, Vec::new(), false);
+        let save_pos = find_label_center(&prompt_out.shapes, "Save & Close")
+            .expect("Save & Close button should be visible");
+        let save_out = run_app_frame(&ctx, &mut app, primary_click_events(save_pos), false);
+        assert!(app.allow_close);
+        assert!(app.pending_close_id.is_none());
+        assert!(root_viewport_cmds(&save_out).contains(&egui::ViewportCommand::Close));
+        assert_eq!(std::fs::read_to_string(&right_path).unwrap(), "saved!");
+
+        let shutdown_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+        assert!(!root_viewport_cmds(&shutdown_out).contains(&egui::ViewportCommand::CancelClose));
+    }
+
+    #[test]
+    fn discarding_only_dirty_tab_with_pending_quit_completes_shutdown_across_multiple_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ContraApp::new(
+            &ctx,
+            LaunchTarget::Files {
+                paths: vec![dir.path().join("left.txt"), dir.path().join("right.txt")],
+                labels: Vec::new(),
+                output: None,
+            },
+            test_loaded_settings(),
+            1.0,
+        );
+        let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+        let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+        let _ = run_app_frame(&ctx, &mut app, vec![egui::Event::Text("edit".into())], false);
+        assert!(app.tabs[0].kind.has_unsaved());
+
+        // Add a second clean tab while keeping the dirty tab active.
+        app.push_launcher_tab();
+        app.active = 0;
+        assert_eq!(app.tabs.len(), 2);
+
+        // Open tab-close modal for the dirty tab, then trigger an OS close request.
+        let _ = run_app_frame(
+            &ctx,
+            &mut app,
+            vec![key_press_event(Key::W, Modifiers::COMMAND)],
+            false,
+        );
+        let prompt_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+        assert!(app.pending_close_id.is_some());
+        assert!(app.pending_quit);
+
+        // Discarding the only dirty tab leaves only clean tabs, so the pending quit completes
+        // immediately without prompting again.
+        let discard_pos = find_label_center(&prompt_out.shapes, "Discard")
+            .expect("Discard button should be visible");
+        let discard_out = run_app_frame(&ctx, &mut app, primary_click_events(discard_pos), false);
+        assert!(app.allow_close);
+        assert!(app.pending_close_id.is_none());
+        assert!(!app.pending_quit);
+        assert!(root_viewport_cmds(&discard_out).contains(&egui::ViewportCommand::Close));
+
+        let shutdown_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+        assert!(!root_viewport_cmds(&shutdown_out).contains(&egui::ViewportCommand::CancelClose));
     }
 }
