@@ -479,7 +479,7 @@ impl FileDiffTab {
         self.needs_focus = true;
     }
 
-    fn is_loading(&self) -> bool {
+    pub fn is_loading(&self) -> bool {
         self.loader_rx.is_some()
     }
 
@@ -3855,7 +3855,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 theme: ThemeId::Dark,
-                diff_color_strength: DiffColorStrength::Medium,
+                diff_color_strength: DiffColorStrength::default(),
                 font_family: None,
                 font_size: 13.0,
                 wrap_lines: false,

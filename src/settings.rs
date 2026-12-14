@@ -532,7 +532,7 @@ mod tests {
         let path = dir.path().join("nested").join("settings.json");
         let original = Settings {
             theme: ThemeId::SolarizedDark,
-            diff_color_strength: DiffColorStrength::Subtle,
+            diff_color_strength: DiffColorStrength::Strong,
             font_family: Some("DejaVu Sans Mono".into()),
             font_size: 15.5,
             tree_font_family: Some("Noto Sans".into()),
@@ -607,7 +607,7 @@ mod tests {
         .unwrap();
         let loaded = Settings::load_from_path(&partial).unwrap();
         assert_eq!(loaded.theme, ThemeId::MochaDark);
-        assert_eq!(loaded.diff_color_strength, DiffColorStrength::Medium);
+        assert_eq!(loaded.diff_color_strength, DiffColorStrength::Subtle);
         assert_eq!(loaded.font_size, MAX_FONT_SIZE);
         assert_eq!(loaded.tree_font_family, None);
         assert_eq!(loaded.tree_font_size, MIN_FONT_SIZE);

@@ -98,8 +98,8 @@ impl ThemeId {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffColorStrength {
-    Subtle,
     #[default]
+    Subtle,
     Medium,
     Strong,
 }
@@ -117,8 +117,8 @@ impl DiffColorStrength {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Subtle => "Softer, lower-intensity diff highlight backgrounds",
-            Self::Medium => "Balanced default diff highlight backgrounds",
+            Self::Subtle => "Softer, lower-intensity diff highlight backgrounds (default)",
+            Self::Medium => "Balanced, medium-intensity diff highlight backgrounds",
             Self::Strong => "Stronger, higher-intensity diff highlight backgrounds",
         }
     }
@@ -203,7 +203,7 @@ impl Palette {
     pub fn dark() -> Self {
         Self {
             id: ThemeId::Dark,
-            diff_color_strength: DiffColorStrength::Medium,
+            diff_color_strength: DiffColorStrength::default(),
             dark: true,
             high_contrast: false,
             editor_bg: Color32::from_rgb(28, 31, 36),
@@ -233,7 +233,7 @@ impl Palette {
     fn light() -> Self {
         Self {
             id: ThemeId::Light,
-            diff_color_strength: DiffColorStrength::Medium,
+            diff_color_strength: DiffColorStrength::default(),
             dark: false,
             high_contrast: false,
             editor_bg: Color32::from_rgb(252, 252, 253),
@@ -475,19 +475,39 @@ mod tests {
     #[test]
     fn light_and_ocean_light_diff_tints_stay_visible_and_distinct() {
         for id in [ThemeId::Light, ThemeId::OceanLight] {
-            let p = Palette::for_theme(id);
-            let bg = (p.editor_bg.r(), p.editor_bg.g(), p.editor_bg.b());
-            let insert = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Insert, false));
-            let replace = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Replace, false));
-            let delete = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Delete, false));
+            for (strength, min_ir, min_del, min_hue_gap) in [
+                (DiffColorStrength::Subtle, 30, 25, 5),
+                (DiffColorStrength::Medium, 50, 40, 10),
+            ] {
+                let p = Palette::for_theme(id).with_diff_color_strength(strength);
+                let bg = (p.editor_bg.r(), p.editor_bg.g(), p.editor_bg.b());
+                let insert = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Insert, false));
+                let replace = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Replace, false));
+                let delete = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Delete, false));
 
-            assert!(channel_l1_distance(bg, insert) >= 50, "{id:?} insert too close to bg: {insert:?}");
-            assert!(channel_l1_distance(bg, replace) >= 50, "{id:?} replace too close to bg: {replace:?}");
-            assert!(channel_l1_distance(bg, delete) >= 40, "{id:?} delete too close to bg: {delete:?}");
-            // Insert stays distinctly green and replace stays distinctly blue rather than collapsing to pale cyan.
-            assert!(insert.1 > insert.2 + 10, "{id:?} insert lost green hue: {insert:?}");
-            assert!(replace.2 > replace.1 + 10, "{id:?} replace lost blue hue: {replace:?}");
-            assert_ne!(insert, replace);
+                assert!(
+                    channel_l1_distance(bg, insert) >= min_ir,
+                    "{id:?} {strength:?} insert too close to bg: {insert:?}"
+                );
+                assert!(
+                    channel_l1_distance(bg, replace) >= min_ir,
+                    "{id:?} {strength:?} replace too close to bg: {replace:?}"
+                );
+                assert!(
+                    channel_l1_distance(bg, delete) >= min_del,
+                    "{id:?} {strength:?} delete too close to bg: {delete:?}"
+                );
+                // Insert stays distinctly green and replace stays distinctly blue rather than collapsing to pale cyan.
+                assert!(
+                    insert.1 > insert.2 + min_hue_gap,
+                    "{id:?} {strength:?} insert lost green hue: {insert:?}"
+                );
+                assert!(
+                    replace.2 > replace.1 + min_hue_gap,
+                    "{id:?} {strength:?} replace lost blue hue: {replace:?}"
+                );
+                assert_ne!(insert, replace);
+            }
         }
     }
 
@@ -527,8 +547,9 @@ mod tests {
     #[test]
     fn diff_color_strength_scales_tint_alpha_monotonically() {
         for &id in ThemeId::ALL {
-            let subtle = Palette::for_theme(id).with_diff_color_strength(DiffColorStrength::Subtle);
-            let medium = Palette::for_theme(id);
+            let subtle = Palette::for_theme(id);
+            assert_eq!(subtle.diff_color_strength, DiffColorStrength::Subtle);
+            let medium = Palette::for_theme(id).with_diff_color_strength(DiffColorStrength::Medium);
             let strong = Palette::for_theme(id).with_diff_color_strength(DiffColorStrength::Strong);
             for kind in [
                 ChunkVisual::Insert,
