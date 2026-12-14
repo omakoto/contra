@@ -806,7 +806,10 @@ fn nearest_existing_canonical_ancestor(path: &Path) -> Option<PathBuf> {
 /// existing entry at `dst` only after staging the copy in a sibling temporary path.
 /// Rejects self-overwrite, unsupported special files, copying a directory into its
 /// own descendant, and overwriting an ancestor directory that contains `src`.
-pub fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
+///
+/// Returns `Ok(None)` on a clean copy, or `Ok(Some(warning))` when `dst` was
+/// successfully replaced but cleaning up the displaced backup entry failed.
+pub fn copy_entry(src: &Path, dst: &Path) -> Result<Option<String>, String> {
     let src_meta = fs::symlink_metadata(src)
         .map_err(|err| format!("Failed to inspect source {}: {err}", src.display()))?;
     let ft = src_meta.file_type();
@@ -885,7 +888,7 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
                 dst.display()
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
 
     // Replacing a directory (or replacing on Windows) cannot be done with a single
@@ -913,7 +916,13 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
             dst.display()
         ));
     }
-    delete_entry(&backup)
+    match delete_entry(&backup) {
+        Ok(()) => Ok(None),
+        Err(err) => Ok(Some(format!(
+            "backup {} could not be removed: {err}",
+            backup.display()
+        ))),
+    }
 }
 
 fn next_temp_sibling_name(kind: &str) -> String {
@@ -1308,6 +1317,50 @@ mod tests {
                     name
                 );
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_entry_returns_warning_instead_of_error_when_backup_cleanup_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempdir().unwrap();
+        let src = base.path().join("src_dir");
+        let dst = base.path().join("dst_dir");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("fresh.txt"), "new content").unwrap();
+
+        let locked_sub = dst.join("ro_sub");
+        fs::create_dir_all(&locked_sub).unwrap();
+        fs::write(locked_sub.join("old.txt"), "old content").unwrap();
+        fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = copy_entry(&src, &dst);
+
+        let mut leftover_backup = false;
+        for entry in fs::read_dir(base.path()).unwrap().flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(".contra-backup-") {
+                leftover_backup = true;
+            }
+            let p = entry.path().join("ro_sub");
+            if p.exists() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+            }
+        }
+        if locked_sub.exists() {
+            let _ = fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o700));
+        }
+
+        let warning = result.expect("copy_entry should succeed after installing new dst");
+        assert_eq!(fs::read_to_string(dst.join("fresh.txt")).unwrap(), "new content");
+        if leftover_backup {
+            let msg = warning.expect("leftover backup must produce a warning");
+            assert!(msg.contains("backup"), "unexpected warning: {msg}");
+        } else {
+            // Root (CAP_DAC_OVERRIDE) can remove files inside 0o500 directories cleanly.
+            assert!(warning.is_none());
         }
     }
 }

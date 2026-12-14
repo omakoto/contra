@@ -1,6 +1,8 @@
+use std::any::Any;
 use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -846,15 +848,38 @@ struct WorkerState {
     shutdown: bool,
 }
 
+pub enum DiffWorkerEvent {
+    Result(DiffResult),
+    Failed {
+        generation: Option<u64>,
+        message: String,
+    },
+}
+
 /// Coalescing background diff thread where each new request supersedes any
-/// unstarted snapshot.
+/// unstarted snapshot. Automatically respawns if the worker thread ever exits.
 pub struct DiffWorker {
+    ctx: egui::Context,
     shared: Arc<(Mutex<WorkerState>, Condvar)>,
-    rx: Receiver<DiffResult>,
+    rx: Option<Receiver<DiffWorkerEvent>>,
 }
 
 impl DiffWorker {
     pub fn new(ctx: egui::Context) -> Self {
+        let (shared, rx) = Self::spawn_thread(ctx.clone());
+        Self {
+            ctx,
+            shared,
+            rx: Some(rx),
+        }
+    }
+
+    fn spawn_thread(
+        ctx: egui::Context,
+    ) -> (
+        Arc<(Mutex<WorkerState>, Condvar)>,
+        Receiver<DiffWorkerEvent>,
+    ) {
         let shared = Arc::new((
             Mutex::new(WorkerState {
                 pending: None,
@@ -868,19 +893,24 @@ impl DiffWorker {
             .name("contra-diff".into())
             .spawn(move || worker_loop(worker_shared, tx, ctx))
             .expect("failed to spawn diff worker thread");
-        Self { shared, rx }
+        (shared, rx)
     }
 
     pub fn request(
-        &self,
+        &mut self,
         generation: u64,
         ropes: Vec<Rope>,
         revisions: Vec<u64>,
         options: DiffOptions,
         debounce: Duration,
     ) {
+        if self.rx.is_none() {
+            let (shared, rx) = Self::spawn_thread(self.ctx.clone());
+            self.shared = shared;
+            self.rx = Some(rx);
+        }
         let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap();
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         state.pending = Some(DiffRequest {
             generation,
             ropes,
@@ -891,54 +921,99 @@ impl DiffWorker {
         cvar.notify_one();
     }
 
-    pub fn poll_latest(&self) -> Option<DiffResult> {
+    pub fn poll_latest(&mut self) -> Option<DiffWorkerEvent> {
+        let rx = self.rx.as_ref()?;
         let mut latest = None;
-        while let Ok(res) = self.rx.try_recv() {
-            latest = Some(res);
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => latest = Some(ev),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
         }
-        latest
+        if let Some(ev) = latest {
+            // Keep `self.rx` intact if a buffered event arrived before disconnect so
+            // the next poll still observes the disconnect cleanly.
+            return Some(ev);
+        }
+        if disconnected {
+            self.rx = None;
+            return Some(DiffWorkerEvent::Failed {
+                generation: None,
+                message: "Background diff worker terminated unexpectedly.".into(),
+            });
+        }
+        None
     }
 }
 
 impl Drop for DiffWorker {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap();
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         state.shutdown = true;
         state.pending = None;
         cvar.notify_one();
     }
 }
 
+fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic".into()
+    }
+}
+
 fn worker_loop(
     shared: Arc<(Mutex<WorkerState>, Condvar)>,
-    tx: Sender<DiffResult>,
+    tx: Sender<DiffWorkerEvent>,
     ctx: egui::Context,
 ) {
     let (lock, cvar) = &*shared;
     loop {
         let req = {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.shutdown {
                     return;
                 }
                 match &state.pending {
-                    None => state = cvar.wait(state).unwrap(),
+                    None => state = cvar.wait(state).unwrap_or_else(|e| e.into_inner()),
                     Some(req) => {
                         let now = Instant::now();
                         if req.run_at <= now {
                             break state.pending.take().unwrap();
                         }
                         let wait_dur = req.run_at.saturating_duration_since(now);
-                        let (guard, _) = cvar.wait_timeout(state, wait_dur).unwrap();
+                        let (guard, _) = cvar
+                            .wait_timeout(state, wait_dur)
+                            .unwrap_or_else(|e| e.into_inner());
                         state = guard;
                     }
                 }
             }
         };
-        let result = compute_diff(req.generation, &req.ropes, req.revisions, req.options);
-        if tx.send(result).is_err() {
+        let generation = req.generation;
+        let event = match panic::catch_unwind(AssertUnwindSafe(|| {
+            compute_diff(generation, &req.ropes, req.revisions, req.options)
+        })) {
+            Ok(result) => DiffWorkerEvent::Result(result),
+            Err(payload) => DiffWorkerEvent::Failed {
+                generation: Some(generation),
+                message: format!(
+                    "Background diff failed: {}",
+                    panic_payload_message(payload.as_ref())
+                ),
+            },
+        };
+        if tx.send(event).is_err() {
             return;
         }
         ctx.request_repaint();
@@ -1357,5 +1432,72 @@ mod tests {
         }];
         assert_eq!(map_line_across_chunks(&offset_start, 0.0, true), 3.0);
         assert_eq!(map_line_across_chunks(&offset_start, 0.5, true), 3.5);
+    }
+
+    #[test]
+    fn diff_worker_reports_disconnect_after_buffered_event_and_respawns_on_request() {
+        assert_eq!(panic_payload_message(&"boom"), "boom");
+        assert_eq!(panic_payload_message(&String::from("oops")), "oops");
+        assert_eq!(panic_payload_message(&42usize), "unknown panic");
+
+        let shared = Arc::new((
+            Mutex::new(WorkerState {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let (tx, rx) = mpsc::channel::<DiffWorkerEvent>();
+        tx.send(DiffWorkerEvent::Result(DiffResult {
+            generation: 1,
+            revisions: vec![1, 1],
+            options: DiffOptions::default(),
+            pairs: vec![Vec::new()],
+            elapsed_ms: 0.1,
+        }))
+        .unwrap();
+        drop(tx);
+        let mut worker = DiffWorker {
+            ctx: egui::Context::default(),
+            shared,
+            rx: Some(rx),
+        };
+        // First poll returns the buffered result without swallowing the subsequent disconnect.
+        assert!(matches!(
+            worker.poll_latest(),
+            Some(DiffWorkerEvent::Result(DiffResult { generation: 1, .. }))
+        ));
+        match worker.poll_latest() {
+            Some(DiffWorkerEvent::Failed { generation: None, message }) => {
+                assert!(message.contains("terminated"));
+            }
+            other => panic!("expected Failed on disconnect, got {:?}", other.is_some()),
+        }
+        assert!(worker.poll_latest().is_none());
+
+        // Subsequent request respawns the worker thread and delivers a real diff result.
+        worker.request(
+            2,
+            vec![Rope::from_str("a\n"), Rope::from_str("b\n")],
+            vec![1, 1],
+            DiffOptions::default(),
+            Duration::ZERO,
+        );
+        let mut got = None;
+        for _ in 0..80 {
+            if let Some(ev) = worker.poll_latest() {
+                got = Some(ev);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        match got {
+            Some(DiffWorkerEvent::Result(res)) => {
+                assert_eq!(res.generation, 2);
+                assert_eq!(res.pairs.len(), 1);
+                assert_eq!(res.pairs[0].len(), 1);
+            }
+            _ => panic!("expected respawned worker to compute generation 2 diff"),
+        }
     }
 }

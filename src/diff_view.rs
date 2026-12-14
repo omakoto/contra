@@ -17,7 +17,8 @@ use rayon::prelude::*;
 
 use crate::diff_engine::{
     compute_inline_diff, count_three_way_conflicts, map_line_across_chunks, visible_chunk_indices,
-    ChunkKind, DiffAlgorithmChoice, DiffChunk, DiffOptions, DiffWorker, InlineDiff, WhitespaceMode,
+    ChunkKind, DiffAlgorithmChoice, DiffChunk, DiffOptions, DiffWorker, DiffWorkerEvent,
+    InlineDiff, WhitespaceMode,
 };
 use crate::editor_pane::{
     editor_row_height, gutter_width_for_lines, wrap_cols_for_pane_width, EditorContextAction,
@@ -867,26 +868,36 @@ impl FileDiffTab {
             }
         }
 
-        if let Some(result) = self.diff_worker.poll_latest() {
-            if result.generation < self.min_generation {
-                return;
-            }
-            let expected_revs = self.current_revisions();
-            self.view.applied_generation = result.generation;
-            self.diff_revisions = result.revisions;
-            self.diff_options_applied = result.options;
-            self.view.pairs = result.pairs;
-            self.diff_elapsed_ms = result.elapsed_ms;
-            self.view.inline_cache.clear();
-            self.view.rebuild_nav_items(self.panes.len() == 3);
-            self.diff_pending =
-                self.diff_revisions != expected_revs || self.diff_options_applied != self.options;
-            if self.pending_jump_first && !self.diff_pending {
-                self.pending_jump_first = false;
-                if !self.view.nav_items.is_empty() {
-                    self.jump_to_nav(0);
+        match self.diff_worker.poll_latest() {
+            Some(DiffWorkerEvent::Result(result)) => {
+                if result.generation < self.min_generation {
+                    return;
+                }
+                let expected_revs = self.current_revisions();
+                self.view.applied_generation = result.generation;
+                self.diff_revisions = result.revisions;
+                self.diff_options_applied = result.options;
+                self.view.pairs = result.pairs;
+                self.diff_elapsed_ms = result.elapsed_ms;
+                self.view.inline_cache.clear();
+                self.view.rebuild_nav_items(self.panes.len() == 3);
+                self.diff_pending =
+                    self.diff_revisions != expected_revs || self.diff_options_applied != self.options;
+                if self.pending_jump_first && !self.diff_pending {
+                    self.pending_jump_first = false;
+                    if !self.view.nav_items.is_empty() {
+                        self.jump_to_nav(0);
+                    }
                 }
             }
+            Some(DiffWorkerEvent::Failed { generation, message })
+                if generation.is_none_or(|g| g + 1 >= self.next_generation) =>
+            {
+                self.diff_pending = false;
+                self.pending_jump_first = false;
+                self.status_message = Some(message);
+            }
+            Some(DiffWorkerEvent::Failed { .. }) | None => {}
         }
     }
 
@@ -3149,16 +3160,15 @@ fn spawn_file_loader(ctx: egui::Context, jobs: Vec<(usize, PaneSource)>) -> Rece
                 .into_par_iter()
                 .map(|(index, source)| match source {
                     PaneSource::File(path) => {
-                        let outcome = if path.exists() {
-                            TextBuffer::load_from_path(&path)
-                                .map_err(|err| format!("Failed to read {}: {err}", path.display()))
-                        } else {
-                            Ok(LoadOutcome {
+                        let outcome = match TextBuffer::load_from_path(&path) {
+                            Ok(loaded) => Ok(loaded),
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(LoadOutcome {
                                 buffer: TextBuffer::new(),
                                 notice: Some(format!("File does not exist yet: {}", path.display())),
                                 read_only: false,
                                 disk_stamp: DiskStamp::Missing,
-                            })
+                            }),
+                            Err(err) => Err(format!("Failed to read {}: {err}", path.display())),
                         };
                         LoadedPane {
                             index,
@@ -5465,6 +5475,37 @@ mod tests {
         assert_eq!(
             tab.status_message.as_deref(),
             Some("Copied full path: /tmp/example/right.rs")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loader_reports_permission_error_instead_of_treating_inaccessible_file_as_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        let secret = locked.join("secret.txt");
+        fs::write(&secret, "top secret\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Skip when running as root (CAP_DAC_OVERRIDE bypasses 0o000).
+        let can_bypass = fs::metadata(&secret).is_ok();
+        if can_bypass {
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
+            return;
+        }
+
+        let ctx = egui::Context::default();
+        let rx = spawn_file_loader(ctx, vec![(0, PaneSource::File(secret.clone()))]);
+        let loaded = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
+
+        assert_eq!(loaded.len(), 1);
+        assert!(
+            loaded[0].outcome.is_err(),
+            "inaccessible file must surface an error rather than opening as a new editable file"
         );
     }
 }

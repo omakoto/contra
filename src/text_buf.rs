@@ -255,6 +255,10 @@ impl TextBuffer {
         file.read_to_end(&mut raw)?;
         let mut outcome = Self::from_bytes(&raw);
         outcome.disk_stamp = disk_stamp;
+        if !outcome.read_only && meta.as_ref().is_none_or(|m| !m.file_type().is_file()) {
+            outcome.read_only = true;
+            outcome.notice = Some("Opened read-only (non-regular file / stream).".into());
+        }
         Ok(outcome)
     }
 
@@ -1197,7 +1201,13 @@ pub fn write_file_atomic(
         write_fn(&mut writer)?;
         writer.flush()?;
         writer.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
-        fs::rename(&tmp_path, &target)
+        fs::rename(&tmp_path, &target)?;
+        // Best-effort parent directory fsync so the directory entry rename is durable across power loss.
+        #[cfg(unix)]
+        if let Ok(dir_file) = File::open(parent) {
+            let _ = dir_file.sync_all();
+        }
+        Ok(())
     })();
     if let Err(err) = write_result {
         let _ = fs::remove_file(&tmp_path);
@@ -1428,6 +1438,19 @@ mod tests {
         assert!(outcome.notice.is_some());
         assert_eq!(outcome.disk_stamp, DiskStamp::Untracked);
         assert_eq!(outcome.buffer.rope().to_string(), "alpha\u{FFFD}beta\n");
+
+        // Valid UTF-8 FIFO also opens read-only because non-regular streams cannot be saved in place.
+        let writer_path2 = fifo.clone();
+        let handle2 = std::thread::spawn(move || {
+            let mut f = File::create(&writer_path2).unwrap();
+            f.write_all(b"plain utf8\n").unwrap();
+        });
+        let utf8_outcome = TextBuffer::load_from_path(&fifo).unwrap();
+        handle2.join().unwrap();
+        assert!(utf8_outcome.read_only);
+        assert!(utf8_outcome.notice.is_some());
+        assert_eq!(utf8_outcome.disk_stamp, DiskStamp::Untracked);
+        assert_eq!(utf8_outcome.buffer.rope().to_string(), "plain utf8\n");
     }
 
     #[test]

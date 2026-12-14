@@ -999,16 +999,61 @@ fn bytes_to_path_buf(bytes: &[u8]) -> PathBuf {
     }
 }
 
-/// Creates a `git` command pinned to the C locale so status and error messages
-/// are never localized.
+/// Creates a `git` command pinned to the C locale and isolated from inherited
+/// repo-pinning variables (`GIT_DIR`, `GIT_WORK_TREE`, etc.) so `-C <dir>`
+/// always targets the intended repository even when launched from hooks or aliases.
 fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env("LC_ALL", "C")
         .env_remove("LANGUAGE")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_PREFIX")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(dir);
     cmd
+}
+
+/// Creates a `git` command with literal pathspec semantics so repository paths
+/// containing glob characters (`*`, `?`, `[...]`) or leading `:` match only exact
+/// paths, clearing conflicting inherited pathspec variables first.
+fn git_literal_command(dir: &Path) -> Command {
+    let mut cmd = git_command(dir);
+    cmd.env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
+        .env("GIT_LITERAL_PATHSPECS", "1");
+    cmd
+}
+
+/// Splits `paths` into batches bounded by both item count and total path bytes
+/// so git invocations stay well below OS argv limits (including Windows' 32 KiB
+/// `CreateProcessW` cap).
+fn chunk_paths_for_argv<'a>(paths: &'a [&'a Path]) -> Vec<&'a [&'a Path]> {
+    const MAX_PATHS_PER_CALL: usize = 256;
+    const MAX_BYTES_PER_CALL: usize = 16 * 1024;
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < paths.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < paths.len() && (end - start) < MAX_PATHS_PER_CALL {
+            let len = paths[end].as_os_str().len().saturating_add(4);
+            if end > start && bytes + len > MAX_BYTES_PER_CALL {
+                break;
+            }
+            bytes += len;
+            end += 1;
+        }
+        chunks.push(&paths[start..end]);
+        start = end;
+    }
+    chunks
 }
 
 pub struct GitScanResult {
@@ -1186,8 +1231,6 @@ fn run_git_status(repo_root: &Path) -> Result<Vec<GitEntry>, String> {
 /// Identifies `160000` gitlink (submodule) paths among tracked status entries so
 /// staged or deleted submodules are omitted consistently with `git diff --raw`.
 fn collect_gitlink_paths(repo_root: &Path, entries: &[GitEntry]) -> HashSet<PathBuf> {
-    const PATH_CHUNK_SIZE: usize = 256;
-
     let mut candidates: Vec<&Path> = Vec::new();
     for entry in entries {
         if entry.kind != GitStatusKind::Untracked {
@@ -1202,11 +1245,13 @@ fn collect_gitlink_paths(repo_root: &Path, entries: &[GitEntry]) -> HashSet<Path
         return gitlinks;
     }
 
-    // Query in bounded path batches so large dirty trees never exceed OS `ARG_MAX` limits.
-    for chunk in candidates.chunks(PATH_CHUNK_SIZE) {
-        let mut ls_files = git_command(repo_root);
+    // Query in bounded literal-pathspec batches so large dirty trees never exceed
+    // OS argv limits and glob characters in filenames match only exact paths.
+    let batches = chunk_paths_for_argv(&candidates);
+    for chunk in &batches {
+        let mut ls_files = git_literal_command(repo_root);
         ls_files.args(["ls-files", "-z", "--stage", "--"]);
-        for p in chunk {
+        for p in *chunk {
             ls_files.arg(p);
         }
         if let Ok(out) = ls_files.output() {
@@ -1219,10 +1264,10 @@ fn collect_gitlink_paths(repo_root: &Path, entries: &[GitEntry]) -> HashSet<Path
     // Also inspect `HEAD` so a submodule staged for deletion (`D  submod`) whose
     // index entry and working directory are already gone is still detected as `160000`.
     if has_head_commit(repo_root) {
-        for chunk in candidates.chunks(PATH_CHUNK_SIZE) {
-            let mut ls_tree = git_command(repo_root);
+        for chunk in &batches {
+            let mut ls_tree = git_literal_command(repo_root);
             ls_tree.args(["ls-tree", "-z", "HEAD", "--"]);
-            for p in chunk {
+            for p in *chunk {
                 ls_tree.arg(p);
             }
             if let Ok(out) = ls_tree.output() {
@@ -1541,47 +1586,53 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
             .filter(|dest| !restore_set.contains(dest))
             .collect();
 
-        let mut cmd = git_command(repo_root);
-        cmd.arg("restore");
-        match left {
-            GitSide::Tree { rev, .. } => {
-                cmd.args(["--staged", "--worktree"])
-                    .arg(format!("--source={rev}"));
+        // Force literal pathspecs so filenames containing glob characters (`*`, `?`,
+        // `[...]`) or leading `:` match only exact paths, and chunk to avoid argv limits.
+        for chunk in chunk_paths_for_argv(&restore_paths) {
+            let mut cmd = git_literal_command(repo_root);
+            cmd.arg("restore");
+            match left {
+                GitSide::Tree { rev, .. } => {
+                    cmd.args(["--staged", "--worktree"])
+                        .arg(format!("--source={rev}"));
+                }
+                GitSide::Index => {
+                    cmd.arg("--worktree");
+                }
+                GitSide::Worktree => {
+                    return Err("Cannot revert when the left side is the working tree.".into());
+                }
             }
-            GitSide::Index => {
-                cmd.arg("--worktree");
+            cmd.arg("--");
+            for p in chunk {
+                cmd.arg(p);
             }
-            GitSide::Worktree => {
-                return Err("Cannot revert when the left side is the working tree.".into());
+            let output = cmd
+                .output()
+                .map_err(|err| format!("Failed to run git restore: {err}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("git restore failed: {}", stderr.trim()));
             }
-        }
-        cmd.arg("--");
-        for p in &restore_paths {
-            cmd.arg(p);
-        }
-        let output = cmd
-            .output()
-            .map_err(|err| format!("Failed to run git restore: {err}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("git restore failed: {}", stderr.trim()));
         }
 
         // Remove destination files created by renames from both index (when reverting
         // to a tree) and working tree.
         if !renamed_dests.is_empty() {
             if matches!(left, GitSide::Tree { .. }) {
-                let mut rm_cmd = git_command(repo_root);
-                rm_cmd.args(["rm", "--cached", "--ignore-unmatch", "-q", "--"]);
-                for p in &renamed_dests {
-                    rm_cmd.arg(p);
-                }
-                let rm_out = rm_cmd
-                    .output()
-                    .map_err(|err| format!("Failed to unstage renamed path: {err}"))?;
-                if !rm_out.status.success() {
-                    let stderr = String::from_utf8_lossy(&rm_out.stderr);
-                    return Err(format!("git rm --cached failed: {}", stderr.trim()));
+                for chunk in chunk_paths_for_argv(&renamed_dests) {
+                    let mut rm_cmd = git_literal_command(repo_root);
+                    rm_cmd.args(["rm", "--cached", "--ignore-unmatch", "-q", "--"]);
+                    for p in chunk {
+                        rm_cmd.arg(p);
+                    }
+                    let rm_out = rm_cmd
+                        .output()
+                        .map_err(|err| format!("Failed to unstage renamed path: {err}"))?;
+                    if !rm_out.status.success() {
+                        let stderr = String::from_utf8_lossy(&rm_out.stderr);
+                        return Err(format!("git rm --cached failed: {}", stderr.trim()));
+                    }
                 }
             }
             for dest in renamed_dests {
@@ -2451,5 +2502,125 @@ mod tests {
         assert!(entries[2].right_is_symlink);
         assert!(!entries[3].right_is_symlink);
         assert!(entries[4].right_is_symlink);
+    }
+
+    #[test]
+    fn revert_uses_literal_pathspecs_and_git_command_strips_inherited_repo_env() {
+        let cmd = git_command(Path::new("/tmp"));
+        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cmd.get_envs().collect();
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_PREFIX",
+        ] {
+            assert!(
+                envs.iter().any(|(k, v)| *k == key && v.is_none()),
+                "git_command must env_remove {key}"
+            );
+        }
+
+        let lit_cmd = git_literal_command(Path::new("/tmp"));
+        let lit_envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> =
+            lit_cmd.get_envs().collect();
+        for key in [
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ] {
+            assert!(
+                lit_envs.iter().any(|(k, v)| *k == key && v.is_none()),
+                "git_literal_command must env_remove {key}"
+            );
+        }
+        assert!(
+            lit_envs
+                .iter()
+                .any(|(k, v)| *k == "GIT_LITERAL_PATHSPECS" && *v == Some(std::ffi::OsStr::new("1"))),
+            "git_literal_command must set GIT_LITERAL_PATHSPECS=1"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+
+        // `[id].txt` matches single-character filenames like `i.txt` when treated as a glob;
+        // on Unix, `a*` also matches `abc`.
+        fs::write(root.join("[id].txt"), "orig bracket\n").unwrap();
+        fs::write(root.join("i.txt"), "orig i\n").unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(root.join("a*"), "orig star\n").unwrap();
+            fs::write(root.join("abc"), "orig abc\n").unwrap();
+        }
+        run_git(root, &["add", "--", "."]);
+        run_git(root, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(root.join("[id].txt"), "edited bracket\n").unwrap();
+        fs::write(root.join("i.txt"), "edited i\n").unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(root.join("a*"), "edited star\n").unwrap();
+            fs::write(root.join("abc"), "edited abc\n").unwrap();
+        }
+
+        let entries = run_git_status(root).unwrap();
+        let targets: Vec<&GitEntry> = entries
+            .iter()
+            .filter(|e| {
+                e.rel_path == Path::new("[id].txt")
+                    || (cfg!(unix) && e.rel_path == Path::new("a*"))
+            })
+            .collect();
+        assert!(!targets.is_empty());
+
+        let reverted = revert_entries(&GitSide::Index, &targets).unwrap();
+        assert_eq!(reverted, targets.len());
+
+        assert_eq!(fs::read_to_string(root.join("[id].txt")).unwrap(), "orig bracket\n");
+        assert_eq!(
+            fs::read_to_string(root.join("i.txt")).unwrap(),
+            "edited i\n",
+            "reverting '[id].txt' must not revert unrelated 'i.txt'"
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(fs::read_to_string(root.join("a*")).unwrap(), "orig star\n");
+            assert_eq!(
+                fs::read_to_string(root.join("abc")).unwrap(),
+                "edited abc\n",
+                "reverting 'a*' must not revert unrelated 'abc'"
+            );
+        }
+
+        // Also test tree-revert of a staged rename whose destination contains glob syntax (`[x].txt`).
+        run_git(root, &["mv", "--", "[id].txt", "[x].txt"]);
+        fs::write(root.join("x.txt"), "orig x\n").unwrap();
+        run_git(root, &["add", "--", "x.txt"]);
+        let rename_entries = run_git_status(root).unwrap();
+        let rename_entry = rename_entries
+            .iter()
+            .find(|e| e.rel_path == Path::new("[x].txt"))
+            .expect("renamed [x].txt entry should exist");
+        let head = GitSide::Tree {
+            rev: "HEAD".into(),
+            label: "HEAD".into(),
+        };
+        assert_eq!(revert_entries(&head, &[rename_entry]).unwrap(), 1);
+        assert!(root.join("[id].txt").exists());
+        assert!(!root.join("[x].txt").exists());
+        // `x.txt` must still be staged in index (not removed by `git rm --cached -- [x].txt`).
+        let after_entries = run_git_status(root).unwrap();
+        assert!(
+            after_entries
+                .iter()
+                .any(|e| e.rel_path == Path::new("x.txt") && e.kind == GitStatusKind::Added),
+            "reverting rename to '[x].txt' must not unstage unrelated 'x.txt'"
+        );
     }
 }

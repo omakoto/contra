@@ -224,9 +224,12 @@ impl DirDiffTab {
         dst: &std::path::Path,
     ) {
         match copy_entry(src, dst) {
-            Ok(()) => {
+            Ok(warning) => {
                 let side = if to_right { "right" } else { "left" };
-                self.status_message = Some(format!("Copied {} to {side}.", rel_path.display()));
+                self.status_message = Some(match warning {
+                    None => format!("Copied {} to {side}.", rel_path.display()),
+                    Some(warn) => format!("Copied {} to {side}, but {warn}", rel_path.display()),
+                });
                 self.restart_scan(ctx);
             }
             Err(err) => {
@@ -423,15 +426,15 @@ impl DirDiffTab {
         let mut open = true;
         let prompt = match (dst_is_dir, src_is_dir) {
             (true, true) => format!(
-                "Replace existing directory {}? All files currently in the destination directory (including files unique to it) will be permanently deleted.",
+                "Replace existing directory {}? All files currently in the destination directory (including unique, hidden, and filtered entries such as .git) will be permanently deleted, and all source entries (including filtered ones) will be copied.",
                 rel_path.display()
             ),
             (true, false) => format!(
-                "Replace existing directory {} and all its contents with file?",
+                "Replace existing directory {} and all its contents (including hidden and filtered entries such as .git) with file?",
                 rel_path.display()
             ),
             (false, true) => format!(
-                "Overwrite existing file {} with directory?",
+                "Overwrite existing file {} with directory (including hidden and filtered entries)?",
                 rel_path.display()
             ),
             (false, false) => format!("Overwrite existing {}?", rel_path.display()),
@@ -480,7 +483,11 @@ impl DirDiffTab {
         let mut delete_right = false;
         let mut closed = false;
         let mut open = true;
-        let dir_note = if is_dir { " (directory)" } else { "" };
+        let dir_note = if is_dir {
+            " (directory, including hidden and filtered entries such as .git)"
+        } else {
+            ""
+        };
         Window::new("Confirm Delete")
             .id(self.id.with("confirm_delete"))
             .collapsible(false)

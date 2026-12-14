@@ -544,16 +544,15 @@ impl ContraApp {
                     } else {
                         Some(path.clone())
                     };
-                    let (source, reload_source) = if path.exists() {
-                        (PaneSource::File(path.clone()), None)
-                    } else {
-                        (
+                    let (source, reload_source) = match std::fs::metadata(&path) {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
                             PaneSource::Empty {
                                 notice: Some(format!("New file (does not exist yet): {}", path.display())),
                                 read_only: false,
                             },
                             Some(PaneSource::File(path.clone())),
-                        )
+                        ),
+                        _ => (PaneSource::File(path.clone()), None),
                     };
                     specs.push(PaneSpec {
                         label,
@@ -1364,16 +1363,15 @@ fn build_git_pane_spec(
     match side {
         GitSide::Worktree => {
             let abs_work = repo_root.join(path_in_side);
-            let (source, reload_source) = if abs_work.exists() {
-                (PaneSource::File(abs_work.clone()), None)
-            } else {
-                (
+            let (source, reload_source) = match std::fs::metadata(&abs_work) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
                     PaneSource::Empty {
                         notice: Some("Deleted in working tree.".into()),
                         read_only: false,
                     },
                     Some(PaneSource::File(abs_work.clone())),
-                )
+                ),
+                _ => (PaneSource::File(abs_work.clone()), None),
             };
             PaneSpec {
                 label: path_in_side.display().to_string(),
