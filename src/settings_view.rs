@@ -1433,14 +1433,23 @@ fn show_about_tab(
         .inner_margin(10.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(env!("CARGO_PKG_NAME")).heading().strong());
-                ui.label(
-                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(palette.muted),
-                );
+            ui.horizontal_top(|ui| {
+                if crate::icon::show_app_icon(ui, 48.0).is_some() {
+                    // Combine with default horizontal item spacing (8 pt) for a 12 pt gap matching ABOUT_COL_GAP.
+                    ui.add_space(4.0);
+                }
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(env!("CARGO_PKG_NAME")).heading().strong());
+                        ui.label(
+                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .color(palette.muted),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(env!("CARGO_PKG_DESCRIPTION")).wrap());
+                });
             });
-            ui.add_space(4.0);
-            ui.add(egui::Label::new(env!("CARGO_PKG_DESCRIPTION")).wrap());
         });
 
     let avail_w = ui.available_width().max(260.0);
@@ -2332,12 +2341,66 @@ mod tests {
                     )),
                     ..Default::default()
                 };
-                let _ = ctx.run(panel_input, |ctx| {
+                let out = ctx.run(panel_input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         panel_rect = ui.max_rect();
                         rows = show_about_tab(ui, long_config_path, &palette);
                     });
                 });
+                let app_icon_id = crate::icon::ui_texture(&ctx)
+                    .expect("app icon texture should be cached on About tab")
+                    .id();
+                let icon_rect = crate::icon::find_texture_bounds(&out.shapes, app_icon_id)
+                    .expect("About tab should paint the embedded app icon");
+                assert!(
+                    icon_rect.left() >= panel_rect.left() - 0.5
+                        && icon_rect.right() <= panel_rect.right() + 1.0,
+                    "width={width} ui_size={ui_size}: icon overflowed panel: {icon_rect:?} vs {panel_rect:?}"
+                );
+                assert!(
+                    (icon_rect.width() - 48.0).abs() <= 1.0
+                        && (icon_rect.height() - 48.0).abs() <= 1.0,
+                    "width={width} ui_size={ui_size}: unexpected icon size: {icon_rect:?}"
+                );
+                fn check_shapes(
+                    shape: &egui::epaint::Shape,
+                    width: f32,
+                    ui_size: f32,
+                    panel_rect: egui::Rect,
+                    icon_rect: egui::Rect,
+                ) {
+                    if let egui::epaint::Shape::Vec(nested) = shape {
+                        for child in nested {
+                            check_shapes(child, width, ui_size, panel_rect, icon_rect);
+                        }
+                        return;
+                    }
+                    let bounds = shape.visual_bounding_rect();
+                    if bounds.is_positive() {
+                        assert!(
+                            bounds.right() <= width + 1.0,
+                            "width={width} ui_size={ui_size}: shape overflowed window width {width}: {bounds:?}"
+                        );
+                        if matches!(shape, egui::epaint::Shape::Text(_)) {
+                            assert!(
+                                bounds.right() <= panel_rect.right() + 1.0,
+                                "width={width} ui_size={ui_size}: text overflowed panel right {}: {bounds:?}",
+                                panel_rect.right()
+                            );
+                            if bounds.top() < icon_rect.bottom() - 0.5
+                                && bounds.bottom() > icon_rect.top() + 0.5
+                            {
+                                assert!(
+                                    bounds.left() >= icon_rect.right() - 0.5,
+                                    "width={width} ui_size={ui_size}: header text overlapped icon: text={bounds:?} vs icon={icon_rect:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+                for clipped in &out.shapes {
+                    check_shapes(&clipped.shape, width, ui_size, panel_rect, icon_rect);
+                }
                 assert_eq!(rows.len(), 5 + ABOUT_CREDITS.len());
                 for (idx, &(row_rect, left_rect, right_rect)) in rows.iter().enumerate() {
                     assert!(

@@ -9,6 +9,7 @@ mod external_editor;
 mod filters;
 mod fonts;
 mod git_vcs;
+mod icon;
 mod settings;
 mod settings_view;
 mod syntax;
@@ -473,16 +474,21 @@ fn main() -> ExitCode {
 
     let loaded_settings = Settings::load();
     let initial_title = target.window_title();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id(icon::APP_ID)
+        .with_title(initial_title)
+        .with_inner_size(loaded_settings.settings.window_size)
+        .with_min_inner_size(MIN_WINDOW_SIZE);
+    if let Some(app_icon) = icon::window_icon() {
+        viewport = viewport.with_icon(app_icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(initial_title)
-            .with_inner_size(loaded_settings.settings.window_size)
-            .with_min_inner_size(MIN_WINDOW_SIZE),
+        viewport,
         ..Default::default()
     };
 
     match eframe::run_native(
-        "contra",
+        icon::APP_ID,
         options,
         Box::new(move |cc| {
             let base_scale = dpi::detect_base_scale(cc);
