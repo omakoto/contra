@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <!-- Subtle dark blue-slate outer tile -->
+    <!-- Natural light pale yellow-orange outer tile -->
     <linearGradient id="tileBg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#28354A"/>
-      <stop offset="100%" stop-color="#1B2433"/>
+      <stop offset="0%" stop-color="#FBF1D8"/>
+      <stop offset="100%" stop-color="#F2E0B6"/>
     </linearGradient>
 
     <!-- Clip paths -->
@@ -15,69 +15,69 @@
     </clipPath>
   </defs>
 
-  <!-- Outer rounded-square dark blue-slate tile -->
+  <!-- Outer rounded-square warm pale yellow-orange tile -->
   <rect x="26" y="26" width="460" height="460" rx="104" fill="url(#tileBg)"/>
-  <rect x="28" y="28" width="456" height="456" rx="102" fill="none" stroke="#4B6080" stroke-width="4"/>
+  <rect x="28" y="28" width="456" height="456" rx="102" fill="none" stroke="#D2BD8E" stroke-width="4"/>
 
-  <!-- Left diff pane (white background for crisp contrast on dark/black docks) -->
+  <!-- Left diff pane (white card over warm tile background) -->
   <rect x="68" y="76" width="146" height="360" rx="22" fill="#FFFFFF"/>
   <g clip-path="url(#leftPaneClip)">
     <!-- Top pane header accent -->
-    <rect x="68" y="76" width="146" height="16" fill="#3B82F6"/>
+    <rect x="68" y="76" width="146" height="16" fill="#2F74D0"/>
     <!-- Context code lines -->
-    <rect x="90" y="110" width="82" height="15" rx="7.5" fill="#B6C4D8"/>
-    <rect x="90" y="274" width="96" height="15" rx="7.5" fill="#B6C4D8"/>
-    <rect x="90" y="308" width="68" height="15" rx="7.5" fill="#C4D0E0"/>
-    <rect x="90" y="342" width="88" height="15" rx="7.5" fill="#C4D0E0"/>
-    <rect x="90" y="376" width="56" height="15" rx="7.5" fill="#C4D0E0"/>
+    <rect x="90" y="110" width="82" height="15" rx="7.5" fill="#BEB9AE"/>
+    <rect x="90" y="274" width="96" height="15" rx="7.5" fill="#BEB9AE"/>
+    <rect x="90" y="308" width="68" height="15" rx="7.5" fill="#CDC8BE"/>
+    <rect x="90" y="342" width="88" height="15" rx="7.5" fill="#CDC8BE"/>
+    <rect x="90" y="376" width="56" height="15" rx="7.5" fill="#CDC8BE"/>
   </g>
-  <rect x="69.75" y="77.75" width="142.5" height="356.5" rx="20.25" fill="none" stroke="#CBD5E1" stroke-width="3.5"/>
+  <rect x="69.75" y="77.75" width="142.5" height="356.5" rx="20.25" fill="none" stroke="#D3C2A0" stroke-width="3.5"/>
 
-  <!-- Right diff pane (matching white background) -->
+  <!-- Right diff pane (matching white card) -->
   <rect x="298" y="76" width="146" height="360" rx="22" fill="#FFFFFF"/>
   <g clip-path="url(#rightPaneClip)">
     <!-- Top pane header accent -->
-    <rect x="298" y="76" width="146" height="16" fill="#3B82F6"/>
+    <rect x="298" y="76" width="146" height="16" fill="#2F74D0"/>
     <!-- Context code lines -->
-    <rect x="320" y="110" width="88" height="15" rx="7.5" fill="#B6C4D8"/>
-    <rect x="320" y="144" width="62" height="15" rx="7.5" fill="#C4D0E0"/>
-    <rect x="320" y="178" width="96" height="15" rx="7.5" fill="#C4D0E0"/>
-    <rect x="320" y="212" width="74" height="15" rx="7.5" fill="#C4D0E0"/>
-    <rect x="320" y="400" width="78" height="15" rx="7.5" fill="#B6C4D8"/>
+    <rect x="320" y="110" width="88" height="15" rx="7.5" fill="#BEB9AE"/>
+    <rect x="320" y="144" width="62" height="15" rx="7.5" fill="#CDC8BE"/>
+    <rect x="320" y="178" width="96" height="15" rx="7.5" fill="#CDC8BE"/>
+    <rect x="320" y="212" width="74" height="15" rx="7.5" fill="#CDC8BE"/>
+    <rect x="320" y="400" width="78" height="15" rx="7.5" fill="#BEB9AE"/>
   </g>
-  <rect x="299.75" y="77.75" width="142.5" height="356.5" rx="20.25" fill="none" stroke="#CBD5E1" stroke-width="3.5"/>
+  <rect x="299.75" y="77.75" width="142.5" height="356.5" rx="20.25" fill="none" stroke="#D3C2A0" stroke-width="3.5"/>
 
   <!-- Curved cubic Bezier link ribbon (deeper blue in the channel) -->
   <path
     d="M 213 146 C 256 146, 256 248, 299 248 L 299 376 C 256 376, 256 248, 213 248 Z"
-    fill="#2563EB"/>
+    fill="#215AB0"/>
 
   <!-- Left highlighted diff hunk -->
-  <rect x="68" y="146" width="146" height="102" fill="#3B82F6"/>
-  <rect x="68" y="146" width="9" height="102" fill="#1D4ED8"/>
+  <rect x="68" y="146" width="146" height="102" fill="#2F74D0"/>
+  <rect x="68" y="146" width="9" height="102" fill="#1A4891"/>
 
   <!-- Right highlighted diff hunk -->
-  <rect x="298" y="248" width="146" height="128" fill="#3B82F6"/>
-  <rect x="435" y="248" width="9" height="128" fill="#1D4ED8"/>
+  <rect x="298" y="248" width="146" height="128" fill="#2F74D0"/>
+  <rect x="435" y="248" width="9" height="128" fill="#1A4891"/>
 
   <!-- Crisp continuous top & bottom Bezier border strokes (echoing contra's link map) -->
   <path
     d="M 68 147.75 L 214 147.75 C 256 147.75, 256 249.75, 298 249.75 L 444 249.75"
-    fill="none" stroke="#93C5FD" stroke-width="3.5" stroke-linecap="butt"/>
+    fill="none" stroke="#8FC1F7" stroke-width="3.5" stroke-linecap="butt"/>
   <path
     d="M 68 246.25 L 214 246.25 C 256 246.25, 256 374.25, 298 374.25 L 444 374.25"
-    fill="none" stroke="#60A5FA" stroke-width="3.5" stroke-linecap="butt"/>
+    fill="none" stroke="#62A3EE" stroke-width="3.5" stroke-linecap="butt"/>
 
   <!-- Subtle vertical pane-edge dividers inside the diff band -->
-  <line x1="214" y1="146" x2="214" y2="248" stroke="#93C5FD" stroke-opacity="0.40" stroke-width="2"/>
-  <line x1="298" y1="248" x2="298" y2="376" stroke="#93C5FD" stroke-opacity="0.40" stroke-width="2"/>
+  <line x1="214" y1="146" x2="214" y2="248" stroke="#8FC1F7" stroke-opacity="0.40" stroke-width="2"/>
+  <line x1="298" y1="248" x2="298" y2="376" stroke="#8FC1F7" stroke-opacity="0.40" stroke-width="2"/>
 
   <!-- Highlighted code-line pills inside Left hunk -->
   <rect x="92" y="171" width="98" height="18" rx="9" fill="#FFFFFF"/>
-  <rect x="92" y="206" width="68" height="18" rx="9" fill="#DBEAFE"/>
+  <rect x="92" y="206" width="68" height="18" rx="9" fill="#DCECFD"/>
 
   <!-- Highlighted code-line pills inside Right hunk -->
   <rect x="318" y="270" width="94" height="18" rx="9" fill="#FFFFFF"/>
-  <rect x="318" y="303" width="66" height="18" rx="9" fill="#DBEAFE"/>
-  <rect x="318" y="336" width="84" height="18" rx="9" fill="#DBEAFE"/>
+  <rect x="318" y="303" width="66" height="18" rx="9" fill="#DCECFD"/>
+  <rect x="318" y="336" width="84" height="18" rx="9" fill="#DCECFD"/>
 </svg>
