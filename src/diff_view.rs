@@ -216,7 +216,11 @@ impl DiffPresentation {
                         .moved
                         .is_some_and(|m| highlighted_move == Some((pair_idx, m.move_id)));
                 if range.is_empty() && range.start == row {
-                    deco.top_marker = Some(palette.map_color(visual));
+                    // Moved chunks connect across the link map directly to their
+                    // partner block, so omit the empty-anchor bar unless conflicted.
+                    if chunk.moved.is_none() || chunk.conflict {
+                        deco.top_marker = Some(palette.map_color(visual));
+                    }
                 } else if range.contains(&row) {
                     if deco.bg.is_none() || chunk.conflict || active {
                         deco.bg = Some(palette.line_bg(visual, active));
@@ -2689,6 +2693,7 @@ impl FileDiffTab {
             right_y: (f32, f32),
         }
         let mut visible_spans: Vec<VisibleChunkSpan> = Vec::new();
+        let mut visible_move_sources: Vec<usize> = Vec::new();
         for_each_visible_chunk(l_idx, r_idx, |chunk_idx| {
             let chunk = &chunks[chunk_idx];
             let (ly0, ly1) =
@@ -2700,42 +2705,44 @@ impl FileDiffTab {
                 right_scroll,
                 row_h,
             );
-            let visual = link_chunk_visual(chunk);
-            let active = active_pc == Some((pair_idx, chunk_idx))
-                || chunk
-                    .moved
-                    .is_some_and(|m| highlighted_move == Some((pair_idx, m.move_id)));
-            draw_bezier_ribbon(
-                &painter,
-                x0,
-                x1,
-                (ly0, ly1),
-                (ry0, ry1),
-                palette.link_fill(visual, active),
-                Stroke::new(if active { 1.6_f32 } else { 1.0_f32 }, palette.link_stroke(visual, active)),
-            );
-
-            let band_rect = Rect::from_min_max(
-                Pos2::new(x0, ly0.min(ry0).max(rect.top())),
-                Pos2::new(x1, ly1.max(ry1).min(rect.bottom())),
-            );
-            if band_rect.height() >= 2.0 {
-                let mut resp = ui.interact(
-                    band_rect,
-                    self.id.with(("band", pair_idx, chunk_idx)),
-                    Sense::click(),
-                );
-                if !stale {
-                    if let Some(m) = chunk.moved {
-                        if let Some(partner) = chunks.get(m.partner_chunk) {
-                            resp = resp.on_hover_text(move_band_tooltip(chunk, partner, m.edited));
-                        }
-                        if resp.hovered() {
-                            *next_hovered_move = Some((pair_idx, m.move_id));
-                        }
-                    }
+            if let Some(m) = chunk.moved {
+                let src_idx = if chunk.kind == ChunkKind::Delete {
+                    chunk_idx
+                } else {
+                    m.partner_chunk
+                };
+                if !visible_move_sources.contains(&src_idx) {
+                    visible_move_sources.push(src_idx);
                 }
-                if resp.clicked() {
+            } else {
+                let visual = link_chunk_visual(chunk);
+                let active = active_pc == Some((pair_idx, chunk_idx));
+                draw_bezier_ribbon(
+                    &painter,
+                    x0,
+                    x1,
+                    (ly0, ly1),
+                    (ry0, ry1),
+                    palette.link_fill(visual, active),
+                    Stroke::new(
+                        if active { 1.6_f32 } else { 1.0_f32 },
+                        palette.link_stroke(visual, active),
+                    ),
+                );
+
+                let band_rect = Rect::from_min_max(
+                    Pos2::new(x0, ly0.min(ry0).max(rect.top())),
+                    Pos2::new(x1, ly1.max(ry1).min(rect.bottom())),
+                );
+                if band_rect.height() >= 2.0
+                    && ui
+                        .interact(
+                            band_rect,
+                            self.id.with(("band", pair_idx, chunk_idx)),
+                            Sense::click(),
+                        )
+                        .clicked()
+                {
                     *clicked_nav = self.view.nav_index_of(pair_idx, chunk_idx);
                 }
             }
@@ -2746,23 +2753,24 @@ impl FileDiffTab {
             });
         });
 
-        // Paint a cross-connecting move ribbon for the currently hovered or active
-        // moved block pair beneath the action buttons so buttons stay unobstructed.
-        if !stale {
-            if let Some((hl_pair, hl_move_id)) = next_hovered_move.or(highlighted_move) {
-                if hl_pair == pair_idx {
-                    self.paint_highlighted_move_connector(
-                        &painter,
-                        pair_idx,
-                        hl_move_id,
-                        rect,
-                        left_out,
-                        right_out,
-                        palette,
-                    );
-                }
-            }
+        // Paint source-to-destination move curves for all moved pairs with at least
+        // one visible end (drawing the hovered/active curve last so it sits on top).
+        self.paint_move_ribbons(
+            ui,
+            &painter,
+            pair_idx,
+            rect,
+            left_out,
+            right_out,
+            &visible_move_sources,
+            highlighted_move,
+            palette,
+            stale,
+            clicked_nav,
+            next_hovered_move,
+        );
 
+        if !stale {
             for VisibleChunkSpan {
                 chunk_idx,
                 left_y,
@@ -2835,60 +2843,140 @@ impl FileDiffTab {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_highlighted_move_connector(
+    fn paint_move_ribbons(
         &self,
+        ui: &mut Ui,
         painter: &egui::Painter,
         pair_idx: usize,
-        move_id: usize,
         rect: Rect,
         left_out: &PaneRenderOutput,
         right_out: &PaneRenderOutput,
+        visible_move_sources: &[usize],
+        highlighted_move: Option<(usize, usize)>,
         palette: &Palette,
+        stale: bool,
+        clicked_nav: &mut Option<usize>,
+        next_hovered_move: &mut Option<(usize, usize)>,
     ) {
-        let chunks = &self.view.pairs[pair_idx];
-        let Some(src_chunk) = chunks
-            .iter()
-            .find(|c| c.kind == ChunkKind::Delete && c.moved.is_some_and(|m| m.move_id == move_id))
-        else {
-            return;
-        };
-        let Some(dst_chunk) = src_chunk.moved.and_then(|m| chunks.get(m.partner_chunk)) else {
-            return;
-        };
-        let row_h = left_out.row_height;
-        let raw_l = chunk_y_span(
-            &self.panes[pair_idx],
-            &src_chunk.left,
-            left_out.viewport_rect.top(),
-            left_out.used_scroll_y,
-            row_h,
-        );
-        let raw_r = chunk_y_span(
-            &self.panes[pair_idx + 1],
-            &dst_chunk.right,
-            right_out.viewport_rect.top(),
-            right_out.used_scroll_y,
-            row_h,
-        );
-        let l_visible = raw_l.1 >= rect.top() && raw_l.0 <= rect.bottom();
-        let r_visible = raw_r.1 >= rect.top() && raw_r.0 <= rect.bottom();
-        if !l_visible && !r_visible {
+        if visible_move_sources.is_empty() {
             return;
         }
-        let visual = if src_chunk.conflict || dst_chunk.conflict {
-            ChunkVisual::Conflict
+        let chunks = &self.view.pairs[pair_idx];
+        let row_h = left_out.row_height;
+        let x0 = rect.left();
+        let x1 = rect.right();
+        let xm = (x0 + x1) * 0.5;
+
+        struct MoveRibbonGeometry {
+            move_id: usize,
+            visual: ChunkVisual,
+            clamped_l: (f32, f32),
+            clamped_r: (f32, f32),
+        }
+
+        let mut ribbons: Vec<MoveRibbonGeometry> = Vec::with_capacity(visible_move_sources.len());
+        for &src_idx in visible_move_sources {
+            let Some(src_chunk) = chunks.get(src_idx) else {
+                continue;
+            };
+            let Some(m) = src_chunk.moved else {
+                continue;
+            };
+            let dst_idx = m.partner_chunk;
+            let Some(dst_chunk) = chunks.get(dst_idx) else {
+                continue;
+            };
+            let raw_l = chunk_y_span(
+                &self.panes[pair_idx],
+                &src_chunk.left,
+                left_out.viewport_rect.top(),
+                left_out.used_scroll_y,
+                row_h,
+            );
+            let raw_r = chunk_y_span(
+                &self.panes[pair_idx + 1],
+                &dst_chunk.right,
+                right_out.viewport_rect.top(),
+                right_out.used_scroll_y,
+                row_h,
+            );
+            let l_visible = raw_l.1 >= rect.top() && raw_l.0 <= rect.bottom();
+            let r_visible = raw_r.1 >= rect.top() && raw_r.0 <= rect.bottom();
+            if !l_visible && !r_visible {
+                continue;
+            }
+
+            if !stale {
+                let mut interact_end = |visible: bool,
+                                        x_min: f32,
+                                        x_max: f32,
+                                        span: (f32, f32),
+                                        idx: usize,
+                                        chunk: &DiffChunk,
+                                        partner: &DiffChunk| {
+                    if !visible {
+                        return;
+                    }
+                    let hit = Rect::from_min_max(
+                        Pos2::new(x_min, span.0.max(rect.top())),
+                        Pos2::new(x_max, span.1.min(rect.bottom())),
+                    );
+                    if hit.height() >= 2.0 {
+                        let resp = ui
+                            .interact(hit, self.id.with(("band", pair_idx, idx)), Sense::click())
+                            .on_hover_text(move_band_tooltip(chunk, partner, m.edited));
+                        if resp.hovered() {
+                            *next_hovered_move = Some((pair_idx, m.move_id));
+                        }
+                        if resp.clicked() {
+                            *clicked_nav = self.view.nav_index_of(pair_idx, idx);
+                        }
+                    }
+                };
+                // Keep left and right hit bands strictly on their respective halves so a
+                // one-end-visible move never occludes opposite-side moves or unmoved chunks.
+                interact_end(l_visible, x0, xm, raw_l, src_idx, src_chunk, dst_chunk);
+                interact_end(r_visible, xm, x1, raw_r, dst_idx, dst_chunk, src_chunk);
+            }
+
+            let visual = if src_chunk.conflict || dst_chunk.conflict {
+                ChunkVisual::Conflict
+            } else {
+                ChunkVisual::Moved
+            };
+            ribbons.push(MoveRibbonGeometry {
+                move_id: m.move_id,
+                visual,
+                clamped_l: clamp_offscreen_move_span(raw_l, rect),
+                clamped_r: clamp_offscreen_move_span(raw_r, rect),
+            });
+        }
+
+        let active_move = if stale {
+            self.view.active_move()
         } else {
-            ChunkVisual::Moved
+            next_hovered_move.or(highlighted_move)
         };
-        draw_bezier_ribbon(
-            painter,
-            rect.left(),
-            rect.right(),
-            clamp_offscreen_move_span(raw_l, rect),
-            clamp_offscreen_move_span(raw_r, rect),
-            palette.link_fill(visual, true),
-            Stroke::new(1.8_f32, palette.link_stroke(visual, true)),
-        );
+        for pass_active in [false, true] {
+            for r in &ribbons {
+                let is_active = active_move == Some((pair_idx, r.move_id));
+                if is_active != pass_active {
+                    continue;
+                }
+                draw_bezier_ribbon(
+                    painter,
+                    x0,
+                    x1,
+                    r.clamped_l,
+                    r.clamped_r,
+                    palette.link_fill(r.visual, is_active),
+                    Stroke::new(
+                        if is_active { 1.8_f32 } else { 1.0_f32 },
+                        palette.link_stroke(r.visual, is_active),
+                    ),
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3325,12 +3413,12 @@ fn paint_side_hunk_buttons(
 
     if !other_ro {
         let rect = Rect::from_min_size(Pos2::new(primary_x, top_y), btn_size);
-        let (tag, glyph, tip) = if is_left {
-            ("push_r", "→", "Copy chunk to right")
+        let (tag, icon, tip) = if is_left {
+            ("push_r", MiniButtonIcon::ArrowRight, "Copy chunk to right")
         } else {
-            ("push_l", "←", "Copy chunk to left")
+            ("push_l", MiniButtonIcon::ArrowLeft, "Copy chunk to left")
         };
-        if mini_action_button(ui, map_rect, tab_id.with((tag, pair_idx, chunk_idx)), rect, glyph, tip, palette) {
+        if mini_action_button(ui, map_rect, tab_id.with((tag, pair_idx, chunk_idx)), rect, icon, tip, palette) {
             return Some(HunkAction::Replace {
                 pair: pair_idx,
                 chunk: chunk_idx,
@@ -3355,7 +3443,15 @@ fn paint_side_hunk_buttons(
         } else {
             ("del_r", "Delete right chunk")
         };
-        if mini_action_button(ui, map_rect, tab_id.with((tag, pair_idx, chunk_idx)), rect, "×", tip, palette) {
+        if mini_action_button(
+            ui,
+            map_rect,
+            tab_id.with((tag, pair_idx, chunk_idx)),
+            rect,
+            MiniButtonIcon::Close,
+            tip,
+            palette,
+        ) {
             return Some(HunkAction::Delete {
                 pair: pair_idx,
                 chunk: chunk_idx,
@@ -3366,13 +3462,82 @@ fn paint_side_hunk_buttons(
     None
 }
 
-fn move_jump_glyph(chunk_idx: usize, partner_chunk: usize) -> &'static str {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MiniButtonIcon {
+    ArrowRight,
+    ArrowLeft,
+    ArrowDown,
+    ArrowUp,
+    ArrowLeftRight,
+    Close,
+}
+
+fn move_jump_icon(chunk_idx: usize, partner_chunk: usize) -> MiniButtonIcon {
     // Compare chunk order in the aligned diff rather than raw line numbers so
     // net insertions/deletions earlier in one pane never invert the arrow.
     match partner_chunk.cmp(&chunk_idx) {
-        std::cmp::Ordering::Greater => "↓",
-        std::cmp::Ordering::Less => "↑",
-        std::cmp::Ordering::Equal => "↔",
+        std::cmp::Ordering::Greater => MiniButtonIcon::ArrowDown,
+        std::cmp::Ordering::Less => MiniButtonIcon::ArrowUp,
+        std::cmp::Ordering::Equal => MiniButtonIcon::ArrowLeftRight,
+    }
+}
+
+/// Paints crisp vector icons for link-map mini buttons so arrow and close glyphs
+/// never depend on font Unicode coverage.
+fn paint_mini_button_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    icon: MiniButtonIcon,
+    color: Color32,
+) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.5_f32, color);
+    let draw_arrow = |dir: egui::Vec2| {
+        let perp = vec2(-dir.y, dir.x);
+        painter.line_segment([c - dir * 3.5, c + dir * 3.0], stroke);
+        painter.line(
+            vec![
+                c + dir * 0.5 - perp * 3.0,
+                c + dir * 3.5,
+                c + dir * 0.5 + perp * 3.0,
+            ],
+            stroke,
+        );
+    };
+    match icon {
+        MiniButtonIcon::ArrowRight => draw_arrow(vec2(1.0, 0.0)),
+        MiniButtonIcon::ArrowLeft => draw_arrow(vec2(-1.0, 0.0)),
+        MiniButtonIcon::ArrowDown => draw_arrow(vec2(0.0, 1.0)),
+        MiniButtonIcon::ArrowUp => draw_arrow(vec2(0.0, -1.0)),
+        MiniButtonIcon::ArrowLeftRight => {
+            painter.line_segment([Pos2::new(c.x - 3.5, c.y), Pos2::new(c.x + 3.5, c.y)], stroke);
+            painter.line(
+                vec![
+                    Pos2::new(c.x - 1.5, c.y - 2.5),
+                    Pos2::new(c.x - 3.8, c.y),
+                    Pos2::new(c.x - 1.5, c.y + 2.5),
+                ],
+                stroke,
+            );
+            painter.line(
+                vec![
+                    Pos2::new(c.x + 1.5, c.y - 2.5),
+                    Pos2::new(c.x + 3.8, c.y),
+                    Pos2::new(c.x + 1.5, c.y + 2.5),
+                ],
+                stroke,
+            );
+        }
+        MiniButtonIcon::Close => {
+            painter.line_segment(
+                [Pos2::new(c.x - 2.8, c.y - 2.8), Pos2::new(c.x + 2.8, c.y + 2.8)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 2.8, c.y - 2.8), Pos2::new(c.x - 2.8, c.y + 2.8)],
+                stroke,
+            );
+        }
     }
 }
 
@@ -3426,7 +3591,7 @@ fn paint_move_jump_button(
         }
     };
 
-    let glyph = move_jump_glyph(chunk_idx, partner_chunk);
+    let icon = move_jump_icon(chunk_idx, partner_chunk);
     let line_desc = format_line_range_1based(partner_range);
     let edited_tag = if edited { " [edited]" } else { "" };
     let tooltip = if is_left {
@@ -3457,13 +3622,7 @@ fn paint_move_jump_button(
     let painter = ui.painter_at(map_rect);
     painter.rect_filled(rect, 2.0, bg);
     painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, accent), StrokeKind::Inside);
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(11.0),
-        fg,
-    );
+    paint_mini_button_icon(&painter, rect, icon, fg);
     (resp.clicked(), resp.hovered())
 }
 
@@ -3490,20 +3649,16 @@ fn move_band_tooltip(chunk: &DiffChunk, partner: &DiffChunk, edited: bool) -> St
     }
 }
 
-/// Clamps far off-screen move connector endpoints near the top or bottom viewport
-/// edge so the Bezier curve exits cleanly in the direction of the partner block
-/// instead of collapsing to a steep vertical line.
+/// Monotonically clamps off-screen move connector endpoints just past the top or
+/// bottom viewport edge so curves exit smoothly without popping during scrolling.
 fn clamp_offscreen_move_span(span: (f32, f32), rect: Rect) -> (f32, f32) {
-    const MAX_OFFSCREEN_PX: f32 = 360.0;
-    if span.1 < rect.top() - MAX_OFFSCREEN_PX {
-        let y = rect.top() - 36.0;
-        (y, y + 8.0)
-    } else if span.0 > rect.bottom() + MAX_OFFSCREEN_PX {
-        let y = rect.bottom() + 28.0;
-        (y, y + 8.0)
-    } else {
-        span
-    }
+    const OFFSCREEN_PAD: f32 = 48.0;
+    const MIN_OFFSCREEN_BAND: f32 = 6.0;
+    let min_y = rect.top() - OFFSCREEN_PAD;
+    let max_y = rect.bottom() + OFFSCREEN_PAD;
+    let c0 = span.0.clamp(min_y - MIN_OFFSCREEN_BAND, max_y);
+    let c1 = span.1.clamp(min_y, max_y + MIN_OFFSCREEN_BAND).max(c0 + 2.0);
+    (c0, c1)
 }
 
 fn for_each_visible_chunk(
@@ -3834,7 +3989,7 @@ fn mini_action_button(
     clip_rect: Rect,
     id: Id,
     rect: Rect,
-    glyph: &str,
+    icon: MiniButtonIcon,
     tooltip: &str,
     palette: &Palette,
 ) -> bool {
@@ -3861,13 +4016,7 @@ fn mini_action_button(
     let painter = ui.painter_at(clip_rect);
     painter.rect_filled(rect, 2.0, bg);
     painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, palette.gutter_border), StrokeKind::Inside);
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(11.0),
-        fg,
-    );
+    paint_mini_button_icon(&painter, rect, icon, fg);
     resp.clicked()
 }
 
@@ -6130,7 +6279,8 @@ mod tests {
                  }\n\
                  fn stay_in_place() {\n\
                  \x20   anchor();\n\
-                 }\n",
+                 }\n\
+                 const ANCHOR_END: usize = 1;\n",
             ),
             None,
             &tab.filetype_mappings,
@@ -6140,6 +6290,7 @@ mod tests {
                 "fn stay_in_place() {\n\
                  \x20   anchor();\n\
                  }\n\
+                 const ANCHOR_END: usize = 1;\n\
                  fn process_ready_items(items: &[Item]) -> usize {\n\
                  \x20   let mut total = 0;\n\
                  \x20   for item in items {\n\
@@ -6155,30 +6306,54 @@ mod tests {
         );
         sync_diff_for_test(&mut tab);
         assert_eq!(tab.view.moved_pair_count(), 1);
-        tab.ensure_inline_for_visible(&[0..12, 0..12]);
+        tab.ensure_inline_for_visible(&[0..14, 0..14]);
         let palette = Palette::for_theme(ThemeId::Dark);
-        // Line 0 on left (`process_items`) and line 3 on right (`process_ready_items`)
+        // Line 0 on left (`process_items`) and line 4 on right (`process_ready_items`)
         // should both have Moved backgrounds and non-empty inline diff spans.
         let left_deco = tab.view.decorate_row(0, 0, false, &palette);
-        let right_deco = tab.view.decorate_row(1, 3, false, &palette);
+        let right_deco = tab.view.decorate_row(1, 4, false, &palette);
         assert!(left_deco.bg.is_some());
         assert!(right_deco.bg.is_some());
         assert!(!left_deco.inline_spans.is_empty());
         assert!(!right_deco.inline_spans.is_empty());
 
-        // Jumping to the partner chunk activates the same move_id and moves both cursors.
+        // Empty anchors of non-conflicted moved chunks should not emit stray top_marker bars.
         let src_chunk_idx = tab.view.pairs[0]
             .iter()
             .position(|c| c.kind == ChunkKind::Delete && c.moved.is_some())
             .unwrap();
         let move_info = tab.view.pairs[0][src_chunk_idx].moved.unwrap();
-        assert_eq!(move_jump_glyph(src_chunk_idx, move_info.partner_chunk), "↓");
-        assert_eq!(move_jump_glyph(move_info.partner_chunk, src_chunk_idx), "↑");
+        let right_anchor_row = tab.view.pairs[0][src_chunk_idx].right.start;
+        let left_anchor_row = tab.view.pairs[0][move_info.partner_chunk].left.start;
+        assert_eq!(tab.view.decorate_row(1, right_anchor_row, false, &palette).top_marker, None);
+        assert_eq!(tab.view.decorate_row(0, left_anchor_row, false, &palette).top_marker, None);
+
+        // Jumping to the partner chunk activates the same move_id and moves both cursors.
+        assert_eq!(
+            move_jump_icon(src_chunk_idx, move_info.partner_chunk),
+            MiniButtonIcon::ArrowDown
+        );
+        assert_eq!(
+            move_jump_icon(move_info.partner_chunk, src_chunk_idx),
+            MiniButtonIcon::ArrowUp
+        );
 
         let partner_nav = tab.view.nav_index_of(0, move_info.partner_chunk).unwrap();
         tab.jump_to_nav(partner_nav);
         assert_eq!(tab.view.active_nav, Some(partner_nav));
         assert_eq!(tab.view.active_move(), Some((0, move_info.move_id)));
         assert_eq!(tab.panes[1].cursor.line, tab.view.pairs[0][move_info.partner_chunk].right.start);
+
+        // Off-screen move clamping stays monotonic and bounded as endpoints scroll past edges.
+        let view_rect = Rect::from_min_max(Pos2::new(0.0, 100.0), Pos2::new(46.0, 500.0));
+        let mut prev_c0 = f32::NEG_INFINITY;
+        let mut prev_c1 = f32::NEG_INFINITY;
+        for step in -20..=40 {
+            let y0 = step as f32 * 30.0;
+            let (c0, c1) = clamp_offscreen_move_span((y0, y0 + 24.0), view_rect);
+            assert!(c0 >= prev_c0 && c1 >= prev_c1 && c1 > c0);
+            prev_c0 = c0;
+            prev_c1 = c1;
+        }
     }
 }
