@@ -150,6 +150,7 @@ pub enum ChunkVisual {
     Delete,
     Replace,
     Conflict,
+    Moved,
 }
 
 #[derive(Clone, Debug)]
@@ -179,6 +180,7 @@ pub struct Palette {
     chunk_delete: (u8, u8, u8),
     chunk_replace: (u8, u8, u8),
     chunk_conflict: (u8, u8, u8),
+    chunk_moved: (u8, u8, u8),
 }
 
 impl Palette {
@@ -227,6 +229,7 @@ impl Palette {
             chunk_delete: (196, 96, 96),
             chunk_replace: (76, 142, 232),
             chunk_conflict: (232, 76, 86),
+            chunk_moved: (172, 112, 232),
         }
     }
 
@@ -257,6 +260,7 @@ impl Palette {
             chunk_delete: (214, 94, 94),
             chunk_replace: (50, 134, 228),
             chunk_conflict: (228, 72, 80),
+            chunk_moved: (146, 84, 212),
         }
     }
 
@@ -301,6 +305,7 @@ impl Palette {
             chunk_delete: (196, 56, 52),
             chunk_replace: (34, 122, 186),
             chunk_conflict: (184, 52, 116),
+            chunk_moved: (144, 116, 220),
             ..Self::dark()
         }
     }
@@ -328,6 +333,7 @@ impl Palette {
             chunk_delete: (224, 106, 102),
             chunk_replace: (96, 166, 222),
             chunk_conflict: (218, 108, 160),
+            chunk_moved: (136, 112, 212),
             ..Self::light()
         }
     }
@@ -346,6 +352,7 @@ impl Palette {
             chunk_delete: (242, 119, 122),
             chunk_replace: (102, 153, 204),
             chunk_conflict: (249, 145, 87),
+            chunk_moved: (204, 153, 204),
             ..Self::dark()
         }
     }
@@ -365,6 +372,7 @@ impl Palette {
             chunk_delete: (203, 96, 119),
             chunk_replace: (138, 179, 181),
             chunk_conflict: (210, 138, 113),
+            chunk_moved: (176, 136, 208),
             ..Self::dark()
         }
     }
@@ -386,6 +394,7 @@ impl Palette {
             chunk_delete: (244, 88, 88),
             chunk_replace: (74, 164, 255),
             chunk_conflict: (255, 68, 96),
+            chunk_moved: (204, 116, 255),
             ..Self::dark()
         }
     }
@@ -396,6 +405,7 @@ impl Palette {
             ChunkVisual::Delete => self.chunk_delete,
             ChunkVisual::Replace => self.chunk_replace,
             ChunkVisual::Conflict => self.chunk_conflict,
+            ChunkVisual::Moved => self.chunk_moved,
         }
     }
 
@@ -484,6 +494,7 @@ mod tests {
                 let insert = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Insert, false));
                 let replace = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Replace, false));
                 let delete = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Delete, false));
+                let moved = composite_over(p.editor_bg, p.line_bg(ChunkVisual::Moved, false));
 
                 assert!(
                     channel_l1_distance(bg, insert) >= min_ir,
@@ -497,6 +508,10 @@ mod tests {
                     channel_l1_distance(bg, delete) >= min_del,
                     "{id:?} {strength:?} delete too close to bg: {delete:?}"
                 );
+                assert!(
+                    channel_l1_distance(bg, moved) >= min_del,
+                    "{id:?} {strength:?} moved too close to bg: {moved:?}"
+                );
                 // Insert stays distinctly green and replace stays distinctly blue rather than collapsing to pale cyan.
                 assert!(
                     insert.1 > insert.2 + min_hue_gap,
@@ -507,6 +522,9 @@ mod tests {
                     "{id:?} {strength:?} replace lost blue hue: {replace:?}"
                 );
                 assert_ne!(insert, replace);
+                assert_ne!(moved, insert);
+                assert_ne!(moved, replace);
+                assert_ne!(moved, delete);
             }
         }
     }
@@ -521,6 +539,7 @@ mod tests {
                     ChunkVisual::Delete,
                     ChunkVisual::Replace,
                     ChunkVisual::Conflict,
+                    ChunkVisual::Moved,
                 ] {
                     let samples = [
                         p.line_bg(kind, false),
@@ -556,6 +575,7 @@ mod tests {
                 ChunkVisual::Delete,
                 ChunkVisual::Replace,
                 ChunkVisual::Conflict,
+                ChunkVisual::Moved,
             ] {
                 assert!(subtle.line_bg(kind, false).a() < medium.line_bg(kind, false).a());
                 assert!(medium.line_bg(kind, false).a() < strong.line_bg(kind, false).a());

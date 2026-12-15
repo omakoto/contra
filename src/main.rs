@@ -10,6 +10,7 @@ mod filters;
 mod fonts;
 mod git_vcs;
 mod icon;
+mod move_detect;
 mod settings;
 mod settings_view;
 mod syntax;

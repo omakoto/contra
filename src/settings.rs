@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::diff_engine::{
-    deserialize_whitespace_mode, DiffAlgorithmChoice, DiffOptions, WhitespaceMode,
+    deserialize_whitespace_mode, DiffAlgorithmChoice, DiffOptions, MoveDetectionMode,
+    WhitespaceMode,
 };
 use crate::dir_diff::{DirCompareOptions, DirFilter};
 use crate::external_editor::ExternalEditorConfig;
@@ -116,6 +117,7 @@ pub struct LoadedSettings {
 #[serde(default)]
 pub struct FileDiffSettings {
     pub algorithm: DiffAlgorithmChoice,
+    pub move_detection: MoveDetectionMode,
     #[serde(deserialize_with = "deserialize_whitespace_mode")]
     pub ignore_whitespace: WhitespaceMode,
     pub show_inline: bool,
@@ -128,6 +130,7 @@ impl Default for FileDiffSettings {
         let diff = DiffOptions::default();
         Self {
             algorithm: diff.algorithm,
+            move_detection: diff.move_detection,
             ignore_whitespace: diff.whitespace_mode,
             show_inline: true,
             lock_scroll: true,
@@ -142,6 +145,9 @@ impl FileDiffSettings {
     pub fn merge_diff(&mut self, before: Self, after: Self) {
         if after.algorithm != before.algorithm {
             self.algorithm = after.algorithm;
+        }
+        if after.move_detection != before.move_detection {
+            self.move_detection = after.move_detection;
         }
         if after.ignore_whitespace != before.ignore_whitespace {
             self.ignore_whitespace = after.ignore_whitespace;
@@ -569,6 +575,7 @@ mod tests {
             window_size: [1600.0, 950.0],
             file_diff: FileDiffSettings {
                 algorithm: DiffAlgorithmChoice::Myers,
+                move_detection: MoveDetectionMode::Fuzzy,
                 ignore_whitespace: WhitespaceMode::Changes,
                 show_inline: false,
                 lock_scroll: false,
@@ -628,6 +635,7 @@ mod tests {
         assert_eq!(loaded.text_filters, default_text_filters());
         assert!(loaded.filetype_mappings.is_empty());
         assert_eq!(loaded.window_size, [DEFAULT_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]]);
+        assert_eq!(loaded.file_diff.move_detection, MoveDetectionMode::Off);
         assert_eq!(loaded.file_diff.ignore_whitespace, WhitespaceMode::All);
         assert!(loaded.file_diff.show_inline);
         assert!(loaded.git_vcs.show_conflicted);

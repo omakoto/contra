@@ -15,6 +15,7 @@ use ropey::{Rope, RopeSlice};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::filters::{CompiledTextFilters, TextFilterRule};
+use crate::move_detect::{detect_moves, move_effective_whitespace_mode};
 use crate::text_buf::{diff_line_count_of_rope, rope_slice_stripped, strip_eol};
 
 const MAX_INLINE_CHUNK_LINES: usize = 64;
@@ -132,9 +133,65 @@ impl DiffAlgorithmChoice {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveDetectionMode {
+    #[default]
+    Off,
+    Exact,
+    ExactIgnoreIndent,
+    Fuzzy,
+}
+
+impl MoveDetectionMode {
+    pub const ALL: [Self; 4] = [
+        Self::Off,
+        Self::Exact,
+        Self::ExactIgnoreIndent,
+        Self::Fuzzy,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Exact => "Exact",
+            Self::ExactIgnoreIndent => "Exact (ignore indent)",
+            Self::Fuzzy => "Fuzzy",
+        }
+    }
+
+    pub const fn toolbar_label(self) -> &'static str {
+        match self {
+            Self::Off => "Move: Off",
+            Self::Exact => "Move: Exact",
+            Self::ExactIgnoreIndent => "Move: No indent",
+            Self::Fuzzy => "Move: Fuzzy",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Off => "Do not detect moved blocks of lines",
+            Self::Exact => "Detect blocks of identical lines moved to a different location",
+            Self::ExactIgnoreIndent => {
+                "Detect moved blocks of identical lines even when leading indentation changed"
+            }
+            Self::Fuzzy => {
+                "Detect moved blocks including blocks edited after moving, with inline diffs"
+            }
+        }
+    }
+
+    pub const fn inline_whitespace_mode(self, base: WhitespaceMode) -> WhitespaceMode {
+        let ignore_indent = matches!(self, Self::ExactIgnoreIndent | Self::Fuzzy);
+        move_effective_whitespace_mode(base, ignore_indent)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffOptions {
     pub algorithm: DiffAlgorithmChoice,
+    pub move_detection: MoveDetectionMode,
     pub whitespace_mode: WhitespaceMode,
     pub trim_blank_lines: bool,
     pub text_filters: Vec<TextFilterRule>,
@@ -144,6 +201,7 @@ impl Default for DiffOptions {
     fn default() -> Self {
         Self {
             algorithm: DiffAlgorithmChoice::Histogram,
+            move_detection: MoveDetectionMode::Off,
             whitespace_mode: WhitespaceMode::None,
             trim_blank_lines: false,
             text_filters: Vec::new(),
@@ -158,12 +216,23 @@ pub enum ChunkKind {
     Replace,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkMoveInfo {
+    /// Index of the counterpart chunk in the same pair's chunk list.
+    pub partner_chunk: usize,
+    /// Stable ID shared by both ends of a moved pair within a diff pair.
+    pub move_id: usize,
+    /// `true` when matched via fuzzy similarity with intra-block edits.
+    pub edited: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffChunk {
     pub left: Range<usize>,
     pub right: Range<usize>,
     pub kind: ChunkKind,
     pub conflict: bool,
+    pub moved: Option<ChunkMoveInfo>,
 }
 
 #[derive(Clone, Debug)]
@@ -236,25 +305,13 @@ impl Iterator for NormalizedRopeLineIter<'_> {
     }
 }
 
-fn normalize_rope_line(slice: RopeSlice<'_>, mode: WhitespaceMode) -> String {
+pub(crate) fn normalize_line_body(body: &str, mode: WhitespaceMode) -> String {
     match mode {
-        WhitespaceMode::None => slice.to_string(),
-        WhitespaceMode::Trailing => rope_slice_stripped(slice).trim_end().to_owned(),
-        WhitespaceMode::Leading => {
-            // Strip only leading whitespace before the line body while preserving
-            // trailing whitespace and the original line ending.
-            let raw = Cow::from(slice);
-            let body = strip_eol(&raw);
-            let eol = &raw[body.len()..];
-            let trimmed = body.trim_start();
-            let mut out = String::with_capacity(trimmed.len() + eol.len());
-            out.push_str(trimmed);
-            out.push_str(eol);
-            out
-        }
-        WhitespaceMode::LeadingAndTrailing => rope_slice_stripped(slice).trim().to_owned(),
+        WhitespaceMode::None => body.to_owned(),
+        WhitespaceMode::Trailing => body.trim_end().to_owned(),
+        WhitespaceMode::Leading => body.trim_start().to_owned(),
+        WhitespaceMode::LeadingAndTrailing => body.trim().to_owned(),
         WhitespaceMode::Changes => {
-            let body = rope_slice_stripped(slice);
             let mut out = String::with_capacity(body.len());
             let mut pending_space = false;
             for ch in body.chars() {
@@ -272,10 +329,26 @@ fn normalize_rope_line(slice: RopeSlice<'_>, mode: WhitespaceMode) -> String {
             }
             out
         }
-        WhitespaceMode::All => rope_slice_stripped(slice)
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect(),
+        WhitespaceMode::All => body.chars().filter(|c| !c.is_whitespace()).collect(),
+    }
+}
+
+fn normalize_rope_line(slice: RopeSlice<'_>, mode: WhitespaceMode) -> String {
+    match mode {
+        WhitespaceMode::None => slice.to_string(),
+        WhitespaceMode::Leading => {
+            // Strip only leading whitespace before the line body while preserving
+            // trailing whitespace and the original line ending.
+            let raw = Cow::from(slice);
+            let body = strip_eol(&raw);
+            let eol = &raw[body.len()..];
+            let trimmed = body.trim_start();
+            let mut out = String::with_capacity(trimmed.len() + eol.len());
+            out.push_str(trimmed);
+            out.push_str(eol);
+            out
+        }
+        _ => normalize_line_body(&rope_slice_stripped(slice), mode),
     }
 }
 
@@ -299,12 +372,19 @@ pub fn compute_pair_diff(left: &Rope, right: &Rope, options: &DiffOptions) -> Ve
     let filters = CompiledTextFilters::compile(&options.text_filters);
     let fl = prepare_filtered_rope(left, &filters);
     let fr = prepare_filtered_rope(right, &filters);
-    compute_pair_diff_prepared(
+    let chunks = compute_pair_diff_prepared(
         fl.as_ref(),
         diff_line_count_of_rope(left),
         fr.as_ref(),
         diff_line_count_of_rope(right),
         options,
+    );
+    detect_moves(
+        fl.as_ref(),
+        fr.as_ref(),
+        chunks,
+        options.move_detection,
+        options.whitespace_mode,
     )
 }
 
@@ -333,6 +413,7 @@ fn compute_pair_diff_prepared(
             right: right_r,
             kind,
             conflict: false,
+            moved: None,
         });
     };
 
@@ -446,16 +527,47 @@ pub fn compute_diff(
             &mut mid_right,
             options.whitespace_mode,
         );
-        vec![left_mid, mid_right]
+        if options.move_detection != MoveDetectionMode::Off {
+            let (lm, mr) = rayon::join(
+                || {
+                    detect_moves(
+                        effective[0].as_ref(),
+                        effective[1].as_ref(),
+                        left_mid,
+                        options.move_detection,
+                        options.whitespace_mode,
+                    )
+                },
+                || {
+                    detect_moves(
+                        effective[1].as_ref(),
+                        effective[2].as_ref(),
+                        mid_right,
+                        options.move_detection,
+                        options.whitespace_mode,
+                    )
+                },
+            );
+            vec![lm, mr]
+        } else {
+            vec![left_mid, mid_right]
+        }
     } else {
         (0..effective.len().saturating_sub(1))
             .map(|i| {
-                compute_pair_diff_prepared(
+                let raw = compute_pair_diff_prepared(
                     effective[i].as_ref(),
                     orig_counts[i],
                     effective[i + 1].as_ref(),
                     orig_counts[i + 1],
                     &options,
+                );
+                detect_moves(
+                    effective[i].as_ref(),
+                    effective[i + 1].as_ref(),
+                    raw,
+                    options.move_detection,
+                    options.whitespace_mode,
                 )
             })
             .collect()
@@ -1385,6 +1497,7 @@ mod tests {
             right: 2..6,
             kind: ChunkKind::Replace,
             conflict: false,
+            moved: None,
         }];
         assert_eq!(map_line_across_chunks(&chunks, 1.0, true), 1.0);
         assert_eq!(map_line_across_chunks(&chunks, 3.0, true), 4.0);
@@ -1400,12 +1513,14 @@ mod tests {
                 right: 1..2,
                 kind: ChunkKind::Replace,
                 conflict: false,
+                moved: None,
             },
             DiffChunk {
                 left: 7..8,
                 right: 4..5,
                 kind: ChunkKind::Replace,
                 conflict: false,
+                moved: None,
             },
         ];
 
@@ -1429,6 +1544,7 @@ mod tests {
             right: 3..4,
             kind: ChunkKind::Replace,
             conflict: false,
+            moved: None,
         }];
         assert_eq!(map_line_across_chunks(&offset_start, 0.0, true), 3.0);
         assert_eq!(map_line_across_chunks(&offset_start, 0.5, true), 3.5);
