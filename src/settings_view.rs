@@ -1843,17 +1843,18 @@ fn show_theme_picker(ui: &mut Ui, selected: &mut ThemeId) {
                 ChunkVisual::Insert,
                 ChunkVisual::Replace,
                 ChunkVisual::Delete,
+                ChunkVisual::Moved,
                 ChunkVisual::Conflict,
             ]
             .into_iter()
             .enumerate()
             {
-                let x = rect.right() - 8.0 - (3 - i) as f32 * 6.0;
+                let x = rect.right() - 8.0 - (4 - i) as f32 * 6.0;
                 let dot = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 5.0), vec2(4.0, 16.0));
                 painter.rect_filled(dot, 1.0, p.map_color(kind));
             }
             let text_clip =
-                egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - 32.0, rect.max.y));
+                egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - 38.0, rect.max.y));
             ui.painter_at(text_clip).text(
                 egui::pos2(rect.left() + 8.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -1885,6 +1886,7 @@ fn show_diff_color_strength_picker(
             ChunkVisual::Insert,
             ChunkVisual::Replace,
             ChunkVisual::Delete,
+            ChunkVisual::Moved,
             ChunkVisual::Conflict,
         ] {
             let (rect, _) = ui.allocate_exact_size(vec2(18.0, 16.0), egui::Sense::hover());
@@ -1948,7 +1950,8 @@ fn show_editor_preview(
         ("2", "    let mode = Algorithm::Histogram;", Some(ChunkVisual::Replace)),
         ("3", "    emit_added_chunk();", Some(ChunkVisual::Insert)),
         ("4", "    drop_removed_chunk();", Some(ChunkVisual::Delete)),
-        ("5", "    resolve_conflict();", Some(ChunkVisual::Conflict)),
+        ("5", "    moved_helper_block();", Some(ChunkVisual::Moved)),
+        ("6", "    resolve_conflict();", Some(ChunkVisual::Conflict)),
     ];
     egui::Frame::NONE
         .fill(palette.editor_bg)

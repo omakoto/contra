@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use crate::diff_engine::{
     compute_inline_diff, count_three_way_conflicts, map_line_across_chunks, visible_chunk_indices,
     ChunkKind, DiffAlgorithmChoice, DiffChunk, DiffOptions, DiffWorker, DiffWorkerEvent,
-    InlineDiff, WhitespaceMode,
+    InlineDiff, MoveDetectionMode, WhitespaceMode,
 };
 use crate::editor_pane::{
     editor_row_height, gutter_width_for_lines, wrap_cols_for_pane_width, EditorContextAction,
@@ -162,14 +162,40 @@ struct DiffPresentation {
     inline_cache: HashMap<(usize, usize), Option<InlineDiff>>,
     nav_items: Vec<(usize, usize)>,
     active_nav: Option<usize>,
+    hovered_move: Option<(usize, usize)>,
     show_inline: bool,
     applied_generation: u64,
 }
 
 impl DiffPresentation {
+    fn nav_index_of(&self, pair_idx: usize, chunk_idx: usize) -> Option<usize> {
+        self.nav_items
+            .iter()
+            .position(|&item| item == (pair_idx, chunk_idx))
+    }
+
+    fn active_move(&self) -> Option<(usize, usize)> {
+        let (pair_idx, chunk_idx) = self.active_nav.and_then(|n| self.nav_items.get(n).copied())?;
+        let move_info = self.pairs.get(pair_idx)?.get(chunk_idx)?.moved?;
+        Some((pair_idx, move_info.move_id))
+    }
+
+    fn highlighted_move(&self) -> Option<(usize, usize)> {
+        self.hovered_move.or_else(|| self.active_move())
+    }
+
+    fn moved_pair_count(&self) -> usize {
+        self.pairs
+            .iter()
+            .flat_map(|chunks| chunks.iter())
+            .filter(|c| c.moved.is_some() && c.kind == ChunkKind::Delete)
+            .count()
+    }
+
     fn decorate_row(&self, pane_idx: usize, row: usize, stale: bool, palette: &Palette) -> RowDecoration {
         let mut deco = RowDecoration::default();
         let active_pair_chunk = self.active_nav.and_then(|n| self.nav_items.get(n).copied());
+        let highlighted_move = self.highlighted_move();
 
         let mut apply_pair = |pair_idx: usize, left_side: bool| {
             let Some(chunks) = self.pairs.get(pair_idx) else {
@@ -185,25 +211,30 @@ impl DiffPresentation {
                     break;
                 }
                 let visual = chunk_visual(chunk, left_side);
-                let active = active_pair_chunk == Some((pair_idx, check));
+                let active = active_pair_chunk == Some((pair_idx, check))
+                    || chunk
+                        .moved
+                        .is_some_and(|m| highlighted_move == Some((pair_idx, m.move_id)));
                 if range.is_empty() && range.start == row {
                     deco.top_marker = Some(palette.map_color(visual));
                 } else if range.contains(&row) {
                     if deco.bg.is_none() || chunk.conflict || active {
                         deco.bg = Some(palette.line_bg(visual, active));
                     }
-                    if self.show_inline && !stale && chunk.kind == ChunkKind::Replace {
-                        if let Some(Some(inline)) = self.inline_cache.get(&(pair_idx, check)) {
-                            let rel = row - range.start;
-                            let spans = if left_side {
-                                inline.left_lines.get(rel)
-                            } else {
-                                inline.right_lines.get(rel)
-                            };
-                            if let Some(spans) = spans {
-                                let color = palette.inline_bg(visual);
-                                for span in spans {
-                                    deco.inline_spans.push((span.clone(), color));
+                    if self.show_inline && !stale {
+                        if let Some(key) = inline_cache_key_for_chunk(chunks, pair_idx, check) {
+                            if let Some(Some(inline)) = self.inline_cache.get(&key) {
+                                let rel = row - range.start;
+                                let spans = if left_side {
+                                    inline.left_lines.get(rel)
+                                } else {
+                                    inline.right_lines.get(rel)
+                                };
+                                if let Some(spans) = spans {
+                                    let color = palette.inline_bg(visual);
+                                    for span in spans {
+                                        deco.inline_spans.push((span.clone(), color));
+                                    }
                                 }
                             }
                         }
@@ -353,6 +384,7 @@ impl FileDiffTab {
         let compiled_text_filters = CompiledTextFilters::compile(&text_filters);
         let options = DiffOptions {
             algorithm: prefs.algorithm,
+            move_detection: prefs.move_detection,
             whitespace_mode: prefs.ignore_whitespace,
             trim_blank_lines,
             text_filters,
@@ -377,6 +409,7 @@ impl FileDiffTab {
                 inline_cache: HashMap::new(),
                 nav_items: Vec::new(),
                 active_nav: None,
+                hovered_move: None,
                 show_inline: prefs.show_inline,
                 applied_generation: 0,
             },
@@ -521,6 +554,7 @@ impl FileDiffTab {
         self.view.inline_cache.clear();
         self.view.nav_items.clear();
         self.view.active_nav = None;
+        self.view.hovered_move = None;
         self.view.applied_generation = 0;
         self.diffmap_cache = [CachedDiffMap::default(), CachedDiffMap::default()];
     }
@@ -880,6 +914,7 @@ impl FileDiffTab {
                 self.view.pairs = result.pairs;
                 self.diff_elapsed_ms = result.elapsed_ms;
                 self.view.inline_cache.clear();
+                self.view.hovered_move = None;
                 self.view.rebuild_nav_items(self.panes.len() == 3);
                 self.diff_pending =
                     self.diff_revisions != expected_revs || self.diff_options_applied != self.options;
@@ -1592,23 +1627,35 @@ impl FileDiffTab {
             let left_vis = visible_chunk_indices(chunks, visible_ranges[pair_idx].clone(), true);
             let right_vis = visible_chunk_indices(chunks, visible_ranges[pair_idx + 1].clone(), false);
             for_each_visible_chunk(left_vis, right_vis, |chunk_idx| {
-                let chunk = &chunks[chunk_idx];
-                if chunk.kind != ChunkKind::Replace {
+                let Some(key) = inline_cache_key_for_chunk(chunks, pair_idx, chunk_idx) else {
                     return;
-                }
-                let key = (pair_idx, chunk_idx);
+                };
                 if self.view.inline_cache.contains_key(&key) {
                     return;
                 }
+                let chunk = &chunks[key.1];
+                let (left_range, right_range, ws_mode) = if chunk.kind == ChunkKind::Replace {
+                    (chunk.left.clone(), chunk.right.clone(), self.options.whitespace_mode)
+                } else if let Some(dst) = chunk.moved.and_then(|m| chunks.get(m.partner_chunk)) {
+                    (
+                        chunk.left.clone(),
+                        dst.right.clone(),
+                        self.options
+                            .move_detection
+                            .inline_whitespace_mode(self.options.whitespace_mode),
+                    )
+                } else {
+                    return;
+                };
                 if self.view.inline_cache.len() >= MAX_INLINE_CACHE {
                     self.view.inline_cache.clear();
                 }
                 let inline = compute_inline_diff(
                     self.panes[pair_idx].buf.rope(),
-                    chunk.left.clone(),
+                    left_range,
                     self.panes[pair_idx + 1].buf.rope(),
-                    chunk.right.clone(),
-                    self.options.whitespace_mode,
+                    right_range,
+                    ws_mode,
                     &self.compiled_text_filters,
                 );
                 self.view.inline_cache.insert(key, inline);
@@ -1619,6 +1666,7 @@ impl FileDiffTab {
     fn prefs(&self) -> FileDiffSettings {
         FileDiffSettings {
             algorithm: self.options.algorithm,
+            move_detection: self.options.move_detection,
             ignore_whitespace: self.options.whitespace_mode,
             show_inline: self.view.show_inline,
             lock_scroll: self.lock_scroll,
@@ -1936,6 +1984,12 @@ impl FileDiffTab {
 
         let mut pending_action = None;
         let mut clicked_nav = None;
+        let mut jump_to_move_nav = None;
+        let mut next_hovered_move = if stale {
+            None
+        } else {
+            self.hovered_move_from_editors(ui.ctx(), &outputs)
+        };
         for (pair_idx, raw_rect) in link_rects.iter().enumerate() {
             let top = outputs[pair_idx].viewport_rect.top().max(outputs[pair_idx + 1].viewport_rect.top());
             let bottom = outputs[pair_idx]
@@ -1953,7 +2007,13 @@ impl FileDiffTab {
                 stale,
                 &mut pending_action,
                 &mut clicked_nav,
+                &mut jump_to_move_nav,
+                &mut next_hovered_move,
             );
+        }
+        if next_hovered_move != self.view.hovered_move {
+            self.view.hovered_move = next_hovered_move;
+            ui.ctx().request_repaint();
         }
 
         if self.show_overview_map {
@@ -1974,7 +2034,11 @@ impl FileDiffTab {
 
         self.sync_scrolls(ui.ctx(), &outputs);
 
-        if let Some(nav_idx) = clicked_nav {
+        if let Some(nav_idx) = jump_to_move_nav {
+            self.jump_to_nav(nav_idx);
+            self.needs_focus = true;
+            ui.ctx().request_repaint();
+        } else if let Some(nav_idx) = clicked_nav {
             self.view.active_nav = Some(nav_idx);
             if let Some((pair_idx, left_line, right_line)) = self.nav_chunk_starts(nav_idx) {
                 self.panes[pair_idx].move_cursor_to_line(left_line);
@@ -2225,6 +2289,31 @@ impl FileDiffTab {
                         "Diff algorithm: Histogram anchors on rare lines for cleaner code diffs; Myers finds the shortest edit script",
                     );
             });
+            show_toolbar_combo(ui, 124.0, |ui, width| {
+                ComboBox::from_id_salt(self.id.with("move_detect"))
+                    .selected_text(self.options.move_detection.toolbar_label())
+                    .width(width)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for mode in MoveDetectionMode::ALL {
+                            if ui
+                                .selectable_value(
+                                    &mut self.options.move_detection,
+                                    mode,
+                                    mode.label(),
+                                )
+                                .on_hover_text(mode.description())
+                                .changed()
+                            {
+                                options_changed = true;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Move detection: highlight blocks of lines moved to a different location in the file",
+                    );
+            });
             show_toolbar_combo(ui, 136.0, |ui, width| {
                 ComboBox::from_id_salt(self.id.with("ws_mode"))
                     .selected_text(self.options.whitespace_mode.toolbar_label())
@@ -2270,6 +2359,7 @@ impl FileDiffTab {
                     ui.spinner();
                 } else {
                     let count = self.view.nav_items.len();
+                    let moved = self.view.moved_pair_count();
                     let summary = if count == 0 {
                         format!("Identical ({:.1} ms)", self.diff_elapsed_ms)
                     } else {
@@ -2277,7 +2367,14 @@ impl FileDiffTab {
                             .view
                             .active_nav
                             .map_or_else(String::new, |i| format!("{}/", i + 1));
-                        format!("{pos}{count} diffs ({:.1} ms)", self.diff_elapsed_ms)
+                        if moved > 0 {
+                            format!(
+                                "{pos}{count} diffs, {moved} moved ({:.1} ms)",
+                                self.diff_elapsed_ms
+                            )
+                        } else {
+                            format!("{pos}{count} diffs ({:.1} ms)", self.diff_elapsed_ms)
+                        }
                     };
                     ui.label(RichText::new(summary).color(palette.muted));
                     let conflicts = self.conflict_count();
@@ -2488,6 +2585,58 @@ impl FileDiffTab {
         }
     }
 
+    fn hovered_move_from_editors(
+        &self,
+        ctx: &egui::Context,
+        outputs: &[PaneRenderOutput],
+    ) -> Option<(usize, usize)> {
+        let pos = ctx.pointer_hover_pos()?;
+        for (pane_idx, out) in outputs.iter().enumerate() {
+            if !out.viewport_rect.contains(pos) {
+                continue;
+            }
+            let vis_row = (pos.y - out.viewport_rect.top() + out.used_scroll_y) / out.row_height;
+            if vis_row < 0.0 {
+                return None;
+            }
+            let line = self.panes[pane_idx]
+                .visual_row_to_fractional_line(vis_row)
+                .floor()
+                .max(0.0) as usize;
+            let check_pair = |pair_idx: usize, left_side: bool| -> Option<(usize, usize)> {
+                let chunks = self.view.pairs.get(pair_idx)?;
+                let idx = chunks.partition_point(|c| {
+                    let r = c.side(left_side);
+                    r.end < line || (r.end == line && !r.is_empty())
+                });
+                for chunk in chunks.iter().skip(idx) {
+                    let range = chunk.side(left_side);
+                    if range.start > line {
+                        break;
+                    }
+                    if range.contains(&line) {
+                        if let Some(m) = chunk.moved {
+                            return Some((pair_idx, m.move_id));
+                        }
+                    }
+                }
+                None
+            };
+            if pane_idx < self.view.pairs.len() {
+                if let Some(found) = check_pair(pane_idx, true) {
+                    return Some(found);
+                }
+            }
+            if pane_idx > 0 {
+                if let Some(found) = check_pair(pane_idx - 1, false) {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_link_map(
         &self,
@@ -2500,6 +2649,8 @@ impl FileDiffTab {
         stale: bool,
         pending_action: &mut Option<HunkAction>,
         clicked_nav: &mut Option<usize>,
+        jump_to_move_nav: &mut Option<usize>,
+        next_hovered_move: &mut Option<(usize, usize)>,
     ) {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, palette.link_map_bg);
@@ -2526,11 +2677,18 @@ impl FileDiffTab {
         let r_idx = visible_chunk_indices(chunks, right_vis, false);
 
         let active_pc = self.view.active_nav.and_then(|n| self.view.nav_items.get(n).copied());
+        let highlighted_move = self.view.highlighted_move();
         let left_ro = !left_pane.is_editable();
         let right_ro = !right_pane.is_editable();
         let x0 = rect.left();
         let x1 = rect.right();
 
+        struct VisibleChunkSpan {
+            chunk_idx: usize,
+            left_y: (f32, f32),
+            right_y: (f32, f32),
+        }
+        let mut visible_spans: Vec<VisibleChunkSpan> = Vec::new();
         for_each_visible_chunk(l_idx, r_idx, |chunk_idx| {
             let chunk = &chunks[chunk_idx];
             let (ly0, ly1) =
@@ -2543,7 +2701,10 @@ impl FileDiffTab {
                 row_h,
             );
             let visual = link_chunk_visual(chunk);
-            let active = active_pc == Some((pair_idx, chunk_idx));
+            let active = active_pc == Some((pair_idx, chunk_idx))
+                || chunk
+                    .moved
+                    .is_some_and(|m| highlighted_move == Some((pair_idx, m.move_id)));
             draw_bezier_ribbon(
                 &painter,
                 x0,
@@ -2558,19 +2719,57 @@ impl FileDiffTab {
                 Pos2::new(x0, ly0.min(ry0).max(rect.top())),
                 Pos2::new(x1, ly1.max(ry1).min(rect.bottom())),
             );
-            if band_rect.height() >= 2.0
-                && ui
-                    .interact(band_rect, self.id.with(("band", pair_idx, chunk_idx)), Sense::click())
-                    .clicked()
-            {
-                *clicked_nav = self
-                    .view
-                    .nav_items
-                    .iter()
-                    .position(|&item| item == (pair_idx, chunk_idx));
+            if band_rect.height() >= 2.0 {
+                let mut resp = ui.interact(
+                    band_rect,
+                    self.id.with(("band", pair_idx, chunk_idx)),
+                    Sense::click(),
+                );
+                if !stale {
+                    if let Some(m) = chunk.moved {
+                        if let Some(partner) = chunks.get(m.partner_chunk) {
+                            resp = resp.on_hover_text(move_band_tooltip(chunk, partner, m.edited));
+                        }
+                        if resp.hovered() {
+                            *next_hovered_move = Some((pair_idx, m.move_id));
+                        }
+                    }
+                }
+                if resp.clicked() {
+                    *clicked_nav = self.view.nav_index_of(pair_idx, chunk_idx);
+                }
+            }
+            visible_spans.push(VisibleChunkSpan {
+                chunk_idx,
+                left_y: (ly0, ly1),
+                right_y: (ry0, ry1),
+            });
+        });
+
+        // Paint a cross-connecting move ribbon for the currently hovered or active
+        // moved block pair beneath the action buttons so buttons stay unobstructed.
+        if !stale {
+            if let Some((hl_pair, hl_move_id)) = next_hovered_move.or(highlighted_move) {
+                if hl_pair == pair_idx {
+                    self.paint_highlighted_move_connector(
+                        &painter,
+                        pair_idx,
+                        hl_move_id,
+                        rect,
+                        left_out,
+                        right_out,
+                        palette,
+                    );
+                }
             }
 
-            if !stale {
+            for VisibleChunkSpan {
+                chunk_idx,
+                left_y,
+                right_y,
+            } in visible_spans
+            {
+                let chunk = &chunks[chunk_idx];
                 if !chunk.left.is_empty() {
                     if let Some(action) = paint_side_hunk_buttons(
                         ui,
@@ -2579,7 +2778,7 @@ impl FileDiffTab {
                         pair_idx,
                         chunk_idx,
                         true,
-                        (ly0, ly1),
+                        left_y,
                         chunk.right.is_empty(),
                         left_ro,
                         right_ro,
@@ -2587,6 +2786,19 @@ impl FileDiffTab {
                     ) {
                         *pending_action = Some(action);
                     }
+                    self.paint_side_move_jump(
+                        ui,
+                        rect,
+                        pair_idx,
+                        chunk_idx,
+                        true,
+                        left_y,
+                        left_ro,
+                        right_ro,
+                        palette,
+                        jump_to_move_nav,
+                        next_hovered_move,
+                    );
                 }
                 if !chunk.right.is_empty() {
                     if let Some(action) = paint_side_hunk_buttons(
@@ -2596,7 +2808,7 @@ impl FileDiffTab {
                         pair_idx,
                         chunk_idx,
                         false,
-                        (ry0, ry1),
+                        right_y,
                         chunk.left.is_empty(),
                         right_ro,
                         left_ro,
@@ -2604,9 +2816,125 @@ impl FileDiffTab {
                     ) {
                         *pending_action = Some(action);
                     }
+                    self.paint_side_move_jump(
+                        ui,
+                        rect,
+                        pair_idx,
+                        chunk_idx,
+                        false,
+                        right_y,
+                        right_ro,
+                        left_ro,
+                        palette,
+                        jump_to_move_nav,
+                        next_hovered_move,
+                    );
                 }
             }
-        });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_highlighted_move_connector(
+        &self,
+        painter: &egui::Painter,
+        pair_idx: usize,
+        move_id: usize,
+        rect: Rect,
+        left_out: &PaneRenderOutput,
+        right_out: &PaneRenderOutput,
+        palette: &Palette,
+    ) {
+        let chunks = &self.view.pairs[pair_idx];
+        let Some(src_chunk) = chunks
+            .iter()
+            .find(|c| c.kind == ChunkKind::Delete && c.moved.is_some_and(|m| m.move_id == move_id))
+        else {
+            return;
+        };
+        let Some(dst_chunk) = src_chunk.moved.and_then(|m| chunks.get(m.partner_chunk)) else {
+            return;
+        };
+        let row_h = left_out.row_height;
+        let raw_l = chunk_y_span(
+            &self.panes[pair_idx],
+            &src_chunk.left,
+            left_out.viewport_rect.top(),
+            left_out.used_scroll_y,
+            row_h,
+        );
+        let raw_r = chunk_y_span(
+            &self.panes[pair_idx + 1],
+            &dst_chunk.right,
+            right_out.viewport_rect.top(),
+            right_out.used_scroll_y,
+            row_h,
+        );
+        let l_visible = raw_l.1 >= rect.top() && raw_l.0 <= rect.bottom();
+        let r_visible = raw_r.1 >= rect.top() && raw_r.0 <= rect.bottom();
+        if !l_visible && !r_visible {
+            return;
+        }
+        let visual = if src_chunk.conflict || dst_chunk.conflict {
+            ChunkVisual::Conflict
+        } else {
+            ChunkVisual::Moved
+        };
+        draw_bezier_ribbon(
+            painter,
+            rect.left(),
+            rect.right(),
+            clamp_offscreen_move_span(raw_l, rect),
+            clamp_offscreen_move_span(raw_r, rect),
+            palette.link_fill(visual, true),
+            Stroke::new(1.8_f32, palette.link_stroke(visual, true)),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_side_move_jump(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        pair_idx: usize,
+        chunk_idx: usize,
+        is_left: bool,
+        edge_y: (f32, f32),
+        self_ro: bool,
+        other_ro: bool,
+        palette: &Palette,
+        jump_to_move_nav: &mut Option<usize>,
+        next_hovered_move: &mut Option<(usize, usize)>,
+    ) {
+        let chunks = &self.view.pairs[pair_idx];
+        let Some(m) = chunks[chunk_idx].moved else {
+            return;
+        };
+        let Some(partner) = chunks.get(m.partner_chunk) else {
+            return;
+        };
+        let partner_range = if is_left { &partner.right } else { &partner.left };
+        let (clicked, hovered) = paint_move_jump_button(
+            ui,
+            self.id,
+            rect,
+            pair_idx,
+            chunk_idx,
+            m.partner_chunk,
+            is_left,
+            edge_y,
+            self_ro,
+            other_ro,
+            partner_range,
+            m.edited,
+            palette,
+        );
+        if hovered {
+            *next_hovered_move = Some((pair_idx, m.move_id));
+        }
+        if clicked {
+            *jump_to_move_nav = self.view.nav_index_of(pair_idx, m.partner_chunk);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3038,6 +3366,146 @@ fn paint_side_hunk_buttons(
     None
 }
 
+fn move_jump_glyph(chunk_idx: usize, partner_chunk: usize) -> &'static str {
+    // Compare chunk order in the aligned diff rather than raw line numbers so
+    // net insertions/deletions earlier in one pane never invert the arrow.
+    match partner_chunk.cmp(&chunk_idx) {
+        std::cmp::Ordering::Greater => "↓",
+        std::cmp::Ordering::Less => "↑",
+        std::cmp::Ordering::Equal => "↔",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_move_jump_button(
+    ui: &mut Ui,
+    tab_id: Id,
+    map_rect: Rect,
+    pair_idx: usize,
+    chunk_idx: usize,
+    partner_chunk: usize,
+    is_left: bool,
+    edge_y: (f32, f32),
+    self_ro: bool,
+    other_ro: bool,
+    partner_range: &Range<usize>,
+    edited: bool,
+    palette: &Palette,
+) -> (bool, bool) {
+    let btn_size = vec2(15.0, 15.0);
+    let primary_x = if is_left {
+        map_rect.left() + 2.0
+    } else {
+        map_rect.right() - btn_size.x - 2.0
+    };
+    let top_y = edge_y.0 + 1.0;
+    let hunk_h = edge_y.1 - edge_y.0;
+    let existing = usize::from(!other_ro) + usize::from(!self_ro);
+    let step_x = if is_left {
+        btn_size.x + 2.0
+    } else {
+        -(btn_size.x + 2.0)
+    };
+
+    // Keep the jump button strictly clear of the copy/delete buttons on the same
+    // side and opposite-side buttons on adjacent split chunks.
+    let (jx, jy) = match existing {
+        0 => (primary_x, top_y),
+        1 => (primary_x, top_y + 17.0),
+        _ => {
+            if hunk_h >= 50.0 {
+                (primary_x, top_y + 34.0)
+            } else if hunk_h >= 32.0 {
+                (primary_x + step_x, top_y + 17.0)
+            } else {
+                // On 1-line hunks, `→`/`←` occupies `(primary_x, top_y)` and `×`
+                // sits inline beside it, so stacking directly under `primary_x`
+                // stays on our own side without overlapping either button.
+                (primary_x, top_y + 17.0)
+            }
+        }
+    };
+
+    let glyph = move_jump_glyph(chunk_idx, partner_chunk);
+    let line_desc = format_line_range_1based(partner_range);
+    let edited_tag = if edited { " [edited]" } else { "" };
+    let tooltip = if is_left {
+        format!("Jump to moved destination (right {line_desc}){edited_tag}")
+    } else {
+        format!("Jump to moved source (left {line_desc}){edited_tag}")
+    };
+
+    let rect = Rect::from_min_size(Pos2::new(jx, jy), btn_size);
+    let hit_rect = map_rect.intersect(rect);
+    if hit_rect.width() < 4.0 || hit_rect.height() < 4.0 {
+        return (false, false);
+    }
+    let tag = if is_left { "move_jump_l" } else { "move_jump_r" };
+    let resp = ui
+        .interact(hit_rect, tab_id.with((tag, pair_idx, chunk_idx)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let accent = palette.map_color(ChunkVisual::Moved);
+    let bg = if resp.hovered() {
+        accent
+    } else if palette.dark {
+        Color32::from_rgba_unmultiplied(40, 44, 52, 220)
+    } else {
+        Color32::from_rgba_unmultiplied(250, 250, 252, 230)
+    };
+    let fg = if resp.hovered() { Color32::WHITE } else { accent };
+    let painter = ui.painter_at(map_rect);
+    painter.rect_filled(rect, 2.0, bg);
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, accent), StrokeKind::Inside);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(11.0),
+        fg,
+    );
+    (resp.clicked(), resp.hovered())
+}
+
+fn format_line_range_1based(range: &Range<usize>) -> String {
+    if range.len() <= 1 {
+        format!("line {}", range.start + 1)
+    } else {
+        format!("lines {}–{}", range.start + 1, range.end)
+    }
+}
+
+fn move_band_tooltip(chunk: &DiffChunk, partner: &DiffChunk, edited: bool) -> String {
+    let verb = if edited { "Moved & edited" } else { "Moved" };
+    if chunk.kind == ChunkKind::Delete {
+        format!(
+            "{verb} to right {} (click to select)",
+            format_line_range_1based(&partner.right)
+        )
+    } else {
+        format!(
+            "{verb} from left {} (click to select)",
+            format_line_range_1based(&partner.left)
+        )
+    }
+}
+
+/// Clamps far off-screen move connector endpoints near the top or bottom viewport
+/// edge so the Bezier curve exits cleanly in the direction of the partner block
+/// instead of collapsing to a steep vertical line.
+fn clamp_offscreen_move_span(span: (f32, f32), rect: Rect) -> (f32, f32) {
+    const MAX_OFFSCREEN_PX: f32 = 360.0;
+    if span.1 < rect.top() - MAX_OFFSCREEN_PX {
+        let y = rect.top() - 36.0;
+        (y, y + 8.0)
+    } else if span.0 > rect.bottom() + MAX_OFFSCREEN_PX {
+        let y = rect.bottom() + 28.0;
+        (y, y + 8.0)
+    } else {
+        span
+    }
+}
+
 fn for_each_visible_chunk(
     left_vis: Range<usize>,
     right_vis: Range<usize>,
@@ -3227,9 +3695,32 @@ fn spawn_file_loader(ctx: egui::Context, jobs: Vec<(usize, PaneSource)>) -> Rece
     rx
 }
 
+fn inline_cache_key_for_chunk(
+    chunks: &[DiffChunk],
+    pair_idx: usize,
+    chunk_idx: usize,
+) -> Option<(usize, usize)> {
+    let chunk = chunks.get(chunk_idx)?;
+    if chunk.kind == ChunkKind::Replace {
+        Some((pair_idx, chunk_idx))
+    } else if let Some(m) = chunk.moved.filter(|m| m.edited) {
+        let src_idx = if chunk.kind == ChunkKind::Delete {
+            chunk_idx
+        } else {
+            m.partner_chunk
+        };
+        Some((pair_idx, src_idx))
+    } else {
+        None
+    }
+}
+
 fn chunk_visual(chunk: &DiffChunk, left_side: bool) -> ChunkVisual {
     if chunk.conflict {
         return ChunkVisual::Conflict;
+    }
+    if chunk.moved.is_some() {
+        return ChunkVisual::Moved;
     }
     match (chunk.kind, left_side) {
         (ChunkKind::Insert, false) | (ChunkKind::Delete, true) => ChunkVisual::Insert,
@@ -3244,6 +3735,9 @@ fn chunk_visual(chunk: &DiffChunk, left_side: bool) -> ChunkVisual {
 fn link_chunk_visual(chunk: &DiffChunk) -> ChunkVisual {
     if chunk.conflict {
         return ChunkVisual::Conflict;
+    }
+    if chunk.moved.is_some() {
+        return ChunkVisual::Moved;
     }
     match chunk.kind {
         ChunkKind::Insert | ChunkKind::Delete => ChunkVisual::Insert,
@@ -3521,22 +4015,31 @@ fn chunk_at_line(
         let r = c.side(left_side);
         r.end < line || (r.end == line && !r.is_empty())
     });
-    if let Some(chunk) = chunks.get(idx) {
+    // Prefer a non-empty chunk containing `line` over a preceding empty anchor
+    // at the same line (e.g. a moved Delete split from an adjacent Insert).
+    let mut empty_match = None;
+    for (check, chunk) in chunks.iter().enumerate().skip(idx) {
         let r = chunk.side(left_side);
-        if r.contains(&line) || (r.is_empty() && r.start == line) {
-            return Some(idx);
+        if r.contains(&line) {
+            return Some(check);
+        }
+        if r.is_empty() && r.start == line {
+            empty_match.get_or_insert(check);
+            continue;
         }
         // Without a trailing newline the caret clamps to the last content row (`diff_line_count - 1`),
         // so match an empty insertion anchor positioned immediately after EOF (`diff_line_count..diff_line_count`).
-        if !ends_with_eol
+        if empty_match.is_none()
+            && !ends_with_eol
             && r.is_empty()
             && r.start == diff_line_count
             && line + 1 == diff_line_count
         {
-            return Some(idx);
+            empty_match = Some(check);
         }
+        break;
     }
-    None
+    empty_match
 }
 
 /// Returns `(first_nav, last_nav)` index spans for each merged middle-pane conflict cluster.
@@ -3903,12 +4406,14 @@ mod tests {
                 right: 2..4,
                 kind: ChunkKind::Insert,
                 conflict: false,
+                moved: None,
             },
             DiffChunk {
                 left: 6..9,
                 right: 8..10,
                 kind: ChunkKind::Replace,
                 conflict: false,
+                moved: None,
             },
         ];
         assert_eq!(chunk_at_line(&chunks, true, 1, 10, true), None);
@@ -3921,9 +4426,30 @@ mod tests {
             right: 2..3,
             kind: ChunkKind::Insert,
             conflict: false,
+            moved: None,
         }];
         assert_eq!(chunk_at_line(&eof_insert, true, 1, 2, false), Some(0));
         assert_eq!(chunk_at_line(&eof_insert, true, 1, 2, true), None);
+
+        // When an empty anchor precedes a non-empty chunk at the same line (as after
+        // splitting a partially moved Replace chunk), prefer the non-empty chunk.
+        let split_pair = vec![
+            DiffChunk {
+                left: 0..3,
+                right: 0..0,
+                kind: ChunkKind::Delete,
+                conflict: false,
+                moved: None,
+            },
+            DiffChunk {
+                left: 3..3,
+                right: 0..4,
+                kind: ChunkKind::Insert,
+                conflict: false,
+                moved: None,
+            },
+        ];
+        assert_eq!(chunk_at_line(&split_pair, false, 0, 10, true), Some(1));
     }
 
     #[test]
@@ -3934,12 +4460,14 @@ mod tests {
                 right: 1..3,
                 kind: ChunkKind::Replace,
                 conflict: true,
+                moved: None,
             }],
             vec![DiffChunk {
                 left: 2..4,
                 right: 2..4,
                 kind: ChunkKind::Replace,
                 conflict: true,
+                moved: None,
             }],
         ];
         let nav_items = vec![(0, 0), (1, 0)];
@@ -5524,16 +6052,133 @@ mod tests {
 
     #[test]
     fn link_chunk_visual_uses_insert_green_for_both_one_sided_directions() {
-        let make = |kind: ChunkKind, conflict: bool| DiffChunk {
+        let make = |kind: ChunkKind, conflict: bool, moved: Option<crate::diff_engine::ChunkMoveInfo>| DiffChunk {
             left: 0..usize::from(kind != ChunkKind::Insert),
             right: 0..usize::from(kind != ChunkKind::Delete),
             kind,
             conflict,
+            moved,
         };
-        assert_eq!(link_chunk_visual(&make(ChunkKind::Insert, false)), ChunkVisual::Insert);
-        assert_eq!(link_chunk_visual(&make(ChunkKind::Delete, false)), ChunkVisual::Insert);
-        assert_eq!(link_chunk_visual(&make(ChunkKind::Replace, false)), ChunkVisual::Replace);
-        assert_eq!(link_chunk_visual(&make(ChunkKind::Insert, true)), ChunkVisual::Conflict);
-        assert_eq!(link_chunk_visual(&make(ChunkKind::Replace, true)), ChunkVisual::Conflict);
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Insert, false, None)), ChunkVisual::Insert);
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Delete, false, None)), ChunkVisual::Insert);
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Replace, false, None)), ChunkVisual::Replace);
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Insert, true, None)), ChunkVisual::Conflict);
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Replace, true, None)), ChunkVisual::Conflict);
+
+        let move_info = Some(crate::diff_engine::ChunkMoveInfo {
+            partner_chunk: 1,
+            move_id: 0,
+            edited: false,
+        });
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Delete, false, move_info)), ChunkVisual::Moved);
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Insert, false, move_info)), ChunkVisual::Moved);
+        assert_eq!(link_chunk_visual(&make(ChunkKind::Delete, true, move_info)), ChunkVisual::Conflict);
+        assert_eq!(chunk_visual(&make(ChunkKind::Delete, false, move_info), true), ChunkVisual::Moved);
+        assert_eq!(chunk_visual(&make(ChunkKind::Delete, true, move_info), true), ChunkVisual::Conflict);
+    }
+
+    #[test]
+    fn fuzzy_moved_chunks_populate_inline_diff_and_decorate_both_sides() {
+        let ctx = egui::Context::default();
+        let prefs = FileDiffSettings {
+            move_detection: MoveDetectionMode::Fuzzy,
+            show_inline: true,
+            ..FileDiffSettings::default()
+        };
+        let mut tab = FileDiffTab::new(
+            &ctx,
+            9901,
+            "move-inline-test".into(),
+            vec![
+                PaneSpec {
+                    label: "Left".into(),
+                    path: None,
+                    save_path: None,
+                    source: PaneSource::Empty {
+                        notice: None,
+                        read_only: false,
+                    },
+                    reload_source: None,
+                },
+                PaneSpec {
+                    label: "Right".into(),
+                    path: None,
+                    save_path: None,
+                    source: PaneSource::Empty {
+                        notice: None,
+                        read_only: false,
+                    },
+                    reload_source: None,
+                },
+            ],
+            &prefs,
+            false,
+            Vec::new(),
+            &[],
+            ThemeId::Dark,
+        );
+        tab.panes[0].set_buffer(
+            TextBuffer::from_str_content(
+                "fn process_items(items: &[Item]) -> usize {\n\
+                 \x20   let mut count = 0;\n\
+                 \x20   for item in items {\n\
+                 \x20       if item.is_ready() {\n\
+                 \x20           count += 1;\n\
+                 \x20       }\n\
+                 \x20   }\n\
+                 \x20   count\n\
+                 }\n\
+                 fn stay_in_place() {\n\
+                 \x20   anchor();\n\
+                 }\n",
+            ),
+            None,
+            &tab.filetype_mappings,
+        );
+        tab.panes[1].set_buffer(
+            TextBuffer::from_str_content(
+                "fn stay_in_place() {\n\
+                 \x20   anchor();\n\
+                 }\n\
+                 fn process_ready_items(items: &[Item]) -> usize {\n\
+                 \x20   let mut total = 0;\n\
+                 \x20   for item in items {\n\
+                 \x20       if item.is_ready() {\n\
+                 \x20           total += 1;\n\
+                 \x20       }\n\
+                 \x20   }\n\
+                 \x20   total\n\
+                 }\n",
+            ),
+            None,
+            &tab.filetype_mappings,
+        );
+        sync_diff_for_test(&mut tab);
+        assert_eq!(tab.view.moved_pair_count(), 1);
+        tab.ensure_inline_for_visible(&[0..12, 0..12]);
+        let palette = Palette::for_theme(ThemeId::Dark);
+        // Line 0 on left (`process_items`) and line 3 on right (`process_ready_items`)
+        // should both have Moved backgrounds and non-empty inline diff spans.
+        let left_deco = tab.view.decorate_row(0, 0, false, &palette);
+        let right_deco = tab.view.decorate_row(1, 3, false, &palette);
+        assert!(left_deco.bg.is_some());
+        assert!(right_deco.bg.is_some());
+        assert!(!left_deco.inline_spans.is_empty());
+        assert!(!right_deco.inline_spans.is_empty());
+
+        // Jumping to the partner chunk activates the same move_id and moves both cursors.
+        let src_chunk_idx = tab.view.pairs[0]
+            .iter()
+            .position(|c| c.kind == ChunkKind::Delete && c.moved.is_some())
+            .unwrap();
+        let move_info = tab.view.pairs[0][src_chunk_idx].moved.unwrap();
+        assert_eq!(move_jump_glyph(src_chunk_idx, move_info.partner_chunk), "↓");
+        assert_eq!(move_jump_glyph(move_info.partner_chunk, src_chunk_idx), "↑");
+
+        let partner_nav = tab.view.nav_index_of(0, move_info.partner_chunk).unwrap();
+        tab.jump_to_nav(partner_nav);
+        assert_eq!(tab.view.active_nav, Some(partner_nav));
+        assert_eq!(tab.view.active_move(), Some((0, move_info.move_id)));
+        assert_eq!(tab.panes[1].cursor.line, tab.view.pairs[0][move_info.partner_chunk].right.start);
     }
 }
