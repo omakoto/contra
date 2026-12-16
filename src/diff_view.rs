@@ -5,6 +5,7 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -28,8 +29,9 @@ use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledTextFilters, TextFilterRule};
 use crate::fonts::{FontCatalogState, FontSlot};
 use crate::git_vcs::{
-    find_local_lfs_object, find_repo_root, format_byte_size, parse_lfs_pointer, read_git_blob,
-    LfsPointer, MAX_LFS_POINTER_BYTES,
+    fetch_local_lfs_object, find_local_lfs_object, find_repo_root, format_byte_size,
+    parse_lfs_pointer, read_git_blob, LfsCancelToken, LfsFetchError, LfsPointer,
+    MAX_LFS_POINTER_BYTES,
 };
 use crate::settings::{FileDiffSettings, DEFAULT_UI_FONT_SIZE};
 use crate::syntax::{
@@ -96,9 +98,14 @@ struct SaveConflictEntry {
 }
 
 enum FileDiffModal {
-    ConfirmReload,
-    ConfirmSaveConflict {
+    Reload,
+    SaveConflict {
         entries: Vec<SaveConflictEntry>,
+    },
+    FetchLfs {
+        pane_idx: usize,
+        pane_label: String,
+        pointer: LfsPointer,
     },
 }
 
@@ -116,13 +123,37 @@ struct PaneLfsState {
     /// `true` when `showing_content` actually loaded the cached LFS object rather
     /// than falling back to the raw pointer due to a cache miss or read error.
     content_loaded: bool,
+    /// Active loader mode for this pane while `pane.loading` is `true`, so an
+    /// overlapping reload batch preserves it accurately.
+    in_flight_mode: Option<LfsLoadMode>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum LfsLoadMode {
     DetectOnly,
+    /// Load cached LFS content when available; on cache miss, keep pointer with notice.
     ResolveCache,
+    /// Load cached LFS content when available; on cache miss, ask whether to fetch it.
+    ResolveCachePrompt,
+    /// Fetch the confirmed LFS pointer via `git lfs smudge` into local cache, then load it.
+    FetchAndResolve(LfsPointer),
     Disabled,
+}
+
+impl LfsLoadMode {
+    fn resolves_lfs(&self) -> bool {
+        matches!(
+            self,
+            Self::ResolveCache | Self::ResolveCachePrompt | Self::FetchAndResolve(_)
+        )
+    }
+
+    fn fetch_pointer(&self) -> Option<&LfsPointer> {
+        match self {
+            Self::FetchAndResolve(ptr) => Some(ptr),
+            _ => None,
+        }
+    }
 }
 
 struct LoadJob {
@@ -140,6 +171,7 @@ struct LoadedPane {
     lfs_info: Option<PaneLfsInfo>,
     resolved_lfs: bool,
     lfs_content_loaded: bool,
+    prompt_fetch_lfs: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,6 +349,8 @@ pub struct FileDiffTab {
     sources: Vec<Option<PaneSource>>,
     lfs_states: Vec<PaneLfsState>,
     loader_rx: Option<Receiver<Vec<LoadedPane>>>,
+    loader_cancel: Option<Arc<LfsCancelToken>>,
+    loader_fetching_lfs: bool,
     save_as_rx: Option<(usize, Receiver<Option<PathBuf>>)>,
     diff_worker: DiffWorker,
     options: DiffOptions,
@@ -358,6 +392,14 @@ pub struct FileDiffTab {
     pending_jump_first: bool,
     paths_rebound: bool,
     editor_context_menu_open: bool,
+}
+
+impl Drop for FileDiffTab {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.loader_cancel {
+            cancel.cancel();
+        }
+    }
 }
 
 impl FileDiffTab {
@@ -419,10 +461,11 @@ impl FileDiffTab {
             panes.push(pane);
         }
 
-        let loader_rx = if file_jobs.is_empty() {
-            None
+        let (loader_rx, loader_cancel) = if file_jobs.is_empty() {
+            (None, None)
         } else {
-            Some(spawn_file_loader(ctx.clone(), file_jobs))
+            let (rx, cancel) = spawn_file_loader(ctx.clone(), file_jobs);
+            (Some(rx), Some(cancel))
         };
 
         let compiled_text_filters = CompiledTextFilters::compile(&text_filters);
@@ -441,6 +484,8 @@ impl FileDiffTab {
             sources,
             lfs_states: vec![PaneLfsState::default(); pane_count],
             loader_rx,
+            loader_cancel,
+            loader_fetching_lfs: false,
             save_as_rx: None,
             diff_worker: DiffWorker::new(ctx.clone()),
             options: options.clone(),
@@ -613,7 +658,7 @@ impl FileDiffTab {
             return;
         }
         if self.has_unsaved_changes() {
-            self.pending_modal = Some(FileDiffModal::ConfirmReload);
+            self.pending_modal = Some(FileDiffModal::Reload);
             ctx.request_repaint();
             return;
         }
@@ -629,7 +674,9 @@ impl FileDiffTab {
                 s.clone().map(|source| LoadJob {
                     index: i,
                     source,
-                    lfs_mode: if self.lfs_states[i].requested_content {
+                    lfs_mode: if self.lfs_states[i].showing_content
+                        && self.lfs_states[i].requested_content
+                    {
                         LfsLoadMode::ResolveCache
                     } else {
                         LfsLoadMode::DetectOnly
@@ -678,6 +725,9 @@ impl FileDiffTab {
             self.status_message = Some("Close the Save As dialog before toggling LFS content.".into());
             return;
         }
+        if self.loader_fetching_lfs {
+            return;
+        }
         let Some(pane) = self.panes.get(pane_idx) else {
             return;
         };
@@ -699,12 +749,37 @@ impl FileDiffTab {
                 index: pane_idx,
                 source,
                 lfs_mode: if show_content {
-                    LfsLoadMode::ResolveCache
+                    LfsLoadMode::ResolveCachePrompt
                 } else {
                     LfsLoadMode::DetectOnly
                 },
             }],
             status,
+        );
+    }
+
+    fn start_fetch_lfs(&mut self, ctx: &egui::Context, pane_idx: usize, pointer: LfsPointer) {
+        if self.save_as_rx.is_some() {
+            self.status_message = Some("Close the Save As dialog before fetching LFS content.".into());
+            return;
+        }
+        let Some(pane) = self.panes.get(pane_idx) else {
+            return;
+        };
+        if pane.loading || pane.buf.is_dirty() || self.lfs_states[pane_idx].info.is_none() {
+            return;
+        }
+        let Some(source) = self.sources.get(pane_idx).and_then(Option::clone) else {
+            return;
+        };
+        self.reload_jobs(
+            ctx,
+            vec![LoadJob {
+                index: pane_idx,
+                source,
+                lfs_mode: LfsLoadMode::FetchAndResolve(pointer),
+            }],
+            "",
         );
     }
 
@@ -727,6 +802,7 @@ impl FileDiffTab {
             showing_content: false,
             requested_content: false,
             content_loaded: false,
+            in_flight_mode: None,
         };
     }
 
@@ -741,18 +817,22 @@ impl FileDiffTab {
             for (i, pane) in self.panes.iter_mut().enumerate() {
                 if pane.loading && !jobs.iter().any(|job| job.index == i) {
                     if let Some(source) = self.sources.get(i).and_then(Option::clone) {
-                        jobs.push(LoadJob {
-                            index: i,
-                            source,
-                            lfs_mode: if self.lfs_states[i].requested_content {
+                        let lfs_mode = self.lfs_states[i].in_flight_mode.clone().unwrap_or(
+                            if self.lfs_states[i].requested_content {
                                 LfsLoadMode::ResolveCache
                             } else {
                                 LfsLoadMode::DetectOnly
                             },
+                        );
+                        jobs.push(LoadJob {
+                            index: i,
+                            source,
+                            lfs_mode,
                         });
                     } else {
                         pane.loading = false;
                         self.lfs_states[i].requested_content = self.lfs_states[i].showing_content;
+                        self.lfs_states[i].in_flight_mode = None;
                     }
                 }
             }
@@ -760,12 +840,32 @@ impl FileDiffTab {
         if jobs.is_empty() {
             return;
         }
+        if matches!(self.pending_modal, Some(FileDiffModal::FetchLfs { .. })) {
+            self.pending_modal = None;
+        }
+        if let Some(prev_cancel) = self.loader_cancel.take() {
+            prev_cancel.cancel();
+        }
         self.clear_diff_state();
+        let active_fetch_size = jobs
+            .iter()
+            .find_map(|job| job.lfs_mode.fetch_pointer().map(|p| p.size));
+        self.loader_fetching_lfs = active_fetch_size.is_some();
         for job in &jobs {
             self.panes[job.index].loading = true;
+            self.lfs_states[job.index].requested_content = job.lfs_mode.resolves_lfs();
+            self.lfs_states[job.index].in_flight_mode = Some(job.lfs_mode.clone());
         }
-        self.loader_rx = Some(spawn_file_loader(ctx.clone(), jobs));
-        self.status_message = Some(status.into());
+        let (rx, cancel) = spawn_file_loader(ctx.clone(), jobs);
+        self.loader_rx = Some(rx);
+        self.loader_cancel = Some(cancel);
+        self.status_message = Some(match active_fetch_size {
+            Some(size) => format!(
+                "Fetching LFS object ({})... (Esc to cancel)",
+                format_byte_size(size)
+            ),
+            None => status.into(),
+        });
     }
 
     fn build_save_conflict_entries(&self, pane_indices: &[usize]) -> Vec<SaveConflictEntry> {
@@ -808,11 +908,18 @@ impl FileDiffTab {
         };
         let esc_pressed = ctx.input_mut(crate::escape_shortcut_pressed);
         match modal {
-            FileDiffModal::ConfirmReload => {
+            FileDiffModal::Reload => {
                 self.show_reload_confirm_modal(ctx, palette, esc_pressed);
             }
-            FileDiffModal::ConfirmSaveConflict { entries } => {
+            FileDiffModal::SaveConflict { entries } => {
                 self.show_save_conflict_modal(ctx, palette, entries, esc_pressed);
+            }
+            FileDiffModal::FetchLfs {
+                pane_idx,
+                pane_label,
+                pointer,
+            } => {
+                self.show_fetch_lfs_modal(ctx, palette, pane_idx, pane_label, pointer, esc_pressed);
             }
         }
     }
@@ -864,7 +971,7 @@ impl FileDiffTab {
             self.needs_focus = true;
             ctx.request_repaint();
         } else {
-            self.pending_modal = Some(FileDiffModal::ConfirmReload);
+            self.pending_modal = Some(FileDiffModal::Reload);
         }
     }
 
@@ -941,7 +1048,65 @@ impl FileDiffTab {
             self.needs_focus = true;
             ctx.request_repaint();
         } else {
-            self.pending_modal = Some(FileDiffModal::ConfirmSaveConflict { entries });
+            self.pending_modal = Some(FileDiffModal::SaveConflict { entries });
+        }
+    }
+
+    fn show_fetch_lfs_modal(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        pane_idx: usize,
+        pane_label: String,
+        pointer: LfsPointer,
+        esc_pressed: bool,
+    ) {
+        let mut open = true;
+        let mut fetch = false;
+        let mut cancel = false;
+        Window::new("Fetch Git LFS Object")
+            .id(self.id.with("confirm_fetch_lfs"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "The Git LFS object for \"{pane_label}\" is not in the local cache."
+                ));
+                ui.label(
+                    RichText::new(format!(
+                        "OID: sha256:{}...  |  Size: {}",
+                        pointer.short_oid(),
+                        format_size_with_bytes(pointer.size),
+                    ))
+                    .small()
+                    .color(palette.muted),
+                );
+                ui.add_space(4.0);
+                ui.label("Fetch this object from the remote repository now?");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Fetch").clicked() {
+                        fetch = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if fetch {
+            self.start_fetch_lfs(ctx, pane_idx, pointer);
+            self.needs_focus = true;
+            ctx.request_repaint();
+        } else if cancel || !open || esc_pressed {
+            self.needs_focus = true;
+            ctx.request_repaint();
+        } else {
+            self.pending_modal = Some(FileDiffModal::FetchLfs {
+                pane_idx,
+                pane_label,
+                pointer,
+            });
         }
     }
 
@@ -950,18 +1115,33 @@ impl FileDiffTab {
             match rx.try_recv() {
                 Ok(loaded) => {
                     self.loader_rx = None;
+                    self.loader_cancel = None;
+                    self.loader_fetching_lfs = false;
                     let mut any_bound_worktree = false;
+                    let mut fetch_prompt: Option<(usize, String, LfsPointer)> = None;
+                    let mut all_prompt_only = !loaded.is_empty();
                     for item in loaded {
                         let pane = &mut self.panes[item.index];
                         pane.loading = false;
                         self.undo_history.retain(|&idx| idx != item.index);
                         self.redo_history.retain(|&idx| idx != item.index);
+                        if item.prompt_fetch_lfs {
+                            if fetch_prompt.is_none() {
+                                if let Some(info) = &item.lfs_info {
+                                    fetch_prompt =
+                                        Some((item.index, pane.label.clone(), info.pointer.clone()));
+                                }
+                            }
+                        } else {
+                            all_prompt_only = false;
+                        }
                         let showing_lfs = item.lfs_info.is_some() && item.resolved_lfs;
                         self.lfs_states[item.index] = PaneLfsState {
                             info: item.lfs_info,
                             showing_content: showing_lfs,
                             requested_content: showing_lfs,
                             content_loaded: showing_lfs && item.lfs_content_loaded,
+                            in_flight_mode: None,
                         };
                         match item.outcome {
                             Ok(outcome) => {
@@ -1012,16 +1192,30 @@ impl FileDiffTab {
                             self.needs_focus = true;
                         }
                     }
+                    if let Some((pane_idx, pane_label, pointer)) = fetch_prompt {
+                        if self.pending_modal.is_none() {
+                            self.pending_modal = Some(FileDiffModal::FetchLfs {
+                                pane_idx,
+                                pane_label,
+                                pointer,
+                            });
+                        }
+                    }
                     self.status_message = None;
-                    self.pending_jump_first = true;
+                    if !all_prompt_only {
+                        self.pending_jump_first = true;
+                    }
                     self.schedule_diff(Duration::ZERO);
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.loader_rx = None;
+                    self.loader_cancel = None;
+                    self.loader_fetching_lfs = false;
                     for (pane, lfs) in self.panes.iter_mut().zip(&mut self.lfs_states) {
                         pane.loading = false;
                         lfs.requested_content = lfs.showing_content;
+                        lfs.in_flight_mode = None;
                     }
                     self.status_message = Some("Background file loader terminated unexpectedly.".into());
                 }
@@ -1186,20 +1380,40 @@ impl FileDiffTab {
         }
     }
 
+    fn cancel_active_load(&mut self) -> bool {
+        if self.loader_rx.take().is_none() {
+            return false;
+        }
+        let was_fetching = self.loader_fetching_lfs;
+        self.loader_fetching_lfs = false;
+        if let Some(cancel) = self.loader_cancel.take() {
+            cancel.cancel();
+        }
+        for (pane, lfs) in self.panes.iter_mut().zip(&mut self.lfs_states) {
+            pane.loading = false;
+            lfs.requested_content = lfs.showing_content;
+            lfs.in_flight_mode = None;
+        }
+        self.status_message = Some(
+            if was_fetching {
+                "Cancelled Git LFS fetch."
+            } else {
+                "Cancelled file reload."
+            }
+            .into(),
+        );
+        // Recompute diffs for the existing buffers because `reload_files`
+        // cleared diff state before spawning the loader.
+        self.schedule_diff(Duration::ZERO);
+        true
+    }
+
     fn stop_current_action(&mut self) {
         if self.find_open {
             self.close_find_bar();
             return;
         }
-        if self.loader_rx.take().is_some() {
-            for (pane, lfs) in self.panes.iter_mut().zip(&mut self.lfs_states) {
-                pane.loading = false;
-                lfs.requested_content = lfs.showing_content;
-            }
-            self.status_message = Some("Cancelled file reload.".into());
-            // Recompute diffs for the existing buffers because `reload_files`
-            // cleared diff state before spawning the loader.
-            self.schedule_diff(Duration::ZERO);
+        if self.cancel_active_load() {
             return;
         }
         for pane in &mut self.panes {
@@ -1490,7 +1704,7 @@ impl FileDiffTab {
         }
         if self.panes[idx].has_external_disk_change() {
             let entries = self.build_save_conflict_entries(&[idx]);
-            self.pending_modal = Some(FileDiffModal::ConfirmSaveConflict { entries });
+            self.pending_modal = Some(FileDiffModal::SaveConflict { entries });
             return;
         }
         match self.panes[idx].save() {
@@ -1621,7 +1835,7 @@ impl FileDiffTab {
         let saved = saved_indices.len();
         if !conflicted.is_empty() {
             let entries = self.build_save_conflict_entries(&conflicted);
-            self.pending_modal = Some(FileDiffModal::ConfirmSaveConflict { entries });
+            self.pending_modal = Some(FileDiffModal::SaveConflict { entries });
             self.status_message = Some(if !errors.is_empty() {
                 format!("{}; external disk change detected", errors.join("; "))
             } else {
@@ -1921,6 +2135,13 @@ impl FileDiffTab {
         let popup_was_open =
             ui.ctx().memory(|m| m.any_popup_open()) || self.editor_context_menu_open;
         self.poll_background();
+        // Disable interaction and shortcuts on the same frame `poll_background` opens a modal
+        // (e.g. `FetchLfs`) so a simultaneous keypress or toolbar click cannot race with it.
+        let modal_open = self.has_modal_open();
+        let shortcuts_enabled = shortcuts_enabled && !modal_open;
+        if modal_open {
+            ui.disable();
+        }
         let prefs_before = self.prefs();
 
         self.show_toolbar(ui, appearance, palette, external_editor);
@@ -2059,6 +2280,7 @@ impl FileDiffTab {
         let mut picked_syntax: Option<SyntaxSelection> = None;
         let mut lfs_toggle: Option<(usize, bool)> = None;
         let save_as_open = self.save_as_rx.is_some();
+        let fetching_lfs = self.loader_fetching_lfs;
         let mut editor_rects: Vec<Rect> = Vec::with_capacity(pane_count);
         for (pane_idx, &area) in pane_rects.iter().enumerate() {
             let header = show_pane_header(
@@ -2068,6 +2290,7 @@ impl FileDiffTab {
                 &self.panes[pane_idx],
                 &self.lfs_states[pane_idx],
                 save_as_open,
+                fetching_lfs,
                 pane_idx == header_focused,
                 *appearance.syntax_highlight,
                 area,
@@ -2293,6 +2516,7 @@ impl FileDiffTab {
     ) {
         let mut options_changed = false;
         let mut reload = false;
+        let mut cancel_load = false;
         let mut undo = false;
         let mut redo = false;
         let mut save_one = false;
@@ -2513,8 +2737,20 @@ impl FileDiffTab {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.is_loading() {
-                    ui.label(RichText::new("Loading...").color(palette.muted));
-                    ui.spinner();
+                    if self.loader_fetching_lfs {
+                        if ui
+                            .small_button("Cancel")
+                            .on_hover_text("Cancel Git LFS fetch (Escape)")
+                            .clicked()
+                        {
+                            cancel_load = true;
+                        }
+                        ui.label(RichText::new("Fetching LFS...").color(palette.muted));
+                        ui.spinner();
+                    } else {
+                        ui.label(RichText::new("Loading...").color(palette.muted));
+                        ui.spinner();
+                    }
                 } else if self.diff_pending {
                     ui.label(RichText::new("Diffing...").color(palette.muted));
                     ui.spinner();
@@ -2554,6 +2790,10 @@ impl FileDiffTab {
             });
         });
 
+        if cancel_load && self.cancel_active_load() {
+            self.needs_focus = true;
+            ui.ctx().request_repaint();
+        }
         if step != 0 {
             self.step_nav(step);
             self.needs_focus = true;
@@ -3378,6 +3618,7 @@ fn format_size_with_bytes(bytes: u64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_pane_lfs_checkbox(
     ui: &mut Ui,
     tab_id: Id,
@@ -3385,11 +3626,12 @@ fn show_pane_lfs_checkbox(
     pane: &EditorPane,
     lfs_state: &PaneLfsState,
     save_as_open: bool,
+    fetching_lfs: bool,
     pane_width: f32,
 ) -> Option<bool> {
     let info = lfs_state.info.as_ref()?;
     let mut checked = lfs_state.requested_content;
-    let enabled = !pane.loading && !pane.buf.is_dirty() && !save_as_open;
+    let enabled = !pane.loading && !pane.buf.is_dirty() && !save_as_open && !fetching_lfs;
     let size_text = format_size_with_bytes(info.pointer.size);
     let enabled_tip = if checked && lfs_state.content_loaded {
         format!(
@@ -3403,11 +3645,15 @@ fn show_pane_lfs_checkbox(
         )
     } else {
         format!(
-            "Show actual Git LFS content from local cache (read-only)\nOID: sha256:{}\nSize: {size_text}",
+            "Show actual Git LFS content (read-only; prompts before fetching if not cached locally)\nOID: sha256:{}\nSize: {size_text}",
             info.pointer.oid,
         )
     };
-    let disabled_tip = if pane.loading {
+    let disabled_tip = if fetching_lfs && pane.loading {
+        "Fetching Git LFS object... (press Escape to cancel)"
+    } else if fetching_lfs {
+        "Wait for the current Git LFS fetch to finish (or press Escape to cancel)"
+    } else if pane.loading {
         "Loading..."
     } else if pane.buf.is_dirty() {
         "Save or discard unsaved edits before viewing Git LFS content"
@@ -3520,6 +3766,7 @@ fn show_pane_header(
     pane: &EditorPane,
     lfs_state: &PaneLfsState,
     save_as_open: bool,
+    fetching_lfs: bool,
     focused: bool,
     syntax_highlight: bool,
     area: Rect,
@@ -3572,6 +3819,7 @@ fn show_pane_header(
         pane,
         lfs_state,
         save_as_open,
+        fetching_lfs,
         area.width(),
     );
 
@@ -4039,65 +4287,181 @@ fn format_missing_lfs_notice(pointer: &LfsPointer) -> String {
     )
 }
 
-fn load_local_lfs_outcome(
+enum LocalLfsResolution {
+    /// Cached object was loaded (may be text, lossy UTF-8, or binary notice).
+    Loaded(LoadOutcome),
+    /// Object is absent from local cache during an explicit toggle; keep pointer and prompt to fetch.
+    PromptFetch(LoadOutcome),
+    /// Object is absent or unreadable during reload; keep checkbox checked with warning banner.
+    FallbackChecked(LoadOutcome),
+    /// Explicit remote fetch failed or was cancelled; revert checkbox to unchecked with notice.
+    FetchFailed(LoadOutcome),
+}
+
+fn load_cached_lfs_object(obj_path: &Path, pointer: &LfsPointer) -> io::Result<LoadOutcome> {
+    let mut outcome = TextBuffer::load_from_path(obj_path)?;
+    if let DiskStamp::Present(stamp) = outcome.disk_stamp {
+        if stamp.len != pointer.size {
+            let mismatch = format!(
+                "Cached LFS object size ({}) differs from pointer size ({}).",
+                format_size_with_bytes(stamp.len),
+                format_size_with_bytes(pointer.size),
+            );
+            outcome.notice = Some(match outcome.notice.take() {
+                Some(existing) => format!("{existing} {mismatch}"),
+                None => mismatch,
+            });
+        }
+    }
+    outcome.read_only = true;
+    outcome.disk_stamp = DiskStamp::Untracked;
+    Ok(outcome)
+}
+
+struct AppliedLfs {
+    outcome: LoadOutcome,
+    force_read_only: bool,
+    resolved_lfs: bool,
+    content_loaded: bool,
+    prompt_fetch: bool,
+}
+
+fn apply_lfs_resolution(
+    resolution: LocalLfsResolution,
+    default_read_only: bool,
+) -> AppliedLfs {
+    match resolution {
+        LocalLfsResolution::Loaded(outcome) => AppliedLfs {
+            outcome,
+            force_read_only: true,
+            resolved_lfs: true,
+            content_loaded: true,
+            prompt_fetch: false,
+        },
+        LocalLfsResolution::FallbackChecked(outcome) => AppliedLfs {
+            outcome,
+            force_read_only: true,
+            resolved_lfs: true,
+            content_loaded: false,
+            prompt_fetch: false,
+        },
+        LocalLfsResolution::PromptFetch(outcome) => AppliedLfs {
+            outcome,
+            force_read_only: default_read_only,
+            resolved_lfs: false,
+            content_loaded: false,
+            prompt_fetch: true,
+        },
+        LocalLfsResolution::FetchFailed(outcome) => AppliedLfs {
+            outcome,
+            force_read_only: default_read_only,
+            resolved_lfs: false,
+            content_loaded: false,
+            prompt_fetch: false,
+        },
+    }
+}
+
+fn resolve_missing_lfs_object(
     repo_root: &Path,
     pointer: &LfsPointer,
     mut pointer_outcome: LoadOutcome,
-) -> (LoadOutcome, bool) {
-    match find_local_lfs_object(repo_root, pointer) {
-        Ok(Some(obj_path)) => match TextBuffer::load_from_path(&obj_path) {
-            Ok(mut outcome) => {
-                if let DiskStamp::Present(stamp) = outcome.disk_stamp {
-                    if stamp.len != pointer.size {
-                        let mismatch = format!(
-                            "Cached LFS object size ({}) differs from pointer size ({}).",
-                            format_size_with_bytes(stamp.len),
-                            format_size_with_bytes(pointer.size),
-                        );
-                        outcome.notice = Some(match outcome.notice.take() {
-                            Some(existing) => format!("{existing} {mismatch}"),
-                            None => mismatch,
-                        });
-                    }
-                }
-                outcome.read_only = true;
-                outcome.disk_stamp = DiskStamp::Untracked;
-                (outcome, true)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                pointer_outcome.read_only = true;
-                pointer_outcome.notice = Some(format_missing_lfs_notice(pointer));
-                (pointer_outcome, false)
-            }
-            Err(err) => {
-                pointer_outcome.read_only = true;
+    mode: &LfsLoadMode,
+    cancel: &LfsCancelToken,
+) -> LocalLfsResolution {
+    match mode {
+        LfsLoadMode::ResolveCachePrompt => LocalLfsResolution::PromptFetch(pointer_outcome),
+        LfsLoadMode::FetchAndResolve(expected) => {
+            if pointer.oid != expected.oid {
                 pointer_outcome.notice = Some(format!(
-                    "Failed to read cached LFS object {}: {err}. Showing LFS pointer.",
-                    obj_path.display()
+                    "LFS pointer changed before fetch (expected sha256:{}..., found sha256:{}...). Click 'LFS content' again to confirm.",
+                    expected.short_oid(),
+                    pointer.short_oid(),
                 ));
-                (pointer_outcome, false)
+                return LocalLfsResolution::FetchFailed(pointer_outcome);
             }
-        },
-        Ok(None) => {
+            match fetch_local_lfs_object(repo_root, pointer, cancel) {
+                Ok(obj_path) => match load_cached_lfs_object(&obj_path, pointer) {
+                    Ok(outcome) => LocalLfsResolution::Loaded(outcome),
+                    Err(err) => {
+                        pointer_outcome.notice = Some(format!(
+                            "Fetched LFS object, but failed to read {}: {err}. Showing LFS pointer.",
+                            obj_path.display()
+                        ));
+                        LocalLfsResolution::FetchFailed(pointer_outcome)
+                    }
+                },
+                Err(LfsFetchError::Cancelled) => LocalLfsResolution::FetchFailed(pointer_outcome),
+                Err(LfsFetchError::Failed(err)) => {
+                    let detail = err.trim_end_matches('.');
+                    pointer_outcome.notice = Some(format!(
+                        "Failed to fetch LFS object: {detail}. Showing LFS pointer."
+                    ));
+                    LocalLfsResolution::FetchFailed(pointer_outcome)
+                }
+            }
+        }
+        _ => {
             pointer_outcome.read_only = true;
             pointer_outcome.notice = Some(format_missing_lfs_notice(pointer));
-            (pointer_outcome, false)
-        }
-        Err(err) => {
-            pointer_outcome.read_only = true;
-            pointer_outcome.notice = Some(format!(
-                "Failed to locate local LFS cache: {err}. Showing LFS pointer."
-            ));
-            (pointer_outcome, false)
+            LocalLfsResolution::FallbackChecked(pointer_outcome)
         }
     }
 }
 
-fn load_file_pane(index: usize, path: PathBuf, lfs_mode: LfsLoadMode) -> LoadedPane {
+fn resolve_local_lfs_outcome(
+    repo_root: &Path,
+    pointer: &LfsPointer,
+    mut pointer_outcome: LoadOutcome,
+    mode: &LfsLoadMode,
+    cancel: &LfsCancelToken,
+) -> LocalLfsResolution {
+    match find_local_lfs_object(repo_root, pointer) {
+        Ok(Some(obj_path)) => match load_cached_lfs_object(&obj_path, pointer) {
+            Ok(outcome) => LocalLfsResolution::Loaded(outcome),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                resolve_missing_lfs_object(repo_root, pointer, pointer_outcome, mode, cancel)
+            }
+            Err(err) => {
+                pointer_outcome.notice = Some(format!(
+                    "Failed to read cached LFS object {}: {err}. Showing LFS pointer.",
+                    obj_path.display()
+                ));
+                if matches!(mode, LfsLoadMode::FetchAndResolve(_)) {
+                    LocalLfsResolution::FetchFailed(pointer_outcome)
+                } else {
+                    pointer_outcome.read_only = true;
+                    LocalLfsResolution::FallbackChecked(pointer_outcome)
+                }
+            }
+        },
+        Ok(None) => resolve_missing_lfs_object(repo_root, pointer, pointer_outcome, mode, cancel),
+        Err(err) => {
+            let detail = err.trim_end_matches('.');
+            pointer_outcome.notice = Some(format!(
+                "Failed to locate local LFS cache: {detail}. Showing LFS pointer."
+            ));
+            if matches!(mode, LfsLoadMode::FetchAndResolve(_)) {
+                LocalLfsResolution::FetchFailed(pointer_outcome)
+            } else {
+                pointer_outcome.read_only = true;
+                LocalLfsResolution::FallbackChecked(pointer_outcome)
+            }
+        }
+    }
+}
+
+fn load_file_pane(
+    index: usize,
+    path: PathBuf,
+    lfs_mode: &LfsLoadMode,
+    cancel: &LfsCancelToken,
+) -> LoadedPane {
     let mut force_read_only = false;
     let mut lfs_info = None;
     let mut resolved_lfs = false;
     let mut lfs_content_loaded = false;
+    let mut prompt_fetch_lfs = false;
     let outcome = match TextBuffer::load_from_path(&path) {
         Ok(loaded) => {
             if !matches!(lfs_mode, LfsLoadMode::Disabled)
@@ -4106,16 +4470,22 @@ fn load_file_pane(index: usize, path: PathBuf, lfs_mode: LfsLoadMode) -> LoadedP
             {
                 lfs_info = detect_buffer_lfs_info(&path, &loaded.buffer);
             }
-            if let Some(info) = lfs_info
-                .as_ref()
-                .filter(|_| matches!(lfs_mode, LfsLoadMode::ResolveCache))
-            {
-                force_read_only = true;
-                resolved_lfs = true;
-                let (resolved, content_loaded) =
-                    load_local_lfs_outcome(&info.repo_root, &info.pointer, loaded);
-                lfs_content_loaded = content_loaded;
-                Ok(resolved)
+            if let Some(info) = lfs_info.as_ref().filter(|_| lfs_mode.resolves_lfs()) {
+                let applied = apply_lfs_resolution(
+                    resolve_local_lfs_outcome(
+                        &info.repo_root,
+                        &info.pointer,
+                        loaded,
+                        lfs_mode,
+                        cancel,
+                    ),
+                    false,
+                );
+                force_read_only = applied.force_read_only;
+                resolved_lfs = applied.resolved_lfs;
+                lfs_content_loaded = applied.content_loaded;
+                prompt_fetch_lfs = applied.prompt_fetch;
+                Ok(applied.outcome)
             } else {
                 Ok(loaded)
             }
@@ -4137,9 +4507,11 @@ fn load_file_pane(index: usize, path: PathBuf, lfs_mode: LfsLoadMode) -> LoadedP
         lfs_info,
         resolved_lfs,
         lfs_content_loaded,
+        prompt_fetch_lfs,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_git_blob_pane(
     index: usize,
     repo_root: PathBuf,
@@ -4147,13 +4519,15 @@ fn load_git_blob_pane(
     syntax_hint: PathBuf,
     missing_notice: String,
     worktree_match: Option<PathBuf>,
-    lfs_mode: LfsLoadMode,
+    lfs_mode: &LfsLoadMode,
+    cancel: &LfsCancelToken,
 ) -> LoadedPane {
     let mut force_read_only = true;
     let mut bound_worktree = None;
     let mut lfs_info = None;
     let mut resolved_lfs = false;
     let mut lfs_content_loaded = false;
+    let mut prompt_fetch_lfs = false;
     let outcome = match read_git_blob(&repo_root, &spec) {
         Ok(Some(bytes)) => {
             if !matches!(lfs_mode, LfsLoadMode::Disabled) {
@@ -4163,15 +4537,22 @@ fn load_git_blob_pane(
                 });
             }
             let mut outcome = TextBuffer::from_bytes(&bytes);
-            if let Some(info) = lfs_info
-                .as_ref()
-                .filter(|_| matches!(lfs_mode, LfsLoadMode::ResolveCache))
-            {
-                resolved_lfs = true;
-                let (resolved, content_loaded) =
-                    load_local_lfs_outcome(&info.repo_root, &info.pointer, outcome);
-                outcome = resolved;
-                lfs_content_loaded = content_loaded;
+            if let Some(info) = lfs_info.as_ref().filter(|_| lfs_mode.resolves_lfs()) {
+                let applied = apply_lfs_resolution(
+                    resolve_local_lfs_outcome(
+                        &info.repo_root,
+                        &info.pointer,
+                        outcome,
+                        lfs_mode,
+                        cancel,
+                    ),
+                    true,
+                );
+                outcome = applied.outcome;
+                force_read_only = applied.force_read_only;
+                resolved_lfs = applied.resolved_lfs;
+                lfs_content_loaded = applied.content_loaded;
+                prompt_fetch_lfs = applied.prompt_fetch;
             } else if !outcome.read_only {
                 if let Some(wt_path) = worktree_match {
                     if let Some(stamp) = match_worktree_file(&wt_path, &bytes) {
@@ -4200,18 +4581,26 @@ fn load_git_blob_pane(
         lfs_info,
         resolved_lfs,
         lfs_content_loaded,
+        prompt_fetch_lfs,
     }
 }
 
-fn spawn_file_loader(ctx: egui::Context, jobs: Vec<LoadJob>) -> Receiver<Vec<LoadedPane>> {
+fn spawn_file_loader(
+    ctx: egui::Context,
+    jobs: Vec<LoadJob>,
+) -> (Receiver<Vec<LoadedPane>>, Arc<LfsCancelToken>) {
     let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(LfsCancelToken::new());
+    let worker_cancel = Arc::clone(&cancel);
     thread::Builder::new()
         .name("contra-loader".into())
         .spawn(move || {
             let results = jobs
                 .into_par_iter()
                 .map(|job| match job.source {
-                    PaneSource::File(path) => load_file_pane(job.index, path, job.lfs_mode),
+                    PaneSource::File(path) => {
+                        load_file_pane(job.index, path, &job.lfs_mode, &worker_cancel)
+                    }
                     PaneSource::GitBlob {
                         repo_root,
                         spec,
@@ -4225,7 +4614,8 @@ fn spawn_file_loader(ctx: egui::Context, jobs: Vec<LoadJob>) -> Receiver<Vec<Loa
                         syntax_hint,
                         missing_notice,
                         worktree_match,
-                        job.lfs_mode,
+                        &job.lfs_mode,
+                        &worker_cancel,
                     ),
                     PaneSource::Empty { .. } => {
                         unreachable!("empty pane sources are not queued for async loading")
@@ -4236,7 +4626,7 @@ fn spawn_file_loader(ctx: egui::Context, jobs: Vec<LoadJob>) -> Receiver<Vec<Loa
             ctx.request_repaint();
         })
         .expect("failed to spawn file loader thread");
-    rx
+    (rx, cancel)
 }
 
 fn inline_cache_key_for_chunk(
@@ -6237,6 +6627,7 @@ mod tests {
                         &tab.panes[0],
                         &tab.lfs_states[0],
                         false,
+                        false,
                         true,
                         true,
                         narrow_area,
@@ -6579,7 +6970,7 @@ mod tests {
         }
 
         let ctx = egui::Context::default();
-        let rx = spawn_file_loader(
+        let (rx, _cancel) = spawn_file_loader(
             ctx,
             vec![LoadJob {
                 index: 0,
@@ -6953,21 +7344,59 @@ mod tests {
         );
         wait_for_tab_load(&mut missing_tab);
 
+        // Missing local cache object opens the fetch confirmation dialog and leaves the
+        // checkbox unchecked until the user confirms or cancels.
         missing_tab.toggle_pane_lfs_content(&ctx, 0, true);
         wait_for_tab_load(&mut missing_tab);
         assert!(missing_tab.lfs_states[0].info.is_some());
-        assert!(missing_tab.lfs_states[0].showing_content);
+        assert!(!missing_tab.lfs_states[0].showing_content);
+        assert!(!missing_tab.lfs_states[0].requested_content);
+        assert!(matches!(
+            missing_tab.pending_modal,
+            Some(FileDiffModal::FetchLfs { pane_idx: 0, .. })
+        ));
         assert_eq!(missing_tab.panes[0].buf.rope().to_string(), ptr_missing);
+        assert_eq!(missing_tab.panes[0].notice, None);
+
+        // Dismissing the fetch dialog with Escape leaves the pointer cleanly displayed.
+        let palette = Palette::dark();
+        let esc_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc_input, |ctx| {
+            missing_tab.show_modal(ctx, &palette);
+        });
+        assert!(!missing_tab.has_modal_open());
+        assert!(!missing_tab.lfs_states[0].showing_content);
+        assert_eq!(missing_tab.panes[0].notice, None);
+
+        // If a pane was already showing LFS content and its cache disappears before Ctrl+R,
+        // reload falls back to a warning banner (without popping a surprise modal), and a
+        // subsequent Ctrl+R once cached loads the actual content.
+        missing_tab.lfs_states[0].showing_content = true;
+        missing_tab.lfs_states[0].requested_content = true;
+        missing_tab.reload_files(&ctx);
+        wait_for_tab_load(&mut missing_tab);
+        assert!(!missing_tab.has_modal_open());
+        assert!(missing_tab.lfs_states[0].showing_content);
+        assert!(!missing_tab.lfs_states[0].content_loaded);
         assert!(missing_tab.panes[0]
             .notice
             .as_deref()
             .is_some_and(|n| n.contains("not in local cache") && n.contains("git lfs fetch")));
 
-        // Populate local cache and reload: pane 0 stays checked and now loads actual content.
         write_lfs_cache_object(root, oid_missing, content_missing.as_bytes());
         missing_tab.reload_files(&ctx);
         wait_for_tab_load(&mut missing_tab);
         assert!(missing_tab.lfs_states[0].showing_content);
+        assert!(missing_tab.lfs_states[0].content_loaded);
         assert_eq!(missing_tab.panes[0].buf.rope().to_string(), content_missing);
         assert_eq!(missing_tab.panes[0].notice, None);
 
@@ -6992,7 +7421,7 @@ mod tests {
         let outside_dir = tempfile::tempdir().unwrap();
         let outside_file = outside_dir.path().join("pointer.txt");
         fs::write(&outside_file, &ptr_old).unwrap();
-        let rx = spawn_file_loader(
+        let (rx, _cancel) = spawn_file_loader(
             ctx,
             vec![LoadJob {
                 index: 0,
@@ -7110,6 +7539,7 @@ mod tests {
                         &tab.lfs_states[1],
                         false,
                         false,
+                        false,
                         true,
                         area,
                         &palette,
@@ -7135,6 +7565,7 @@ mod tests {
                         0,
                         &tab.panes[0],
                         &tab.lfs_states[0],
+                        false,
                         false,
                         true,
                         true,
@@ -7163,6 +7594,7 @@ mod tests {
                         0,
                         &tab.panes[0],
                         &tab.lfs_states[0],
+                        false,
                         false,
                         true,
                         true,
@@ -7259,6 +7691,7 @@ mod tests {
                         &tab.panes[0],
                         &tab.lfs_states[0],
                         false,
+                        false,
                         true,
                         true,
                         narrow,
@@ -7321,7 +7754,7 @@ mod tests {
 
         // 1. Size-mismatch prints exact byte counts; binary+mismatch combines both notices;
         //    invalid UTF-8 decodes lossily; missing object sets `content_loaded == false`.
-        let rx = spawn_file_loader(
+        let (rx, _cancel) = spawn_file_loader(
             ctx.clone(),
             vec![
                 LoadJob {
@@ -7555,5 +7988,398 @@ mod tests {
             out_tab.lfs_states[1].info.is_none(),
             "Save As outside a Git repo must clear LFS state"
         );
+    }
+
+    fn find_rendered_label(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Pos2> {
+        fn visit(shape: &egui::epaint::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(ts) if ts.galley.text() == label => {
+                    Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+                }
+                egui::epaint::Shape::Vec(list) => list.iter().find_map(|s| visit(s, label)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| visit(&cs.shape, label))
+    }
+
+    fn primary_click_events(pos: Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn render_diff_modal(
+        ctx: &egui::Context,
+        tab: &mut FileDiffTab,
+        palette: &Palette,
+        rect: Rect,
+    ) -> egui::FullOutput {
+        let mut out = egui::FullOutput::default();
+        // Run two frames so a newly opened `egui::Window` completes its sizing pass.
+        for _ in 0..2 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    tab.show_modal(ctx, palette);
+                },
+            );
+        }
+        out
+    }
+
+    fn make_git_head_vs_worktree_tab(
+        ctx: &egui::Context,
+        id_seed: u64,
+        repo_root: &Path,
+        rel_name: &str,
+    ) -> FileDiffTab {
+        let mut tab = FileDiffTab::new(
+            ctx,
+            id_seed,
+            format!("HEAD <> {rel_name}"),
+            vec![
+                PaneSpec {
+                    label: format!("HEAD:{rel_name}"),
+                    path: None,
+                    save_path: None,
+                    source: PaneSource::GitBlob {
+                        repo_root: repo_root.to_path_buf(),
+                        spec: OsString::from(format!("HEAD:{rel_name}")),
+                        syntax_hint: repo_root.join(rel_name),
+                        missing_notice: "Missing".into(),
+                        worktree_match: None,
+                    },
+                    reload_source: None,
+                },
+                PaneSpec {
+                    label: rel_name.into(),
+                    path: Some(repo_root.join(rel_name)),
+                    save_path: Some(repo_root.join(rel_name)),
+                    source: PaneSource::File(repo_root.join(rel_name)),
+                    reload_source: None,
+                },
+            ],
+            &FileDiffSettings::default(),
+            false,
+            Vec::new(),
+            &[],
+            ThemeId::Dark,
+        );
+        wait_for_tab_load(&mut tab);
+        tab
+    }
+
+    #[test]
+    fn lfs_fetch_modal_cancel_error_toctou_reload_and_cancel_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git_test(root, &["init", "-q"]);
+        run_git_test(root, &["config", "user.name", "Test"]);
+        run_git_test(root, &["config", "user.email", "test@example.com"]);
+
+        let oid = "9999999999999999999999999999999999999999999999999999999999999999";
+        let other_oid = "8888888888888888888888888888888888888888888888888888888888888888";
+        let ptr = lfs_pointer_text(oid, 128);
+        let other_ptr = lfs_pointer_text(other_oid, 9_999_999);
+        fs::write(root.join("uncached.txt"), &ptr).unwrap();
+        run_git_test(root, &["add", "uncached.txt"]);
+        run_git_test(root, &["commit", "-q", "-m", "init"]);
+
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        let modal_rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+        let mut tab = make_git_head_vs_worktree_tab(&ctx, 9930, root, "uncached.txt");
+        assert!(!tab.panes[1].read_only);
+
+        // Checking LFS content on pane 1 opens FetchLfs without losing editability or jumping scroll.
+        tab.pending_jump_first = false;
+        tab.toggle_pane_lfs_content(&ctx, 1, true);
+        wait_for_tab_load(&mut tab);
+        assert!(!tab.pending_jump_first, "prompt-only load must not jump scroll position");
+        assert!(matches!(
+            tab.pending_modal,
+            Some(FileDiffModal::FetchLfs { pane_idx: 1, .. })
+        ));
+        assert!(!tab.panes[1].read_only);
+
+        // Render modal and click Cancel button.
+        let modal_out = render_diff_modal(&ctx, &mut tab, &palette, modal_rect);
+        assert!(find_rendered_label(&modal_out.shapes, "Fetch").is_some());
+        let cancel_pos = find_rendered_label(&modal_out.shapes, "Cancel")
+            .expect("FetchLfs modal should render Cancel button");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(modal_rect),
+                events: primary_click_events(cancel_pos),
+                ..Default::default()
+            },
+            |ctx| {
+                tab.show_modal(ctx, &palette);
+            },
+        );
+        assert!(!tab.has_modal_open());
+        assert!(!tab.is_loading());
+        assert!(!tab.lfs_states[1].showing_content);
+        assert!(!tab.panes[1].read_only);
+
+        // TOCTOU guard: if the file changes to a different OID while the modal is open, clicking
+        // Fetch refuses to download the unconfirmed object and alerts the user.
+        tab.toggle_pane_lfs_content(&ctx, 1, true);
+        wait_for_tab_load(&mut tab);
+        assert!(tab.has_modal_open());
+        fs::write(root.join("uncached.txt"), &other_ptr).unwrap();
+        let modal_toctou = render_diff_modal(&ctx, &mut tab, &palette, modal_rect);
+        let fetch_toctou_pos = find_rendered_label(&modal_toctou.shapes, "Fetch")
+            .expect("FetchLfs modal should render Fetch button");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(modal_rect),
+                events: primary_click_events(fetch_toctou_pos),
+                ..Default::default()
+            },
+            |ctx| {
+                tab.show_modal(ctx, &palette);
+            },
+        );
+        wait_for_tab_load(&mut tab);
+        assert!(!tab.lfs_states[1].showing_content);
+        assert!(tab.panes[1]
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("LFS pointer changed before fetch")));
+
+        // Restore original pointer, re-open modal, and click Fetch on remote-less repo:
+        // fails cleanly without double periods, reverts checkbox, and keeps worktree editable.
+        fs::write(root.join("uncached.txt"), &ptr).unwrap();
+        tab.reload_files(&ctx);
+        wait_for_tab_load(&mut tab);
+        tab.toggle_pane_lfs_content(&ctx, 1, true);
+        wait_for_tab_load(&mut tab);
+        let modal_out2 = render_diff_modal(&ctx, &mut tab, &palette, modal_rect);
+        let fetch_pos = find_rendered_label(&modal_out2.shapes, "Fetch")
+            .expect("FetchLfs modal should render Fetch button");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(modal_rect),
+                events: primary_click_events(fetch_pos),
+                ..Default::default()
+            },
+            |ctx| {
+                tab.show_modal(ctx, &palette);
+            },
+        );
+        assert!(!tab.has_modal_open());
+        assert!(tab.is_loading());
+        assert!(tab.loader_fetching_lfs);
+        // While a fetch is in flight, toggling LFS on another pane is ignored.
+        tab.toggle_pane_lfs_content(&ctx, 0, true);
+        assert!(!tab.lfs_states[0].requested_content);
+
+        wait_for_tab_load(&mut tab);
+        assert!(!tab.loader_fetching_lfs);
+        assert!(!tab.lfs_states[1].showing_content);
+        assert!(!tab.lfs_states[1].requested_content);
+        assert!(!tab.panes[1].read_only);
+        assert_eq!(tab.panes[1].buf.rope().to_string(), ptr);
+        let fail_notice = tab.panes[1].notice.as_deref().unwrap_or("");
+        assert!(fail_notice.contains("Failed to fetch LFS object"));
+        assert!(!fail_notice.contains(".. Showing"), "avoid double periods: {fail_notice}");
+
+        // Ctrl+R (`reload_files`) while an LFS fetch is in flight cancels the token, clears
+        // `loader_fetching_lfs`, and resets `requested_content` immediately.
+        let (_hold_tx0, hold_rx0) = mpsc::channel();
+        let reload_cancel = Arc::new(LfsCancelToken::new());
+        tab.panes[0].loading = true;
+        tab.lfs_states[0].requested_content = true;
+        tab.loader_rx = Some(hold_rx0);
+        tab.loader_cancel = Some(Arc::clone(&reload_cancel));
+        tab.loader_fetching_lfs = true;
+        tab.reload_files(&ctx);
+        assert!(reload_cancel.is_cancelled());
+        assert!(!tab.loader_fetching_lfs);
+        assert!(!tab.lfs_states[0].requested_content);
+        wait_for_tab_load(&mut tab);
+
+        // Clicking the toolbar "Cancel" button while fetching LFS cancels the fetch directly
+        // even when the Find bar is open.
+        let (_hold_tx_btn, hold_rx_btn) = mpsc::channel();
+        let btn_cancel_flag = Arc::new(LfsCancelToken::new());
+        tab.find_open = true;
+        tab.panes[0].loading = true;
+        tab.lfs_states[0].requested_content = true;
+        tab.loader_rx = Some(hold_rx_btn);
+        tab.loader_cancel = Some(Arc::clone(&btn_cancel_flag));
+        tab.loader_fetching_lfs = true;
+        let mut prefs = FileDiffSettings::default();
+        let mut appearance = TestAppearance::default();
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let tab_rect = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 500.0));
+        let bar_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(tab_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(
+                        ui,
+                        &mut prefs,
+                        &mut diff_appearance,
+                        &palette,
+                        0,
+                        EditorViewOptions::default(),
+                        &ext,
+                        true,
+                    );
+                });
+            },
+        );
+        let cancel_btn_pos = find_rendered_label(&bar_out.shapes, "Cancel")
+            .expect("toolbar should show clickable Cancel button while fetching LFS");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(tab_rect),
+                events: primary_click_events(cancel_btn_pos),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(
+                        ui,
+                        &mut prefs,
+                        &mut diff_appearance,
+                        &palette,
+                        0,
+                        EditorViewOptions::default(),
+                        &ext,
+                        true,
+                    );
+                });
+            },
+        );
+        assert!(btn_cancel_flag.is_cancelled());
+        assert!(!tab.loader_fetching_lfs);
+        assert!(tab.find_open, "toolbar Cancel button must cancel fetch without closing Find bar");
+        assert_eq!(tab.status_message.as_deref(), Some("Cancelled Git LFS fetch."));
+        tab.find_open = false;
+
+        // Escape cancels an in-flight LFS fetch and signals `loader_cancel`.
+        let (_hold_tx, hold_rx) = mpsc::channel();
+        let cancel_flag = Arc::new(LfsCancelToken::new());
+        tab.panes[0].loading = true;
+        tab.lfs_states[0].requested_content = true;
+        tab.loader_rx = Some(hold_rx);
+        tab.loader_cancel = Some(Arc::clone(&cancel_flag));
+        tab.loader_fetching_lfs = true;
+        tab.stop_current_action();
+        assert!(cancel_flag.is_cancelled());
+        assert!(!tab.loader_fetching_lfs);
+        assert!(!tab.lfs_states[0].requested_content);
+        assert_eq!(tab.status_message.as_deref(), Some("Cancelled Git LFS fetch."));
+
+        // Dropping the tab while a loader/fetch is active signals `loader_cancel`.
+        let drop_cancel = Arc::new(LfsCancelToken::new());
+        tab.loader_cancel = Some(Arc::clone(&drop_cancel));
+        drop(tab);
+        assert!(drop_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn lfs_fetch_modal_end_to_end_with_local_remote() {
+        let has_git_lfs = std::process::Command::new("git")
+            .args(["lfs", "version"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_git_lfs {
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let remote = work.path().join("remote");
+        let clone = work.path().join("clone");
+        fs::create_dir_all(&remote).unwrap();
+        run_git_test(&remote, &["init", "-q"]);
+        run_git_test(&remote, &["config", "user.name", "Test"]);
+        run_git_test(&remote, &["config", "user.email", "test@example.com"]);
+        run_git_test(&remote, &["lfs", "install", "--local"]);
+        run_git_test(&remote, &["lfs", "track", "*.json"]);
+        let actual = "{\n  \"fetched\": true\n}\n";
+        fs::write(remote.join("cfg.json"), actual).unwrap();
+        run_git_test(&remote, &["add", ".gitattributes", "cfg.json"]);
+        run_git_test(&remote, &["commit", "-q", "-m", "add lfs json"]);
+
+        let clone_st = std::process::Command::new("git")
+            .env("LC_ALL", "C")
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .args(["clone", "-q"])
+            .arg(&remote)
+            .arg(&clone)
+            .status()
+            .unwrap();
+        assert!(clone_st.success());
+
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        let modal_rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+        let mut remote_tab = make_git_head_vs_worktree_tab(&ctx, 9931, &clone, "cfg.json");
+        assert!(remote_tab.lfs_states[0].info.is_some());
+        assert!(!remote_tab.lfs_states[0].showing_content);
+
+        // Toggle pane 0 ON -> opens FetchLfs -> click Fetch -> displays actual JSON read-only.
+        remote_tab.toggle_pane_lfs_content(&ctx, 0, true);
+        wait_for_tab_load(&mut remote_tab);
+        assert!(matches!(
+            remote_tab.pending_modal,
+            Some(FileDiffModal::FetchLfs { pane_idx: 0, .. })
+        ));
+        let m_out = render_diff_modal(&ctx, &mut remote_tab, &palette, modal_rect);
+        let btn_fetch = find_rendered_label(&m_out.shapes, "Fetch")
+            .expect("FetchLfs modal should render Fetch button");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(modal_rect),
+                events: primary_click_events(btn_fetch),
+                ..Default::default()
+            },
+            |ctx| {
+                remote_tab.show_modal(ctx, &palette);
+            },
+        );
+        wait_for_tab_load(&mut remote_tab);
+        assert!(remote_tab.lfs_states[0].showing_content);
+        assert!(remote_tab.lfs_states[0].content_loaded);
+        assert!(remote_tab.panes[0].read_only);
+        assert_eq!(remote_tab.panes[0].notice, None);
+        assert_eq!(remote_tab.panes[0].buf.rope().to_string(), actual);
+        assert_eq!(remote_tab.panes[0].syntax.syntax_name(), "JSON");
+
+        // Pane 1 now finds the same object in local cache immediately without a modal.
+        remote_tab.toggle_pane_lfs_content(&ctx, 1, true);
+        wait_for_tab_load(&mut remote_tab);
+        assert!(!remote_tab.has_modal_open());
+        assert!(remote_tab.lfs_states[1].showing_content);
+        assert!(remote_tab.lfs_states[1].content_loaded);
+        assert!(remote_tab.panes[1].read_only);
+        assert_eq!(remote_tab.panes[1].buf.rope().to_string(), actual);
     }
 }
