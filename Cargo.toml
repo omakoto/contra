@@ -24,9 +24,10 @@ syntect = { version = "5.2", default-features = false, features = ["default-fanc
 
 # Enable winit's Adwaita Wayland CSD frame (with ab_glyph title rendering) so
 # compositors without server-side decorations (e.g. GNOME Wayland) render window
-# titles in the titlebar rather than falling back to titleless FallbackFrame.
+# titles in the titlebar rather than falling back to titleless FallbackFrame,
+# and enable winit's platform backend traits for explicit X11/Wayland selection.
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"] }
+winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-csd-adwaita", "wayland-dlopen", "x11"] }
 
 [dev-dependencies]
 tempfile = "3.15"
