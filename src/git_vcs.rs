@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -1543,6 +1545,20 @@ impl LfsPointer {
             None => &self.oid,
         }
     }
+
+    pub fn to_pointer_bytes(&self) -> Vec<u8> {
+        format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
+            self.oid, self.size
+        )
+        .into_bytes()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LfsFetchError {
+    Cancelled,
+    Failed(String),
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
@@ -1797,6 +1813,457 @@ pub fn find_local_lfs_object(
         }
     }
     Ok(None)
+}
+
+struct TrackedProcess {
+    pid: u32,
+    terminated: bool,
+    #[cfg(windows)]
+    killer: Option<Child>,
+}
+
+fn remove_tracked_process(list: &mut Vec<TrackedProcess>, pid: u32) -> Option<TrackedProcess> {
+    let pos = list.iter().position(|entry| entry.pid == pid)?;
+    Some(list.swap_remove(pos))
+}
+
+/// Shared cancellation token for background Git LFS fetch operations.
+///
+/// Tracks active subprocess PIDs under a mutex shared with reaping so `cancel()`
+/// can terminate each subprocess tree (including `git-lfs` grandchildren) without
+/// risking signals to a reaped or reused PID.
+#[derive(Default)]
+pub struct LfsCancelToken {
+    cancelled: AtomicBool,
+    active_pids: Mutex<Vec<TrackedProcess>>,
+}
+
+impl LfsCancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in guard.iter_mut() {
+            if !entry.terminated {
+                entry.terminated = true;
+                #[cfg(windows)]
+                {
+                    entry.killer = spawn_terminate_process_tree(entry.pid);
+                }
+                #[cfg(not(windows))]
+                {
+                    terminate_process_tree(entry.pid);
+                }
+            }
+        }
+    }
+
+    fn register_pid(&self, pid: u32) -> bool {
+        let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::SeqCst) {
+            drop(guard);
+            #[cfg(windows)]
+            if let Some(mut killer) = spawn_terminate_process_tree(pid) {
+                let _ = killer.wait();
+            }
+            #[cfg(not(windows))]
+            terminate_process_tree(pid);
+            return false;
+        }
+        guard.push(TrackedProcess {
+            pid,
+            terminated: false,
+            #[cfg(windows)]
+            killer: None,
+        });
+        true
+    }
+
+    fn try_wait_and_clear(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
+        let pid = child.id();
+        let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+        let res = child.try_wait()?;
+        if res.is_some() {
+            #[cfg(windows)]
+            let killer = remove_tracked_process(&mut guard, pid).and_then(|e| e.killer);
+            #[cfg(not(windows))]
+            let _ = remove_tracked_process(&mut guard, pid);
+            drop(guard);
+            #[cfg(windows)]
+            if let Some(mut killer) = killer {
+                let _ = killer.wait();
+            }
+        }
+        Ok(res)
+    }
+
+    fn terminate_and_clear(&self, child: &mut Child) {
+        let pid = child.id();
+        #[cfg(windows)]
+        {
+            let killer = {
+                let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+                match remove_tracked_process(&mut guard, pid) {
+                    Some(entry) if entry.terminated => entry.killer,
+                    _ => spawn_terminate_process_tree(pid),
+                }
+            };
+            if let Some(mut killer) = killer {
+                let _ = killer.wait();
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+            let already_terminated =
+                remove_tracked_process(&mut guard, pid).is_some_and(|e| e.terminated);
+            if !already_terminated {
+                terminate_process_tree(pid);
+            }
+            drop(guard);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(unix)]
+fn terminate_process_tree(pid: u32) {
+    const SIGKILL: i32 = 9;
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 0 {
+            // SAFETY: The child was spawned in a dedicated session/process group via
+            // `setsid()`, so `-pgid` targets only that child's process group while
+            // `active_pids` is locked prior to reaping.
+            unsafe {
+                kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_terminate_process_tree(pid: u32) -> Option<Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate_process_tree(_pid: u32) {}
+
+fn trim_tail_to_cap(kept: &mut Vec<u8>, cap: usize) {
+    if kept.len() <= cap {
+        return;
+    }
+    let mut drop_n = kept.len() - cap;
+    // Advance past a partial leading line when complete non-empty lines follow,
+    // so summary parsing never mistakes a chopped progress line for an error.
+    if kept[drop_n - 1] != b'\n' {
+        if let Some(nl_offset) = kept[drop_n..].iter().position(|&b| b == b'\n') {
+            let after_nl = drop_n + nl_offset + 1;
+            if kept[after_nl..].iter().any(|b| !b.is_ascii_whitespace()) {
+                drop_n = after_nl;
+            }
+        }
+    }
+    kept.drain(..drop_n);
+}
+
+fn append_tail_capped(kept: &mut Vec<u8>, data: &[u8], cap: usize) {
+    kept.extend_from_slice(data);
+    if kept.len() > cap.saturating_mul(2) {
+        trim_tail_to_cap(kept, cap);
+    }
+}
+
+struct SharedStderr {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done_rx: Receiver<()>,
+}
+
+fn spawn_stderr_collector(
+    mut stream: impl Read + Send + 'static,
+    cap: usize,
+) -> Option<SharedStderr> {
+    let shared_buf = Arc::new(Mutex::new(Vec::new()));
+    let worker_buf = Arc::clone(&shared_buf);
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("contra-lfs-stderr".into())
+        .spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut kept = worker_buf.lock().unwrap_or_else(|e| e.into_inner());
+                        append_tail_capped(&mut kept, &chunk[..n], cap);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = done_tx.send(());
+        })
+        .ok()?;
+    Some(SharedStderr {
+        buf: shared_buf,
+        done_rx,
+    })
+}
+
+fn finish_stderr(collector: Option<SharedStderr>, cap: usize, wait_limit: Duration) -> Vec<u8> {
+    let Some(collector) = collector else {
+        return Vec::new();
+    };
+    // Wait briefly for normal EOF; if a lingering background daemon (such as an
+    // `ssh ControlPersist` master) inherited the stderr pipe, return whatever was
+    // captured instead of blocking the loader indefinitely.
+    let _ = collector.done_rx.recv_timeout(wait_limit);
+    let mut kept = collector.buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    trim_tail_to_cap(&mut kept, cap);
+    kept
+}
+
+fn strip_verbose_smudge_prefix(line: &str) -> &str {
+    // Strip git-lfs's redundant `<unknown file>` smudge wrapper so the underlying
+    // SSH / HTTP / remote error is immediately visible in compact pane banners.
+    const MARKER: &str = "Smudge error: Error downloading ";
+    if let Some(idx) = line.find(MARKER) {
+        let rest = &line[idx + MARKER.len()..];
+        if let Some(close) = rest.find("): ") {
+            let trimmed = rest[close + 3..].trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    line
+}
+
+fn summarize_lfs_fetch_stderr(stderr: &[u8], status: ExitStatus) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let mut first_non_empty: Option<&str> = None;
+    for raw_line in text.lines() {
+        // Keep the latest non-empty carriage-return segment so terminal progress updates
+        // and trailing '\r' characters never hide the actual error message.
+        let Some(line) = raw_line.rsplit('\r').map(str::trim).find(|s| !s.is_empty()) else {
+            continue;
+        };
+        if first_non_empty.is_none() {
+            first_non_empty = Some(line);
+        }
+        if !line.starts_with("Downloading ")
+            && !line.starts_with("Errors logged to ")
+            && !line.starts_with("Use `git lfs logs")
+        {
+            return strip_verbose_smudge_prefix(line).to_owned();
+        }
+    }
+    first_non_empty
+        .map(|l| strip_verbose_smudge_prefix(l).to_owned())
+        .unwrap_or_else(|| format!("git lfs smudge exited with {status}"))
+}
+
+fn is_custom_ssh_variant(val: &str) -> bool {
+    let trimmed = val.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("auto")
+        && !trimmed.eq_ignore_ascii_case("ssh")
+}
+
+fn has_custom_ssh_in_config_z(stdout: &[u8]) -> bool {
+    let mut last_ssh_command: Option<&[u8]> = None;
+    let mut last_ssh_variant: Option<&[u8]> = None;
+    for entry in stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let (key, val) = match entry.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&entry[..pos], &entry[pos + 1..]),
+            None => (entry, &[][..]),
+        };
+        if key.eq_ignore_ascii_case(b"core.sshcommand") {
+            last_ssh_command = Some(val);
+        } else if key.eq_ignore_ascii_case(b"ssh.variant") {
+            last_ssh_variant = Some(val);
+        }
+    }
+    last_ssh_command.is_some_and(|v| v.iter().any(|b| !b.is_ascii_whitespace()))
+        || last_ssh_variant.is_some_and(|v| is_custom_ssh_variant(&String::from_utf8_lossy(v)))
+}
+
+fn has_custom_ssh_command(repo_root: &Path) -> bool {
+    if std::env::var_os("GIT_SSH_COMMAND").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("GIT_SSH").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("GIT_SSH_VARIANT")
+            .is_some_and(|v| is_custom_ssh_variant(&v.to_string_lossy()))
+    {
+        return true;
+    }
+    git_command(repo_root)
+        .args([
+            "config",
+            "-z",
+            "--get-regexp",
+            "^(core\\.sshcommand|ssh\\.variant)$",
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success() && has_custom_ssh_in_config_z(&o.stdout))
+}
+
+/// Fetches a single Git LFS object into the repository's local LFS cache via
+/// `git lfs smudge`, discarding stdout so large objects are never buffered in
+/// memory, failing fast on SSH/network errors, and terminating the entire
+/// subprocess group promptly if `cancel` is signalled.
+pub fn fetch_local_lfs_object(
+    repo_root: &Path,
+    pointer: &LfsPointer,
+    cancel: &LfsCancelToken,
+) -> Result<PathBuf, LfsFetchError> {
+    const MAX_STDERR_BYTES: usize = 64 * 1024;
+    const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(250);
+    if cancel.is_cancelled() {
+        return Err(LfsFetchError::Cancelled);
+    }
+    if !is_valid_sha256_hex(&pointer.oid) {
+        return Err(LfsFetchError::Failed("Invalid Git LFS object ID.".into()));
+    }
+
+    let mut cmd = git_command(repo_root);
+    cmd.env_remove("GIT_LFS_SKIP_SMUDGE")
+        .env_remove("GIT_LFS_SKIP_DOWNLOAD_ERRORS")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "lfs.skipdownloaderrors=false",
+            "-c",
+            "lfs.fetchexclude=",
+            "-c",
+            "lfs.fetchinclude=",
+            "-c",
+            "lfs.ssh.retries=0",
+            "-c",
+            "lfs.ssh.automultiplex=false",
+            "-c",
+            "lfs.transfer.maxretries=1",
+            "-c",
+            "lfs.transfer.maxretrydelay=0",
+            "-c",
+            "lfs.transfer.maxRetryTime=10",
+            "-c",
+            "lfs.dialtimeout=10",
+            "-c",
+            "lfs.tlstimeout=10",
+            "-c",
+            "lfs.activitytimeout=30",
+        ]);
+    // Provide non-interactive OpenSSH timeouts and disable ControlPersist daemon
+    // spawning when the user has not configured a custom SSH command or variant,
+    // so unreachable hosts or interactive prompts fail promptly without leaking
+    // background ssh masters holding stderr open.
+    if !has_custom_ssh_command(repo_root) {
+        cmd.args([
+            "-c",
+            "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -o ControlPersist=no",
+        ]);
+    }
+    cmd.args(["lfs", "smudge"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setsid() -> i32;
+        }
+        // SAFETY: `setsid()` is async-signal-safe. Running the child in its own session
+        // both creates a dedicated process group (`pgid == pid`) for clean tree cancellation
+        // and detaches `/dev/tty` so `ssh` or credential helpers cannot freeze on `SIGTTIN`
+        // / `SIGTTOU` when `contra` is launched from a terminal.
+        unsafe {
+            cmd.pre_exec(|| {
+                if setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| LfsFetchError::Failed(format!("Failed to invoke git lfs smudge: {err}")))?;
+
+    if !cancel.register_pid(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(LfsFetchError::Cancelled);
+    }
+
+    let stderr_collector = child
+        .stderr
+        .take()
+        .and_then(|stderr| spawn_stderr_collector(stderr, MAX_STDERR_BYTES));
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&pointer.to_pointer_bytes());
+    }
+
+    let status = loop {
+        if cancel.is_cancelled() {
+            cancel.terminate_and_clear(&mut child);
+            return Err(LfsFetchError::Cancelled);
+        }
+        match cancel.try_wait_and_clear(&mut child) {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Err(err) => {
+                cancel.terminate_and_clear(&mut child);
+                return Err(LfsFetchError::Failed(format!(
+                    "Failed while waiting for git lfs smudge: {err}"
+                )));
+            }
+        }
+    };
+
+    if cancel.is_cancelled() {
+        return Err(LfsFetchError::Cancelled);
+    }
+
+    if !status.success() {
+        let stderr_bytes = finish_stderr(stderr_collector, MAX_STDERR_BYTES, STDERR_DRAIN_WAIT);
+        return Err(LfsFetchError::Failed(summarize_lfs_fetch_stderr(
+            &stderr_bytes,
+            status,
+        )));
+    }
+    match find_local_lfs_object(repo_root, pointer) {
+        Ok(Some(path)) => Ok(path),
+        Ok(None) => Err(LfsFetchError::Failed(
+            "git lfs smudge completed, but the object was not found in the local LFS cache.".into(),
+        )),
+        Err(err) => Err(LfsFetchError::Failed(err)),
+    }
 }
 
 /// Formats a byte count into a compact human-readable label for notices and tooltips.
@@ -3126,5 +3593,297 @@ mod tests {
             fs::canonicalize(&found_sub).unwrap(),
             fs::canonicalize(&obj5).unwrap()
         );
+    }
+
+    #[test]
+    fn fetch_local_lfs_object_handles_cancel_stderr_summary_and_local_remote() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+
+        // Pre-cancelled token returns Cancelled without spawning git.
+        let cancelled = LfsCancelToken::new();
+        cancelled.cancel();
+        let valid_ptr = LfsPointer {
+            oid: "a".repeat(64),
+            size: 10,
+        };
+        assert_eq!(
+            fetch_local_lfs_object(root, &valid_ptr, &cancelled),
+            Err(LfsFetchError::Cancelled)
+        );
+
+        // Invalid OID fails immediately.
+        let active = LfsCancelToken::new();
+        let bad_ptr = LfsPointer {
+            oid: "../bad".into(),
+            size: 10,
+        };
+        assert!(matches!(
+            fetch_local_lfs_object(root, &bad_ptr, &active),
+            Err(LfsFetchError::Failed(_))
+        ));
+
+        // Rolling tail cap preserves trailing error lines, aligns to a line boundary so
+        // chopped progress lines are never mistaken for errors, and preserves single huge lines.
+        let noisy = format!("{}TAIL_ERROR_LINE\n", "x".repeat(500));
+        let collector = spawn_stderr_collector(io::Cursor::new(noisy.into_bytes()), 64);
+        let tailed = finish_stderr(collector, 64, Duration::from_secs(2));
+        assert_eq!(tailed.len(), 64);
+        assert!(String::from_utf8_lossy(&tailed).ends_with("TAIL_ERROR_LINE\n"));
+
+        let fake_status = Command::new("git")
+            .arg("--definitely-invalid-flag-xyz")
+            .output()
+            .unwrap()
+            .status;
+        let progress_flood = format!(
+            "{}batch request: permission denied\n",
+            "Downloading big_asset.bin (100 MB)\n".repeat(12)
+        );
+        let flood_collector =
+            spawn_stderr_collector(io::Cursor::new(progress_flood.into_bytes()), 48);
+        let flood_tail = finish_stderr(flood_collector, 48, Duration::from_secs(2));
+        assert_eq!(
+            summarize_lfs_fetch_stderr(&flood_tail, fake_status),
+            "batch request: permission denied"
+        );
+        // When the trim offset lands cleanly on a line boundary, keep that full leading line.
+        let mut exact_boundary = b"prefix\nError: host unreachable\nErrors logged to log\n".to_vec();
+        trim_tail_to_cap(
+            &mut exact_boundary,
+            "Error: host unreachable\nErrors logged to log\n".len(),
+        );
+        assert_eq!(
+            exact_boundary,
+            b"Error: host unreachable\nErrors logged to log\n"
+        );
+
+        // Custom SSH command and non-OpenSSH ssh.variant detection respects later overrides.
+        assert!(!has_custom_ssh_in_config_z(b""));
+        assert!(!has_custom_ssh_in_config_z(b"ssh.variant\nauto\0"));
+        assert!(!has_custom_ssh_in_config_z(b"ssh.variant\nSSH\0"));
+        assert!(has_custom_ssh_in_config_z(b"ssh.variant\nplink\0"));
+        assert!(has_custom_ssh_in_config_z(
+            b"core.sshcommand\nssh -i ~/.ssh/work\0"
+        ));
+        assert!(!has_custom_ssh_in_config_z(
+            b"core.sshcommand\nssh -i ~/.ssh/work\0core.sshcommand\n\0"
+        ));
+        assert!(!has_custom_ssh_in_config_z(
+            b"ssh.variant\nplink\0ssh.variant\nssh\0"
+        ));
+        let ssh_cfg_repo = init_temp_repo();
+        run_git(ssh_cfg_repo.path(), &["config", "ssh.variant", "plink"]);
+        assert!(has_custom_ssh_command(ssh_cfg_repo.path()));
+        run_git(ssh_cfg_repo.path(), &["config", "--unset", "ssh.variant"]);
+        run_git(
+            ssh_cfg_repo.path(),
+            &["config", "core.sshCommand", "ssh -i /nonexistent"],
+        );
+        assert!(has_custom_ssh_command(ssh_cfg_repo.path()));
+
+        // `finish_stderr` returns captured stderr promptly even if a lingering daemon
+        // (such as `ssh ControlPersist`) holds the write end of stderr open past EOF.
+        struct StallingPipeReader {
+            first: Option<Vec<u8>>,
+            hold_rx: Receiver<()>,
+        }
+        impl Read for StallingPipeReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if let Some(chunk) = self.first.take() {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    return Ok(n);
+                }
+                let _ = self.hold_rx.recv();
+                Ok(0)
+            }
+        }
+        let (hold_tx, hold_rx) = mpsc::channel();
+        let stalling_collector = spawn_stderr_collector(
+            StallingPipeReader {
+                first: Some(b"ssh: connect failed\n".to_vec()),
+                hold_rx,
+            },
+            64,
+        );
+        let t_drain = Instant::now();
+        let partial = finish_stderr(stalling_collector, 64, Duration::from_millis(80));
+        assert!(
+            t_drain.elapsed() < Duration::from_secs(2),
+            "finish_stderr must not block on a lingering stderr writer"
+        );
+        assert_eq!(partial, b"ssh: connect failed\n");
+        drop(hold_tx);
+
+        // Stderr summarizer skips Downloading progress, log trailers, trailing '\r', and
+        // strips the redundant `<unknown file>` smudge wrapper.
+        let sample_stderr = b"Downloading <unknown file> (10 B)\r\n\
+            progress 50%\rError downloading object: <unknown file> (fffffff): Smudge error: Error downloading <unknown file> (ffffffff): batch request: ssh: connect to host example.com: Connection timed out\r\n\
+            Errors logged to '/tmp/lfs.log'.\n\
+            Use `git lfs logs last` to view the log.\n";
+        assert_eq!(
+            summarize_lfs_fetch_stderr(sample_stderr, fake_status),
+            "batch request: ssh: connect to host example.com: Connection timed out"
+        );
+        let trailing_cr_only = b"Error downloading object: auth failed\r";
+        assert_eq!(
+            summarize_lfs_fetch_stderr(trailing_cr_only, fake_status),
+            "Error downloading object: auth failed"
+        );
+
+        // End-to-end local-remote fetch + in-flight cancellation tests when `git-lfs` is installed.
+        let has_git_lfs = Command::new("git")
+            .args(["lfs", "version"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_git_lfs {
+            return;
+        }
+
+        let work = tempfile::tempdir().unwrap();
+        let remote = work.path().join("remote");
+        let clone = work.path().join("clone");
+        fs::create_dir_all(&remote).unwrap();
+        run_git(&remote, &["init", "-q"]);
+        run_git(&remote, &["config", "user.name", "Test"]);
+        run_git(&remote, &["config", "user.email", "test@example.com"]);
+        run_git(&remote, &["lfs", "install", "--local"]);
+        run_git(&remote, &["lfs", "track", "*.dat"]);
+        let actual = "fetched from local remote!\n";
+        fs::write(remote.join("payload.dat"), actual).unwrap();
+        run_git(&remote, &["add", ".gitattributes", "payload.dat"]);
+        run_git(&remote, &["commit", "-q", "-m", "add lfs payload"]);
+
+        let ptr_bytes = read_git_blob(&remote, OsStr::new("HEAD:payload.dat"))
+            .unwrap()
+            .expect("HEAD:payload.dat should exist");
+        let pointer = parse_lfs_pointer(&ptr_bytes).expect("HEAD:payload.dat should be LFS pointer");
+
+        let clone_status = Command::new("git")
+            .env("LC_ALL", "C")
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .args(["clone", "-q"])
+            .arg(&remote)
+            .arg(&clone)
+            .status()
+            .unwrap();
+        assert!(clone_status.success());
+        // Even with lfs.fetchexclude configured, explicit single-object fetch must still succeed.
+        run_git(&clone, &["config", "lfs.fetchexclude", "*"]);
+        assert_eq!(find_local_lfs_object(&clone, &pointer).unwrap(), None);
+
+        let fetched_path = fetch_local_lfs_object(&clone, &pointer, &active)
+            .expect("explicit fetch should populate local LFS cache");
+        assert_eq!(fs::read_to_string(&fetched_path).unwrap(), actual);
+        assert_eq!(
+            find_local_lfs_object(&clone, &pointer).unwrap().as_deref(),
+            Some(fetched_path.as_path())
+        );
+
+        // Missing object on remote surfaces a clean Failed error.
+        let absent_ptr = LfsPointer {
+            oid: "f".repeat(64),
+            size: 10,
+        };
+        assert!(matches!(
+            fetch_local_lfs_object(&clone, &absent_ptr, &active),
+            Err(LfsFetchError::Failed(_))
+        ));
+
+        // Real in-flight cancellation against a stalling local TCP listener terminates both
+        // `git` and its `git-lfs` grandchild promptly without blocking on stderr EOF.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stall_repo = init_temp_repo();
+        run_git(stall_repo.path(), &["config", "http.version", "HTTP/1.1"]);
+        run_git(stall_repo.path(), &["config", "http.proxy", ""]);
+        run_git(
+            stall_repo.path(),
+            &["config", "lfs.url", &format!("http://{addr}/lfs")],
+        );
+        let in_flight_cancel = std::sync::Arc::new(LfsCancelToken::new());
+        let worker_cancel = std::sync::Arc::clone(&in_flight_cancel);
+        let stall_root = stall_repo.path().to_path_buf();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_ptr = absent_ptr.clone();
+        let worker = thread::spawn(move || {
+            let res = fetch_local_lfs_object(&stall_root, &worker_ptr, &worker_cancel);
+            let _ = done_tx.send(res);
+        });
+        // Wait until `git-lfs` connects to the stalling listener so we know the child tree is live.
+        let accept_deadline = Instant::now() + Duration::from_secs(5);
+        let mut conn = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if let Ok(early) = done_rx.try_recv() {
+                        panic!("fetch_local_lfs_object exited before connecting: {early:?}");
+                    }
+                    assert!(
+                        Instant::now() < accept_deadline,
+                        "timed out waiting for git lfs smudge to connect to local listener"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("listener accept failed: {err}"),
+            }
+        };
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let started_cancel = Instant::now();
+        in_flight_cancel.cancel();
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cancelling in-flight git lfs smudge must return promptly");
+        assert_eq!(res, Err(LfsFetchError::Cancelled));
+        // Drain any buffered HTTP request bytes until EOF: proving the `git-lfs` grandchild
+        // itself closed the socket (was killed with the process group rather than orphaned).
+        let mut drain = [0u8; 1024];
+        loop {
+            match conn.read(&mut drain) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    break;
+                }
+                Err(err) => panic!("git-lfs peer socket stayed open after cancel: {err}"),
+            }
+        }
+        assert!(
+            started_cancel.elapsed() < Duration::from_secs(3),
+            "cancellation took too long: {:?}",
+            started_cancel.elapsed()
+        );
+        worker.join().unwrap();
+
+        // SSH helper attempting to open `/dev/tty` fails immediately (no SIGTTIN freeze)
+        // because `fetch_local_lfs_object` spawns `git` in a detached session via `setsid()`.
+        #[cfg(unix)]
+        {
+            let tty_repo = init_temp_repo();
+            run_git(
+                tty_repo.path(),
+                &["remote", "add", "origin", "ssh://git@127.0.0.1:1/repo.git"],
+            );
+            run_git(
+                tty_repo.path(),
+                &["config", "core.sshCommand", "sh -c 'exec 3</dev/tty && read line <&3'"],
+            );
+            let t0 = Instant::now();
+            let err = fetch_local_lfs_object(tty_repo.path(), &absent_ptr, &active)
+                .expect_err("detached SSH attempt to read /dev/tty must fail promptly");
+            assert!(matches!(err, LfsFetchError::Failed(_)));
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "SSH /dev/tty failure took too long: {:?}",
+                t0.elapsed()
+            );
+        }
     }
 }
