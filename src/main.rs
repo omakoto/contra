@@ -444,6 +444,108 @@ fn parse_git_diff_cli(args: &[OsString]) -> Result<GitDiffRequest, String> {
     )
 }
 
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxBackend {
+    Auto,
+    X11,
+    Wayland,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_wsl_kernel_release(osrelease: &str) -> bool {
+    let lower = osrelease.to_ascii_lowercase();
+    lower.contains("microsoft") || lower.contains("wsl")
+}
+
+/// Parses an explicit `CONTRA_BACKEND` override (`x11`, `wayland`, or empty).
+/// Returns `Err(())` for unrecognized non-empty values so callers can warn and fall back.
+#[cfg(any(test, target_os = "linux"))]
+fn parse_linux_backend_override(raw: &str) -> Result<Option<LinuxBackend>, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else if trimmed.eq_ignore_ascii_case("x11") {
+        Ok(Some(LinuxBackend::X11))
+    } else if trimmed.eq_ignore_ascii_case("wayland") {
+        Ok(Some(LinuxBackend::Wayland))
+    } else {
+        Err(())
+    }
+}
+
+/// Resolves the Linux display backend, defaulting to X11 on WSL when `DISPLAY`
+/// is available because WSLg's Weston Wayland compositor can drop `winit`/EGL
+/// connections at startup (`EPIPE`). `CONTRA_BACKEND=wayland|x11` overrides
+/// automatic selection.
+#[cfg(any(test, target_os = "linux"))]
+fn resolve_linux_backend(
+    override_backend: Option<LinuxBackend>,
+    is_wsl: impl FnOnce() -> bool,
+    has_display: bool,
+) -> LinuxBackend {
+    if let Some(backend) = override_backend {
+        return backend;
+    }
+    if has_display && is_wsl() {
+        LinuxBackend::X11
+    } else {
+        LinuxBackend::Auto
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_non_empty_env(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn is_running_in_wsl() -> bool {
+    if has_non_empty_env("WSL_DISTRO_NAME") || has_non_empty_env("WSL_INTEROP") {
+        return true;
+    }
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| is_wsl_kernel_release(&s))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn build_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
+    let override_backend = match std::env::var_os("CONTRA_BACKEND") {
+        None => None,
+        Some(raw) => match raw.to_str().map(parse_linux_backend_override) {
+            Some(Ok(parsed)) => parsed,
+            Some(Err(())) | None => {
+                eprintln!(
+                    "contra: ignoring unknown CONTRA_BACKEND={:?} (expected \"x11\" or \"wayland\")",
+                    raw.to_string_lossy()
+                );
+                None
+            }
+        },
+    };
+    match resolve_linux_backend(
+        override_backend,
+        is_running_in_wsl,
+        has_non_empty_env("DISPLAY"),
+    ) {
+        LinuxBackend::Auto => None,
+        LinuxBackend::X11 => Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11 as _;
+            builder.with_x11();
+        })),
+        LinuxBackend::Wayland => Some(Box::new(|builder| {
+            use winit::platform::wayland::EventLoopBuilderExtWayland as _;
+            builder.with_wayland();
+        })),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
+    None
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     let target = if is_git_diff_invocation(&raw_args) {
@@ -485,6 +587,7 @@ fn main() -> ExitCode {
     }
     let options = eframe::NativeOptions {
         viewport,
+        event_loop_builder: build_event_loop_hook(),
         ..Default::default()
     };
 
@@ -730,5 +833,66 @@ mod tests {
             .events
             .iter()
             .any(|e| matches!(e, egui::Event::Text(s) if s == "z")));
+    }
+
+    #[test]
+    fn linux_backend_defaults_to_x11_on_wsl_and_honors_override() {
+        assert!(is_wsl_kernel_release("6.18.58.1-microsoft-standard-WSL2"));
+        assert!(is_wsl_kernel_release("4.4.0-19041-Microsoft"));
+        assert!(is_wsl_kernel_release("6.1.21.2-wsl2"));
+        assert!(!is_wsl_kernel_release("6.8.0-45-generic"));
+        assert!(!is_wsl_kernel_release("6.12.1-arch1-1"));
+
+        // Override parser accepts x11/wayland case-insensitively, treats empty/whitespace
+        // as unset, and rejects unknown values so callers can warn.
+        assert_eq!(parse_linux_backend_override(""), Ok(None));
+        assert_eq!(parse_linux_backend_override("   "), Ok(None));
+        assert_eq!(
+            parse_linux_backend_override("wayland"),
+            Ok(Some(LinuxBackend::Wayland))
+        );
+        assert_eq!(
+            parse_linux_backend_override(" Wayland "),
+            Ok(Some(LinuxBackend::Wayland))
+        );
+        assert_eq!(
+            parse_linux_backend_override("X11"),
+            Ok(Some(LinuxBackend::X11))
+        );
+        assert_eq!(parse_linux_backend_override("unknown"), Err(()));
+
+        // WSL prefers X11 whenever DISPLAY is available, otherwise leaves auto selection.
+        assert_eq!(
+            resolve_linux_backend(None, || true, true),
+            LinuxBackend::X11
+        );
+        assert_eq!(
+            resolve_linux_backend(None, || unreachable!("should skip WSL probe without DISPLAY"), false),
+            LinuxBackend::Auto
+        );
+
+        // Non-WSL Linux leaves backend selection to winit defaults.
+        assert_eq!(
+            resolve_linux_backend(None, || false, true),
+            LinuxBackend::Auto
+        );
+
+        // Explicit overrides short-circuit automatic detection regardless of DISPLAY or WSL.
+        assert_eq!(
+            resolve_linux_backend(
+                Some(LinuxBackend::Wayland),
+                || unreachable!("override should skip WSL probe"),
+                false
+            ),
+            LinuxBackend::Wayland
+        );
+        assert_eq!(
+            resolve_linux_backend(
+                Some(LinuxBackend::X11),
+                || unreachable!("override should skip WSL probe"),
+                false
+            ),
+            LinuxBackend::X11
+        );
     }
 }
