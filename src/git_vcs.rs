@@ -1082,14 +1082,7 @@ pub fn find_repo_root(path: &Path) -> Result<PathBuf, String> {
             stderr.trim()
         ));
     }
-    let mut raw = output.stdout.as_slice();
-    while let Some(&last) = raw.last() {
-        if last == b'\n' || last == b'\r' {
-            raw = &raw[..raw.len() - 1];
-        } else {
-            break;
-        }
-    }
+    let raw = trim_trailing_newlines(&output.stdout);
     Ok(bytes_to_path_buf(raw))
 }
 
@@ -1530,6 +1523,296 @@ fn is_missing_git_object(stderr: &str) -> bool {
         || stderr.contains("does not exist (neither on disk nor in the index)")
         || stderr.contains("exists on disk, but not in")
         || stderr.contains("is in the index, but not at stage")
+}
+
+/// Maximum byte length of a Git LFS pointer file (matches git-lfs's 1024-byte cutoff).
+pub const MAX_LFS_POINTER_BYTES: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LfsPointer {
+    /// 64 lowercase ASCII hex digits (SHA-256 digest).
+    pub oid: String,
+    /// Declared object byte size from the `size` field.
+    pub size: u64,
+}
+
+impl LfsPointer {
+    pub fn short_oid(&self) -> &str {
+        match self.oid.char_indices().nth(12) {
+            Some((end, _)) => &self.oid[..end],
+            None => &self.oid,
+        }
+    }
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parses a Git LFS v1 pointer payload, returning `None` for non-pointer files.
+pub fn parse_lfs_pointer(bytes: &[u8]) -> Option<LfsPointer> {
+    if bytes.is_empty() || bytes.len() > MAX_LFS_POINTER_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+
+    let mut lines = trimmed.split('\n');
+    let first_raw = lines.next()?;
+    let first = first_raw.strip_suffix('\r').unwrap_or(first_raw);
+    if !matches!(
+        first,
+        "version https://git-lfs.github.com/spec/v1"
+            | "version https://hawser.github.com/spec/v1"
+            | "version http://git-lfs.github.com/spec/v1"
+    ) {
+        return None;
+    }
+
+    let mut oid: Option<String> = None;
+    let mut size: Option<u64> = None;
+    for raw_line in lines {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            return None;
+        }
+        let (key, value) = line.split_once(' ')?;
+        if key.is_empty()
+            || value.is_empty()
+            || value.contains('\r')
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        {
+            return None;
+        }
+        match key {
+            "version" => return None,
+            "oid" => {
+                if oid.is_some() {
+                    return None;
+                }
+                let hex = value.strip_prefix("sha256:")?;
+                if !is_valid_sha256_hex(hex) {
+                    return None;
+                }
+                oid = Some(hex.to_owned());
+            }
+            "size" => {
+                if size.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                size = Some(value.parse::<u64>().ok()?);
+            }
+            _ => {}
+        }
+    }
+
+    Some(LfsPointer {
+        oid: oid?,
+        size: size?,
+    })
+}
+
+fn trim_trailing_newlines(mut raw: &[u8]) -> &[u8] {
+    while let Some(&last) = raw.last() {
+        if last == b'\n' || last == b'\r' {
+            raw = &raw[..raw.len() - 1];
+        } else {
+            break;
+        }
+    }
+    raw
+}
+
+fn git_common_dir(repo_root: &Path) -> Result<PathBuf, String> {
+    let output = git_command(repo_root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .map_err(|err| format!("Failed to invoke git rev-parse: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git rev-parse --git-common-dir failed: {}", stderr.trim()));
+    }
+    let raw = trim_trailing_newlines(&output.stdout);
+    if raw.is_empty() {
+        return Err("git rev-parse --git-common-dir returned an empty path.".into());
+    }
+    let path = bytes_to_path_buf(raw);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(repo_root.join(path))
+    }
+}
+
+/// Parses one line of `.git/objects/info/alternates`, supporting both raw paths
+/// and Git's C-quoted path format (`"..."` with `\"`, `\\`, `\n`, `\t`, and octal escapes).
+fn parse_git_alternate_line(line: &[u8]) -> Option<PathBuf> {
+    if line.is_empty() || line.starts_with(b"#") {
+        return None;
+    }
+    if !line.starts_with(b"\"") {
+        return Some(bytes_to_path_buf(line));
+    }
+    if line.len() < 2 || !line.ends_with(b"\"") {
+        return None;
+    }
+    let inner = &line[1..line.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < inner.len() {
+        if inner[i] != b'\\' {
+            out.push(inner[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let esc = *inner.get(i)?;
+        match esc {
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                i += 1;
+            }
+            b'a' => {
+                out.push(0x07);
+                i += 1;
+            }
+            b'b' => {
+                out.push(0x08);
+                i += 1;
+            }
+            b'f' => {
+                out.push(0x0c);
+                i += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 1;
+            }
+            b'v' => {
+                out.push(0x0b);
+                i += 1;
+            }
+            b'0'..=b'7' => {
+                let d1 = inner.get(i + 1).copied()?;
+                let d2 = inner.get(i + 2).copied()?;
+                if !(b'0'..=b'7').contains(&d1) || !(b'0'..=b'7').contains(&d2) {
+                    return None;
+                }
+                let val = ((esc - b'0') as u16) * 64
+                    + ((d1 - b'0') as u16) * 8
+                    + ((d2 - b'0') as u16);
+                if val > 255 {
+                    return None;
+                }
+                out.push(val as u8);
+                i += 3;
+            }
+            _ => return None,
+        }
+    }
+    Some(bytes_to_path_buf(&out))
+}
+
+fn lfs_storage_dirs(repo_root: &Path, common_dir: &Path) -> Vec<PathBuf> {
+    // Query `lfs.storage` as a raw value (without `--path`) to match git-lfs, which
+    // resolves relative paths against the common git dir without tilde expansion.
+    let primary = git_command(repo_root)
+        .args(["config", "--get", "lfs.storage"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| trim_trailing_newlines(&o.stdout).to_vec())
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| {
+            let configured = bytes_to_path_buf(&raw);
+            if configured.is_absolute() {
+                configured
+            } else {
+                common_dir.join(configured)
+            }
+        })
+        .unwrap_or_else(|| common_dir.join("lfs"));
+
+    let mut dirs = vec![primary];
+    let objects_dir = common_dir.join("objects");
+    if let Ok(raw_alts) = fs::read(objects_dir.join("info").join("alternates")) {
+        for raw_line in raw_alts.split(|&b| b == b'\n') {
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            let Some(alt_path) = parse_git_alternate_line(line) else {
+                continue;
+            };
+            let alt_objects = if alt_path.is_absolute() {
+                alt_path
+            } else {
+                objects_dir.join(alt_path)
+            };
+            if alt_objects.file_name() == Some(OsStr::new("objects")) {
+                if let Some(alt_git_dir) = alt_objects.parent() {
+                    let alt_lfs = alt_git_dir.join("lfs");
+                    if !dirs.contains(&alt_lfs) {
+                        dirs.push(alt_lfs);
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Locates a Git LFS object in the repository's local LFS cache without
+/// performing any network fetches.
+pub fn find_local_lfs_object(
+    repo_root: &Path,
+    pointer: &LfsPointer,
+) -> Result<Option<PathBuf>, String> {
+    if !is_valid_sha256_hex(&pointer.oid) {
+        return Ok(None);
+    }
+    let common_dir = git_common_dir(repo_root)?;
+    let prefix1 = &pointer.oid[0..2];
+    let prefix2 = &pointer.oid[2..4];
+    for storage_dir in lfs_storage_dirs(repo_root, &common_dir) {
+        let candidate = storage_dir
+            .join("objects")
+            .join(prefix1)
+            .join(prefix2)
+            .join(&pointer.oid);
+        if fs::metadata(&candidate).is_ok_and(|meta| meta.file_type().is_file()) {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+/// Formats a byte count into a compact human-readable label for notices and tooltips.
+pub fn format_byte_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MIB {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else if (bytes as f64) < GIB {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    }
 }
 
 /// Removes a single regular file or symlink from the working tree, refusing to
@@ -2621,6 +2904,227 @@ mod tests {
                 .iter()
                 .any(|e| e.rel_path == Path::new("x.txt") && e.kind == GitStatusKind::Added),
             "reverting rename to '[x].txt' must not unstage unrelated 'x.txt'"
+        );
+    }
+
+    #[test]
+    fn parse_lfs_pointer_validates_spec_and_rejects_non_pointers() {
+        let oid = "4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393";
+        let standard = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 12345\n"
+        );
+        let parsed = parse_lfs_pointer(standard.as_bytes()).expect("valid v1 pointer");
+        assert_eq!(parsed.oid, oid);
+        assert_eq!(parsed.size, 12345);
+        assert_eq!(parsed.short_oid(), "4d7a214614ab");
+
+        // CRLF, missing trailing newline, legacy hawser URL, and extension keys are accepted.
+        let crlf_ext = format!(
+            "version https://hawser.github.com/spec/v1\r\next-0-foo bar\r\noid sha256:{oid}\r\nsize 0"
+        );
+        let parsed_ext = parse_lfs_pointer(crlf_ext.as_bytes()).expect("valid crlf ext pointer");
+        assert_eq!(parsed_ext.oid, oid);
+        assert_eq!(parsed_ext.size, 0);
+
+        // Reject invalid payloads: wrong version, uppercase/short/traversal OID, signed size,
+        // duplicate keys, trailing blank lines, oversized content, or arbitrary text.
+        let invalid_cases = [
+            "".to_owned(),
+            "hello world\n".to_owned(),
+            format!("version https://example.com/spec/v1\noid sha256:{oid}\nsize 10\n"),
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 10\n",
+                oid.to_uppercase()
+            ),
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}0\nsize 10\n"),
+            "version https://git-lfs.github.com/spec/v1\noid sha256:../../etc/passwd\nsize 10\n"
+                .to_owned(),
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize +10\n"),
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\n"),
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\noid sha256:{oid}\nsize 10\n"
+            ),
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 10\n\n"
+            ),
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 10\nBadKey val\n"
+            ),
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 10\next-0-pad {}\n",
+                "x".repeat(MAX_LFS_POINTER_BYTES)
+            ),
+        ];
+        for bad in &invalid_cases {
+            assert_eq!(
+                parse_lfs_pointer(bad.as_bytes()),
+                None,
+                "expected rejection for: {bad:?}"
+            );
+        }
+        assert_eq!(parse_lfs_pointer(&[0xff, 0xfe]), None);
+    }
+
+    #[test]
+    fn find_local_lfs_object_resolves_standard_worktree_custom_storage_and_alternates() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        fs::write(root.join("seed.txt"), "seed\n").unwrap();
+        run_git(root, &["add", "seed.txt"]);
+        run_git(root, &["commit", "-q", "-m", "init"]);
+
+        let oid1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let ptr1 = LfsPointer {
+            oid: oid1.into(),
+            size: 11,
+        };
+        assert_eq!(find_local_lfs_object(root, &ptr1).unwrap(), None);
+
+        let obj1 = root
+            .join(".git")
+            .join("lfs")
+            .join("objects")
+            .join(&oid1[0..2])
+            .join(&oid1[2..4])
+            .join(oid1);
+        fs::create_dir_all(obj1.parent().unwrap()).unwrap();
+        fs::write(&obj1, "from main!\n").unwrap();
+        assert_eq!(
+            find_local_lfs_object(root, &ptr1).unwrap().as_deref(),
+            Some(obj1.as_path())
+        );
+
+        // Linked worktree resolves against the common git dir's LFS cache.
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_dir = wt_parent.path().join("linked-wt");
+        run_git(root, &["worktree", "add", "-q", wt_dir.to_str().unwrap(), "-b", "wt-branch"]);
+        let found_from_wt = find_local_lfs_object(&wt_dir, &ptr1)
+            .unwrap()
+            .expect("linked worktree should find object in common git dir");
+        assert_eq!(
+            fs::canonicalize(&found_from_wt).unwrap(),
+            fs::canonicalize(&obj1).unwrap()
+        );
+
+        // Relative `lfs.storage` resolves relative to common git dir (matching git-lfs).
+        let oid2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let ptr2 = LfsPointer {
+            oid: oid2.into(),
+            size: 8,
+        };
+        run_git(root, &["config", "lfs.storage", "custom_lfs"]);
+        let obj2 = root
+            .join(".git")
+            .join("custom_lfs")
+            .join("objects")
+            .join(&oid2[0..2])
+            .join(&oid2[2..4])
+            .join(oid2);
+        fs::create_dir_all(obj2.parent().unwrap()).unwrap();
+        fs::write(&obj2, "custom!\n").unwrap();
+        assert_eq!(
+            find_local_lfs_object(root, &ptr2).unwrap().as_deref(),
+            Some(obj2.as_path())
+        );
+        // Uncached in custom_lfs -> None (does not fall back to default `.git/lfs`).
+        assert_eq!(find_local_lfs_object(root, &ptr1).unwrap(), None);
+
+        // Alternate reference repo (`objects/info/alternates`) provides fallback LFS cache,
+        // including C-quoted paths with spaces.
+        let alt_parent = tempfile::tempdir().unwrap();
+        let alt_repo_dir = alt_parent.path().join("alt repo");
+        fs::create_dir_all(&alt_repo_dir).unwrap();
+        run_git(&alt_repo_dir, &["init", "-q"]);
+        let oid3 = "3333333333333333333333333333333333333333333333333333333333333333";
+        let ptr3 = LfsPointer {
+            oid: oid3.into(),
+            size: 9,
+        };
+        let obj3 = alt_repo_dir
+            .join(".git")
+            .join("lfs")
+            .join("objects")
+            .join(&oid3[0..2])
+            .join(&oid3[2..4])
+            .join(oid3);
+        fs::create_dir_all(obj3.parent().unwrap()).unwrap();
+        fs::write(&obj3, "alt lfs!\n").unwrap();
+        let alternates = root.join(".git").join("objects").join("info").join("alternates");
+        fs::create_dir_all(alternates.parent().unwrap()).unwrap();
+        let alt_objects_str = alt_repo_dir.join(".git").join("objects");
+        let quoted_alt = alt_objects_str
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        fs::write(&alternates, format!("# comment\n\"{quoted_alt}\"\n")).unwrap();
+        assert_eq!(
+            find_local_lfs_object(root, &ptr3).unwrap().as_deref(),
+            Some(obj3.as_path())
+        );
+
+        // Absolute `lfs.storage` resolves directly without joining onto `.git`.
+        let abs_storage = tempfile::tempdir().unwrap();
+        let oid4 = "4444444444444444444444444444444444444444444444444444444444444444";
+        let ptr4 = LfsPointer {
+            oid: oid4.into(),
+            size: 4,
+        };
+        let obj4 = abs_storage
+            .path()
+            .join("objects")
+            .join(&oid4[0..2])
+            .join(&oid4[2..4])
+            .join(oid4);
+        fs::create_dir_all(obj4.parent().unwrap()).unwrap();
+        fs::write(&obj4, "abs\n").unwrap();
+        run_git(root, &["config", "lfs.storage", abs_storage.path().to_str().unwrap()]);
+        assert_eq!(
+            find_local_lfs_object(root, &ptr4).unwrap().as_deref(),
+            Some(obj4.as_path())
+        );
+
+        // Submodule (`.git` gitfile pointing to `.git/modules/<name>`) resolves its own LFS store.
+        let sub_src = init_temp_repo();
+        fs::write(sub_src.path().join("sub.txt"), "sub\n").unwrap();
+        run_git(sub_src.path(), &["add", "sub.txt"]);
+        run_git(sub_src.path(), &["commit", "-q", "-m", "sub init"]);
+        let super_repo = init_temp_repo();
+        run_git(
+            super_repo.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub_src.path().to_str().unwrap(),
+                "libs/sub",
+            ],
+        );
+        let sub_root = super_repo.path().join("libs/sub");
+        let oid5 = "5555555555555555555555555555555555555555555555555555555555555555";
+        let ptr5 = LfsPointer {
+            oid: oid5.into(),
+            size: 12,
+        };
+        let obj5 = super_repo
+            .path()
+            .join(".git")
+            .join("modules")
+            .join("libs/sub")
+            .join("lfs")
+            .join("objects")
+            .join(&oid5[0..2])
+            .join(&oid5[2..4])
+            .join(oid5);
+        fs::create_dir_all(obj5.parent().unwrap()).unwrap();
+        fs::write(&obj5, "submodule!!\n").unwrap();
+        let found_sub = find_local_lfs_object(&sub_root, &ptr5)
+            .unwrap()
+            .expect("submodule should find object in .git/modules/<name>/lfs/objects");
+        assert_eq!(
+            fs::canonicalize(&found_sub).unwrap(),
+            fs::canonicalize(&obj5).unwrap()
         );
     }
 }
