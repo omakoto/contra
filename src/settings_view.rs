@@ -90,6 +90,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Start comparison from launcher form",
             },
             ShortcutEntry {
+                keys: "Ctrl+? (Shift+Ctrl+/)",
+                action: "Open keyboard shortcuts reference",
+            },
+            ShortcutEntry {
                 keys: "Escape",
                 action: "Dismiss modal dialog or Settings window",
             },
@@ -376,6 +380,16 @@ impl Default for SettingsDialog {
 impl SettingsDialog {
     pub fn open(&mut self) {
         self.open = true;
+    }
+
+    pub fn open_shortcuts(&mut self) {
+        self.open = true;
+        self.active_tab = SettingsTab::Shortcuts;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_shortcuts_tab_active(&self) -> bool {
+        self.active_tab == SettingsTab::Shortcuts
     }
 
     pub fn font_error(&self, slot: FontSlot) -> Option<&str> {

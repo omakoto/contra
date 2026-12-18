@@ -875,6 +875,7 @@ impl ContraApp {
             CloseTab,
             ToggleFullscreen,
             ToggleMaximize,
+            OpenShortcuts,
             StepTab(isize),
             MoveTab(isize),
             SelectTab(usize),
@@ -893,6 +894,9 @@ impl ContraApp {
             (CMD, Key::W, WinAction::CloseTab),
             (NONE, Key::F11, WinAction::ToggleFullscreen),
             (ALT, Key::X, WinAction::ToggleMaximize),
+            (CMD_SHIFT, Key::Slash, WinAction::OpenShortcuts),
+            (CMD_SHIFT, Key::Questionmark, WinAction::OpenShortcuts),
+            (CMD, Key::Questionmark, WinAction::OpenShortcuts),
             (CMD_ALT, Key::PageUp, WinAction::StepTab(-1)),
             (CMD_ALT, Key::PageDown, WinAction::StepTab(1)),
             (CMD, Key::PageUp, WinAction::StepTab(-1)),
@@ -941,6 +945,19 @@ impl ContraApp {
                     self.is_maximized = !current;
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+            }
+            Some(WinAction::OpenShortcuts) => {
+                // Surrender background widget focus and dismiss any popup so typing
+                // cannot mutate a background editor behind Settings and Escape closes
+                // Settings on the first press.
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                    m.close_popup();
+                });
+                self.font_catalog.retry_if_failed(ctx);
+                self.settings_dialog.open_shortcuts();
             }
             Some(WinAction::StepTab(delta)) if !self.tabs.is_empty() => {
                 let max_idx = self.tabs.len().saturating_sub(1) as isize;
@@ -2098,6 +2115,32 @@ mod tests {
         assert!(!app.is_fullscreen);
         assert!(app.is_maximized);
 
+        // Ctrl+? (Shift+Ctrl+/) opens Settings directly on the Shortcuts tab; plain Ctrl+/ does not.
+        let cmd_shift = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        assert!(!app.settings_dialog.open);
+        send(&ctx, &mut app, Modifiers::COMMAND, Key::Slash);
+        assert!(!app.settings_dialog.open);
+
+        for (mods, key) in [
+            (cmd_shift, Key::Slash),
+            (cmd_shift, Key::Questionmark),
+            (Modifiers::COMMAND, Key::Questionmark),
+        ] {
+            app.settings_dialog = SettingsDialog::default();
+            send(&ctx, &mut app, mods, key);
+            assert!(app.settings_dialog.open);
+            assert!(app.settings_dialog.is_shortcuts_tab_active());
+        }
+
+        // Pressing Shift+Ctrl+/ while Settings is open on another tab switches to Shortcuts.
+        app.settings_dialog = SettingsDialog::default();
+        app.settings_dialog.open();
+        assert!(!app.settings_dialog.is_shortcuts_tab_active());
+        send(&ctx, &mut app, cmd_shift, Key::Slash);
+        assert!(app.settings_dialog.open);
+        assert!(app.settings_dialog.is_shortcuts_tab_active());
+        app.settings_dialog.open = false;
+
         // Escape dismisses the unsaved-changes confirmation dialog.
         app.pending_quit = true;
         assert!(app.has_modal_open());
@@ -3039,5 +3082,89 @@ mod tests {
         } else {
             panic!("expected FileDiff tab");
         }
+    }
+
+    #[test]
+    fn ctrl_question_opens_shortcuts_surrenders_focus_and_closes_on_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+        std::fs::write(&left_path, "left content\n").unwrap();
+        std::fs::write(&right_path, "right content\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let loaded = LoadedSettings {
+            settings: Settings::default(),
+            load_failed: false,
+        };
+        let mut app = ContraApp::new(
+            &ctx,
+            LaunchTarget::Files {
+                paths: vec![left_path, right_path],
+                labels: vec![],
+                output: None,
+            },
+            loaded,
+            1.0,
+        );
+        let run_frame = |app: &mut ContraApp, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1000.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.update_ui(ctx);
+                },
+            );
+        };
+        let key_evt = |modifiers: Modifiers, key: Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        // Wait for background file load and let the default focused editor pane gain focus.
+        for _ in 0..40 {
+            run_frame(&mut app, vec![]);
+            if !app.tabs[0].kind.has_unsaved() && ctx.memory(|m| m.focused()).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ctx.memory(|m| m.focused()).is_some(), "editor pane should be focused");
+
+        // Shift+Ctrl+/ with companion '?' text opens Settings on Shortcuts, drops '?' and
+        // surrenders editor focus so the background buffer is not mutated.
+        let cmd_shift = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        run_frame(
+            &mut app,
+            vec![key_evt(cmd_shift, Key::Slash), egui::Event::Text("?".into())],
+        );
+        assert!(app.settings_dialog.open);
+        assert!(app.settings_dialog.is_shortcuts_tab_active());
+        assert!(!app.tabs[0].kind.has_unsaved());
+        assert!(ctx.memory(|m| m.focused()).is_none());
+
+        // Subsequent typing while Shortcuts is open must not mutate the background editor pane.
+        run_frame(&mut app, vec![egui::Event::Text("x".into())]);
+        assert!(!app.tabs[0].kind.has_unsaved());
+
+        // A single Escape closes Settings and restores focus to the active FileDiff pane.
+        run_frame(&mut app, vec![key_evt(Modifiers::NONE, Key::Escape)]);
+        assert!(!app.settings_dialog.open);
+        run_frame(&mut app, vec![]);
+        assert!(ctx.memory(|m| m.focused()).is_some());
+
+        // Ctrl+? is ignored while a modal confirmation dialog is open.
+        app.pending_quit = true;
+        run_frame(&mut app, vec![key_evt(cmd_shift, Key::Slash)]);
+        assert!(!app.settings_dialog.open);
     }
 }
