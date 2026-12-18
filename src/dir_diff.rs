@@ -143,6 +143,20 @@ pub fn spawn_dir_scan(
     right_root: PathBuf,
     options: DirCompareOptions,
 ) -> DirScanHandle {
+    spawn_dir_scan_with_notifier(
+        crate::RepaintNotifier::from_ctx(ctx),
+        left_root,
+        right_root,
+        options,
+    )
+}
+
+pub fn spawn_dir_scan_with_notifier(
+    notifier: crate::RepaintNotifier,
+    left_root: PathBuf,
+    right_root: PathBuf,
+    options: DirCompareOptions,
+) -> DirScanHandle {
     let (tx, rx) = mpsc::channel();
     let scanned = Arc::new(AtomicUsize::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -183,7 +197,7 @@ pub fn spawn_dir_scan(
                 cancelled: cancel_bg.load(Ordering::Relaxed),
             };
             let _ = tx.send(result);
-            ctx.request_repaint();
+            notifier.request_repaint();
         })
         .expect("failed to spawn directory scan thread");
 

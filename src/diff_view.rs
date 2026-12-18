@@ -156,6 +156,33 @@ impl LfsLoadMode {
     }
 }
 
+pub(crate) struct PrefetchedFileLoad {
+    rx: Receiver<Vec<LoadedPane>>,
+    cancel: Arc<LfsCancelToken>,
+}
+
+pub(crate) fn prefetch_file_load(
+    notifier: crate::RepaintNotifier,
+    specs: &[PaneSpec],
+) -> Option<PrefetchedFileLoad> {
+    let mut file_jobs = Vec::new();
+    for (index, spec) in specs.iter().enumerate() {
+        if matches!(spec.source, PaneSource::File(_) | PaneSource::GitBlob { .. }) {
+            file_jobs.push(LoadJob {
+                index,
+                source: spec.source.clone(),
+                lfs_mode: LfsLoadMode::DetectOnly,
+            });
+        }
+    }
+    if file_jobs.is_empty() {
+        None
+    } else {
+        let (rx, cancel) = spawn_file_loader_with_notifier(notifier, file_jobs);
+        Some(PrefetchedFileLoad { rx, cancel })
+    }
+}
+
 struct LoadJob {
     index: usize,
     source: PaneSource,
@@ -403,6 +430,7 @@ impl Drop for FileDiffTab {
 }
 
 impl FileDiffTab {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: &egui::Context,
@@ -415,12 +443,39 @@ impl FileDiffTab {
         filetype_mappings: &[FiletypeMappingRule],
         theme_id: ThemeId,
     ) -> Self {
+        Self::new_with_prefetched(
+            ctx,
+            id_seed,
+            title,
+            specs,
+            None,
+            prefs,
+            trim_blank_lines,
+            text_filters,
+            filetype_mappings,
+            theme_id,
+        )
+    }
+
+    pub(crate) fn new_with_prefetched(
+        ctx: &egui::Context,
+        id_seed: u64,
+        title: String,
+        specs: Vec<PaneSpec>,
+        prefetched_load: Option<PrefetchedFileLoad>,
+        prefs: &FileDiffSettings,
+        trim_blank_lines: bool,
+        text_filters: Vec<TextFilterRule>,
+        filetype_mappings: &[FiletypeMappingRule],
+        theme_id: ThemeId,
+    ) -> Self {
         let pane_count = specs.len();
         let compiled_filetype_mappings = CompiledFiletypeMappings::compile(filetype_mappings);
         let mut panes = Vec::with_capacity(pane_count);
         let mut sources = Vec::with_capacity(pane_count);
         let mut file_jobs = Vec::new();
 
+        let has_prefetched = prefetched_load.is_some();
         for (index, spec) in specs.into_iter().enumerate() {
             let initial_ro = matches!(
                 spec.source,
@@ -440,12 +495,14 @@ impl FileDiffTab {
                         pane.set_syntax_hint(Some(syntax_hint.clone()));
                     }
                     pane.loading = true;
-                    sources.push(Some(src.clone()));
-                    file_jobs.push(LoadJob {
-                        index,
-                        source: src,
-                        lfs_mode: LfsLoadMode::DetectOnly,
-                    });
+                    if !has_prefetched {
+                        file_jobs.push(LoadJob {
+                            index,
+                            source: src.clone(),
+                            lfs_mode: LfsLoadMode::DetectOnly,
+                        });
+                    }
+                    sources.push(Some(src));
                 }
                 PaneSource::Empty { notice, read_only } => {
                     pane.read_only = read_only;
@@ -461,7 +518,9 @@ impl FileDiffTab {
             panes.push(pane);
         }
 
-        let (loader_rx, loader_cancel) = if file_jobs.is_empty() {
+        let (loader_rx, loader_cancel) = if let Some(prefetched) = prefetched_load {
+            (Some(prefetched.rx), Some(prefetched.cancel))
+        } else if file_jobs.is_empty() {
             (None, None)
         } else {
             let (rx, cancel) = spawn_file_loader(ctx.clone(), file_jobs);
@@ -2088,6 +2147,13 @@ impl FileDiffTab {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_rendered_syntax_highlight(&self) -> Option<bool> {
+        self.panes
+            .first()
+            .map(EditorPane::last_rendered_syntax_highlight)
+    }
+
     pub fn is_ui_toolbar_open(&self) -> bool {
         self.ui_toolbar_open
     }
@@ -2474,7 +2540,9 @@ impl FileDiffTab {
         let mut opts = base;
         opts.wrap_lines = *appearance.wrap_lines;
         opts.wrap_width = *appearance.wrap_width;
-        opts.syntax_highlight = *appearance.syntax_highlight;
+        // Preserve caller-side suppression (such as Frame 0 startup deferral) while
+        // still letting the toolbar checkbox toggle the user's setting live.
+        opts.syntax_highlight = base.syntax_highlight && *appearance.syntax_highlight;
         if opts.wrap_lines && *appearance.wrap_to_window {
             let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
             let scrollbar_reserve = if ui.spacing().scroll.floating {
@@ -4589,6 +4657,13 @@ fn spawn_file_loader(
     ctx: egui::Context,
     jobs: Vec<LoadJob>,
 ) -> (Receiver<Vec<LoadedPane>>, Arc<LfsCancelToken>) {
+    spawn_file_loader_with_notifier(crate::RepaintNotifier::from_ctx(ctx), jobs)
+}
+
+fn spawn_file_loader_with_notifier(
+    notifier: crate::RepaintNotifier,
+    jobs: Vec<LoadJob>,
+) -> (Receiver<Vec<LoadedPane>>, Arc<LfsCancelToken>) {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(LfsCancelToken::new());
     let worker_cancel = Arc::clone(&cancel);
@@ -4623,7 +4698,7 @@ fn spawn_file_loader(
                 })
                 .collect();
             let _ = tx.send(results);
-            ctx.request_repaint();
+            notifier.request_repaint();
         })
         .expect("failed to spawn file loader thread");
     (rx, cancel)

@@ -100,18 +100,9 @@ impl DirDiffTab {
         prefs: &DirDiffSettings,
         file_filters: &[FileFilterRule],
     ) -> Self {
-        let ln = crate::path_display_name(&left_root);
-        let rn = crate::path_display_name(&right_root);
         let options = DirCompareOptions {
             quick_stat: prefs.quick_stat,
             file_filters: Arc::new(CompiledFileFilters::compile(file_filters)),
-        };
-        let filter = DirFilter {
-            show_same: prefs.show_same,
-            show_modified: prefs.show_modified,
-            show_left_only: prefs.show_left_only,
-            show_right_only: prefs.show_right_only,
-            query: String::new(),
         };
         let scan = spawn_dir_scan(
             ctx.clone(),
@@ -119,6 +110,26 @@ impl DirDiffTab {
             right_root.clone(),
             options.clone(),
         );
+        Self::new_with_scan(id_seed, left_root, right_root, prefs, options, scan)
+    }
+
+    pub fn new_with_scan(
+        id_seed: u64,
+        left_root: PathBuf,
+        right_root: PathBuf,
+        prefs: &DirDiffSettings,
+        options: DirCompareOptions,
+        scan: DirScanHandle,
+    ) -> Self {
+        let ln = crate::path_display_name(&left_root);
+        let rn = crate::path_display_name(&right_root);
+        let filter = DirFilter {
+            show_same: prefs.show_same,
+            show_modified: prefs.show_modified,
+            show_left_only: prefs.show_left_only,
+            show_right_only: prefs.show_right_only,
+            query: String::new(),
+        };
         Self {
             id: Id::new(("dir_diff_tab", id_seed)),
             title: format!("{ln} <> {rn}"),

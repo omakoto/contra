@@ -1,19 +1,26 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Button, CentralPanel, Key, Layout, Modifiers, RichText, ScrollArea, TextEdit,
     TopBottomPanel, Ui, Window,
 };
 
-use crate::diff_view::{DiffAppearance, FileDiffTab, PaneSource, PaneSpec};
+use crate::diff_view::{
+    prefetch_file_load, DiffAppearance, FileDiffTab, PaneSource, PaneSpec, PrefetchedFileLoad,
+};
+use crate::dir_diff::{spawn_dir_scan_with_notifier, DirCompareOptions, DirScanHandle};
 use crate::dir_view::{DirDiffTab, DirOpenAction};
 use crate::editor_pane::EditorViewOptions;
 use crate::filters::{
-    active_file_filter_patterns, active_text_filter_patterns, FileFilterRule, TextFilterRule,
+    active_file_filter_patterns, active_text_filter_patterns, CompiledFileFilters, FileFilterRule,
+    TextFilterRule,
 };
 use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState};
 use crate::git_vcs::{
-    find_repo_root, git_blob_spec, repo_relative_path, GitDiffRequest, GitEntry, GitSide,
+    find_repo_root, git_blob_spec, repo_relative_path, spawn_deferred_git_diff_scan,
+    spawn_git_scan_with_notifier, GitDiffCliSpec, GitDiffRequest, GitEntry, GitScanResult, GitSide,
     GitStatusKind,
 };
 use crate::settings::{
@@ -38,13 +45,137 @@ pub enum LaunchTarget {
         right: PathBuf,
     },
     GitRepo(PathBuf),
+    #[cfg(test)]
     GitDiff(GitDiffRequest),
+    GitDiffDeferred(GitDiffCliSpec),
     GitFile {
         repo_root: PathBuf,
         rel_path: PathBuf,
         abs_path: PathBuf,
         label: Option<String>,
     },
+}
+
+/// Background work started before `eframe::run_native()` so file loading,
+/// directory/Git scanning, and Wayland DPI detection overlap with window and
+/// OpenGL initialization.
+pub struct StartupPrefetch {
+    notifier: crate::RepaintNotifier,
+    pub(crate) dpi: crate::dpi::PrefetchedScale,
+    work: PrefetchedTargetWork,
+}
+
+enum PrefetchedTargetWork {
+    None,
+    FileLoad {
+        title: String,
+        specs: Vec<PaneSpec>,
+        load: Option<PrefetchedFileLoad>,
+        fixed_window_title: bool,
+    },
+    DirScan {
+        options: DirCompareOptions,
+        handle: DirScanHandle,
+    },
+    GitScan {
+        request: GitDiffRequest,
+        pending_cli: Option<GitDiffCliSpec>,
+        rx: Receiver<GitScanResult>,
+    },
+}
+
+impl StartupPrefetch {
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self {
+            notifier: crate::RepaintNotifier::new(),
+            dpi: crate::dpi::PrefetchedScale::default(),
+            work: PrefetchedTargetWork::None,
+        }
+    }
+
+    pub fn start(target: &LaunchTarget, settings: &Settings, may_use_wayland: bool) -> Self {
+        let notifier = crate::RepaintNotifier::new();
+        let dpi = crate::dpi::spawn_wayland_scale_prefetch(may_use_wayland);
+        let work = match target {
+            LaunchTarget::Empty => PrefetchedTargetWork::None,
+            LaunchTarget::Files {
+                paths,
+                labels,
+                output,
+            } => {
+                let (title, specs) = build_file_pane_specs(paths, labels, output.as_ref());
+                let load = prefetch_file_load(notifier.clone(), &specs);
+                PrefetchedTargetWork::FileLoad {
+                    title,
+                    specs,
+                    load,
+                    fixed_window_title: false,
+                }
+            }
+            LaunchTarget::GitFile {
+                repo_root,
+                rel_path,
+                abs_path,
+                label,
+            } => {
+                let (title, specs) =
+                    build_git_file_pane_specs(repo_root, rel_path, abs_path, label.as_deref());
+                let load = prefetch_file_load(notifier.clone(), &specs);
+                PrefetchedTargetWork::FileLoad {
+                    title,
+                    specs,
+                    load,
+                    fixed_window_title: true,
+                }
+            }
+            LaunchTarget::Dirs { left, right } => {
+                let options = DirCompareOptions {
+                    quick_stat: settings.dir_diff.quick_stat,
+                    file_filters: Arc::new(CompiledFileFilters::compile(&settings.file_filters)),
+                };
+                let handle = spawn_dir_scan_with_notifier(
+                    notifier.clone(),
+                    left.clone(),
+                    right.clone(),
+                    options.clone(),
+                );
+                PrefetchedTargetWork::DirScan { options, handle }
+            }
+            LaunchTarget::GitRepo(root) => {
+                let request = GitDiffRequest::status(root.clone());
+                let rx = spawn_git_scan_with_notifier(notifier.clone(), request.clone());
+                PrefetchedTargetWork::GitScan {
+                    request,
+                    pending_cli: None,
+                    rx,
+                }
+            }
+            #[cfg(test)]
+            LaunchTarget::GitDiff(request) => {
+                let rx = spawn_git_scan_with_notifier(notifier.clone(), request.clone());
+                PrefetchedTargetWork::GitScan {
+                    request: request.clone(),
+                    pending_cli: None,
+                    rx,
+                }
+            }
+            LaunchTarget::GitDiffDeferred(spec) => {
+                let request = spec.placeholder_request();
+                let rx = spawn_deferred_git_diff_scan(notifier.clone(), spec.clone());
+                PrefetchedTargetWork::GitScan {
+                    request,
+                    pending_cli: Some(spec.clone()),
+                    rx,
+                }
+            }
+        };
+        Self {
+            notifier,
+            dpi,
+            work,
+        }
+    }
 }
 
 impl LaunchTarget {
@@ -123,7 +254,9 @@ impl LaunchTarget {
             Self::GitRepo(root) | Self::GitFile { repo_root: root, .. } => {
                 Some(normalize_path(root, cwd))
             }
+            #[cfg(test)]
             Self::GitDiff(req) => Some(normalize_path(&req.repo_root, cwd)),
+            Self::GitDiffDeferred(spec) => Some(normalize_path(&spec.initial_repo_root(), cwd)),
         };
         format_window_title(dir.as_deref(), home)
     }
@@ -250,15 +383,28 @@ pub struct ContraApp {
     is_fullscreen: bool,
     is_maximized: bool,
     last_window_title: String,
+    has_presented_first_frame: bool,
 }
 
 impl ContraApp {
+    #[cfg(test)]
     pub fn new(
         ctx: &egui::Context,
         initial: LaunchTarget,
         loaded: LoadedSettings,
         base_scale: f32,
     ) -> Self {
+        Self::new_with_prefetch(ctx, initial, loaded, base_scale, StartupPrefetch::empty())
+    }
+
+    pub fn new_with_prefetch(
+        ctx: &egui::Context,
+        initial: LaunchTarget,
+        loaded: LoadedSettings,
+        base_scale: f32,
+        prefetch: StartupPrefetch,
+    ) -> Self {
+        prefetch.notifier.attach(ctx.clone());
         let base_scale = if base_scale.is_finite() && base_scale > 0.0 {
             base_scale.clamp(MIN_EFFECTIVE_ZOOM, MAX_EFFECTIVE_ZOOM)
         } else {
@@ -323,8 +469,9 @@ impl ContraApp {
             is_fullscreen: false,
             is_maximized: false,
             last_window_title: String::new(),
+            has_presented_first_frame: false,
         };
-        app.open_target(ctx, initial);
+        app.open_target_with_prefetch(ctx, initial, prefetch.work);
         app.last_window_title = app.active_window_title().to_owned();
         app
     }
@@ -367,11 +514,23 @@ impl ContraApp {
         title: String,
         specs: Vec<PaneSpec>,
     ) -> FileDiffTab {
-        FileDiffTab::new(
+        self.new_file_diff_tab_with_prefetched(ctx, id, title, specs, None)
+    }
+
+    fn new_file_diff_tab_with_prefetched(
+        &self,
+        ctx: &egui::Context,
+        id: u64,
+        title: String,
+        specs: Vec<PaneSpec>,
+        prefetched_load: Option<PrefetchedFileLoad>,
+    ) -> FileDiffTab {
+        FileDiffTab::new_with_prefetched(
             ctx,
             id,
             title,
             specs,
+            prefetched_load,
             &self.settings.file_diff,
             self.settings.trim_blank_lines,
             self.settings.text_filters.clone(),
@@ -517,56 +676,77 @@ impl ContraApp {
     }
 
     fn open_target(&mut self, ctx: &egui::Context, target: LaunchTarget) {
+        self.open_target_with_prefetch(ctx, target, PrefetchedTargetWork::None);
+    }
+
+    fn open_target_with_prefetch(
+        &mut self,
+        ctx: &egui::Context,
+        target: LaunchTarget,
+        prefetched: PrefetchedTargetWork,
+    ) {
         let id = self.alloc_id();
         let window_title = target.window_title();
-        match target {
-            LaunchTarget::Empty => {
+        match (target, prefetched) {
+            (
+                LaunchTarget::Files { .. } | LaunchTarget::GitFile { .. },
+                PrefetchedTargetWork::FileLoad {
+                    title,
+                    specs,
+                    load,
+                    fixed_window_title,
+                },
+            ) => {
+                let tab = self.new_file_diff_tab_with_prefetched(ctx, id, title, specs, load);
+                self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, fixed_window_title);
+            }
+            (
+                LaunchTarget::Dirs { left, right },
+                PrefetchedTargetWork::DirScan { options, handle },
+            ) => {
+                let tab = DirDiffTab::new_with_scan(
+                    id,
+                    left,
+                    right,
+                    &self.settings.dir_diff,
+                    options,
+                    handle,
+                );
+                self.push_tab(id, Tab::DirDiff(Box::new(tab)), window_title, true);
+            }
+            (
+                _,
+                PrefetchedTargetWork::GitScan {
+                    request,
+                    pending_cli,
+                    rx,
+                },
+            ) => {
+                let tab = GitVcsTab::new_with_scan(
+                    id,
+                    request,
+                    pending_cli,
+                    rx,
+                    &self.settings.git_vcs,
+                );
+                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+            }
+            (LaunchTarget::Empty, _) => {
                 self.push_tab(id, Tab::Launcher(LauncherState::default()), window_title, true)
             }
-            LaunchTarget::Files {
-                paths,
-                labels,
-                output,
-            } => {
-                let count = paths.len();
-                let mut specs = Vec::with_capacity(count);
-                let mut names = Vec::with_capacity(count);
-                for (i, path) in paths.into_iter().enumerate() {
-                    let label = labels
-                        .get(i)
-                        .cloned()
-                        .unwrap_or_else(|| crate::path_display_name(&path));
-                    names.push(label.clone());
-                    let save_path = if count == 3 && i == 1 {
-                        output.clone().or_else(|| Some(path.clone()))
-                    } else if count == 2 && i == 1 && output.is_some() {
-                        output.clone()
-                    } else {
-                        Some(path.clone())
-                    };
-                    let (source, reload_source) = match std::fs::metadata(&path) {
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
-                            PaneSource::Empty {
-                                notice: Some(format!("New file (does not exist yet): {}", path.display())),
-                                read_only: false,
-                            },
-                            Some(PaneSource::File(path.clone())),
-                        ),
-                        _ => (PaneSource::File(path.clone()), None),
-                    };
-                    specs.push(PaneSpec {
-                        label,
-                        path: Some(path),
-                        save_path,
-                        source,
-                        reload_source,
-                    });
-                }
-                let title = names.join(" | ");
+            (
+                LaunchTarget::Files {
+                    paths,
+                    labels,
+                    output,
+                },
+                _,
+            ) => {
+                let (title, specs) = build_file_pane_specs(&paths, &labels, output.as_ref());
                 let tab = self.new_file_diff_tab(ctx, id, title, specs);
                 self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, false);
             }
-            LaunchTarget::Dirs { left, right } => {
+            (LaunchTarget::Dirs { left, right }, _) => {
                 let tab = DirDiffTab::new(
                     ctx,
                     id,
@@ -577,46 +757,43 @@ impl ContraApp {
                 );
                 self.push_tab(id, Tab::DirDiff(Box::new(tab)), window_title, true);
             }
-            LaunchTarget::GitRepo(root) => {
+            (LaunchTarget::GitRepo(root), _) => {
                 let req = GitDiffRequest::status(root);
                 let tab = GitVcsTab::new(ctx, id, req, &self.settings.git_vcs);
                 self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
             }
-            LaunchTarget::GitDiff(request) => {
+            #[cfg(test)]
+            (LaunchTarget::GitDiff(request), _) => {
                 let tab = GitVcsTab::new(ctx, id, request, &self.settings.git_vcs);
                 self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
             }
-            LaunchTarget::GitFile {
-                repo_root,
-                rel_path,
-                abs_path,
-                label,
-            } => {
-                let rel_display = rel_path.display().to_string();
-                let right_label = label.unwrap_or_else(|| rel_display.clone());
-                let specs = vec![
-                    PaneSpec {
-                        label: format!("HEAD:{rel_display}"),
-                        path: None,
-                        save_path: None,
-                        source: PaneSource::GitBlob {
-                            repo_root,
-                            spec: git_blob_spec("HEAD:", &rel_path),
-                            syntax_hint: abs_path.clone(),
-                            missing_notice: "File does not exist in HEAD.".into(),
-                            worktree_match: None,
-                        },
-                        reload_source: None,
-                    },
-                    PaneSpec {
-                        label: right_label,
-                        path: Some(abs_path.clone()),
-                        save_path: Some(abs_path.clone()),
-                        source: PaneSource::File(abs_path),
-                        reload_source: None,
-                    },
-                ];
-                let tab = self.new_file_diff_tab(ctx, id, format!("HEAD <> {rel_display}"), specs);
+            (LaunchTarget::GitDiffDeferred(spec), _) => {
+                let request = spec.placeholder_request();
+                let rx = spawn_deferred_git_diff_scan(
+                    crate::RepaintNotifier::from_ctx(ctx.clone()),
+                    spec.clone(),
+                );
+                let tab = GitVcsTab::new_with_scan(
+                    id,
+                    request,
+                    Some(spec),
+                    rx,
+                    &self.settings.git_vcs,
+                );
+                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+            }
+            (
+                LaunchTarget::GitFile {
+                    repo_root,
+                    rel_path,
+                    abs_path,
+                    label,
+                },
+                _,
+            ) => {
+                let (title, specs) =
+                    build_git_file_pane_specs(&repo_root, &rel_path, &abs_path, label.as_deref());
+                let tab = self.new_file_diff_tab(ctx, id, title, specs);
                 self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, true);
             }
         }
@@ -1086,6 +1263,10 @@ impl ContraApp {
         let mut git_action = None;
         let mut launched = None;
 
+        // Defer syntect highlighting on Frame 0 so the initial top-level window
+        // presents immediately without blocking on grammar compilation.
+        let defer_syntax_on_first_frame =
+            !self.has_presented_first_frame && self.settings.syntax_highlight;
         let editor_view_opts = EditorViewOptions {
             wrap_lines: self.settings.wrap_lines,
             wrap_width: self.settings.wrap_width,
@@ -1093,7 +1274,7 @@ impl ContraApp {
             tab_width: self.settings.tab_width,
             insert_spaces_for_tabs: self.settings.insert_spaces_for_tabs,
             highlight_current_line: self.settings.highlight_current_line,
-            syntax_highlight: self.settings.syntax_highlight,
+            syntax_highlight: self.settings.syntax_highlight && !defer_syntax_on_first_frame,
             show_whitespace: self.settings.show_whitespace,
         };
         let external_editor = self.settings.external_editor_config();
@@ -1143,6 +1324,7 @@ impl ContraApp {
                             )
                         }
                         Tab::GitVcs(vcs_tab) => {
+                            let was_pending = vcs_tab.has_pending_cli();
                             git_action = vcs_tab.show(
                                 ui,
                                 &mut self.settings.git_vcs,
@@ -1150,12 +1332,26 @@ impl ContraApp {
                                 self.settings.tree_font_size,
                                 &external_editor,
                                 tab_shortcuts_enabled,
-                            )
+                            );
+                            if was_pending && !vcs_tab.has_pending_cli() {
+                                entry.window_title = window_title_for_dir(vcs_tab.repo_root());
+                            }
                         }
                     }
                 }
             });
         });
+        if !self.has_presented_first_frame {
+            self.has_presented_first_frame = true;
+            if defer_syntax_on_first_frame
+                && matches!(
+                    self.tabs.get(self.active).map(|e| &e.kind),
+                    Some(Tab::FileDiff(_))
+                )
+            {
+                ctx.request_repaint();
+            }
+        }
         let ui_toolbar_is_open = matches!(
             self.tabs.get(self.active).map(|e| &e.kind),
             Some(Tab::FileDiff(file_tab)) if file_tab.is_ui_toolbar_open()
@@ -1490,6 +1686,83 @@ fn build_git_pane_spec(
             }
         }
     }
+}
+
+fn build_file_pane_specs(
+    paths: &[PathBuf],
+    labels: &[String],
+    output: Option<&PathBuf>,
+) -> (String, Vec<PaneSpec>) {
+    let count = paths.len();
+    let mut specs = Vec::with_capacity(count);
+    let mut names = Vec::with_capacity(count);
+    for (i, path) in paths.iter().enumerate() {
+        let label = labels
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| crate::path_display_name(path));
+        names.push(label.clone());
+        let save_path = if count == 3 && i == 1 {
+            output.cloned().or_else(|| Some(path.clone()))
+        } else if count == 2 && i == 1 && output.is_some() {
+            output.cloned()
+        } else {
+            Some(path.clone())
+        };
+        let (source, reload_source) = match std::fs::metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
+                PaneSource::Empty {
+                    notice: Some(format!("New file (does not exist yet): {}", path.display())),
+                    read_only: false,
+                },
+                Some(PaneSource::File(path.clone())),
+            ),
+            _ => (PaneSource::File(path.clone()), None),
+        };
+        specs.push(PaneSpec {
+            label,
+            path: Some(path.clone()),
+            save_path,
+            source,
+            reload_source,
+        });
+    }
+    (names.join(" | "), specs)
+}
+
+fn build_git_file_pane_specs(
+    repo_root: &Path,
+    rel_path: &Path,
+    abs_path: &Path,
+    label: Option<&str>,
+) -> (String, Vec<PaneSpec>) {
+    let rel_display = rel_path.display().to_string();
+    let right_label = label
+        .map(str::to_owned)
+        .unwrap_or_else(|| rel_display.clone());
+    let specs = vec![
+        PaneSpec {
+            label: format!("HEAD:{rel_display}"),
+            path: None,
+            save_path: None,
+            source: PaneSource::GitBlob {
+                repo_root: repo_root.to_path_buf(),
+                spec: git_blob_spec("HEAD:", rel_path),
+                syntax_hint: abs_path.to_path_buf(),
+                missing_notice: "File does not exist in HEAD.".into(),
+                worktree_match: None,
+            },
+            reload_source: None,
+        },
+        PaneSpec {
+            label: right_label,
+            path: Some(abs_path.to_path_buf()),
+            save_path: Some(abs_path.to_path_buf()),
+            source: PaneSource::File(abs_path.to_path_buf()),
+            reload_source: None,
+        },
+    ];
+    (format!("HEAD <> {rel_display}"), specs)
 }
 
 fn git_entry_specs(left: &GitSide, right: &GitSide, entry: &GitEntry) -> Vec<PaneSpec> {
@@ -2688,5 +2961,83 @@ mod tests {
         let compact_icon = crate::icon::find_texture_bounds(&compact_out.shapes, app_icon_id)
             .expect("Launcher icon should render at MIN_WINDOW_SIZE");
         assert!(compact_icon.left() >= 0.0 && compact_icon.right() <= min_rect.right() + 1.0);
+    }
+
+    #[test]
+    fn first_frame_defers_syntax_highlighting_and_requests_repaint_for_file_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("a.rs");
+        let right = dir.path().join("b.rs");
+        std::fs::write(&left, "fn main() { let x = 1; }\n").unwrap();
+        std::fs::write(&right, "fn main() { let x = 2; }\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let mut loaded = test_loaded_settings();
+        loaded.settings.syntax_highlight = true;
+        let mut app = ContraApp::new(
+            &ctx,
+            LaunchTarget::Files {
+                paths: vec![left, right],
+                labels: vec![],
+                output: None,
+            },
+            loaded,
+            1.0,
+        );
+        assert!(!app.has_presented_first_frame);
+
+        let before = repaints.load(std::sync::atomic::Ordering::SeqCst);
+        let run_frame = |app: &mut ContraApp| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1000.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.update_ui(ctx);
+                },
+            );
+        };
+        // Give the background loader a moment to finish before Frame 0 so Frame 0
+        // actually renders loaded panes with syntax highlighting suppressed.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        run_frame(&mut app);
+        assert!(app.has_presented_first_frame);
+        assert!(
+            repaints.load(std::sync::atomic::Ordering::SeqCst) > before,
+            "Frame 0 should request a repaint so Frame 1 applies syntax highlighting"
+        );
+        // The persisted user setting remains enabled while Frame 0 defers highlighting.
+        assert!(app.settings.syntax_highlight);
+        if let Tab::FileDiff(file_tab) = &app.tabs[0].kind {
+            assert_eq!(
+                file_tab.last_rendered_syntax_highlight(),
+                Some(false),
+                "Frame 0 must render without syntax highlighting"
+            );
+        } else {
+            panic!("expected FileDiff tab");
+        }
+
+        // Frame 1 restores syntax highlighting automatically.
+        run_frame(&mut app);
+        if let Tab::FileDiff(file_tab) = &app.tabs[0].kind {
+            assert_eq!(
+                file_tab.last_rendered_syntax_highlight(),
+                Some(true),
+                "Frame 1 must re-enable syntax highlighting"
+            );
+        } else {
+            panic!("expected FileDiff tab");
+        }
     }
 }
