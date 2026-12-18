@@ -32,6 +32,9 @@ pub const MAX_WRAP_WIDTH: usize = 1000;
 pub const DEFAULT_TAB_WIDTH: usize = 8;
 pub const MIN_TAB_WIDTH: usize = 1;
 pub const MAX_TAB_WIDTH: usize = 32;
+pub const DEFAULT_GIT_LOG_PREVIEW_HEIGHT: f32 = 210.0;
+pub const MIN_GIT_LOG_PREVIEW_HEIGHT: f32 = 80.0;
+pub const MAX_GIT_LOG_PREVIEW_HEIGHT: f32 = 1200.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -60,6 +63,7 @@ pub struct Settings {
     pub text_filters: Vec<TextFilterRule>,
     pub filetype_mappings: Vec<FiletypeMappingRule>,
     pub window_size: [f32; 2],
+    pub git_log_preview_height: f32,
     pub file_diff: FileDiffSettings,
     pub dir_diff: DirDiffSettings,
     pub git_vcs: GitVcsSettings,
@@ -92,6 +96,7 @@ impl Default for Settings {
             text_filters: default_text_filters(),
             filetype_mappings: Vec::new(),
             window_size: DEFAULT_WINDOW_SIZE,
+            git_log_preview_height: DEFAULT_GIT_LOG_PREVIEW_HEIGHT,
             file_diff: FileDiffSettings::default(),
             dir_diff: DirDiffSettings::default(),
             git_vcs: GitVcsSettings::default(),
@@ -328,6 +333,13 @@ impl Settings {
             sanitize_dim(settings.window_size[0], MIN_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[0]),
             sanitize_dim(settings.window_size[1], MIN_WINDOW_SIZE[1], DEFAULT_WINDOW_SIZE[1]),
         ];
+        settings.git_log_preview_height = if settings.git_log_preview_height.is_finite() {
+            settings
+                .git_log_preview_height
+                .clamp(MIN_GIT_LOG_PREVIEW_HEIGHT, MAX_GIT_LOG_PREVIEW_HEIGHT)
+        } else {
+            DEFAULT_GIT_LOG_PREVIEW_HEIGHT
+        };
         Ok(settings)
     }
 
@@ -359,6 +371,7 @@ impl Settings {
             text_filters,
             filetype_mappings,
             window_size,
+            git_log_preview_height,
             file_diff,
             dir_diff,
             git_vcs,
@@ -437,6 +450,9 @@ impl Settings {
             || window_size[1].to_bits() != before.window_size[1].to_bits()
         {
             self.window_size = *window_size;
+        }
+        if git_log_preview_height.to_bits() != before.git_log_preview_height.to_bits() {
+            self.git_log_preview_height = *git_log_preview_height;
         }
         self.file_diff.merge_diff(before.file_diff, *file_diff);
         self.dir_diff.merge_diff(before.dir_diff, *dir_diff);
@@ -573,6 +589,7 @@ mod tests {
                 syntax: "Python".into(),
             }],
             window_size: [1600.0, 950.0],
+            git_log_preview_height: 320.0,
             file_diff: FileDiffSettings {
                 algorithm: DiffAlgorithmChoice::Myers,
                 move_detection: MoveDetectionMode::Fuzzy,

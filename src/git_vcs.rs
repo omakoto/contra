@@ -1102,7 +1102,7 @@ pub(crate) fn git_command(dir: &Path) -> Command {
 /// Creates a `git` command with literal pathspec semantics so repository paths
 /// containing glob characters (`*`, `?`, `[...]`) or leading `:` match only exact
 /// paths, clearing conflicting inherited pathspec variables first.
-fn git_literal_command(dir: &Path) -> Command {
+pub(crate) fn git_literal_command(dir: &Path) -> Command {
     let mut cmd = git_command(dir);
     cmd.env_remove("GIT_GLOB_PATHSPECS")
         .env_remove("GIT_NOGLOB_PATHSPECS")

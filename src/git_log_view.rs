@@ -8,13 +8,17 @@ use eframe::egui::{
     Window,
 };
 
+use crate::external_editor::ExternalEditorConfig;
 use crate::fonts::{tree_font_metrics, TreeFontMetrics};
 use crate::git_log::{
     build_all_submodules_diff_request, build_diff_request_for_targets, build_header_rows,
-    spawn_git_log_preview, spawn_git_log_stream, DiffTarget, GitLogEvent, GitLogPreviewResult,
-    GitLogRow, GitLogStreamHandle, SubmoduleInfo,
+    create_private_temp_file, get_commit_message, is_commit_on_remote, list_dirty_files,
+    spawn_amend_commit_message, spawn_dirty_file_preview, spawn_git_log_preview,
+    spawn_git_log_stream, spawn_inject_files, DiffTarget, DirtyFileItem, GitLogCommit, GitLogEvent,
+    GitLogMutationResult, GitLogPreviewResult, GitLogRow, GitLogStreamHandle, SubmoduleInfo,
 };
 use crate::git_vcs::GitDiffRequest;
+use crate::settings::{MAX_GIT_LOG_PREVIEW_HEIGHT, MIN_GIT_LOG_PREVIEW_HEIGHT};
 use crate::theme::{Palette, ThemeId};
 
 pub struct GitLogOpenDiff {
@@ -25,9 +29,39 @@ struct SubmodulePickerState {
     selected: usize,
 }
 
+struct InjectModalState {
+    target_hash: String,
+    target_short: String,
+    target_subject: String,
+    files: Vec<DirtyFileItem>,
+    checked: Vec<bool>,
+    selected_idx: usize,
+    preview_generation: u64,
+    preview_loaded_idx: Option<usize>,
+    preview_text: String,
+    preview_job_cache: Option<((u64, ThemeId, u32), LayoutJob)>,
+    preview_rx: Option<Receiver<GitLogPreviewResult>>,
+}
+
+struct AmendModalState {
+    target_hash: String,
+    target_short: String,
+    target_subject: String,
+    temp_path: PathBuf,
+}
+
+impl Drop for AmendModalState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.temp_path);
+    }
+}
+
 enum RowTrigger {
     Select(usize),
     Activate(usize),
+    ToggleBase(usize),
+    Inject(usize),
+    AmendMessage(usize),
 }
 
 pub struct GitLogTab {
@@ -48,6 +82,8 @@ pub struct GitLogTab {
     error: Option<String>,
     status_message: Option<String>,
     load_handle: Option<GitLogStreamHandle>,
+    mutation_rx: Option<(String, Receiver<GitLogMutationResult>)>,
+    mutation_error: Option<String>,
     preview_generation: u64,
     preview_loaded_key: Option<String>,
     preview_text: String,
@@ -58,6 +94,8 @@ pub struct GitLogTab {
     viewport_h: f32,
     last_row_stride: Option<f32>,
     submodule_picker: Option<SubmodulePickerState>,
+    inject_modal: Option<InjectModalState>,
+    amend_modal: Option<AmendModalState>,
     repo_changed: bool,
 }
 
@@ -111,6 +149,8 @@ impl GitLogTab {
             error: None,
             status_message: None,
             load_handle: Some(load_handle),
+            mutation_rx: None,
+            mutation_error: None,
             preview_generation: 0,
             preview_loaded_key: None,
             preview_text: String::new(),
@@ -121,6 +161,8 @@ impl GitLogTab {
             viewport_h: 300.0,
             last_row_stride: None,
             submodule_picker: None,
+            inject_modal: None,
+            amend_modal: None,
             repo_changed: false,
         }
     }
@@ -135,6 +177,9 @@ impl GitLogTab {
 
     pub fn has_modal_open(&self) -> bool {
         self.submodule_picker.is_some()
+            || self.inject_modal.is_some()
+            || self.amend_modal.is_some()
+            || self.mutation_error.is_some()
     }
 
     pub fn take_repo_changed(&mut self) -> bool {
@@ -165,6 +210,9 @@ impl GitLogTab {
     }
 
     fn switch_repo(&mut self, ctx: &egui::Context, new_root: PathBuf) {
+        if self.mutation_rx.is_some() {
+            return;
+        }
         self.load_handle = None;
         self.repo_root = new_root;
         self.subdir = None;
@@ -187,6 +235,9 @@ impl GitLogTab {
         self.scroll_y = 0.0;
         self.pending_scroll_to = None;
         self.submodule_picker = None;
+        self.inject_modal = None;
+        self.amend_modal = None;
+        self.mutation_error = None;
         self.repo_changed = true;
         self.load_handle = Some(spawn_git_log_stream(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
@@ -203,7 +254,30 @@ impl GitLogTab {
             .map(GitLogRow::stable_key);
     }
 
-    fn poll_background(&mut self) {
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        if let Some((_, rx)) = &self.mutation_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.mutation_rx = None;
+                    match res.outcome {
+                        Ok(msg) => {
+                            self.refresh(ctx);
+                            self.status_message = Some(msg);
+                        }
+                        Err(err) => {
+                            self.mutation_error = Some(err);
+                            self.refresh(ctx);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.mutation_rx = None;
+                    self.mutation_error = Some("Git operation worker terminated unexpectedly.".into());
+                }
+            }
+        }
+
         let mut finished = false;
         let mut events = Vec::new();
         if let Some(handle) = &self.load_handle {
@@ -443,22 +517,132 @@ impl GitLogTab {
         }
     }
 
+    fn selected_commit(&self) -> Option<&GitLogCommit> {
+        self.selected_row
+            .and_then(|i| self.rows.get(i))
+            .and_then(|r| match r {
+                GitLogRow::Commit(c) => Some(c),
+                _ => None,
+            })
+    }
+
+    fn start_inject_for_row(&mut self, idx: usize) {
+        if self.mutation_rx.is_some() {
+            return;
+        }
+        let Some(GitLogRow::Commit(commit)) = self.rows.get(idx).cloned() else {
+            self.status_message = Some("Select a commit to inject local changes into.".into());
+            return;
+        };
+        if is_commit_on_remote(&self.repo_root, &commit.full_hash) {
+            self.status_message =
+                Some("Cannot inject into commits already on remote (@{u}).".into());
+            return;
+        }
+        let files = match list_dirty_files(&self.repo_root) {
+            Ok(files) => files,
+            Err(err) => {
+                self.status_message = Some(err);
+                return;
+            }
+        };
+        if files.is_empty() {
+            self.status_message =
+                Some("Inject is only available when the worktree is dirty.".into());
+            return;
+        }
+        let default_checked = files.len() == 1;
+        let checked = vec![default_checked; files.len()];
+        self.status_message = None;
+        self.inject_modal = Some(InjectModalState {
+            target_hash: commit.full_hash,
+            target_short: commit.short_hash,
+            target_subject: commit.subject,
+            files,
+            checked,
+            selected_idx: 0,
+            preview_generation: 0,
+            preview_loaded_idx: None,
+            preview_text: String::new(),
+            preview_job_cache: None,
+            preview_rx: None,
+        });
+    }
+
+    fn start_amend_for_row(&mut self, idx: usize, external_editor: &ExternalEditorConfig) {
+        if self.mutation_rx.is_some() {
+            return;
+        }
+        let Some(GitLogRow::Commit(commit)) = self.rows.get(idx).cloned() else {
+            self.status_message = Some("Select a commit to amend its message.".into());
+            return;
+        };
+        if is_commit_on_remote(&self.repo_root, &commit.full_hash) {
+            self.status_message = Some(
+                "Cannot amend commit message of commits already on remote (@{u}).".into(),
+            );
+            return;
+        }
+        let msg = match get_commit_message(&self.repo_root, &commit.full_hash) {
+            Ok(m) => m,
+            Err(err) => {
+                self.status_message = Some(err);
+                return;
+            }
+        };
+        let mut content = msg;
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&format!(
+            "\n# Editing commit message for {} ({})\n# Lines starting with '#' will be ignored.\n# Save this file in your editor, then click Apply in contra.\n",
+            commit.short_hash, commit.subject
+        ));
+        let temp_path = match create_private_temp_file(
+            &format!("contra-commit-msg-{}", commit.short_hash),
+            &content,
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                self.status_message = Some(err);
+                return;
+            }
+        };
+        if let Err(err) = external_editor.open_file(&temp_path, 1) {
+            let _ = std::fs::remove_file(&temp_path);
+            self.status_message = Some(err);
+            return;
+        }
+        self.status_message = None;
+        self.amend_modal = Some(AmendModalState {
+            target_hash: commit.full_hash,
+            target_short: commit.short_hash,
+            target_subject: commit.subject,
+            temp_path,
+        });
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
         palette: &Palette,
         tree_font_size: f32,
+        preview_height: &mut f32,
+        external_editor: &ExternalEditorConfig,
         shortcuts_enabled: bool,
     ) -> Option<GitLogOpenDiff> {
-        self.poll_background();
+        self.poll_background(ui.ctx());
         self.ensure_preview_for_selection(ui.ctx());
 
-        if shortcuts_enabled && self.submodule_picker.is_none() && crate::refresh_shortcut_pressed(ui)
+        if shortcuts_enabled
+            && !self.has_modal_open()
+            && self.mutation_rx.is_none()
+            && crate::refresh_shortcut_pressed(ui)
         {
             self.refresh(ui.ctx());
         }
 
-        self.show_toolbar(ui, palette);
+        self.show_toolbar(ui, palette, external_editor);
 
         if let Some(err) = &self.error {
             ui.colored_label(palette.status_error, err);
@@ -467,15 +651,28 @@ impl GitLogTab {
 
         let metrics = tree_font_metrics(ui, tree_font_size);
 
-        // Resizable bottom preview pane
-        TopBottomPanel::bottom(self.id.with("preview_panel"))
+        // Resizable bottom preview pane with height persisted in Settings
+        let clamped_default =
+            preview_height.clamp(MIN_GIT_LOG_PREVIEW_HEIGHT, MAX_GIT_LOG_PREVIEW_HEIGHT);
+        let panel_resp = TopBottomPanel::bottom(self.id.with("preview_panel"))
             .resizable(true)
-            .default_height(210.0)
-            .min_height(80.0)
+            .default_height(clamped_default)
+            .min_height(MIN_GIT_LOG_PREVIEW_HEIGHT)
+            .max_height(MAX_GIT_LOG_PREVIEW_HEIGHT)
             .frame(egui::Frame::NONE.fill(palette.gutter_bg).inner_margin(6.0))
             .show_inside(ui, |ui| {
                 self.show_preview_pane(ui, palette, &metrics);
             });
+        if !ui.ctx().input(|i| i.pointer.any_down()) {
+            let actual_h = panel_resp
+                .response
+                .rect
+                .height()
+                .clamp(MIN_GIT_LOG_PREVIEW_HEIGHT, MAX_GIT_LOG_PREVIEW_HEIGHT);
+            if actual_h.is_finite() && (actual_h - *preview_height).abs() >= 1.0 {
+                *preview_height = actual_h;
+            }
+        }
 
         let trigger = self.show_commit_list(ui, palette, &metrics, shortcuts_enabled);
 
@@ -488,6 +685,18 @@ impl GitLogTab {
                     self.set_selected_row(Some(idx));
                     open_diff = self.activate_row(ui.ctx(), idx);
                 }
+                RowTrigger::ToggleBase(idx) => {
+                    self.set_selected_row(Some(idx));
+                    self.toggle_base_on_selected();
+                }
+                RowTrigger::Inject(idx) => {
+                    self.set_selected_row(Some(idx));
+                    self.start_inject_for_row(idx);
+                }
+                RowTrigger::AmendMessage(idx) => {
+                    self.set_selected_row(Some(idx));
+                    self.start_amend_for_row(idx, external_editor);
+                }
             }
         }
 
@@ -497,18 +706,52 @@ impl GitLogTab {
         open_diff
     }
 
-    fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) {
+    fn show_toolbar(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        external_editor: &ExternalEditorConfig,
+    ) {
         ui.horizontal(|ui| {
             let is_loading = self.load_handle.is_some();
+            let is_mutating = self.mutation_rx.is_some();
+            let has_commit_selected = self.selected_commit().is_some();
             if ui
-                .button("Refresh")
+                .add_enabled(!is_mutating, egui::Button::new("Refresh"))
                 .on_hover_text("Reload git log (Ctrl+R / F5)")
                 .clicked()
             {
                 self.refresh(ui.ctx());
             }
-            if is_loading {
+            if ui
+                .add_enabled(
+                    !is_mutating && has_commit_selected,
+                    egui::Button::new("Inject"),
+                )
+                .on_hover_text("Fix up selected commit with local dirty files (Ctrl+K)")
+                .clicked()
+            {
+                if let Some(idx) = self.selected_row {
+                    self.start_inject_for_row(idx);
+                }
+            }
+            if ui
+                .add_enabled(
+                    !is_mutating && has_commit_selected,
+                    egui::Button::new("Amend msg"),
+                )
+                .on_hover_text("Edit selected commit message in external editor (Ctrl+G)")
+                .clicked()
+            {
+                if let Some(idx) = self.selected_row {
+                    self.start_amend_for_row(idx, external_editor);
+                }
+            }
+            if is_loading || is_mutating {
                 ui.spinner();
+            }
+            if let Some((label, _)) = &self.mutation_rx {
+                ui.label(RichText::new(label).small().color(palette.status_modified));
             }
             ui.separator();
             let repo_label = match &self.subdir {
@@ -554,7 +797,7 @@ impl GitLogTab {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(
-                    "Enter: Open diff  |  Tab: Toggle base commit  |  Esc: Clear base  |  Ctrl+R / F5: Refresh",
+                    "Enter: Open diff  |  Tab: Toggle base  |  Ctrl+K: Inject  |  Ctrl+G: Amend msg  |  Esc: Clear base  |  Ctrl+R / F5: Refresh",
                 )
                 .small()
                 .color(palette.muted),
@@ -590,7 +833,7 @@ impl GitLogTab {
                 });
 
                 let popup_open = ui.ctx().memory(|m| m.any_popup_open());
-                if shortcuts_enabled && self.submodule_picker.is_none() && !popup_open {
+                if shortcuts_enabled && !self.has_modal_open() && !popup_open {
                     // Hold focus on the log list with Tab locked so pressing Tab toggles the base
                     // commit instead of moving focus onto toolbar buttons that Enter would click.
                     ui.memory_mut(|m| {
@@ -633,11 +876,15 @@ impl GitLogTab {
                         Enter,
                         Tab,
                         Escape,
+                        Inject,
+                        AmendMessage,
                     }
                     const LOG_BINDINGS: &[(Modifiers, Key, LogKey)] = &[
                         (Modifiers::NONE, Key::Enter, LogKey::Enter),
                         (Modifiers::NONE, Key::Tab, LogKey::Tab),
                         (Modifiers::NONE, Key::Escape, LogKey::Escape),
+                        (Modifiers::COMMAND, Key::K, LogKey::Inject),
+                        (Modifiers::COMMAND, Key::G, LogKey::AmendMessage),
                     ];
                     if let Some(action) =
                         ui.input_mut(|i| crate::consume_exact_binding(i, LOG_BINDINGS))
@@ -657,6 +904,16 @@ impl GitLogTab {
                                     self.status_message = Some("Cleared base commit.".into());
                                 } else {
                                     self.status_message = None;
+                                }
+                            }
+                            LogKey::Inject => {
+                                if let Some(idx) = self.selected_row {
+                                    trigger = Some(RowTrigger::Inject(idx));
+                                }
+                            }
+                            LogKey::AmendMessage => {
+                                if let Some(idx) = self.selected_row {
+                                    trigger = Some(RowTrigger::AmendMessage(idx));
                                 }
                             }
                         }
@@ -733,7 +990,331 @@ impl GitLogTab {
             });
     }
 
-    pub fn show_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
+    pub fn show_modal(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        tree_font_size: f32,
+        external_editor: &ExternalEditorConfig,
+    ) {
+        self.show_mutation_error_modal(ctx, palette);
+        self.show_amend_modal(ctx, palette, external_editor);
+        self.show_inject_modal(ctx, palette, tree_font_size);
+        self.show_submodule_picker_modal(ctx, palette);
+    }
+
+    fn show_mutation_error_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(err_msg) = self.mutation_error.clone() else {
+            return;
+        };
+        let mut close = ctx.input_mut(crate::escape_shortcut_pressed);
+        let mut open = !close;
+        if open {
+            Window::new("Git Operation Failed")
+                .id(self.id.with("mutation_error_modal"))
+                .collapsible(false)
+                .resizable(true)
+                .default_width(520.0)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                Label::new(RichText::new(&err_msg).color(palette.status_error))
+                                    .selectable(true)
+                                    .wrap(),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+        }
+        if close || !open {
+            self.mutation_error = None;
+        }
+    }
+
+    fn show_amend_modal(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        external_editor: &ExternalEditorConfig,
+    ) {
+        let Some(state) = self.amend_modal.take() else {
+            return;
+        };
+        let mut cancel = ctx.input_mut(crate::escape_shortcut_pressed);
+        let mut apply = false;
+        let mut reopen = false;
+        let mut open = !cancel;
+
+        if open {
+            Window::new(format!("Amend Commit Message ({})", state.target_short))
+                .id(self.id.with("amend_msg_modal"))
+                .collapsible(false)
+                .resizable(false)
+                .default_width(520.0)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(&state.target_subject).strong());
+                    ui.add_space(4.0);
+                    ui.label(
+                        "Edit the commit message in your external editor, save the file, then click Apply.",
+                    );
+                    ui.label(
+                        RichText::new(state.temp_path.display().to_string())
+                            .small()
+                            .color(palette.muted),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Apply").clicked() {
+                            apply = true;
+                        }
+                        if ui.button("Re-open Editor").clicked() {
+                            reopen = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        }
+
+        if apply {
+            match std::fs::read_to_string(&state.temp_path) {
+                Ok(raw_msg) => {
+                    let rx = spawn_amend_commit_message(
+                        crate::RepaintNotifier::from_ctx(ctx.clone()),
+                        self.repo_root.clone(),
+                        state.target_hash.clone(),
+                        raw_msg,
+                    );
+                    self.mutation_rx = Some((
+                        format!("Amending {}...", state.target_short),
+                        rx,
+                    ));
+                }
+                Err(err) => {
+                    self.status_message =
+                        Some(format!("Failed to read edited commit message: {err}"));
+                }
+            }
+            // `state` drops here and removes the temporary file.
+        } else if reopen {
+            if let Err(err) = external_editor.open_file(&state.temp_path, 1) {
+                self.status_message = Some(err);
+            }
+            self.amend_modal = Some(state);
+        } else if !cancel && open {
+            self.amend_modal = Some(state);
+        }
+    }
+
+    fn show_inject_modal(&mut self, ctx: &egui::Context, palette: &Palette, tree_font_size: f32) {
+        let Some(mut state) = self.inject_modal.take() else {
+            return;
+        };
+        if state.files.is_empty() {
+            return;
+        }
+        state.selected_idx = state.selected_idx.min(state.files.len() - 1);
+
+        if let Some(rx) = &state.preview_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    state.preview_rx = None;
+                    if res.generation == state.preview_generation {
+                        state.preview_text = res.text;
+                        state.preview_job_cache = None;
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    state.preview_rx = None;
+                }
+            }
+        }
+
+        let mut close_modal = false;
+        let mut do_inject = false;
+        let mut kb_moved = false;
+
+        if ctx.input_mut(crate::escape_shortcut_pressed) {
+            close_modal = true;
+        } else {
+            let len = state.files.len();
+            let prev = state.selected_idx;
+            ctx.input(|i| {
+                if !i.modifiers.command && !i.modifiers.alt {
+                    if i.key_pressed(Key::ArrowDown) {
+                        state.selected_idx = (state.selected_idx + 1).min(len - 1);
+                    } else if i.key_pressed(Key::ArrowUp) {
+                        state.selected_idx = state.selected_idx.saturating_sub(1);
+                    } else if i.key_pressed(Key::Home) {
+                        state.selected_idx = 0;
+                    } else if i.key_pressed(Key::End) {
+                        state.selected_idx = len - 1;
+                    }
+                }
+            });
+            kb_moved = state.selected_idx != prev;
+            const SPACE: &[(Modifiers, Key, ())] = &[(Modifiers::NONE, Key::Space, ())];
+            if ctx.input_mut(|i| crate::consume_exact_binding(i, SPACE).is_some()) {
+                state.checked[state.selected_idx] = !state.checked[state.selected_idx];
+            }
+        }
+
+        if state.preview_loaded_idx != Some(state.selected_idx) {
+            state.preview_loaded_idx = Some(state.selected_idx);
+            state.preview_generation = state.preview_generation.wrapping_add(1);
+            state.preview_text = "Loading diff preview...".into();
+            state.preview_job_cache = None;
+            state.preview_rx = Some(spawn_dirty_file_preview(
+                crate::RepaintNotifier::from_ctx(ctx.clone()),
+                state.preview_generation,
+                self.repo_root.clone(),
+                state.files[state.selected_idx].clone(),
+            ));
+        }
+
+        let checked_count = state.checked.iter().filter(|&&c| c).count();
+        let mut open = !close_modal;
+        if open {
+            Window::new(format!(
+                "Inject into {}: {}",
+                state.target_short, state.target_subject
+            ))
+            .id(self.id.with("inject_modal"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(720.0)
+            .default_height(520.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let metrics = tree_font_metrics(ui, tree_font_size);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Select dirty files to inject (Space to toggle):")
+                            .small()
+                            .color(palette.muted),
+                    );
+                    if ui.small_button("Select All").clicked() {
+                        state.checked.fill(true);
+                    }
+                    if ui.small_button("Select None").clicked() {
+                        state.checked.fill(false);
+                    }
+                });
+                ui.add_space(4.0);
+                ScrollArea::vertical()
+                    .id_salt(self.id.with("inject_files_scroll"))
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for (idx, item) in state.files.iter().enumerate() {
+                            let is_sel = idx == state.selected_idx;
+                            let row_resp = ui.horizontal(|ui| {
+                                ui.checkbox(&mut state.checked[idx], "");
+                                let badge_color = if item.is_untracked {
+                                    palette.status_added
+                                } else if item.status_xy.contains('D') {
+                                    palette.status_deleted
+                                } else {
+                                    palette.status_modified
+                                };
+                                ui.label(
+                                    RichText::new(&item.status_xy)
+                                        .font(metrics.mono_small.clone())
+                                        .color(badge_color),
+                                );
+                                let label_text = match &item.orig_path {
+                                    Some(orig) => {
+                                        format!("{} -> {}", orig.display(), item.path.display())
+                                    }
+                                    None => item.path.display().to_string(),
+                                };
+                                let resp = ui.selectable_label(is_sel, label_text);
+                                if resp.clicked() {
+                                    state.selected_idx = idx;
+                                }
+                                if is_sel && kb_moved {
+                                    resp.scroll_to_me(None);
+                                }
+                            });
+                            if row_resp.response.clicked() {
+                                state.selected_idx = idx;
+                            }
+                        }
+                    });
+
+                ui.separator();
+                let cache_key = (
+                    state.preview_generation,
+                    palette.id,
+                    metrics.mono_small.size.to_bits(),
+                );
+                let job = match &state.preview_job_cache {
+                    Some((k, job)) if *k == cache_key => job.clone(),
+                    _ => {
+                        let job = ansi_to_layout_job(
+                            &state.preview_text,
+                            &metrics.mono_small,
+                            palette,
+                        );
+                        state.preview_job_cache = Some((cache_key, job.clone()));
+                        job
+                    }
+                };
+                ScrollArea::both()
+                    .id_salt(self.id.with("inject_preview_scroll"))
+                    .max_height(220.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(Label::new(job).selectable(true).extend());
+                    });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let inject_label = format!("Inject ({checked_count})");
+                    if ui
+                        .add_enabled(checked_count > 0, egui::Button::new(inject_label))
+                        .clicked()
+                    {
+                        do_inject = true;
+                        close_modal = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close_modal = true;
+                    }
+                });
+            });
+        }
+
+        if do_inject {
+            let selected_items: Vec<DirtyFileItem> = state
+                .files
+                .into_iter()
+                .zip(state.checked)
+                .filter_map(|(item, is_checked)| is_checked.then_some(item))
+                .collect();
+            if !selected_items.is_empty() {
+                let rx = spawn_inject_files(
+                    crate::RepaintNotifier::from_ctx(ctx.clone()),
+                    self.repo_root.clone(),
+                    state.target_hash,
+                    selected_items,
+                );
+                self.mutation_rx = Some((format!("Injecting into {}...", state.target_short), rx));
+            }
+        } else if open && !close_modal {
+            self.inject_modal = Some(state);
+        }
+    }
+
+    fn show_submodule_picker_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
         let Some(mut picker) = self.submodule_picker.take() else {
             return;
         };
@@ -1124,13 +1705,37 @@ fn paint_log_row(
         painter.galley(text_pos, galley, palette.editor_text);
     }
 
-    if resp.double_clicked() {
+    let mut trig = if resp.double_clicked() {
         Some(RowTrigger::Activate(idx))
     } else if resp.clicked() {
         Some(RowTrigger::Select(idx))
     } else {
         None
+    };
+
+    if matches!(row, GitLogRow::Commit(_)) {
+        resp.context_menu(|ui| {
+            if ui.button("Open Diff (Enter)").clicked() {
+                trig = Some(RowTrigger::Activate(idx));
+                ui.close_menu();
+            }
+            if ui.button("Toggle Base Commit (Tab)").clicked() {
+                trig = Some(RowTrigger::ToggleBase(idx));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Inject Local Changes... (Ctrl+K)").clicked() {
+                trig = Some(RowTrigger::Inject(idx));
+                ui.close_menu();
+            }
+            if ui.button("Amend Commit Message... (Ctrl+G)").clicked() {
+                trig = Some(RowTrigger::AmendMessage(idx));
+                ui.close_menu();
+            }
+        });
     }
+
+    trig
 }
 
 #[cfg(test)]
