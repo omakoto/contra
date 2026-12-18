@@ -660,6 +660,11 @@ impl EditorPane {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_rendered_syntax_highlight(&self) -> bool {
+        self.cache_epoch.syntax_highlight
+    }
+
     pub fn set_buffer(
         &mut self,
         buf: TextBuffer,

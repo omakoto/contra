@@ -21,13 +21,69 @@ mod vcs_view;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use eframe::egui;
 
-use crate::app::{ContraApp, LaunchTarget};
-use crate::git_vcs::GitDiffRequest;
+use crate::app::{ContraApp, LaunchTarget, StartupPrefetch};
+use crate::git_vcs::GitDiffCliSpec;
 use crate::settings::{Settings, MIN_WINDOW_SIZE};
+
+/// Allows a background worker started before `eframe::run_native()` to wake the
+/// UI as soon as the `egui::Context` becomes available.
+#[derive(Clone, Default)]
+pub struct RepaintNotifier {
+    state: Arc<Mutex<RepaintNotifierState>>,
+}
+
+#[derive(Default)]
+struct RepaintNotifierState {
+    ctx: Option<egui::Context>,
+    pending: bool,
+}
+
+impl RepaintNotifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_ctx(ctx: egui::Context) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(RepaintNotifierState {
+                ctx: Some(ctx),
+                pending: false,
+            })),
+        }
+    }
+
+    pub fn attach(&self, ctx: egui::Context) {
+        let should_repaint = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.ctx = Some(ctx.clone());
+            std::mem::take(&mut guard.pending)
+        };
+        if should_repaint {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn request_repaint(&self) {
+        let ctx = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match &guard.ctx {
+                Some(ctx) => Some(ctx.clone()),
+                None => {
+                    guard.pending = true;
+                    None
+                }
+            }
+        };
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    }
+}
 
 pub fn path_display_name(path: &Path) -> String {
     path.file_name()
@@ -340,12 +396,10 @@ fn strip_os_prefix(arg: &OsStr, prefix: &[u8]) -> Option<OsString> {
     }
 }
 
-/// Parses `--git-diff` mode directly from raw OS arguments so hyphenated `git diff`
-/// flags (such as `-w`, `-C`, `--cached`, or `--diff-filter=M`) pass through untouched.
-/// Short `-C <DIR>` / `-C<DIR>` is treated as `contra`'s repository path flag only when
-/// it appears before `--git-diff` (matching `git -C <dir> diff -C ...`), while `--repo`
-/// is accepted anywhere before `--`.
-fn parse_git_diff_cli(args: &[OsString]) -> Result<GitDiffRequest, String> {
+/// Parses `--git-diff` mode directly from raw OS arguments without spawning `git`
+/// subprocesses, so hyphenated `git diff` flags pass through untouched and
+/// repository/revision resolution can run in the background.
+fn parse_git_diff_cli_spec(args: &[OsString]) -> Result<GitDiffCliSpec, String> {
     let mut include_untracked = false;
     let mut all_submodules = false;
     let mut no_rename_detection = false;
@@ -435,13 +489,18 @@ fn parse_git_diff_cli(args: &[OsString]) -> Result<GitDiffRequest, String> {
         }
         None => std::env::current_dir().map_err(|err| format!("Failed to determine cwd: {err}"))?,
     };
-    GitDiffRequest::from_diff_cli(
+    GitDiffCliSpec::new(
         work_dir,
         raw_diff_args,
         include_untracked,
         all_submodules,
         no_rename_detection,
     )
+}
+
+#[cfg(test)]
+fn parse_git_diff_cli(args: &[OsString]) -> Result<crate::git_vcs::GitDiffRequest, String> {
+    parse_git_diff_cli_spec(args)?.resolve()
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -474,20 +533,43 @@ fn parse_linux_backend_override(raw: &str) -> Result<Option<LinuxBackend>, ()> {
     }
 }
 
-/// Resolves the Linux display backend, defaulting to X11 on WSL when `DISPLAY`
-/// is available because WSLg's Weston Wayland compositor can drop `winit`/EGL
-/// connections at startup (`EPIPE`). `CONTRA_BACKEND=wayland|x11` overrides
-/// automatic selection.
+/// Returns `true` when `dir` (normally `/dev/dri`) contains at least one DRM
+/// GPU device node (`card*` or `renderD*`).
+#[cfg(any(test, target_os = "linux"))]
+fn dir_has_drm_gpu_device(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("card") || name.starts_with("renderD"))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn has_drm_gpu_device() -> bool {
+    dir_has_drm_gpu_device(Path::new("/dev/dri"))
+}
+
+/// Resolves the Linux display backend.
+/// - `CONTRA_BACKEND=wayland|x11` always takes precedence.
+/// - On WSL with `DISPLAY`, defaults to X11 because WSLg's Weston Wayland
+///   compositor can drop `winit`/EGL connections at startup (`EPIPE`).
+/// - On GPU-less hosts (no `/dev/dri/card*` or `renderD*`) with `DISPLAY`,
+///   defaults to X11 to avoid slower Wayland software-EGL and CSD startup.
 #[cfg(any(test, target_os = "linux"))]
 fn resolve_linux_backend(
     override_backend: Option<LinuxBackend>,
     is_wsl: impl FnOnce() -> bool,
+    has_gpu: impl FnOnce() -> bool,
     has_display: bool,
 ) -> LinuxBackend {
     if let Some(backend) = override_backend {
         return backend;
     }
-    if has_display && is_wsl() {
+    if has_display && (is_wsl() || !has_gpu()) {
         LinuxBackend::X11
     } else {
         LinuxBackend::Auto
@@ -510,7 +592,7 @@ fn is_running_in_wsl() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn build_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
+fn select_linux_backend(has_gpu: bool) -> LinuxBackend {
     let override_backend = match std::env::var_os("CONTRA_BACKEND") {
         None => None,
         Some(raw) => match raw.to_str().map(parse_linux_backend_override) {
@@ -524,11 +606,17 @@ fn build_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
             }
         },
     };
-    match resolve_linux_backend(
+    resolve_linux_backend(
         override_backend,
         is_running_in_wsl,
+        || has_gpu,
         has_non_empty_env("DISPLAY"),
-    ) {
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn build_event_loop_hook(backend: LinuxBackend) -> Option<eframe::EventLoopBuilderHook> {
+    match backend {
         LinuxBackend::Auto => None,
         LinuxBackend::X11 => Some(Box::new(|builder| {
             use winit::platform::x11::EventLoopBuilderExtX11 as _;
@@ -547,10 +635,24 @@ fn build_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    let (event_loop_builder, may_use_wayland) = {
+        let has_gpu = has_drm_gpu_device();
+        // Set before spawning any background threads so Mesa skips failing DRI2/Zink
+        // hardware probes on GPU-less hosts while still honoring explicit user overrides.
+        if !has_gpu && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() {
+            std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+        }
+        let backend = select_linux_backend(has_gpu);
+        (build_event_loop_hook(backend), backend != LinuxBackend::X11)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (event_loop_builder, may_use_wayland) = (build_event_loop_hook(), false);
+
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     let target = if is_git_diff_invocation(&raw_args) {
-        match parse_git_diff_cli(&raw_args) {
-            Ok(req) => LaunchTarget::GitDiff(req),
+        match parse_git_diff_cli_spec(&raw_args) {
+            Ok(spec) => LaunchTarget::GitDiffDeferred(spec),
             Err(err) => {
                 eprintln!("contra: {err}");
                 return ExitCode::from(2);
@@ -576,6 +678,9 @@ fn main() -> ExitCode {
     };
 
     let loaded_settings = Settings::load();
+    // Start background file/dir/git scans and Wayland DPI detection before
+    // `eframe::run_native()` so they overlap with window and OpenGL setup.
+    let mut prefetch = StartupPrefetch::start(&target, &loaded_settings.settings, may_use_wayland);
     let initial_title = target.window_title();
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id(icon::APP_ID)
@@ -587,7 +692,7 @@ fn main() -> ExitCode {
     }
     let options = eframe::NativeOptions {
         viewport,
-        event_loop_builder: build_event_loop_hook(),
+        event_loop_builder,
         ..Default::default()
     };
 
@@ -595,12 +700,14 @@ fn main() -> ExitCode {
         icon::APP_ID,
         options,
         Box::new(move |cc| {
-            let base_scale = dpi::detect_base_scale(cc);
-            Ok(Box::new(ContraApp::new(
+            let prefetched_dpi = std::mem::take(&mut prefetch.dpi);
+            let base_scale = dpi::detect_base_scale(cc, prefetched_dpi);
+            Ok(Box::new(ContraApp::new_with_prefetch(
                 &cc.egui_ctx,
                 target,
                 loaded_settings,
                 base_scale,
+                prefetch,
             )))
         }),
     ) {
@@ -863,25 +970,36 @@ mod tests {
 
         // WSL prefers X11 whenever DISPLAY is available, otherwise leaves auto selection.
         assert_eq!(
-            resolve_linux_backend(None, || true, true),
+            resolve_linux_backend(None, || true, || true, true),
             LinuxBackend::X11
         );
         assert_eq!(
-            resolve_linux_backend(None, || unreachable!("should skip WSL probe without DISPLAY"), false),
+            resolve_linux_backend(
+                None,
+                || unreachable!("should skip WSL probe without DISPLAY"),
+                || unreachable!("should skip GPU probe without DISPLAY"),
+                false
+            ),
             LinuxBackend::Auto
         );
 
-        // Non-WSL Linux leaves backend selection to winit defaults.
+        // Non-WSL Linux with a GPU leaves backend selection to winit defaults, while
+        // GPU-less hosts with DISPLAY fall back to X11 for faster software-GL startup.
         assert_eq!(
-            resolve_linux_backend(None, || false, true),
+            resolve_linux_backend(None, || false, || true, true),
             LinuxBackend::Auto
         );
+        assert_eq!(
+            resolve_linux_backend(None, || false, || false, true),
+            LinuxBackend::X11
+        );
 
-        // Explicit overrides short-circuit automatic detection regardless of DISPLAY or WSL.
+        // Explicit overrides short-circuit automatic detection regardless of DISPLAY, WSL, or GPU.
         assert_eq!(
             resolve_linux_backend(
                 Some(LinuxBackend::Wayland),
                 || unreachable!("override should skip WSL probe"),
+                || unreachable!("override should skip GPU probe"),
                 false
             ),
             LinuxBackend::Wayland
@@ -890,9 +1008,49 @@ mod tests {
             resolve_linux_backend(
                 Some(LinuxBackend::X11),
                 || unreachable!("override should skip WSL probe"),
+                || unreachable!("override should skip GPU probe"),
                 false
             ),
             LinuxBackend::X11
         );
+
+        // DRM GPU device detection recognizes card* and renderD* nodes only.
+        let dri_dir = tempfile::tempdir().unwrap();
+        assert!(!dir_has_drm_gpu_device(&dri_dir.path().join("missing")));
+        assert!(!dir_has_drm_gpu_device(dri_dir.path()));
+        std::fs::write(dri_dir.path().join("by-path"), "").unwrap();
+        assert!(!dir_has_drm_gpu_device(dri_dir.path()));
+        std::fs::write(dri_dir.path().join("renderD128"), "").unwrap();
+        assert!(dir_has_drm_gpu_device(dri_dir.path()));
+    }
+
+    #[test]
+    fn repaint_notifier_delivers_pending_and_live_repaints() {
+        let notifier = RepaintNotifier::new();
+        // A repaint requested before attach is queued until the context is attached.
+        notifier.request_repaint();
+        assert!(notifier.state.lock().unwrap().pending);
+
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        notifier.attach(ctx);
+        assert!(!notifier.state.lock().unwrap().pending);
+        assert_eq!(repaints.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Live repaints on an already-attached notifier forward directly to the context.
+        let live_ctx = egui::Context::default();
+        let live_repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let live_counter = Arc::clone(&live_repaints);
+        live_ctx.set_request_repaint_callback(move |_| {
+            live_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let live_notifier = RepaintNotifier::from_ctx(live_ctx);
+        live_notifier.request_repaint();
+        assert_eq!(live_repaints.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

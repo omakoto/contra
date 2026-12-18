@@ -230,6 +230,84 @@ pub struct GitDiffRequest {
     pub mode: GitDiffMode,
 }
 
+/// Pure-Rust `--git-diff` CLI specification validated without spawning `git`
+/// subprocesses, so repository and revision resolution can run in the background.
+#[derive(Clone, Debug)]
+pub struct GitDiffCliSpec {
+    pub work_dir: PathBuf,
+    pub raw_diff_args: Vec<OsString>,
+    pub include_untracked: bool,
+    pub all_submodules: bool,
+    pub no_rename_detection: bool,
+}
+
+impl GitDiffCliSpec {
+    pub fn new(
+        work_dir: PathBuf,
+        raw_diff_args: Vec<OsString>,
+        include_untracked: bool,
+        all_submodules: bool,
+        no_rename_detection: bool,
+    ) -> Result<Self, String> {
+        validate_git_diff_args(&raw_diff_args)?;
+        Ok(Self {
+            work_dir,
+            raw_diff_args,
+            include_untracked,
+            all_submodules,
+            no_rename_detection,
+        })
+    }
+
+    /// Best-effort repository root found via a fast `.git` ancestor walk without
+    /// spawning `git`, falling back to `work_dir` for the initial window title.
+    pub fn initial_repo_root(&self) -> PathBuf {
+        find_repo_root_fast(&self.work_dir).unwrap_or_else(|| self.work_dir.clone())
+    }
+
+    /// Placeholder request used while the background thread resolves revisions
+    /// and runs the initial scan.
+    pub fn placeholder_request(&self) -> GitDiffRequest {
+        let repo_root = self.initial_repo_root();
+        if self.all_submodules {
+            GitDiffRequest {
+                repo_root,
+                left: GitSide::Tree {
+                    rev: "HEAD".into(),
+                    label: "HEAD".into(),
+                },
+                right: GitSide::Worktree,
+                mode: GitDiffMode::AllSubmodules {
+                    no_rename_detection: self.no_rename_detection,
+                },
+            }
+        } else {
+            GitDiffRequest {
+                repo_root,
+                left: GitSide::Index,
+                right: GitSide::Worktree,
+                mode: GitDiffMode::Diff {
+                    work_dir: self.work_dir.clone(),
+                    raw_diff_args: self.raw_diff_args.clone(),
+                    pathspecs: Vec::new(),
+                    include_untracked: self.include_untracked,
+                    no_rename_detection: self.no_rename_detection,
+                },
+            }
+        }
+    }
+
+    pub fn resolve(&self) -> Result<GitDiffRequest, String> {
+        GitDiffRequest::from_diff_cli(
+            self.work_dir.clone(),
+            self.raw_diff_args.clone(),
+            self.include_untracked,
+            self.all_submodules,
+            self.no_rename_detection,
+        )
+    }
+}
+
 impl GitDiffRequest {
     pub fn status(repo_root: PathBuf) -> Self {
         Self {
@@ -1059,12 +1137,48 @@ fn chunk_paths_for_argv<'a>(paths: &'a [&'a Path]) -> Vec<&'a [&'a Path]> {
 }
 
 pub struct GitScanResult {
+    pub resolved_request: Option<GitDiffRequest>,
     pub entries: Result<Vec<GitEntry>, String>,
     pub header_summary: Option<String>,
     pub elapsed_ms: f32,
 }
 
+/// Fast pure-Rust repository root lookup that walks ancestors for a `.git`
+/// directory or gitfile without spawning a `git` subprocess. Returns `None`
+/// when Git path overrides (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_CEILING_DIRECTORIES`)
+/// are active, when `path` is inside `.git`, or when no `.git` marker is found.
+pub fn find_repo_root_fast(path: &Path) -> Option<PathBuf> {
+    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"] {
+        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+    }
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    };
+    let canon = dir.canonicalize().ok()?;
+    if canon
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(name) if name == ".git"))
+    {
+        return None;
+    }
+    for ancestor in canon.ancestors() {
+        if ancestor.join(".git").exists() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
 pub fn find_repo_root(path: &Path) -> Result<PathBuf, String> {
+    if let Some(root) = find_repo_root_fast(path) {
+        return Ok(root);
+    }
     let dir = if path.is_dir() {
         path
     } else {
@@ -1124,6 +1238,13 @@ pub fn repo_relative_path(repo_root: &Path, file_path: &Path) -> Result<PathBuf,
 }
 
 pub fn spawn_git_scan(ctx: egui::Context, request: GitDiffRequest) -> Receiver<GitScanResult> {
+    spawn_git_scan_with_notifier(crate::RepaintNotifier::from_ctx(ctx), request)
+}
+
+pub fn spawn_git_scan_with_notifier(
+    notifier: crate::RepaintNotifier,
+    request: GitDiffRequest,
+) -> Receiver<GitScanResult> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("contra-git-scan".into())
@@ -1132,13 +1253,50 @@ pub fn spawn_git_scan(ctx: egui::Context, request: GitDiffRequest) -> Receiver<G
             let header_summary = resolve_header_summary(&request);
             let entries = run_git_scan(&request);
             let _ = tx.send(GitScanResult {
+                resolved_request: None,
                 entries,
                 header_summary,
                 elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
             });
-            ctx.request_repaint();
+            notifier.request_repaint();
         })
         .expect("failed to spawn git scan thread");
+    rx
+}
+
+/// Resolves a `--git-diff` CLI specification and runs the scan on a single
+/// background thread so `git rev-parse` / `merge-base` never block window startup.
+pub fn spawn_deferred_git_diff_scan(
+    notifier: crate::RepaintNotifier,
+    spec: GitDiffCliSpec,
+) -> Receiver<GitScanResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("contra-git-scan".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let result = match spec.resolve() {
+                Ok(request) => {
+                    let header_summary = resolve_header_summary(&request);
+                    let entries = run_git_scan(&request);
+                    GitScanResult {
+                        resolved_request: Some(request),
+                        entries,
+                        header_summary,
+                        elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                    }
+                }
+                Err(err) => GitScanResult {
+                    resolved_request: None,
+                    entries: Err(err),
+                    header_summary: None,
+                    elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                },
+            };
+            let _ = tx.send(result);
+            notifier.request_repaint();
+        })
+        .expect("failed to spawn deferred git scan thread");
     rx
 }
 
@@ -3885,5 +4043,61 @@ mod tests {
                 t0.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn find_repo_root_fast_and_deferred_git_diff_scan_work() {
+        let repo = init_temp_repo();
+        let nested = repo.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("hello.txt");
+        std::fs::write(&file, "v1\n").unwrap();
+        run_git(repo.path(), &["add", "a/b/hello.txt"]);
+        run_git(repo.path(), &["commit", "-q", "-m", "c1"]);
+        std::fs::write(&file, "v2\n").unwrap();
+        run_git(repo.path(), &["add", "a/b/hello.txt"]);
+        run_git(repo.path(), &["commit", "-q", "-m", "c2"]);
+
+        let expected = repo.path().canonicalize().unwrap();
+        assert_eq!(find_repo_root_fast(repo.path()), Some(expected.clone()));
+        assert_eq!(find_repo_root_fast(&nested), Some(expected.clone()));
+        assert_eq!(find_repo_root_fast(&file), Some(expected.clone()));
+        // Inside `.git` itself must return None so callers fall back to `git rev-parse`.
+        assert_eq!(find_repo_root_fast(&repo.path().join(".git")), None);
+
+        let non_repo = tempfile::tempdir().unwrap();
+        assert_eq!(find_repo_root_fast(non_repo.path()), None);
+
+        // Deferred `--git-diff` resolves revisions and scans on the background thread.
+        let spec = GitDiffCliSpec::new(
+            nested,
+            vec![OsString::from("HEAD^..HEAD")],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let rx = spawn_deferred_git_diff_scan(crate::RepaintNotifier::new(), spec);
+        let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let resolved = result.resolved_request.expect("resolved request");
+        assert_eq!(resolved.left.label(), "HEAD^");
+        assert_eq!(resolved.right.label(), "HEAD");
+        let entries = result.entries.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, PathBuf::from("a/b/hello.txt"));
+
+        // Invalid `--git-diff` combinations report their error via the scan result.
+        let bad_spec = GitDiffCliSpec::new(
+            repo.path().to_path_buf(),
+            vec![OsString::from("--cached"), OsString::from("HEAD^..HEAD")],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let bad_rx = spawn_deferred_git_diff_scan(crate::RepaintNotifier::new(), bad_spec);
+        let bad_result = bad_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(bad_result.resolved_request.is_none());
+        assert!(bad_result.entries.is_err());
     }
 }

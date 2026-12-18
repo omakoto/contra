@@ -2,8 +2,55 @@
 use std::env;
 #[cfg(all(unix, not(target_os = "macos")))]
 use std::process::Command;
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::thread;
 
 use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
+
+/// Background GNOME Wayland text-scaling query started before `eframe::run_native()`
+/// so the `gsettings` subprocess overlaps with window and OpenGL initialization.
+pub struct PrefetchedScale {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    handle: Option<thread::JoinHandle<Option<f32>>>,
+}
+
+impl Default for PrefetchedScale {
+    fn default() -> Self {
+        Self {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            handle: None,
+        }
+    }
+}
+
+/// Spawns the GNOME `text-scaling-factor` query on a background thread when the
+/// session may run on Wayland under GNOME. On X11, non-GNOME desktops, or
+/// non-Unix platforms, this is a no-op.
+pub fn spawn_wayland_scale_prefetch(may_use_wayland: bool) -> PrefetchedScale {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if !may_use_wayland
+            || !env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        {
+            return PrefetchedScale { handle: None };
+        }
+        let xdg_current = env::var("XDG_CURRENT_DESKTOP").ok();
+        let xdg_session = env::var("XDG_SESSION_DESKTOP").ok();
+        if !desktop_allows_gnome_settings(xdg_current.as_deref(), xdg_session.as_deref()) {
+            return PrefetchedScale { handle: None };
+        }
+        let handle = thread::Builder::new()
+            .name("contra-dpi-detect".into())
+            .spawn(|| query_gsettings_text_scale().or_else(query_portal_text_scale))
+            .ok();
+        PrefetchedScale { handle }
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        let _ = may_use_wayland;
+        PrefetchedScale {}
+    }
+}
 
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 const MIN_GNOME_TEXT_SCALE: f32 = 0.5;
@@ -17,10 +64,16 @@ const MAX_GNOME_TEXT_SCALE: f32 = 3.0;
 /// `Xft/DPI` / `Xft.dpi`, which GNOME sets to `96 * monitor_scale * text_scaling_factor`.
 /// On Wayland, `winit` only receives the compositor's output/fractional surface scale,
 /// so `text-scaling-factor` must be layered on top via `egui`'s `zoom_factor`.
-pub fn detect_base_scale(cc: &eframe::CreationContext<'_>) -> f32 {
+pub fn detect_base_scale(cc: &eframe::CreationContext<'_>, prefetched: PrefetchedScale) -> f32 {
     if !is_wayland_display(cc) {
         return 1.0;
     }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(handle) = prefetched.handle {
+        return handle.join().ok().flatten().unwrap_or(1.0);
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let _ = prefetched;
     detect_gnome_text_scaling_factor().unwrap_or(1.0)
 }
 

@@ -13,8 +13,9 @@ use crate::fonts::{tree_arrow_width, tree_font_metrics, TreeFontMetrics};
 use crate::git_vcs::{
     any_matching_dir_entry, build_git_tree, collect_all_git_dir_paths,
     collect_initial_expanded_dirs, collect_matching_dir_entries, delete_worktree_entries,
-    flatten_git_tree, revert_entries, spawn_git_scan, FlatGitRow, GitDiffMode, GitDiffRequest,
-    GitEntry, GitScanResult, GitSide, GitStatusKind, GitTreeFilter, GitTreeNode,
+    flatten_git_tree, revert_entries, spawn_deferred_git_diff_scan, spawn_git_scan, FlatGitRow,
+    GitDiffCliSpec, GitDiffMode, GitDiffRequest, GitEntry, GitScanResult, GitSide, GitStatusKind,
+    GitTreeFilter, GitTreeNode,
 };
 use crate::settings::GitVcsSettings;
 use crate::theme::Palette;
@@ -76,6 +77,7 @@ pub struct GitVcsTab {
     id: Id,
     title: String,
     request: GitDiffRequest,
+    pending_cli: Option<GitDiffCliSpec>,
     header_summary: Option<String>,
     entries: Vec<GitEntry>,
     tree: Vec<GitTreeNode>,
@@ -107,12 +109,27 @@ impl GitVcsTab {
         request: GitDiffRequest,
         prefs: &GitVcsSettings,
     ) -> Self {
-        let title = request.tab_title();
         let scan_rx = spawn_git_scan(ctx.clone(), request.clone());
+        Self::new_with_scan(id_seed, request, None, scan_rx, prefs)
+    }
+
+    pub fn new_with_scan(
+        id_seed: u64,
+        request: GitDiffRequest,
+        pending_cli: Option<GitDiffCliSpec>,
+        scan_rx: Receiver<GitScanResult>,
+        prefs: &GitVcsSettings,
+    ) -> Self {
+        let title = if pending_cli.is_some() {
+            format!("git: {}", crate::path_display_name(&request.repo_root))
+        } else {
+            request.tab_title()
+        };
         Self {
             id: Id::new(("git_vcs_tab", id_seed)),
             title,
             request,
+            pending_cli,
             header_summary: None,
             entries: Vec::new(),
             tree: Vec::new(),
@@ -142,6 +159,14 @@ impl GitVcsTab {
         &self.title
     }
 
+    pub fn repo_root(&self) -> &std::path::Path {
+        &self.request.repo_root
+    }
+
+    pub fn has_pending_cli(&self) -> bool {
+        self.pending_cli.is_some()
+    }
+
     pub fn has_modal_open(&self) -> bool {
         self.pending_confirm.is_some()
     }
@@ -165,7 +190,11 @@ impl GitVcsTab {
             return;
         }
         self.status_message = None;
-        self.scan_rx = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
+        self.scan_rx = Some(if let Some(spec) = &self.pending_cli {
+            spawn_deferred_git_diff_scan(crate::RepaintNotifier::from_ctx(ctx.clone()), spec.clone())
+        } else {
+            spawn_git_scan(ctx.clone(), self.request.clone())
+        });
     }
 
     fn set_selected_row(&mut self, row: Option<usize>) {
@@ -476,6 +505,11 @@ impl GitVcsTab {
         match rx.try_recv() {
             Ok(result) => {
                 self.scan_rx = None;
+                if let Some(resolved) = result.resolved_request {
+                    self.request = resolved;
+                    self.title = self.request.tab_title();
+                    self.pending_cli = None;
+                }
                 self.elapsed_ms = result.elapsed_ms;
                 self.header_summary = result.header_summary;
                 match result.entries {
@@ -634,17 +668,29 @@ impl GitVcsTab {
 
     fn show_header(&self, ui: &mut Ui, palette: &Palette) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "L: {}  <>  R: {}",
-                    self.request.left.label(),
-                    self.request.right.label()
-                ))
-                .small()
-                .strong()
-                .color(palette.muted),
-            );
-            ui.separator();
+            if self.pending_cli.is_some() {
+                if self.scan_rx.is_some() {
+                    ui.label(
+                        RichText::new("Resolving git diff...")
+                            .small()
+                            .strong()
+                            .color(palette.muted),
+                    );
+                    ui.separator();
+                }
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "L: {}  <>  R: {}",
+                        self.request.left.label(),
+                        self.request.right.label()
+                    ))
+                    .small()
+                    .strong()
+                    .color(palette.muted),
+                );
+                ui.separator();
+            }
             ui.label(
                 RichText::new(self.request.repo_root.display().to_string())
                     .small()
