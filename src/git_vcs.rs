@@ -1082,7 +1082,7 @@ fn bytes_to_path_buf(bytes: &[u8]) -> PathBuf {
 /// Creates a `git` command pinned to the C locale and isolated from inherited
 /// repo-pinning variables (`GIT_DIR`, `GIT_WORK_TREE`, etc.) so `-C <dir>`
 /// always targets the intended repository even when launched from hooks or aliases.
-fn git_command(dir: &Path) -> Command {
+pub(crate) fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env("LC_ALL", "C")
         .env_remove("LANGUAGE")
@@ -1598,7 +1598,7 @@ fn run_all_submodules_scan(
     Ok(all_entries)
 }
 
-fn get_submodule_paths(toplevel: &Path) -> Vec<PathBuf> {
+pub(crate) fn get_submodule_paths(toplevel: &Path) -> Vec<PathBuf> {
     let gitmodules = toplevel.join(".gitmodules");
     if !gitmodules.exists() {
         return Vec::new();
@@ -1632,7 +1632,7 @@ fn get_submodule_paths(toplevel: &Path) -> Vec<PathBuf> {
     subs
 }
 
-fn has_head_commit(repo_dir: &Path) -> bool {
+pub(crate) fn has_head_commit(repo_dir: &Path) -> bool {
     git_command(repo_dir)
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .output()

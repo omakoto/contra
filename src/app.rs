@@ -18,6 +18,8 @@ use crate::filters::{
     TextFilterRule,
 };
 use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState};
+use crate::git_log::{spawn_git_log_stream, GitLogStreamHandle};
+use crate::git_log_view::{GitLogOpenDiff, GitLogTab};
 use crate::git_vcs::{
     find_repo_root, git_blob_spec, repo_relative_path, spawn_deferred_git_diff_scan,
     spawn_git_scan_with_notifier, GitDiffCliSpec, GitDiffRequest, GitEntry, GitScanResult, GitSide,
@@ -45,6 +47,10 @@ pub enum LaunchTarget {
         right: PathBuf,
     },
     GitRepo(PathBuf),
+    GitLog {
+        repo_root: PathBuf,
+        subdir: Option<PathBuf>,
+    },
     #[cfg(test)]
     GitDiff(GitDiffRequest),
     GitDiffDeferred(GitDiffCliSpec),
@@ -81,6 +87,11 @@ enum PrefetchedTargetWork {
         request: GitDiffRequest,
         pending_cli: Option<GitDiffCliSpec>,
         rx: Receiver<GitScanResult>,
+    },
+    GitLog {
+        repo_root: PathBuf,
+        subdir: Option<PathBuf>,
+        handle: GitLogStreamHandle,
     },
 }
 
@@ -149,6 +160,15 @@ impl StartupPrefetch {
                     request,
                     pending_cli: None,
                     rx,
+                }
+            }
+            LaunchTarget::GitLog { repo_root, subdir } => {
+                let handle =
+                    spawn_git_log_stream(notifier.clone(), repo_root.clone(), subdir.clone());
+                PrefetchedTargetWork::GitLog {
+                    repo_root: repo_root.clone(),
+                    subdir: subdir.clone(),
+                    handle,
                 }
             }
             #[cfg(test)]
@@ -237,6 +257,35 @@ impl LaunchTarget {
         }
     }
 
+    pub fn from_git_log_cli(paths: Vec<PathBuf>) -> Result<Self, String> {
+        if paths.iter().any(|p| p.as_os_str().is_empty()) {
+            return Err("Repository path must not be empty.".into());
+        }
+        let target_dir = match paths.len() {
+            0 => std::env::current_dir()
+                .map_err(|err| format!("Failed to determine cwd: {err}"))?,
+            1 => {
+                let p = paths.into_iter().next().unwrap();
+                if !p.exists() {
+                    return Err(format!("Path does not exist: {}", p.display()));
+                }
+                if !p.is_dir() {
+                    return Err(format!(
+                        "--show-git-log requires a Git repository directory: {}",
+                        p.display()
+                    ));
+                }
+                p
+            }
+            _ => return Err("--show-git-log accepts at most one directory path.".into()),
+        };
+        let repo_root = find_repo_root(&target_dir)?;
+        let subdir = repo_relative_path(&repo_root, &target_dir)
+            .ok()
+            .filter(|rel| !rel.as_os_str().is_empty() && rel != Path::new("."));
+        Ok(Self::GitLog { repo_root, subdir })
+    }
+
     pub fn window_title(&self) -> String {
         let cwd = std::env::current_dir().ok();
         let home = home_dir();
@@ -251,9 +300,13 @@ impl LaunchTarget {
                 let norm = [normalize_path(left, cwd), normalize_path(right, cwd)];
                 common_parent_of_dirs(&norm)
             }
-            Self::GitRepo(root) | Self::GitFile { repo_root: root, .. } => {
-                Some(normalize_path(root, cwd))
+            Self::GitRepo(root)
+            | Self::GitLog {
+                repo_root: root, ..
             }
+            | Self::GitFile {
+                repo_root: root, ..
+            } => Some(normalize_path(root, cwd)),
             #[cfg(test)]
             Self::GitDiff(req) => Some(normalize_path(&req.repo_root, cwd)),
             Self::GitDiffDeferred(spec) => Some(normalize_path(&spec.initial_repo_root(), cwd)),
@@ -276,6 +329,7 @@ enum Tab {
     FileDiff(Box<FileDiffTab>),
     DirDiff(Box<DirDiffTab>),
     GitVcs(Box<GitVcsTab>),
+    GitLog(Box<GitLogTab>),
 }
 
 impl Tab {
@@ -285,6 +339,7 @@ impl Tab {
             Self::FileDiff(tab) => tab.title(),
             Self::DirDiff(tab) => tab.title().to_owned(),
             Self::GitVcs(tab) => tab.title().to_owned(),
+            Self::GitLog(tab) => tab.title().to_owned(),
         }
     }
 
@@ -670,6 +725,7 @@ impl ContraApp {
             Tab::FileDiff(file_tab) => file_tab.has_modal_open(),
             Tab::DirDiff(dir_tab) => dir_tab.has_modal_open(),
             Tab::GitVcs(vcs_tab) => vcs_tab.has_modal_open(),
+            Tab::GitLog(log_tab) => log_tab.has_modal_open(),
             Tab::Launcher(_) => false,
         });
         self.pending_close_id.is_some() || self.pending_quit || tab_modal
@@ -731,6 +787,17 @@ impl ContraApp {
                 );
                 self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
             }
+            (
+                _,
+                PrefetchedTargetWork::GitLog {
+                    repo_root,
+                    subdir,
+                    handle,
+                },
+            ) => {
+                let tab = GitLogTab::new_with_stream(id, repo_root, subdir, handle);
+                self.push_tab(id, Tab::GitLog(Box::new(tab)), window_title, true);
+            }
             (LaunchTarget::Empty, _) => {
                 self.push_tab(id, Tab::Launcher(LauncherState::default()), window_title, true)
             }
@@ -761,6 +828,10 @@ impl ContraApp {
                 let req = GitDiffRequest::status(root);
                 let tab = GitVcsTab::new(ctx, id, req, &self.settings.git_vcs);
                 self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+            }
+            (LaunchTarget::GitLog { repo_root, subdir }, _) => {
+                let tab = GitLogTab::new(ctx, id, repo_root, subdir);
+                self.push_tab(id, Tab::GitLog(Box::new(tab)), window_title, true);
             }
             #[cfg(test)]
             (LaunchTarget::GitDiff(request), _) => {
@@ -843,6 +914,13 @@ impl ContraApp {
         let specs = git_entry_specs(&left, &right, &entry);
         let tab = self.new_file_diff_tab(ctx, id, title, specs);
         self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, true);
+    }
+
+    fn open_git_log_diff(&mut self, ctx: &egui::Context, action: GitLogOpenDiff) {
+        let id = self.alloc_id();
+        let window_title = window_title_for_dir(&action.request.repo_root);
+        let tab = GitVcsTab::new(ctx, id, action.request, &self.settings.git_vcs);
+        self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
     }
 
     fn request_close_tab(&mut self, ctx: &egui::Context, index: usize) {
@@ -1278,6 +1356,7 @@ impl ContraApp {
         let tab_shortcuts_enabled = !modal_open && !settings_was_open && !self.allow_close;
         let mut dir_action = None;
         let mut git_action = None;
+        let mut git_log_action = None;
         let mut launched = None;
 
         // Defer syntect highlighting on Frame 0 so the initial top-level window
@@ -1352,6 +1431,17 @@ impl ContraApp {
                             );
                             if was_pending && !vcs_tab.has_pending_cli() {
                                 entry.window_title = window_title_for_dir(vcs_tab.repo_root());
+                            }
+                        }
+                        Tab::GitLog(log_tab) => {
+                            git_log_action = log_tab.show(
+                                ui,
+                                &palette,
+                                self.settings.tree_font_size,
+                                tab_shortcuts_enabled,
+                            );
+                            if log_tab.take_repo_changed() {
+                                entry.window_title = window_title_for_dir(log_tab.repo_root());
                             }
                         }
                     }
@@ -1493,6 +1583,9 @@ impl ContraApp {
             if let Some(action) = git_action {
                 self.open_git_action(ctx, action);
             }
+            if let Some(action) = git_log_action {
+                self.open_git_log_diff(ctx, action);
+            }
         }
 
         if self.pending_close_id.is_none() && !self.pending_quit {
@@ -1501,6 +1594,12 @@ impl ContraApp {
                     Tab::FileDiff(file_tab) => file_tab.show_modal(ctx, &palette),
                     Tab::DirDiff(dir_tab) => dir_tab.show_modal(ctx, &palette),
                     Tab::GitVcs(vcs_tab) => vcs_tab.show_modal(ctx, &palette),
+                    Tab::GitLog(log_tab) => {
+                        log_tab.show_modal(ctx, &palette);
+                        if log_tab.take_repo_changed() {
+                            entry.window_title = window_title_for_dir(log_tab.repo_root());
+                        }
+                    }
                     Tab::Launcher(_) => {}
                 }
             }
