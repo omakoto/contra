@@ -227,6 +227,7 @@ enum TabShortcut {
     Find,
     Replace,
     FindNext(bool),
+    GotoLine,
     Save,
     SaveAs,
     SaveAll,
@@ -414,6 +415,11 @@ pub struct FileDiffTab {
     replace_query: String,
     find_case_sensitive: bool,
     find_not_found: bool,
+    goto_open: bool,
+    goto_focus_pending: bool,
+    goto_input_focused: bool,
+    goto_input: String,
+    goto_invalid: bool,
     status_message: Option<String>,
     pending_modal: Option<FileDiffModal>,
     pending_jump_first: bool,
@@ -589,6 +595,11 @@ impl FileDiffTab {
             replace_query: String::new(),
             find_case_sensitive: prefs.find_case_sensitive,
             find_not_found: false,
+            goto_open: false,
+            goto_focus_pending: false,
+            goto_input_focused: false,
+            goto_input: String::new(),
+            goto_invalid: false,
             status_message: None,
             pending_modal: None,
             pending_jump_first: false,
@@ -1352,8 +1363,48 @@ impl FileDiffTab {
     }
 
     fn jump_pane(&mut self, pane_idx: usize, line: usize) {
-        self.panes[pane_idx].move_cursor_to_line(line);
-        self.panes[pane_idx].scroll_line_into_view(line, self.last_row_height, self.last_viewport_h);
+        self.jump_pane_to_pos(pane_idx, line, 0);
+    }
+
+    fn jump_pane_to_pos(&mut self, pane_idx: usize, line: usize, col: usize) {
+        self.panes[pane_idx].move_cursor_to_pos(line, col);
+        let clamped_line = self.panes[pane_idx].cursor.line;
+        self.panes[pane_idx].scroll_line_into_view(
+            clamped_line,
+            self.last_row_height,
+            self.last_viewport_h,
+        );
+    }
+
+    fn bar_input_focused(&self) -> bool {
+        self.find_input_focused || self.goto_input_focused
+    }
+
+    fn open_goto_line_bar(&mut self) {
+        self.goto_open = true;
+        self.goto_focus_pending = true;
+        self.goto_invalid = false;
+        self.goto_input.clear();
+    }
+
+    fn close_goto_line_bar(&mut self) {
+        self.goto_open = false;
+        self.goto_focus_pending = false;
+        self.goto_input_focused = false;
+        self.goto_invalid = false;
+        self.needs_focus = true;
+    }
+
+    fn run_goto_line(&mut self) -> bool {
+        let Some((line, col)) = parse_goto_line_spec(&self.goto_input) else {
+            self.goto_invalid = true;
+            return false;
+        };
+        let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
+        self.jump_pane_to_pos(idx, line, col.unwrap_or(0));
+        self.panes[idx].request_scroll_to_cursor();
+        self.close_goto_line_bar();
+        true
     }
 
     fn close_find_bar(&mut self) {
@@ -1468,6 +1519,10 @@ impl FileDiffTab {
     }
 
     fn stop_current_action(&mut self) {
+        if self.goto_open {
+            self.close_goto_line_bar();
+            return;
+        }
         if self.find_open {
             self.close_find_bar();
             return;
@@ -1639,7 +1694,7 @@ impl FileDiffTab {
         if !ui.is_enabled() || popup_was_open || ui.ctx().memory(|m| m.any_popup_open()) {
             return;
         }
-        if !self.find_input_focused {
+        if !self.bar_input_focused() {
             let mut changed = false;
             for is_redo in drain_undo_redo_shortcuts(ui) {
                 changed |= if is_redo {
@@ -1652,7 +1707,7 @@ impl FileDiffTab {
                 ui.ctx().request_repaint();
             }
         }
-        let Some(shortcut) = poll_tab_shortcut(ui, self.find_input_focused) else {
+        let Some(shortcut) = poll_tab_shortcut(ui, self.bar_input_focused()) else {
             return;
         };
         match shortcut {
@@ -1672,6 +1727,10 @@ impl FileDiffTab {
                 ui.ctx().request_repaint();
             }
             TabShortcut::FindNext(backwards) => self.run_find(backwards),
+            TabShortcut::GotoLine => {
+                self.open_goto_line_bar();
+                ui.ctx().request_repaint();
+            }
             TabShortcut::Save => {
                 self.save_focused();
                 if self.has_modal_open() {
@@ -2214,10 +2273,15 @@ impl FileDiffTab {
         if self.ui_toolbar_open {
             self.show_ui_toolbar(ui, appearance, palette);
         }
+        let bar_shortcuts =
+            shortcuts_enabled && !popup_was_open && !ui.ctx().memory(|m| m.any_popup_open());
+        if self.goto_open {
+            self.show_goto_line_bar(ui, palette, bar_shortcuts);
+        } else {
+            self.goto_input_focused = false;
+        }
         if self.find_open {
-            let find_shortcuts =
-                shortcuts_enabled && !popup_was_open && !ui.ctx().memory(|m| m.any_popup_open());
-            self.show_find_bar(ui, palette, find_shortcuts);
+            self.show_find_bar(ui, palette, bar_shortcuts);
         } else {
             self.find_input_focused = false;
         }
@@ -2334,9 +2398,10 @@ impl FileDiffTab {
         let focus_target = (self.needs_focus
             && ui.is_enabled()
             && shortcuts_enabled
-            && !self.find_input_focused
+            && !self.bar_input_focused()
             && !self.find_focus_pending
-            && !self.replace_focus_pending)
+            && !self.replace_focus_pending
+            && !self.goto_focus_pending)
             .then_some(self.focused_pane.min(pane_count.saturating_sub(1)));
         if focus_target.is_some() {
             self.needs_focus = false;
@@ -2952,14 +3017,14 @@ impl FileDiffTab {
             }
             if ui
                 .button("Next")
-                .on_hover_text("Find next match (Enter / Ctrl+G / F3)")
+                .on_hover_text("Find next match (Enter / F3)")
                 .clicked()
             {
                 run_search = Some(false);
             }
             if ui
                 .button("Prev")
-                .on_hover_text("Find previous match (Shift+Enter / Ctrl+Shift+G / Shift+F3)")
+                .on_hover_text("Find previous match (Shift+Enter / Shift+F3)")
                 .clicked()
             {
                 run_search = Some(true);
@@ -3051,6 +3116,84 @@ impl FileDiffTab {
         }
         if close {
             self.close_find_bar();
+        }
+    }
+
+    fn show_goto_line_bar(&mut self, ui: &mut Ui, palette: &Palette, shortcuts_enabled: bool) {
+        let mut submit = false;
+        let mut close = false;
+        let mut input_focused = false;
+        let focused_idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
+        let line_count = self.panes[focused_idx].buf.editor_line_count();
+        let current_line = self.panes[focused_idx].cursor.line + 1;
+
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "Go to line in {} (1–{}):",
+                self.panes[focused_idx].label, line_count
+            ));
+            let resp = ui
+                .add(
+                    TextEdit::singleline(&mut self.goto_input)
+                        .id(self.id.with("goto_line_input"))
+                        .desired_width(140.0)
+                        .hint_text(format!("{current_line} (line or line:col)")),
+                )
+                .on_hover_text("Line number (1-based) or line:col in focused pane (Enter to jump, Escape to close)");
+            if resp.changed() {
+                self.goto_invalid = false;
+            }
+            if self.goto_focus_pending {
+                resp.request_focus();
+                self.goto_focus_pending = false;
+                input_focused = true;
+            }
+            input_focused |= resp.has_focus();
+            if ui.is_enabled()
+                && shortcuts_enabled
+                && resp.lost_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter))
+            {
+                if self.goto_input.trim().is_empty() {
+                    close = true;
+                } else {
+                    submit = true;
+                }
+            }
+            let can_go = !self.goto_input.trim().is_empty();
+            if ui
+                .add_enabled(can_go, Button::new("Go"))
+                .on_hover_text("Jump to line number (Enter)")
+                .on_disabled_hover_text("Enter a line number first")
+                .clicked()
+            {
+                submit = true;
+            }
+            if self.goto_invalid {
+                ui.label(
+                    RichText::new(format!("Enter a line number (1–{line_count}) or line:col"))
+                        .color(palette.status_error),
+                );
+            }
+            if ui
+                .button("×")
+                .on_hover_text("Close Go to Line bar (Escape)")
+                .clicked()
+                || (ui.is_enabled()
+                    && shortcuts_enabled
+                    && ui.input_mut(crate::escape_shortcut_pressed))
+            {
+                close = true;
+            }
+        });
+        self.goto_input_focused = input_focused;
+
+        if close {
+            self.close_goto_line_bar();
+        } else if submit && !self.run_goto_line() {
+            self.goto_focus_pending = true;
+            self.goto_input_focused = true;
+            ui.ctx().request_repaint();
         }
     }
 
@@ -4914,7 +5057,36 @@ fn drain_undo_redo_shortcuts(ui: &Ui) -> Vec<bool> {
     actions
 }
 
-fn poll_tab_shortcut(ui: &Ui, find_input_focused: bool) -> Option<TabShortcut> {
+fn parse_positive_1based(s: &str) -> Option<usize> {
+    let s = s.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: usize = s.parse().ok()?;
+    value.checked_sub(1)
+}
+
+/// Parses a 1-based `line` or `line:col` specification into 0-based indices.
+fn parse_goto_line_spec(input: &str) -> Option<(usize, Option<usize>)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split(':');
+    let line = parse_positive_1based(parts.next()?)?;
+    let col = match parts.next() {
+        None => None,
+        Some(col_str) => {
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(parse_positive_1based(col_str)?)
+        }
+    };
+    Some((line, col))
+}
+
+fn poll_tab_shortcut(ui: &Ui, bar_input_focused: bool) -> Option<TabShortcut> {
     if crate::refresh_shortcut_pressed(ui) {
         return Some(TabShortcut::Refresh);
     }
@@ -4928,8 +5100,7 @@ fn poll_tab_shortcut(ui: &Ui, find_input_focused: bool) -> Option<TabShortcut> {
     const ALWAYS_BINDINGS: &[(Modifiers, Key, TabShortcut)] = &[
         (CMD, Key::F, TabShortcut::Find),
         (CMD, Key::H, TabShortcut::Replace),
-        (CMD, Key::G, TabShortcut::FindNext(false)),
-        (CMD_SHIFT, Key::G, TabShortcut::FindNext(true)),
+        (CMD, Key::G, TabShortcut::GotoLine),
         (NONE, Key::F3, TabShortcut::FindNext(false)),
         (SHIFT, Key::F3, TabShortcut::FindNext(true)),
         (CMD, Key::S, TabShortcut::Save),
@@ -4963,7 +5134,7 @@ fn poll_tab_shortcut(ui: &Ui, find_input_focused: bool) -> Option<TabShortcut> {
 
     ui.input_mut(|i| {
         crate::consume_exact_binding(i, ALWAYS_BINDINGS).or_else(|| {
-            (!find_input_focused)
+            (!bar_input_focused)
                 .then(|| crate::consume_exact_binding(i, PANE_BINDINGS))
                 .flatten()
         })
@@ -8456,5 +8627,127 @@ mod tests {
         assert!(remote_tab.lfs_states[1].content_loaded);
         assert!(remote_tab.panes[1].read_only);
         assert_eq!(remote_tab.panes[1].buf.rope().to_string(), actual);
+    }
+
+    #[test]
+    fn parse_goto_line_spec_cases() {
+        assert_eq!(parse_goto_line_spec("1"), Some((0, None)));
+        assert_eq!(parse_goto_line_spec(" 42 "), Some((41, None)));
+        assert_eq!(parse_goto_line_spec("42:10"), Some((41, Some(9))));
+        assert_eq!(parse_goto_line_spec(" 42 : 10 "), Some((41, Some(9))));
+        assert_eq!(parse_goto_line_spec("999999"), Some((999998, None)));
+
+        for invalid in [
+            "", "   ", "0", "+1", "42:+5", "42:0", "0:1", "-5", "abc", "42:", ":5", "42:10:1",
+        ] {
+            assert_eq!(parse_goto_line_spec(invalid), None, "expected None for {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_g_opens_goto_line_bar_jumps_clamps_and_closes() {
+        let mut prefs = FileDiffSettings::default();
+        let long_tail = "x".repeat(260);
+        let left = (1..=50)
+            .map(|i| format!("left line {i:02} {long_tail}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let right = (1..=50)
+            .map(|i| format!("right line {i:02} {long_tail}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ctx = egui::Context::default();
+        let mut tab = make_two_way_tab(&ctx, &left, &right);
+        tab.focused_pane = 0;
+        let palette = Palette::dark();
+        let opts = EditorViewOptions::default();
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+
+        let send_events = |ctx: &egui::Context,
+                           tab: &mut FileDiffTab,
+                           prefs: &mut FileDiffSettings,
+                           events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let mut appearance = TestAppearance::default();
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(ui, prefs, &mut diff_appearance, &palette, 0, opts, &ext, true);
+                });
+            });
+        };
+        let key_evt = |mods: Modifiers, key: Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        };
+
+        // Shift+Ctrl+G no longer triggers Find Next/Prev or opens Find.
+        send_events(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            vec![key_evt(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::G)],
+        );
+        assert!(!tab.find_open);
+        assert!(!tab.goto_open);
+
+        // Ctrl+G opens Go to Line bar without opening Find bar.
+        send_events(&ctx, &mut tab, &mut prefs, vec![key_evt(Modifiers::COMMAND, Key::G)]);
+        assert!(tab.goto_open);
+        assert!(!tab.find_open);
+        assert!(!tab.goto_invalid);
+
+        // Render one frame so goto_input receives focus, then submit invalid input via Enter.
+        send_events(&ctx, &mut tab, &mut prefs, vec![]);
+        assert!(tab.goto_input_focused);
+        tab.goto_input = "0".into();
+        send_events(&ctx, &mut tab, &mut prefs, vec![key_evt(Modifiers::NONE, Key::Enter)]);
+        assert!(tab.goto_open);
+        assert!(tab.goto_invalid);
+        assert_eq!(tab.panes[0].cursor.line, 0);
+
+        // Submit valid line:col on a long line via Enter -> jumps vertically & horizontally,
+        // closes bar, restores editor focus, and syncs sibling pane when lock_scroll is on.
+        send_events(&ctx, &mut tab, &mut prefs, vec![]);
+        tab.goto_input = "35:220".into();
+        send_events(&ctx, &mut tab, &mut prefs, vec![key_evt(Modifiers::NONE, Key::Enter)]);
+        assert!(!tab.goto_open);
+        assert!(!tab.goto_invalid);
+        assert_eq!(tab.panes[0].cursor.line, 34);
+        assert_eq!(tab.panes[0].cursor.col, 219);
+        assert!(tab.panes[0].scroll_y > 0.0);
+        assert!(tab.panes[0].scroll_x > 0.0);
+        assert!(tab.panes[1].scroll_y > 0.0);
+        assert!(tab.panes[1].scroll_x > 0.0);
+
+        // Out-of-range line clamps to the last line safely.
+        tab.open_goto_line_bar();
+        tab.goto_input = "9999".into();
+        assert!(tab.run_goto_line());
+        assert_eq!(tab.panes[0].cursor.line, 49);
+        assert_eq!(tab.panes[0].cursor.col, 0);
+
+        // Re-opening Ctrl+G clears previous input.
+        tab.goto_input = "12".into();
+        tab.open_goto_line_bar();
+        assert!(tab.goto_input.is_empty());
+
+        // Escape in UI closes Go to Line first while keeping Find open, then closes Find.
+        tab.find_open = true;
+        send_events(&ctx, &mut tab, &mut prefs, vec![key_evt(Modifiers::NONE, Key::Escape)]);
+        assert!(!tab.goto_open);
+        assert!(tab.find_open);
+        send_events(&ctx, &mut tab, &mut prefs, vec![key_evt(Modifiers::NONE, Key::Escape)]);
+        assert!(!tab.find_open);
     }
 }

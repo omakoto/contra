@@ -123,11 +123,12 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Jump to previous conflict (3-way)",
             },
             ShortcutEntry { keys: "Ctrl+K", action: "Jump to next conflict (3-way)" },
+            ShortcutEntry { keys: "Ctrl+G", action: "Jump to line number in focused pane" },
             ShortcutEntry { keys: "Alt+PageUp", action: "Focus previous pane" },
             ShortcutEntry { keys: "Alt+PageDown", action: "Focus next pane" },
             ShortcutEntry {
                 keys: "Escape",
-                action: "Close find bar, cancel reload, or clear search highlight",
+                action: "Close Go to Line / find bar, cancel reload, or clear search highlight",
             },
         ],
     },
@@ -136,9 +137,9 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
         entries: &[
             ShortcutEntry { keys: "Ctrl+F", action: "Open Find bar" },
             ShortcutEntry { keys: "Ctrl+H", action: "Open Find & Replace bar" },
-            ShortcutEntry { keys: "Ctrl+G / F3", action: "Find next match" },
+            ShortcutEntry { keys: "F3", action: "Find next match" },
             ShortcutEntry {
-                keys: "Shift+Ctrl+G / Shift+F3",
+                keys: "Shift+F3",
                 action: "Find previous match",
             },
             ShortcutEntry {
