@@ -406,6 +406,7 @@ struct PrefsSnapshot {
     file_diff: FileDiffSettings,
     dir_diff: DirDiffSettings,
     git_vcs: GitVcsSettings,
+    git_log_preview_height_bits: u32,
 }
 
 const BASE_WINDOW_TITLE: &str = "contra";
@@ -559,6 +560,7 @@ impl ContraApp {
             file_diff: self.settings.file_diff,
             dir_diff: self.settings.dir_diff,
             git_vcs: self.settings.git_vcs,
+            git_log_preview_height_bits: self.settings.git_log_preview_height.to_bits(),
         }
     }
 
@@ -1438,6 +1440,8 @@ impl ContraApp {
                                 ui,
                                 &palette,
                                 self.settings.tree_font_size,
+                                &mut self.settings.git_log_preview_height,
+                                &external_editor,
                                 tab_shortcuts_enabled,
                             );
                             if log_tab.take_repo_changed() {
@@ -1595,7 +1599,12 @@ impl ContraApp {
                     Tab::DirDiff(dir_tab) => dir_tab.show_modal(ctx, &palette),
                     Tab::GitVcs(vcs_tab) => vcs_tab.show_modal(ctx, &palette),
                     Tab::GitLog(log_tab) => {
-                        log_tab.show_modal(ctx, &palette);
+                        log_tab.show_modal(
+                            ctx,
+                            &palette,
+                            self.settings.tree_font_size,
+                            &external_editor,
+                        );
                         if log_tab.take_repo_changed() {
                             entry.window_title = window_title_for_dir(log_tab.repo_root());
                         }

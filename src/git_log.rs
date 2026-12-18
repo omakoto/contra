@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 use crate::git_vcs::{
-    get_submodule_paths, git_command, has_head_commit, GitDiffMode, GitDiffRequest, GitSide,
-    EMPTY_TREE_SHA,
+    get_submodule_paths, git_command, git_literal_command, has_head_commit, GitDiffMode,
+    GitDiffRequest, GitSide, EMPTY_TREE_SHA,
 };
 
 pub const DEFAULT_MAX_COMMITS: usize = 5000;
@@ -139,6 +139,18 @@ impl Drop for GitLogStreamHandle {
 pub struct GitLogPreviewResult {
     pub generation: u64,
     pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirtyFileItem {
+    pub status_xy: String,
+    pub path: PathBuf,
+    pub orig_path: Option<PathBuf>,
+    pub is_untracked: bool,
+}
+
+pub struct GitLogMutationResult {
+    pub outcome: Result<String, String>,
 }
 
 pub fn build_header_rows(
@@ -794,6 +806,383 @@ fn run_git_text(dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Returns `true` when `commit_hash` is already reachable from the upstream
+/// tracking branch (`@{u}`), matching `git-meld-history`'s remote safety check.
+pub fn is_commit_on_remote(repo_root: &Path, commit_hash: &str) -> bool {
+    let has_upstream = git_command(repo_root)
+        .args(["rev-parse", "--verify", "--quiet", "@{u}"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_upstream {
+        return false;
+    }
+    git_command(repo_root)
+        .args(["merge-base", "--is-ancestor", commit_hash, "@{u}"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Lists uncommitted (staged, unstaged, and untracked) files in `repo_root`,
+/// ignoring submodules, for the Inject file picker.
+pub fn list_dirty_files(repo_root: &Path) -> Result<Vec<DirtyFileItem>, String> {
+    let output = git_command(repo_root)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uall",
+            "--ignore-submodules",
+        ])
+        .output()
+        .map_err(|err| format!("Failed to invoke git status: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git status failed: {}", stderr.trim()));
+    }
+    Ok(parse_porcelain_dirty_files(&output.stdout))
+}
+
+fn parse_porcelain_dirty_files(stdout: &[u8]) -> Vec<DirtyFileItem> {
+    let mut items = Vec::new();
+    let records: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
+    let mut i = 0;
+    while i < records.len() {
+        let rec = records[i];
+        i += 1;
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        let x = rec[0] as char;
+        let y = rec[1] as char;
+        let status_xy = format!("{x}{y}");
+        let is_untracked = x == '?' && y == '?';
+        let path = bytes_to_path(&rec[3..]);
+        let orig_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            let orig = records
+                .get(i)
+                .filter(|r| !r.is_empty())
+                .map(|r| bytes_to_path(r));
+            if orig.is_some() {
+                i += 1;
+            }
+            orig
+        } else {
+            None
+        };
+        items.push(DirtyFileItem {
+            status_xy,
+            path,
+            orig_path,
+            is_untracked,
+        });
+    }
+    items
+}
+
+fn bytes_to_path(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+pub fn load_dirty_file_diff_preview(repo_root: &Path, item: &DirtyFileItem) -> String {
+    if item.is_untracked {
+        let output = git_literal_command(repo_root)
+            .args(["diff", "--color=always", "--no-index", "/dev/null"])
+            .arg(&item.path)
+            .output();
+        if let Ok(out) = output {
+            // `git diff --no-index` exits 1 when differences exist (normal for untracked files).
+            if !out.stdout.is_empty() {
+                return String::from_utf8_lossy(&out.stdout).into_owned();
+            }
+        }
+        return std::fs::read_to_string(repo_root.join(&item.path))
+            .unwrap_or_else(|_| format!("Untracked file: {}", item.path.display()));
+    }
+    let mut cmd = git_literal_command(repo_root);
+    cmd.args(["diff", "--color=always"]);
+    if has_head_commit(repo_root) {
+        cmd.arg("HEAD");
+    }
+    cmd.arg("--").arg(&item.path);
+    match cmd.output() {
+        Ok(out) if out.status.success() && !out.stdout.is_empty() => {
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+        _ => format!("No textual diff preview for {}.", item.path.display()),
+    }
+}
+
+pub fn spawn_dirty_file_preview(
+    notifier: crate::RepaintNotifier,
+    generation: u64,
+    repo_root: PathBuf,
+    item: DirtyFileItem,
+) -> Receiver<GitLogPreviewResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let text = load_dirty_file_diff_preview(&repo_root, &item);
+        let _ = tx.send(GitLogPreviewResult { generation, text });
+        notifier.request_repaint();
+    });
+    rx
+}
+
+pub fn get_commit_message(repo_root: &Path, commit_hash: &str) -> Result<String, String> {
+    let output = git_command(repo_root)
+        .args(["log", "-1", "--format=%B", commit_hash])
+        .output()
+        .map_err(|err| format!("Failed to read commit message: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Failed to read commit message: {}", stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Strips `#` comment lines and surrounding blank lines (matching Git's default
+/// commit message cleanup).
+pub fn strip_commit_message_comments(raw: &str) -> String {
+    let kept: Vec<&str> = raw
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect();
+    let start = kept.iter().position(|l| !l.trim().is_empty());
+    let Some(start) = start else {
+        return String::new();
+    };
+    let end = kept
+        .iter()
+        .rposition(|l| !l.trim().is_empty())
+        .unwrap_or(start);
+    let mut out = kept[start..=end].join("\n");
+    out.push('\n');
+    out
+}
+
+/// Fixes up `target_hash` with the selected dirty files via `git add`,
+/// `git commit --fixup`, and non-interactive `git rebase -i --autosquash --autostash`.
+pub fn inject_files_into_commit(
+    repo_root: &Path,
+    target_hash: &str,
+    items: &[DirtyFileItem],
+) -> Result<String, String> {
+    if items.is_empty() {
+        return Err("Select at least one file to inject.".into());
+    }
+    if is_commit_on_remote(repo_root, target_hash) {
+        return Err("Cannot inject into commits already on remote (@{u}).".into());
+    }
+
+    let mut paths: Vec<&Path> = Vec::with_capacity(items.len());
+    for item in items {
+        paths.push(item.path.as_path());
+        if let Some(orig) = &item.orig_path {
+            paths.push(orig.as_path());
+        }
+    }
+
+    let add_out = git_literal_command(repo_root)
+        .args(["add", "--"])
+        .args(&paths)
+        .output()
+        .map_err(|err| format!("Failed to run git add: {err}"))?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        return Err(format!("git add failed: {}", stderr.trim()));
+    }
+
+    let commit_out = git_literal_command(repo_root)
+        .arg("commit")
+        .arg(format!("--fixup={target_hash}"))
+        .arg("--")
+        .args(&paths)
+        .output()
+        .map_err(|err| format!("Failed to create fixup commit: {err}"))?;
+    if !commit_out.status.success() {
+        let stderr = String::from_utf8_lossy(&commit_out.stderr);
+        let stdout = String::from_utf8_lossy(&commit_out.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(format!("Creating fixup commit failed: {detail}"));
+    }
+
+    let mut rebase_cmd = git_command(repo_root);
+    rebase_cmd.args(["rebase", "-i", "--autosquash", "--autostash"]);
+    if commit_has_parent(repo_root, target_hash) {
+        rebase_cmd.arg(format!("{target_hash}^"));
+    } else {
+        rebase_cmd.arg("--root");
+    }
+    rebase_cmd.env("GIT_SEQUENCE_EDITOR", ":");
+
+    let rebase_out = rebase_cmd
+        .output()
+        .map_err(|err| format!("Failed to run git rebase: {err}"))?;
+    if !rebase_out.status.success() {
+        let stderr = String::from_utf8_lossy(&rebase_out.stderr);
+        return Err(format!(
+            "Rebase failed (likely due to conflicts).\n{}\nResolve conflicts and run 'git rebase --continue', or abort with 'git rebase --abort' and undo the fixup commit with 'git reset HEAD~1'.",
+            stderr.trim()
+        ));
+    }
+
+    let short = &target_hash[..target_hash.len().min(7)];
+    Ok(format!("Injected {} file(s) into {short}.", items.len()))
+}
+
+pub fn spawn_inject_files(
+    notifier: crate::RepaintNotifier,
+    repo_root: PathBuf,
+    target_hash: String,
+    items: Vec<DirtyFileItem>,
+) -> Receiver<GitLogMutationResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let outcome = inject_files_into_commit(&repo_root, &target_hash, &items);
+        let _ = tx.send(GitLogMutationResult { outcome });
+        notifier.request_repaint();
+    });
+    rx
+}
+
+/// Creates a unique, owner-only temporary file in the OS temp directory using
+/// `create_new(true)` so it cannot follow pre-existing symlinks or collide across tabs.
+pub fn create_private_temp_file(prefix: &str, content: &str) -> Result<PathBuf, String> {
+    static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    let temp_dir = std::env::temp_dir();
+    for _ in 0..32 {
+        let nonce = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
+        let path = temp_dir.join(format!("{prefix}-{pid}-{nonce}.txt"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())
+                    .map_err(|err| format!("Failed to write temp file: {err}"))?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Failed to create temp file: {err}")),
+        }
+    }
+    Err("Failed to allocate a unique temporary file.".into())
+}
+
+/// Amends/rewords the commit message of `target_hash` (using `git commit --amend --only`
+/// when `target_hash` is `HEAD`, or `git rebase -i --autostash` for earlier commits).
+pub fn amend_commit_message(
+    repo_root: &Path,
+    target_hash: &str,
+    raw_message: &str,
+) -> Result<String, String> {
+    if is_commit_on_remote(repo_root, target_hash) {
+        return Err("Cannot amend commit message of commits already on remote (@{u}).".into());
+    }
+    let cleaned = strip_commit_message_comments(raw_message);
+    if cleaned.trim().is_empty() {
+        return Err("Aborting amend: commit message is empty.".into());
+    }
+
+    let msg_path = create_private_temp_file(
+        &format!("contra-amend-apply-{}", &target_hash[..target_hash.len().min(12)]),
+        &cleaned,
+    )?;
+
+    let head_hash = run_git_text(repo_root, &["rev-parse", "--verify", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+
+    let result = if head_hash == target_hash {
+        let out = git_command(repo_root)
+            .args(["commit", "--amend", "--only", "-F"])
+            .arg(&msg_path)
+            .output()
+            .map_err(|err| format!("Failed to run git commit --amend: {err}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(format!("git commit --amend failed: {}", stderr.trim()))
+        } else {
+            let short = &target_hash[..target_hash.len().min(7)];
+            Ok(format!("Amended commit message for {short}."))
+        }
+    } else {
+        // Rewrite `pick <abbrev>` matching $CONTRA_REWORD_TARGET to `reword` via POSIX sh
+        // so any core.abbrev length is handled without external dependencies.
+        let seq_editor = "sh -c 'tmp=\"$1.tmp\"; while IFS= read -r line; do case \"$line\" in pick\\ *) rest=\"${line#pick }\"; sha=\"${rest%% *}\"; if [ -n \"$sha\" ]; then case \"$CONTRA_REWORD_TARGET\" in \"$sha\"*) printf \"reword %s\\n\" \"$rest\" ;; *) printf \"%s\\n\" \"$line\" ;; esac; else printf \"%s\\n\" \"$line\"; fi ;; *) printf \"%s\\n\" \"$line\" ;; esac; done < \"$1\" > \"$tmp\" && mv \"$tmp\" \"$1\"' --";
+        let msg_editor = "sh -c 'cp \"$CONTRA_COMMIT_MSG_FILE\" \"$1\"' --";
+
+        let mut rebase_cmd = git_command(repo_root);
+        rebase_cmd.args([
+            "-c",
+            "rebase.abbreviateCommands=false",
+            "rebase",
+            "-i",
+            "--no-autosquash",
+            "--autostash",
+        ]);
+        if commit_has_parent(repo_root, target_hash) {
+            rebase_cmd.arg(format!("{target_hash}^"));
+        } else {
+            rebase_cmd.arg("--root");
+        }
+        rebase_cmd
+            .env("CONTRA_REWORD_TARGET", target_hash)
+            .env("CONTRA_COMMIT_MSG_FILE", &msg_path)
+            .env("GIT_SEQUENCE_EDITOR", seq_editor)
+            .env("GIT_EDITOR", msg_editor);
+
+        let out = rebase_cmd
+            .output()
+            .map_err(|err| format!("Failed to run git rebase: {err}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(format!(
+                "Rebase failed while amending commit message.\n{}\nResolve in your terminal with 'git rebase --continue' or 'git rebase --abort'.",
+                stderr.trim()
+            ))
+        } else {
+            let short = &target_hash[..target_hash.len().min(7)];
+            Ok(format!("Amended commit message for {short}."))
+        }
+    };
+
+    let _ = std::fs::remove_file(&msg_path);
+    result
+}
+
+pub fn spawn_amend_commit_message(
+    notifier: crate::RepaintNotifier,
+    repo_root: PathBuf,
+    target_hash: String,
+    raw_message: String,
+) -> Receiver<GitLogMutationResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let outcome = amend_commit_message(&repo_root, &target_hash, &raw_message);
+        let _ = tx.send(GitLogMutationResult { outcome });
+        notifier.request_repaint();
+    });
+    rx
+}
+
 fn format_repo_summary_preview(header: &str, dir: &Path) -> String {
     let mut out = format!("\x1b[36m{header}\x1b[m\n");
     if let Some(status) = run_git_text(dir, &["-c", "color.status=always", "status", "--short"]) {
@@ -1068,5 +1457,61 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         assert!(saw_dirty);
         assert_eq!(streamed_commits, 2);
         assert!(saw_done);
+    }
+
+    #[test]
+    fn strip_commit_message_comments_removes_comments_and_blank_edges() {
+        let raw = "\n# header comment\nFix bug\n\nBody line\n# trailing comment\n\n";
+        assert_eq!(strip_commit_message_comments(raw), "Fix bug\n\nBody line\n");
+        assert_eq!(strip_commit_message_comments("# only comments\n  \n"), "");
+    }
+
+    #[test]
+    fn inject_and_amend_work_on_head_and_earlier_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "first commit"]);
+        let c1 = run_git(root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("b.txt"), "b1\n").unwrap();
+        run_git(root, &["add", "b.txt"]);
+        run_git(root, &["commit", "-q", "-m", "second commit"]);
+
+        // Dirty two files, inject only a.txt into c1 (root commit).
+        fs::write(root.join("a.txt"), "v2\n").unwrap();
+        fs::write(root.join("c.txt"), "untracked\n").unwrap();
+        let dirty = list_dirty_files(root).unwrap();
+        assert_eq!(dirty.len(), 2);
+        let only_a: Vec<DirtyFileItem> = dirty
+            .into_iter()
+            .filter(|d| d.path == Path::new("a.txt"))
+            .collect();
+        inject_files_into_commit(root, &c1, &only_a).unwrap();
+
+        // c.txt should still be untracked, while the root commit now has v2.
+        let remaining = list_dirty_files(root).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path, Path::new("c.txt"));
+        let new_root = run_git(root, &["rev-list", "--max-parents=0", "HEAD"]);
+        assert_eq!(run_git(root, &["show", &format!("{new_root}:a.txt")]), "v2");
+
+        // Amend message on non-HEAD (root) commit.
+        amend_commit_message(root, &new_root, "reworded first\n# ignored\n").unwrap();
+        let reworded_root = run_git(root, &["rev-list", "--max-parents=0", "HEAD"]);
+        assert_eq!(
+            run_git(root, &["log", "-1", "--format=%s", &reworded_root]),
+            "reworded first"
+        );
+
+        // Amend message on HEAD commit.
+        let head = run_git(root, &["rev-parse", "HEAD"]);
+        amend_commit_message(root, &head, "reworded second\n").unwrap();
+        assert_eq!(
+            run_git(root, &["log", "-1", "--format=%s", "HEAD"]),
+            "reworded second"
+        );
     }
 }
