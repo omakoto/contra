@@ -1021,9 +1021,17 @@ impl EditorPane {
     }
 
     pub fn move_cursor_to_line(&mut self, line: usize) {
-        self.cursor = self.buf.clamp_pos(Pos { line, col: 0 });
+        self.move_cursor_to_pos(line, 0);
+    }
+
+    pub fn move_cursor_to_pos(&mut self, line: usize, col: usize) {
+        self.cursor = self.buf.clamp_pos(Pos { line, col });
         self.anchor = None;
         self.desired_col = None;
+    }
+
+    pub fn request_scroll_to_cursor(&mut self) {
+        self.pending_scroll_to_cursor = true;
     }
 
     #[allow(clippy::too_many_arguments)]
