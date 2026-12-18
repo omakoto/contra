@@ -60,6 +60,7 @@ Options:
   -L, --label <LABEL>     Custom pane label (repeatable, matched positionally)
   -o, --output <OUTFILE>  Save target for merged output (middle in 3-way, right in 2-way)
       --git-diff          Open a native Git diff tree view (forwards remaining args to `git diff`)
+      --show-git-log      Open a Git commit log view instead of the regular repository status view
       --include-untracked With `--git-diff`, include untracked files when diffing against working tree
       --all-submodules    With `--git-diff`, diff HEAD vs. working tree across repo & initialized submodules
       --no-rename-detection With `--git-diff`, disable Git rename detection (`--no-renames`)
@@ -83,8 +84,10 @@ contra local.rs base.rs remote.rs -o merged.rs
 # 2-way directory comparison
 contra dir_a dir_b
 
-# Git repository status view, single-file diff against HEAD, or native commit/range diff
+# Git repository status view, single-file diff against HEAD, commit log, or native commit/range diff
 contra .
+contra --show-git-log
+contra --show-git-log src/
 contra src/main.rs
 contra --git-diff HEAD~1..HEAD
 contra --git-diff --include-untracked HEAD
@@ -149,6 +152,7 @@ Matches Meld's default accelerators for implemented actions:
 - **View actions**: `Ctrl+R` / `F5` reload or refresh, `Shift+Ctrl+O` open focused/selected file in external editor, `Escape` stop current action (close Go to Line / find/replace bar or Settings dialog, cancel modal, cancel running scan/reload, or clear search highlights/status messages), `Alt+\` swap left and right panes (file diff) or directory roots (directory diff), `F9` toggle outer diffmap overview strips (file diff).
 - **File navigation & search**: `Alt+Up` / `Ctrl+E` previous change, `Alt+Down` / `Ctrl+D` next change, `Ctrl+I` (or `Ctrl+J`) / `Ctrl+K` previous/next conflict (3-way), `Alt+PageUp` / `Alt+PageDown` previous/next pane, `Ctrl+G` jump to line number (`line` or `line:col`), `Ctrl+F` find (`Enter` / `Shift+Enter` inside find bar), `Ctrl+H` find & replace (`Enter` inside replace bar replaces current match and advances), `F3` find next, `Shift+F3` find previous.
 - **Editing & chunk actions**: `Ctrl+S` save focused pane, `Shift+Ctrl+S` save focused pane to new path (native OS file dialog), `Shift+Ctrl+L` save all dirty panes, `Ctrl+Z` undo, `Shift+Ctrl+Z` (or `Ctrl+Y`) redo, `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` select/clipboard, `Ctrl+Left` / `Ctrl+Right` and `Ctrl+Backspace` / `Ctrl+Delete` word navigation/deletion, `Alt+Left` / `Alt+Right` push chunk left/right, `Shift+Alt+Left` / `Shift+Alt+Right` pull chunk from left/right pane into the focused pane, `Alt+[` / `Alt+]` copy chunk left/right above target, `Alt+;` / `Alt+'` copy chunk left/right below target, `Alt+Delete` delete chunk in focused pane.
+- **Git commit log (`--show-git-log`)**: `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` navigate commits and special entries (`[All submodules]`, `[Local changes]`, `[Parent]`, dirty submodules, `[Submodules]`), `Tab` toggles a base commit (or `[Local changes]`), `Enter` or double-click opens the single-commit diff or inclusive two-commit range diff (or switches to a submodule / parent repo in-place), `Escape` clears the base commit or closes the submodule picker, and `Ctrl+R` / `F5` refreshes the log.
 - **Directory and Git trees**: `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` navigate rows, `Alt+Up` / `Ctrl+E` and `Alt+Down` / `Ctrl+D` step between changes (`Left`/`Right` collapse/expand directories); double-click or `Enter` toggles directories or opens the selected file diff tab; in folder comparisons, `Alt+Left` copies right → left, `Alt+Right` copies left → right (confirming before overwrite), and `Delete` (or `Alt+Delete`) deletes the selected entry (with confirmation for Left / Right / Both); in Git tree views comparing against the working tree, `Alt+Right` reverts the selected file/folder (index + working tree for commit diffs, or working tree for unstaged index diffs) and `Delete` / `Alt+Delete` deletes selected working-tree file(s) (with Yes/No confirmation defaulting to No; also available via right-click context menu).
 
 ## Syntax Highlighting
@@ -172,6 +176,7 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 - `src/diff_view.rs` — Shared 2- and 3-way diff view, toolbar, find & replace bar, cubic Bezier link map, outer diffmaps, and scroll lock synchronization.
 - `src/dir_diff.rs` / `src/dir_view.rs` — Parallel 2-way directory scanner and virtualized tree UI.
 - `src/git_vcs.rs` / `src/vcs_view.rs` — Async `git` status/diff/blob helpers (including `--git-diff` ranges, submodules, and revert/delete actions) and virtualized tree UI.
+- `src/git_log.rs` / `src/git_log_view.rs` — Async `git log` / submodule / preview loader and virtualized commit log tab UI (`--show-git-log`).
 - `src/settings.rs` / `src/settings_view.rs` — XDG JSON settings load/save (`$XDG_CONFIG_HOME/contra/settings.json`, fallback `~/.config/contra/settings.json`) and live Settings dialog.
 - `src/theme.rs` — Pre-made color themes and harmonized `egui` visuals.
 
@@ -188,6 +193,11 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
   - Non-Git VCS backends and interactive hunk staging are not implemented.
 - **Meld CLI parity**: Flags such as `--newtab`, `--auto-compare`, `--auto-merge`, `--comparison-file`, and `--diff` are not implemented.
 - **Runtime GUI verification**: Initial implementation was verified with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release`, and `contra --help`; interactive desktop rendering and scrolling should be exercised manually across X11/Wayland setups.
+
+## TODOs
+
+- **Git log: Inject** — Fix up a selected commit with local dirty changes (letting the user select which dirty files to inject).
+- **Git log: Amend commit message** — Edit/reword the commit message of a selected commit directly from the Git log view.
 
 ## Settings
 

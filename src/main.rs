@@ -8,6 +8,8 @@ mod editor_pane;
 mod external_editor;
 mod filters;
 mod fonts;
+mod git_log;
+mod git_log_view;
 mod git_vcs;
 mod icon;
 mod move_detect;
@@ -341,6 +343,10 @@ struct Cli {
     #[arg(long = "git-diff")]
     git_diff: bool,
 
+    /// Open a Git commit log view instead of the regular repository status view.
+    #[arg(long = "show-git-log")]
+    show_git_log: bool,
+
     /// With `--git-diff`, also include untracked files when comparing against the working tree.
     #[arg(long = "include-untracked")]
     include_untracked: bool,
@@ -360,6 +366,19 @@ struct Cli {
     /// Zero paths (launcher), 1 file/folder (Git diff/status), 2 files/folders, or 3 files.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
+}
+
+/// Checks whether raw CLI arguments contain `--show-git-log` before `--`.
+fn has_show_git_log_flag(args: &[OsString]) -> bool {
+    for arg in args.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--show-git-log" {
+            return true;
+        }
+    }
+    false
 }
 
 /// Checks whether raw CLI arguments invoke `--git-diff` (without an early help/version flag).
@@ -651,6 +670,10 @@ fn main() -> ExitCode {
 
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     let target = if is_git_diff_invocation(&raw_args) {
+        if has_show_git_log_flag(&raw_args) {
+            eprintln!("contra: --show-git-log cannot be combined with --git-diff.");
+            return ExitCode::from(2);
+        }
         match parse_git_diff_cli_spec(&raw_args) {
             Ok(spec) => LaunchTarget::GitDiffDeferred(spec),
             Err(err) => {
@@ -668,7 +691,16 @@ fn main() -> ExitCode {
             eprintln!("contra: --include-untracked, --all-submodules, --no-rename-detection, and -C/--repo require --git-diff.");
             return ExitCode::from(2);
         }
-        match LaunchTarget::from_cli(cli.paths, cli.labels, cli.output) {
+        let result = if cli.show_git_log {
+            if !cli.labels.is_empty() || cli.output.is_some() {
+                eprintln!("contra: -L/--label and -o/--output cannot be combined with --show-git-log.");
+                return ExitCode::from(2);
+            }
+            LaunchTarget::from_git_log_cli(cli.paths)
+        } else {
+            LaunchTarget::from_cli(cli.paths, cli.labels, cli.output)
+        };
+        match result {
             Ok(target) => target,
             Err(err) => {
                 eprintln!("contra: {err}");
