@@ -1,25 +1,51 @@
 use std::collections::HashSet;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, text::LayoutJob, vec2, Align, CentralPanel, Color32, EventFilter, FontId, Id, Key,
-    Label, Layout, Modifiers, RichText, ScrollArea, Sense, Stroke, TextFormat, TopBottomPanel, Ui,
-    Window,
+    Label, Layout, Modifiers, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextFormat,
+    TopBottomPanel, Ui, Window,
 };
 
+use crate::editor_pane::{
+    drain_undo_redo_shortcuts, gutter_width_for_lines, wrap_cols_for_pane_width,
+    EditorContextAction, EditorContextMenuState, EditorPane, EditorViewOptions, RowDecoration,
+};
 use crate::external_editor::ExternalEditorConfig;
 use crate::fonts::{tree_font_metrics, TreeFontMetrics};
 use crate::git_log::{
     build_all_submodules_diff_request, build_diff_request_for_targets, build_header_rows,
     create_private_temp_file, get_commit_message, is_commit_on_remote, list_dirty_files,
     spawn_amend_commit_message, spawn_dirty_file_preview, spawn_git_log_preview,
-    spawn_git_log_stream, spawn_inject_files, DiffTarget, DirtyFileItem, GitLogCommit, GitLogEvent,
-    GitLogMutationResult, GitLogPreviewResult, GitLogRow, GitLogStreamHandle, SubmoduleInfo,
+    spawn_git_log_stream, spawn_inject_files, strip_commit_message_comments, DiffTarget,
+    DirtyFileItem, GitLogCommit, GitLogEvent, GitLogMutationResult, GitLogPreviewResult,
+    GitLogRow, GitLogStreamHandle, SubmoduleInfo,
 };
 use crate::git_vcs::GitDiffRequest;
 use crate::settings::{MAX_GIT_LOG_PREVIEW_HEIGHT, MIN_GIT_LOG_PREVIEW_HEIGHT};
+use crate::syntax::CompiledFiletypeMappings;
+use crate::text_buf::{DiskStamp, TextBuffer};
 use crate::theme::{Palette, ThemeId};
+
+const EXTERNAL_AMEND_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Editor presentation settings forwarded from `ContraApp` to the Git log's
+/// internal commit-message amend editor.
+#[derive(Clone, Copy, Debug)]
+pub struct AmendEditorConfig {
+    pub font_size: f32,
+    pub font_generation: u64,
+    pub view_opts: EditorViewOptions,
+    pub wrap_to_window: bool,
+}
+
+fn apply_amend_shortcut_pressed(input: &mut egui::InputState) -> bool {
+    const APPLY: &[(Modifiers, Key, ())] = &[(Modifiers::COMMAND, Key::Enter, ())];
+    crate::consume_exact_binding(input, APPLY).is_some()
+}
 
 pub struct GitLogOpenDiff {
     pub request: GitDiffRequest,
@@ -43,16 +69,331 @@ struct InjectModalState {
     preview_rx: Option<Receiver<GitLogPreviewResult>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExternalSyncOutcome {
+    Unchanged,
+    Reloaded,
+    ReadError,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AmendShortcuts {
+    cancel: bool,
+    apply: bool,
+}
+
+struct ExternalAmendFile {
+    path: PathBuf,
+    disk_stamp: DiskStamp,
+    last_poll: Instant,
+}
+
+impl Drop for ExternalAmendFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 struct AmendModalState {
     target_hash: String,
     target_short: String,
     target_subject: String,
-    temp_path: PathBuf,
+    editor: EditorPane,
+    request_focus: bool,
+    editor_context_menu_open: bool,
+    external_file: Option<ExternalAmendFile>,
+    notice: Option<(String, bool)>,
 }
 
-impl Drop for AmendModalState {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.temp_path);
+impl AmendModalState {
+    fn new(commit: GitLogCommit, message: &str, theme_id: ThemeId) -> Self {
+        let mappings = CompiledFiletypeMappings::default();
+        let mut editor = EditorPane::new(
+            format!("commit-msg-{}", commit.short_hash),
+            None,
+            None,
+            false,
+            &mappings,
+            theme_id,
+        );
+        editor.set_buffer(TextBuffer::from_str_content(message), None, &mappings);
+        Self {
+            target_hash: commit.full_hash,
+            target_short: commit.short_hash,
+            target_subject: commit.subject,
+            editor,
+            request_focus: true,
+            editor_context_menu_open: false,
+            external_file: None,
+            notice: None,
+        }
+    }
+
+    fn clear_error_notice(&mut self) {
+        if self.notice.as_ref().is_some_and(|(_, is_err)| *is_err) {
+            self.notice = None;
+        }
+    }
+
+    /// Reloads external editor saves back into the internal `EditorPane` when the
+    /// temp file's on-disk stamp has changed. Opens the file once and stats the
+    /// open descriptor before reading to avoid missing a concurrent save.
+    fn sync_from_external_file(&mut self, force: bool) -> ExternalSyncOutcome {
+        let Some(ext) = &mut self.external_file else {
+            return ExternalSyncOutcome::Unchanged;
+        };
+        if !force && ext.last_poll.elapsed() < EXTERNAL_AMEND_POLL_INTERVAL {
+            return ExternalSyncOutcome::Unchanged;
+        }
+        ext.last_poll = Instant::now();
+        if !ext.disk_stamp.differs_from_path(&ext.path) {
+            return ExternalSyncOutcome::Unchanged;
+        }
+        let mut file = match std::fs::File::open(&ext.path) {
+            Ok(file) => file,
+            // Leave `disk_stamp` untouched if an external editor is mid-atomic-rename
+            // so the next poll retries cleanly once the replacement file appears.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ExternalSyncOutcome::Unchanged;
+            }
+            Err(err) => {
+                ext.disk_stamp = DiskStamp::from_path(&ext.path);
+                self.notice = Some((
+                    format!("Failed to read external editor file: {err}"),
+                    true,
+                ));
+                return ExternalSyncOutcome::ReadError;
+            }
+        };
+        let stamped = match file.metadata() {
+            Ok(meta) => DiskStamp::from_metadata(&meta),
+            Err(err) => {
+                self.notice = Some((
+                    format!("Failed to read external editor file metadata: {err}"),
+                    true,
+                ));
+                return ExternalSyncOutcome::ReadError;
+            }
+        };
+        let mut contents = String::new();
+        match file.read_to_string(&mut contents) {
+            Ok(_) => {
+                ext.disk_stamp = stamped;
+                if self.editor.replace_content(&contents) {
+                    self.notice = Some(("Reloaded changes from external editor.".into(), false));
+                    ExternalSyncOutcome::Reloaded
+                } else {
+                    ExternalSyncOutcome::Unchanged
+                }
+            }
+            Err(err) => {
+                // Record the failed file's stamp so periodic polling does not re-emit
+                // the same error every 500 ms until the external file changes again.
+                ext.disk_stamp = stamped;
+                self.notice = Some((
+                    format!("Failed to read external editor file: {err}"),
+                    true,
+                ));
+                ExternalSyncOutcome::ReadError
+            }
+        }
+    }
+
+    /// Ensures the private temporary file holds `content` without downgrading its
+    /// owner-only permissions or following symlinks, recreating it if deleted.
+    /// Returns `(path, created_new)`.
+    fn write_external_temp_file(&mut self, content: &str) -> Result<(PathBuf, bool), String> {
+        if let Some(ext) = &mut self.external_file {
+            let is_regular = std::fs::symlink_metadata(&ext.path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            if is_regular {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&ext.path)
+                {
+                    Ok(mut file) => {
+                        file.write_all(content.as_bytes()).map_err(|err| {
+                            format!("Failed to update external editor file: {err}")
+                        })?;
+                        if let Ok(meta) = file.metadata() {
+                            ext.disk_stamp = DiskStamp::from_metadata(&meta);
+                        } else {
+                            ext.disk_stamp = DiskStamp::from_path(&ext.path);
+                        }
+                        ext.last_poll = Instant::now();
+                        return Ok((ext.path.clone(), false));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(format!("Failed to update external editor file: {err}"));
+                    }
+                }
+            }
+            self.external_file = None;
+        }
+
+        let path = create_private_temp_file(
+            &format!("contra-commit-msg-{}", self.target_short),
+            content,
+        )?;
+        let disk_stamp = DiskStamp::from_path(&path);
+        self.external_file = Some(ExternalAmendFile {
+            path: path.clone(),
+            disk_stamp,
+            last_poll: Instant::now(),
+        });
+        Ok((path, true))
+    }
+
+    /// Writes the current editor contents to a private temporary file (reusing
+    /// an existing one if still present) and launches the configured external editor.
+    fn open_in_external_editor(&mut self, external_editor: &ExternalEditorConfig) {
+        self.sync_from_external_file(true);
+        let content = self.editor.buf.rope().to_string();
+        let line = self.editor.cursor.line + 1;
+
+        let (path, created_new) = match self.write_external_temp_file(&content) {
+            Ok(result) => result,
+            Err(err) => {
+                self.notice = Some((err, true));
+                return;
+            }
+        };
+        match external_editor.open_file(&path, line) {
+            Ok(()) => {
+                self.notice = Some((
+                    "Opened in external editor — save there to auto-reload here.".into(),
+                    false,
+                ));
+            }
+            Err(err) => {
+                if created_new {
+                    self.external_file = None;
+                }
+                self.notice = Some((err, true));
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) -> AmendShortcuts {
+        let popup_open =
+            self.editor_context_menu_open || ctx.memory(|m| m.any_popup_open());
+        if popup_open {
+            return AmendShortcuts::default();
+        }
+        let cancel = ctx.input_mut(crate::escape_shortcut_pressed);
+        let apply = !cancel && ctx.input_mut(apply_amend_shortcut_pressed);
+        if !cancel && !apply {
+            let mut undo_changed = false;
+            for is_redo in drain_undo_redo_shortcuts(ctx) {
+                undo_changed |= if is_redo {
+                    self.editor.redo()
+                } else {
+                    self.editor.undo()
+                };
+            }
+            if undo_changed {
+                self.clear_error_notice();
+                ctx.request_repaint();
+            }
+        }
+        AmendShortcuts { cancel, apply }
+    }
+
+    fn resolve_editor_view_opts(
+        &self,
+        ui: &Ui,
+        font_id: &FontId,
+        editor_cfg: AmendEditorConfig,
+        pane_width: f32,
+    ) -> EditorViewOptions {
+        let mut view_opts = EditorViewOptions {
+            syntax_highlight: false,
+            ..editor_cfg.view_opts
+        };
+        if view_opts.wrap_lines && editor_cfg.wrap_to_window {
+            let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
+            let gutter_w = gutter_width_for_lines(
+                self.editor.buf.editor_line_count(),
+                char_w,
+                view_opts.show_line_numbers,
+            );
+            let scrollbar_reserve = if ui.spacing().scroll.floating {
+                0.0
+            } else {
+                ui.spacing().scroll.allocated_width()
+            };
+            view_opts.wrap_width =
+                wrap_cols_for_pane_width(pane_width, gutter_w, char_w, scrollbar_reserve);
+        }
+        view_opts
+    }
+
+    fn show_editor(
+        &mut self,
+        ui: &mut Ui,
+        editor_id: Id,
+        palette: &Palette,
+        editor_cfg: AmendEditorConfig,
+    ) {
+        let editor_size = vec2(
+            ui.available_width().max(320.0),
+            ui.available_height().max(120.0),
+        );
+        let (editor_rect, _) = ui.allocate_exact_size(editor_size, Sense::hover());
+        let font_id = FontId::monospace(editor_cfg.font_size);
+        let view_opts = self.resolve_editor_view_opts(ui, &font_id, editor_cfg, editor_rect.width());
+        let menu_state = EditorContextMenuState {
+            can_undo: self.editor.buf.can_undo(),
+            can_redo: self.editor.buf.can_redo(),
+        };
+        let pane_out = self.editor.show(
+            ui,
+            editor_id,
+            &font_id,
+            editor_cfg.font_generation,
+            view_opts,
+            palette,
+            editor_rect,
+            self.request_focus,
+            true,
+            menu_state,
+            |_| RowDecoration::default(),
+        );
+        // Preserve `request_focus` across egui's initial Window sizing pass so focus
+        // is still requested on the real interactive pass, then trigger follow-up
+        // frames so EditorPane settles focus and registers its Tab/arrow lock filter
+        // before the user's first keystroke.
+        if !ui.is_sizing_pass() && self.request_focus {
+            self.request_focus = false;
+            ui.ctx().request_repaint();
+        }
+        self.editor_context_menu_open = pane_out.context_menu_open;
+        ui.painter().rect_stroke(
+            editor_rect,
+            2.0,
+            Stroke::new(1.0_f32, palette.gutter_border),
+            StrokeKind::Inside,
+        );
+
+        let mut undo_changed = false;
+        if let Some(action) = pane_out.context_action {
+            match action {
+                EditorContextAction::Undo => undo_changed = self.editor.undo(),
+                EditorContextAction::Redo => undo_changed = self.editor.redo(),
+                EditorContextAction::CopiedFileName(_)
+                | EditorContextAction::CopiedFullPath(_) => {}
+            }
+        }
+        if undo_changed {
+            self.clear_error_notice();
+            ui.ctx().request_repaint();
+        }
+        if pane_out.edited {
+            self.clear_error_notice();
+        }
     }
 }
 
@@ -569,7 +910,7 @@ impl GitLogTab {
         });
     }
 
-    fn start_amend_for_row(&mut self, idx: usize, external_editor: &ExternalEditorConfig) {
+    fn start_amend_for_row(&mut self, idx: usize, theme_id: ThemeId) {
         if self.mutation_rx.is_some() {
             return;
         }
@@ -590,36 +931,8 @@ impl GitLogTab {
                 return;
             }
         };
-        let mut content = msg;
-        if !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str(&format!(
-            "\n# Editing commit message for {} ({})\n# Lines starting with '#' will be ignored.\n# Save this file in your editor, then click Apply in contra.\n",
-            commit.short_hash, commit.subject
-        ));
-        let temp_path = match create_private_temp_file(
-            &format!("contra-commit-msg-{}", commit.short_hash),
-            &content,
-        ) {
-            Ok(path) => path,
-            Err(err) => {
-                self.status_message = Some(err);
-                return;
-            }
-        };
-        if let Err(err) = external_editor.open_file(&temp_path, 1) {
-            let _ = std::fs::remove_file(&temp_path);
-            self.status_message = Some(err);
-            return;
-        }
         self.status_message = None;
-        self.amend_modal = Some(AmendModalState {
-            target_hash: commit.full_hash,
-            target_short: commit.short_hash,
-            target_subject: commit.subject,
-            temp_path,
-        });
+        self.amend_modal = Some(AmendModalState::new(commit, &msg, theme_id));
     }
 
     pub fn show(
@@ -628,7 +941,6 @@ impl GitLogTab {
         palette: &Palette,
         tree_font_size: f32,
         preview_height: &mut f32,
-        external_editor: &ExternalEditorConfig,
         shortcuts_enabled: bool,
     ) -> Option<GitLogOpenDiff> {
         self.poll_background(ui.ctx());
@@ -642,7 +954,7 @@ impl GitLogTab {
             self.refresh(ui.ctx());
         }
 
-        self.show_toolbar(ui, palette, external_editor);
+        self.show_toolbar(ui, palette);
 
         if let Some(err) = &self.error {
             ui.colored_label(palette.status_error, err);
@@ -695,7 +1007,7 @@ impl GitLogTab {
                 }
                 RowTrigger::AmendMessage(idx) => {
                     self.set_selected_row(Some(idx));
-                    self.start_amend_for_row(idx, external_editor);
+                    self.start_amend_for_row(idx, palette.id);
                 }
             }
         }
@@ -706,12 +1018,7 @@ impl GitLogTab {
         open_diff
     }
 
-    fn show_toolbar(
-        &mut self,
-        ui: &mut Ui,
-        palette: &Palette,
-        external_editor: &ExternalEditorConfig,
-    ) {
+    fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) {
         ui.horizontal(|ui| {
             let is_loading = self.load_handle.is_some();
             let is_mutating = self.mutation_rx.is_some();
@@ -740,11 +1047,11 @@ impl GitLogTab {
                     !is_mutating && has_commit_selected,
                     egui::Button::new("Amend msg"),
                 )
-                .on_hover_text("Edit selected commit message in external editor (Ctrl+G)")
+                .on_hover_text("Edit selected commit message (Ctrl+G)")
                 .clicked()
             {
                 if let Some(idx) = self.selected_row {
-                    self.start_amend_for_row(idx, external_editor);
+                    self.start_amend_for_row(idx, palette.id);
                 }
             }
             if is_loading || is_mutating {
@@ -995,10 +1302,11 @@ impl GitLogTab {
         ctx: &egui::Context,
         palette: &Palette,
         tree_font_size: f32,
+        editor_cfg: AmendEditorConfig,
         external_editor: &ExternalEditorConfig,
     ) {
         self.show_mutation_error_modal(ctx, palette);
-        self.show_amend_modal(ctx, palette, external_editor);
+        self.show_amend_modal(ctx, palette, editor_cfg, external_editor);
         self.show_inject_modal(ctx, palette, tree_font_size);
         self.show_submodule_picker_modal(ctx, palette);
     }
@@ -1041,76 +1349,151 @@ impl GitLogTab {
         &mut self,
         ctx: &egui::Context,
         palette: &Palette,
+        editor_cfg: AmendEditorConfig,
         external_editor: &ExternalEditorConfig,
     ) {
-        let Some(state) = self.amend_modal.take() else {
+        let Some(mut state) = self.amend_modal.take() else {
             return;
         };
-        let mut cancel = ctx.input_mut(crate::escape_shortcut_pressed);
-        let mut apply = false;
-        let mut reopen = false;
+
+        let gained_window_focus = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+        });
+        state.sync_from_external_file(gained_window_focus);
+        if state.external_file.is_some() {
+            ctx.request_repaint_after(EXTERNAL_AMEND_POLL_INTERVAL);
+        }
+
+        let shortcuts = state.handle_shortcuts(ctx);
+        let mut cancel = shortcuts.cancel;
+        let mut apply = shortcuts.apply;
+        let mut open_external = false;
         let mut open = !cancel;
 
         if open {
+            let editor_id = self.id.with("amend_editor");
+            let header_id = self.id.with("amend_header");
+            let footer_id = self.id.with("amend_footer");
             Window::new(format!("Amend Commit Message ({})", state.target_short))
                 .id(self.id.with("amend_msg_modal"))
                 .collapsible(false)
-                .resizable(false)
-                .default_width(520.0)
+                .resizable(true)
+                .default_size(vec2(680.0, 420.0))
+                .min_size(vec2(420.0, 260.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label(RichText::new(&state.target_subject).strong());
-                    ui.add_space(4.0);
-                    ui.label(
-                        "Edit the commit message in your external editor, save the file, then click Apply.",
-                    );
-                    ui.label(
-                        RichText::new(state.temp_path.display().to_string())
-                            .small()
-                            .color(palette.muted),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Apply").clicked() {
-                            apply = true;
-                        }
-                        if ui.button("Re-open Editor").clicked() {
-                            reopen = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel = true;
-                        }
-                    });
+                    TopBottomPanel::top(header_id)
+                        .frame(egui::Frame::NONE)
+                        .show_separator_line(false)
+                        .show_inside(ui, |ui| {
+                            ui.label(RichText::new(&state.target_subject).strong());
+                            ui.label(
+                                RichText::new(
+                                    "Lines starting with '#' are ignored. Press Ctrl+Enter to apply.",
+                                )
+                                .small()
+                                .color(palette.muted),
+                            );
+                            if let Some((msg, is_err)) = &state.notice {
+                                let color = if *is_err {
+                                    palette.status_error
+                                } else {
+                                    palette.muted
+                                };
+                                ui.label(RichText::new(msg).small().color(color));
+                            }
+                            ui.add_space(4.0);
+                        });
+
+                    TopBottomPanel::bottom(footer_id)
+                        .frame(egui::Frame::NONE)
+                        .show_separator_line(false)
+                        .show_inside(ui, |ui| {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("Apply")
+                                    .on_hover_text("Apply commit message (Ctrl+Enter)")
+                                    .clicked()
+                                {
+                                    apply = true;
+                                }
+                                let ext_tip = match &state.external_file {
+                                    Some(ext) => format!(
+                                        "Open in external editor ({})",
+                                        ext.path.display()
+                                    ),
+                                    None => {
+                                        "Open the commit message in your configured external editor"
+                                            .into()
+                                    }
+                                };
+                                if ui
+                                    .button("Open in External Editor")
+                                    .on_hover_text(ext_tip)
+                                    .clicked()
+                                {
+                                    open_external = true;
+                                }
+                                if ui
+                                    .button("Cancel")
+                                    .on_hover_text("Discard edits and close (Esc)")
+                                    .clicked()
+                                {
+                                    cancel = true;
+                                }
+                            });
+                        });
+
+                    CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show_inside(ui, |ui| {
+                            state.show_editor(ui, editor_id, palette, editor_cfg);
+                        });
                 });
         }
 
         if apply {
-            match std::fs::read_to_string(&state.temp_path) {
-                Ok(raw_msg) => {
-                    let rx = spawn_amend_commit_message(
-                        crate::RepaintNotifier::from_ctx(ctx.clone()),
-                        self.repo_root.clone(),
-                        state.target_hash.clone(),
-                        raw_msg,
-                    );
-                    self.mutation_rx = Some((
-                        format!("Amending {}...", state.target_short),
-                        rx,
-                    ));
-                }
-                Err(err) => {
-                    self.status_message =
-                        Some(format!("Failed to read edited commit message: {err}"));
-                }
+            if state.sync_from_external_file(true) == ExternalSyncOutcome::ReadError {
+                state.request_focus = true;
+                self.amend_modal = Some(state);
+                ctx.request_repaint();
+                return;
             }
-            // `state` drops here and removes the temporary file.
-        } else if reopen {
-            if let Err(err) = external_editor.open_file(&state.temp_path, 1) {
-                self.status_message = Some(err);
+            let raw_msg = state.editor.buf.rope().to_string();
+            if strip_commit_message_comments(&raw_msg).trim().is_empty() {
+                state.notice = Some(("Aborting amend: commit message is empty.".into(), true));
+                state.request_focus = true;
+                self.amend_modal = Some(state);
+                ctx.request_repaint();
+            } else {
+                let rx = spawn_amend_commit_message(
+                    crate::RepaintNotifier::from_ctx(ctx.clone()),
+                    self.repo_root.clone(),
+                    state.target_hash.clone(),
+                    raw_msg,
+                );
+                self.mutation_rx = Some((
+                    format!("Amending {}...", state.target_short),
+                    rx,
+                ));
+                ctx.request_repaint();
+                // `state` drops here and removes the temporary external file if one was created.
+            }
+        } else if open_external {
+            state.open_in_external_editor(external_editor);
+            state.request_focus = true;
+            if state.external_file.is_some() {
+                ctx.request_repaint_after(EXTERNAL_AMEND_POLL_INTERVAL);
             }
             self.amend_modal = Some(state);
+            ctx.request_repaint();
         } else if !cancel && open {
             self.amend_modal = Some(state);
+        } else {
+            ctx.request_repaint();
         }
     }
 
@@ -1755,5 +2138,280 @@ mod tests {
         assert_eq!(job.sections[3].format.color, palette.status_error);
         assert_eq!(job.sections[5].format.color, Color32::from_rgb(10, 20, 30));
         assert_eq!(job.sections[7].format.color, palette.status_added);
+    }
+
+    fn sample_commit() -> GitLogCommit {
+        GitLogCommit {
+            full_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+            short_hash: "0123456".into(),
+            date: "2026-12-18 18:00:00".into(),
+            author_email: "dev@example.com".into(),
+            branches: Vec::new(),
+            subject: "Initial subject".into(),
+            is_upstream_base: false,
+        }
+    }
+
+    fn noop_external_editor() -> ExternalEditorConfig {
+        #[cfg(unix)]
+        let command = "true {file}".into();
+        #[cfg(not(unix))]
+        let command = "cmd /c exit 0".into();
+        ExternalEditorConfig {
+            use_default_system_editor: false,
+            command,
+        }
+    }
+
+    #[test]
+    fn amend_modal_edits_internally_syncs_external_file_and_cleans_up_on_drop() {
+        let mut state = AmendModalState::new(
+            sample_commit(),
+            "Initial subject\n\nBody text\n",
+            ThemeId::Dark,
+        );
+        assert!(state.external_file.is_none());
+        assert_eq!(
+            state.editor.buf.rope().to_string(),
+            "Initial subject\n\nBody text\n"
+        );
+
+        // Internal edit works without creating any temp file.
+        assert!(state.editor.replace_content("Edited internally\n"));
+        assert!(state.external_file.is_none());
+        assert!(state.editor.buf.can_undo());
+
+        // Launch failure cleans up the newly created temp file and records an error notice.
+        let bad_ext = ExternalEditorConfig {
+            use_default_system_editor: false,
+            command: "/nonexistent/contra-missing-editor-bin {file}".into(),
+        };
+        state.open_in_external_editor(&bad_ext);
+        assert!(state.external_file.is_none());
+        assert!(state.notice.as_ref().is_some_and(|(_, is_err)| *is_err));
+
+        // Opening in an external editor writes the current internal text to a 0o600 temp file.
+        let ext_cfg = noop_external_editor();
+        state.open_in_external_editor(&ext_cfg);
+        let temp_path = state
+            .external_file
+            .as_ref()
+            .expect("external temp file should be created")
+            .path
+            .clone();
+        assert_eq!(
+            std::fs::read_to_string(&temp_path).unwrap(),
+            "Edited internally\n"
+        );
+
+        // External saves auto-reload back into EditorPane as an undoable edit.
+        std::fs::write(&temp_path, "Edited in external editor\n\nExtra details\n").unwrap();
+        assert_eq!(
+            state.sync_from_external_file(true),
+            ExternalSyncOutcome::Reloaded
+        );
+        assert_eq!(
+            state.editor.buf.rope().to_string(),
+            "Edited in external editor\n\nExtra details\n"
+        );
+        assert_eq!(
+            state.sync_from_external_file(true),
+            ExternalSyncOutcome::Unchanged
+        );
+
+        // Undo reverts the external reload back to the prior internal edit.
+        assert!(state.editor.undo());
+        assert_eq!(state.editor.buf.rope().to_string(), "Edited internally\n");
+
+        // Re-opening after an internal edit updates the existing temp file in place.
+        assert!(state.editor.replace_content("Second internal edit\n"));
+        state.open_in_external_editor(&ext_cfg);
+        assert_eq!(
+            state.external_file.as_ref().unwrap().path,
+            temp_path
+        );
+        assert_eq!(
+            std::fs::read_to_string(&temp_path).unwrap(),
+            "Second internal edit\n"
+        );
+
+        // Transient NotFound (e.g. external editor mid-atomic-rename) does not error or clear stamp.
+        std::fs::remove_file(&temp_path).unwrap();
+        assert_eq!(
+            state.sync_from_external_file(true),
+            ExternalSyncOutcome::Unchanged
+        );
+
+        // Re-opening after deletion recreates a fresh private (0o600) temp file.
+        state.open_in_external_editor(&ext_cfg);
+        let recreated_path = state.external_file.as_ref().unwrap().path.clone();
+        assert_ne!(recreated_path, temp_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&recreated_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Invalid UTF-8 reports ReadError once and does not spam on subsequent polls.
+        std::fs::write(&recreated_path, [0xff_u8, 0xfe, 0xfd]).unwrap();
+        assert_eq!(
+            state.sync_from_external_file(true),
+            ExternalSyncOutcome::ReadError
+        );
+        assert!(state.notice.as_ref().is_some_and(|(_, is_err)| *is_err));
+        assert_eq!(
+            state.sync_from_external_file(true),
+            ExternalSyncOutcome::Unchanged
+        );
+
+        // Dropping the modal state removes the temporary file.
+        drop(state);
+        assert!(!recreated_path.exists());
+    }
+
+    #[test]
+    fn amend_modal_autofocuses_types_handles_shortcuts_and_keeps_stable_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        crate::fonts::apply_ui_font_size(&ctx, 18.0);
+        let palette = Palette::dark();
+        let editor_cfg = AmendEditorConfig {
+            font_size: 13.0,
+            font_generation: 0,
+            view_opts: EditorViewOptions::default(),
+            wrap_to_window: true,
+        };
+        let ext_cfg = noop_external_editor();
+        let mut tab = GitLogTab::new(&ctx, 1, dir.path().to_path_buf(), None);
+        tab.load_handle = None;
+        tab.amend_modal = Some(AmendModalState::new(sample_commit(), "", ThemeId::Dark));
+
+        // Frame 0 requests focus on EditorPane (and triggers repaint); Frame 1 gains
+        // focus (and triggers repaint); Frame 2 registers EditorPane's Tab focus lock;
+        // Frame 3 delivers live typing, Enter, and Tab.
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+            });
+        }
+        let type_input = egui::RawInput {
+            events: vec![
+                egui::Event::Text("Hello".into()),
+                egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::Text("world".into()),
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(type_input, |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert_eq!(
+            tab.amend_modal
+                .as_ref()
+                .unwrap()
+                .editor
+                .buf
+                .rope()
+                .to_string(),
+            "Hello\n        world"
+        );
+
+        // Window height stays stable across repeated repaints even with enlarged ui_font_size.
+        let window_id = tab.id.with("amend_msg_modal");
+        let mut heights = Vec::new();
+        for _ in 0..4 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+            });
+            let h = ctx.memory(|m| m.area_rect(window_id)).unwrap().height();
+            heights.push(h);
+        }
+        assert!(
+            (heights[3] - heights[1]).abs() < 1.0,
+            "modal height should not grow across frames: {heights:?}"
+        );
+
+        // Ctrl+Enter on an effectively empty message keeps the modal open with an error notice.
+        assert!(tab
+            .amend_modal
+            .as_mut()
+            .unwrap()
+            .editor
+            .replace_content("# only comment\n"));
+        let ctrl_enter = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(ctrl_enter, |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        let modal = tab
+            .amend_modal
+            .as_mut()
+            .expect("empty message should keep modal open");
+        assert!(tab.mutation_rx.is_none());
+        assert!(modal.notice.as_ref().is_some_and(|(_, is_err)| *is_err));
+
+        // Ctrl+Z inside the modal undoes edits in the internal editor and clears the error notice.
+        let ctrl_z = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(ctrl_z, |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        let modal = tab.amend_modal.as_ref().unwrap();
+        assert_eq!(modal.editor.buf.rope().to_string(), "Hello\n        world");
+        assert!(modal.notice.is_none());
+
+        // Escape while the editor context menu is open does not dismiss the modal.
+        tab.amend_modal.as_mut().unwrap().editor_context_menu_open = true;
+        let esc = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(tab.amend_modal.is_some());
+
+        // Escape with no popup open closes the modal cleanly.
+        tab.amend_modal.as_mut().unwrap().editor_context_menu_open = false;
+        let _ = ctx.run(esc(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(tab.amend_modal.is_none());
     }
 }

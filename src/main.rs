@@ -344,8 +344,8 @@ struct Cli {
     git_diff: bool,
 
     /// Open a Git commit log view instead of the regular repository status view.
-    #[arg(long = "show-git-log")]
-    show_git_log: bool,
+    #[arg(long = "git-log")]
+    git_log: bool,
 
     /// With `--git-diff`, also include untracked files when comparing against the working tree.
     #[arg(long = "include-untracked")]
@@ -368,13 +368,13 @@ struct Cli {
     paths: Vec<PathBuf>,
 }
 
-/// Checks whether raw CLI arguments contain `--show-git-log` before `--`.
-fn has_show_git_log_flag(args: &[OsString]) -> bool {
+/// Checks whether raw CLI arguments contain `--git-log` before `--`.
+fn has_git_log_flag(args: &[OsString]) -> bool {
     for arg in args.iter().skip(1) {
         if arg == "--" {
             break;
         }
-        if arg == "--show-git-log" {
+        if arg == "--git-log" {
             return true;
         }
     }
@@ -698,8 +698,29 @@ fn is_running_in_wsl() -> bool {
         .unwrap_or(false)
 }
 
+/// Returns `true` when `contra` should disable `winit`'s Wayland CSD frame and
+/// draw its own titlebar and resize borders inside `egui`.
+///
+/// On WSLg's Weston 9 compositor (`pixman-renderer`), `winit`'s CSD frames
+/// (`sctk-adwaita` / `FallbackFrame`) grow a single `wl_shm_pool` via
+/// `SlotPool::resize` on redraws (focus change, hover, or window resize), which
+/// moves the mapping via `mremap` and segfaults Weston in `libpixman-1.so`.
+#[cfg(any(test, target_os = "linux"))]
+fn should_use_custom_titlebar(
+    is_wsl: bool,
+    backend: LinuxBackend,
+    has_wayland_display: bool,
+) -> bool {
+    is_wsl
+        && match backend {
+            LinuxBackend::Wayland => true,
+            LinuxBackend::Auto => has_wayland_display,
+            LinuxBackend::X11 => false,
+        }
+}
+
 #[cfg(target_os = "linux")]
-fn select_linux_backend(has_gpu: bool) -> LinuxBackend {
+fn select_linux_backend(is_wsl: bool, has_gpu: bool) -> LinuxBackend {
     let override_backend = match std::env::var_os("CONTRA_BACKEND") {
         None => None,
         Some(raw) => match raw.to_str().map(parse_linux_backend_override) {
@@ -715,7 +736,7 @@ fn select_linux_backend(has_gpu: bool) -> LinuxBackend {
     };
     resolve_linux_backend(
         override_backend,
-        is_running_in_wsl,
+        || is_wsl,
         || has_gpu,
         has_non_empty_env("DISPLAY"),
     )
@@ -744,8 +765,8 @@ fn build_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     let target = if is_git_diff_invocation(&raw_args) {
-        if has_show_git_log_flag(&raw_args) {
-            eprintln!("contra: --show-git-log cannot be combined with --git-diff.");
+        if has_git_log_flag(&raw_args) {
+            eprintln!("contra: --git-log cannot be combined with --git-diff.");
             return ExitCode::from(2);
         }
         match parse_git_diff_cli_spec(&raw_args) {
@@ -765,9 +786,9 @@ fn main() -> ExitCode {
             eprintln!("contra: --include-untracked, --all-submodules, --no-rename-detection, and -C/--repo require --git-diff.");
             return ExitCode::from(2);
         }
-        let result = if cli.show_git_log {
+        let result = if cli.git_log {
             if !cli.labels.is_empty() || cli.output.is_some() {
-                eprintln!("contra: -L/--label and -o/--output cannot be combined with --show-git-log.");
+                eprintln!("contra: -L/--label and -o/--output cannot be combined with --git-log.");
                 return ExitCode::from(2);
             }
             LaunchTarget::from_git_log_cli(cli.paths)
@@ -787,7 +808,7 @@ fn main() -> ExitCode {
     // (so `--help`/`--version` and invalid invocations never touch `/dev/dri`),
     // and strictly before `StartupPrefetch::start` spawns any background threads.
     #[cfg(target_os = "linux")]
-    let (event_loop_builder, may_use_wayland) = {
+    let (event_loop_builder, may_use_wayland, use_custom_titlebar) = {
         let has_gpu = has_drm_gpu_device();
         if should_force_software_gl(
             has_gpu,
@@ -799,11 +820,19 @@ fn main() -> ExitCode {
         ) {
             std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
         }
-        let backend = select_linux_backend(has_gpu);
-        (build_event_loop_hook(backend), backend != LinuxBackend::X11)
+        let is_wsl = is_running_in_wsl();
+        let backend = select_linux_backend(is_wsl, has_gpu);
+        let use_custom_titlebar =
+            should_use_custom_titlebar(is_wsl, backend, has_non_empty_env("WAYLAND_DISPLAY"));
+        (
+            build_event_loop_hook(backend),
+            backend != LinuxBackend::X11,
+            use_custom_titlebar,
+        )
     };
     #[cfg(not(target_os = "linux"))]
-    let (event_loop_builder, may_use_wayland) = (build_event_loop_hook(), false);
+    let (event_loop_builder, may_use_wayland, use_custom_titlebar) =
+        (build_event_loop_hook(), false, false);
 
     let loaded_settings = Settings::load();
     // Start background file/dir/git scans and Wayland DPI detection before
@@ -815,6 +844,9 @@ fn main() -> ExitCode {
         .with_title(initial_title)
         .with_inner_size(loaded_settings.settings.window_size)
         .with_min_inner_size(MIN_WINDOW_SIZE);
+    if use_custom_titlebar {
+        viewport = viewport.with_decorations(false);
+    }
     if let Some(app_icon) = icon::window_icon() {
         viewport = viewport.with_icon(app_icon);
     }
@@ -830,13 +862,16 @@ fn main() -> ExitCode {
         Box::new(move |cc| {
             let prefetched_dpi = std::mem::take(&mut prefetch.dpi);
             let base_scale = dpi::detect_base_scale(cc, prefetched_dpi);
-            Ok(Box::new(ContraApp::new_with_prefetch(
-                &cc.egui_ctx,
-                target,
-                loaded_settings,
-                base_scale,
-                prefetch,
-            )))
+            Ok(Box::new(
+                ContraApp::new_with_prefetch(
+                    &cc.egui_ctx,
+                    target,
+                    loaded_settings,
+                    base_scale,
+                    prefetch,
+                )
+                .with_custom_titlebar(use_custom_titlebar),
+            ))
         }),
     ) {
         Ok(()) => ExitCode::SUCCESS,
@@ -1141,6 +1176,15 @@ mod tests {
             ),
             LinuxBackend::X11
         );
+
+        // Custom in-app titlebar activates only on WSL when Wayland is selected
+        // (or auto-selected with WAYLAND_DISPLAY).
+        assert!(should_use_custom_titlebar(true, LinuxBackend::Wayland, false));
+        assert!(should_use_custom_titlebar(true, LinuxBackend::Auto, true));
+        assert!(!should_use_custom_titlebar(true, LinuxBackend::Auto, false));
+        assert!(!should_use_custom_titlebar(true, LinuxBackend::X11, true));
+        assert!(!should_use_custom_titlebar(false, LinuxBackend::Wayland, true));
+        assert!(!should_use_custom_titlebar(false, LinuxBackend::Auto, true));
 
         // DRM device name parsing and sort order (renderD<N> before card<N>, numeric order).
         assert_eq!(drm_device_sort_key("renderD128"), Some((0, 128)));
