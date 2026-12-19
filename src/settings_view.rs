@@ -112,7 +112,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
         entries: &[
             ShortcutEntry { keys: "Ctrl+R / F5", action: "Reload files from disk" },
             ShortcutEntry {
-                keys: "Shift+Ctrl+O",
+                keys: "Alt+E",
                 action: "Open focused pane in external editor",
             },
             ShortcutEntry {
@@ -165,6 +165,11 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ShortcutEntry { keys: "Ctrl+Z", action: "Undo last edit" },
             ShortcutEntry { keys: "Shift+Ctrl+Z / Ctrl+Y", action: "Redo last edit" },
             ShortcutEntry { keys: "Ctrl+A", action: "Select all text in focused pane" },
+            ShortcutEntry { keys: "Alt+W", action: "Select current word" },
+            ShortcutEntry {
+                keys: "Tab / Shift+Tab",
+                action: "Indent selected lines / unindent line(s)",
+            },
             ShortcutEntry {
                 keys: "Ctrl+C / Ctrl+X / Ctrl+V",
                 action: "Copy / Cut / Paste",

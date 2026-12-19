@@ -2001,6 +2001,14 @@ impl EditorPane {
         view_opts: EditorViewOptions,
         out: &mut PaneRenderOutput,
     ) -> bool {
+        // Consume Alt+W before reading raw events so any companion Event::Text("w")
+        // emitted by the platform is stripped instead of replacing the selected word.
+        if ui
+            .input_mut(|i| crate::consume_exact_binding(i, &[(Modifiers::ALT, Key::W, ())]))
+            .is_some()
+        {
+            self.select_current_word();
+        }
         let events = ui.input(|i| i.events.clone());
         let mut page_base_scroll = cur_scroll_y;
         let mut pasted = false;
@@ -2152,17 +2160,21 @@ impl EditorPane {
                 out.edited = true;
             }
             Key::Tab if self.is_editable() => {
-                if view_opts.insert_spaces_for_tabs {
+                if mods.shift {
+                    out.edited |= self.indent_selection(false, view_opts);
+                } else if self.selection().is_some() {
+                    out.edited |= self.indent_selection(true, view_opts);
+                } else if view_opts.insert_spaces_for_tabs {
                     let tab_width = view_opts.effective_tab_width();
-                    let anchor_pos = self.selection().map_or(self.cursor, |(start, _)| start);
                     let (vis_col, _) =
-                        line_raw_to_vis_col(&self.buf, anchor_pos.line, anchor_pos.col, tab_width);
+                        line_raw_to_vis_col(&self.buf, self.cursor.line, self.cursor.col, tab_width);
                     let spaces = tab_advance(vis_col, tab_width);
                     self.insert_text(&" ".repeat(spaces), EditGroup::Discrete);
+                    out.edited = true;
                 } else {
                     self.insert_text("\t", EditGroup::Discrete);
+                    out.edited = true;
                 }
-                out.edited = true;
             }
             Key::Backspace if self.is_editable() => {
                 out.edited |= self.backspace(cmd);
@@ -2182,6 +2194,34 @@ impl EditorPane {
             }
             _ => return false,
         }
+        true
+    }
+
+    fn select_current_word(&mut self) {
+        let (start, end) = self.buf.select_word_bounds_at(self.cursor);
+        if start != end {
+            self.anchor = Some(start);
+            self.cursor = end;
+            self.desired_col = None;
+            self.pending_scroll_to_cursor = true;
+        }
+    }
+
+    fn indent_selection(&mut self, indent: bool, view_opts: EditorViewOptions) -> bool {
+        let Some((cursor, anchor)) = self.buf.indent_lines(
+            self.cursor,
+            self.anchor,
+            indent,
+            view_opts.insert_spaces_for_tabs,
+            view_opts.effective_tab_width(),
+        ) else {
+            return false;
+        };
+        self.cursor = cursor;
+        self.anchor = anchor;
+        self.wrap_layout.sync_current(&self.buf);
+        self.desired_col = None;
+        self.pending_scroll_to_cursor = true;
         true
     }
 
@@ -3791,5 +3831,148 @@ mod tests {
         pane.read_only = true;
         assert!(!pane.replace_content("blocked\n"));
         assert_eq!(pane.buf.rope().to_string(), "0123456789012345678901234\n");
+    }
+
+    #[test]
+    fn tab_shift_tab_adjusts_indent_and_alt_w_selects_current_word() {
+        let mappings = CompiledFiletypeMappings::default();
+        let mut pane = EditorPane::new("edit".into(), None, None, false, &mappings, ThemeId::Dark);
+        pane.set_buffer(
+            TextBuffer::from_str_content("first_word second\nthird_line\n"),
+            None,
+            &mappings,
+        );
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(ThemeId::Dark);
+        let font = FontId::monospace(13.0);
+        let pane_id = Id::new("indent_word_test_pane");
+        let space_opts = EditorViewOptions {
+            tab_width: 4,
+            insert_spaces_for_tabs: true,
+            ..EditorViewOptions::default()
+        };
+        let tab_opts = EditorViewOptions {
+            tab_width: 4,
+            insert_spaces_for_tabs: false,
+            ..EditorViewOptions::default()
+        };
+
+        let run_pane = |pane: &mut EditorPane,
+                        opts: EditorViewOptions,
+                        events: Vec<Event>,
+                        focus: bool| {
+            let mut edited = false;
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = pane.show(
+                            ui,
+                            pane_id,
+                            &font,
+                            0,
+                            opts,
+                            &palette,
+                            rect,
+                            focus,
+                            true,
+                            EditorContextMenuState::default(),
+                            |_| RowDecoration::default(),
+                        );
+                        edited = out.edited;
+                    });
+                },
+            );
+            edited
+        };
+        let selected_text = |pane: &EditorPane| -> Option<String> {
+            let (a, b) = pane.selection()?;
+            let s = pane.buf.pos_to_char(a);
+            let e = pane.buf.pos_to_char(b);
+            Some(pane.buf.rope().slice(s..e).to_string())
+        };
+
+        // Focus the pane.
+        let _ = run_pane(&mut pane, space_opts, vec![], true);
+        let _ = run_pane(&mut pane, space_opts, vec![], false);
+
+        // Alt+W with companion Text("w") selects `first_word` without mutating text.
+        pane.move_cursor_to_pos(0, 3);
+        let edited = run_pane(
+            &mut pane,
+            space_opts,
+            vec![
+                Event::Key {
+                    key: Key::W,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::ALT,
+                },
+                Event::Text("w".into()),
+            ],
+            false,
+        );
+        assert!(!edited);
+        assert_eq!(selected_text(&pane).as_deref(), Some("first_word"));
+        assert_eq!(pane.buf.rope().to_string(), "first_word second\nthird_line\n");
+
+        // Tab with an active selection indents the selected line using spaces (tab_width = 4).
+        let tab_evt = |shift: bool| Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: if shift { Modifiers::SHIFT } else { Modifiers::NONE },
+        };
+        assert!(run_pane(&mut pane, space_opts, vec![tab_evt(false)], false));
+        assert_eq!(
+            pane.buf.rope().to_string(),
+            "    first_word second\nthird_line\n"
+        );
+        assert_eq!(selected_text(&pane).as_deref(), Some("    first_word"));
+
+        // Shift+Tab unindents the selected line back to column 0.
+        assert!(run_pane(&mut pane, space_opts, vec![tab_evt(true)], false));
+        assert_eq!(pane.buf.rope().to_string(), "first_word second\nthird_line\n");
+
+        // Select across both lines, indent with tabs when insert_spaces_for_tabs == false,
+        // then unindent with Shift+Tab.
+        pane.anchor = Some(Pos { line: 0, col: 0 });
+        pane.cursor = Pos { line: 1, col: 5 };
+        assert!(run_pane(&mut pane, tab_opts, vec![tab_evt(false)], false));
+        assert_eq!(
+            pane.buf.rope().to_string(),
+            "\tfirst_word second\n\tthird_line\n"
+        );
+        // Clear selection and Shift+Tab on line 1 unindents the current line even without a selection.
+        pane.anchor = None;
+        pane.cursor = Pos { line: 1, col: 3 };
+        assert!(run_pane(&mut pane, tab_opts, vec![tab_evt(true)], false));
+        assert_eq!(pane.buf.rope().to_string(), "\tfirst_word second\nthird_line\n");
+        assert_eq!(pane.cursor, Pos { line: 1, col: 2 });
+
+        // Alt+W also works in a read-only pane.
+        pane.read_only = true;
+        pane.anchor = None;
+        pane.move_cursor_to_pos(1, 10);
+        let _ = run_pane(
+            &mut pane,
+            space_opts,
+            vec![Event::Key {
+                key: Key::W,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::ALT,
+            }],
+            false,
+        );
+        assert_eq!(selected_text(&pane).as_deref(), Some("third_line"));
     }
 }

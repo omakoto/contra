@@ -626,6 +626,140 @@ impl TextBuffer {
         self.char_to_pos(idx)
     }
 
+    /// Indents (`indent == true`) or unindents (`indent == false`) every logical
+    /// line spanned by `cursor_before`/`anchor_before` as a single undoable edit,
+    /// returning the updated `(cursor, anchor)` or `None` if no line changed.
+    pub fn indent_lines(
+        &mut self,
+        cursor_before: Pos,
+        anchor_before: Option<Pos>,
+        indent: bool,
+        insert_spaces_for_tabs: bool,
+        tab_width: usize,
+    ) -> Option<(Pos, Option<Pos>)> {
+        let tab_width = tab_width.max(1);
+        let cursor_clamped = self.clamp_pos(cursor_before);
+        let anchor_clamped = anchor_before.map(|a| self.clamp_pos(a));
+        let has_selection = anchor_clamped.is_some_and(|a| a != cursor_clamped);
+        let (sel_start, sel_end) = match anchor_clamped {
+            Some(a) if a != cursor_clamped => {
+                if a <= cursor_clamped {
+                    (a, cursor_clamped)
+                } else {
+                    (cursor_clamped, a)
+                }
+            }
+            _ => (cursor_clamped, cursor_clamped),
+        };
+
+        let first_line = sel_start.line;
+        let last_line = if has_selection && sel_end.line > sel_start.line && sel_end.col == 0 {
+            sel_end.line - 1
+        } else {
+            sel_end.line
+        };
+
+        let unit = if insert_spaces_for_tabs {
+            " ".repeat(tab_width)
+        } else {
+            "\t".to_owned()
+        };
+        let unit_chars = unit.chars().count() as isize;
+        let multi_line = first_line < last_line;
+
+        let start_char = self.rope.line_to_char(first_line);
+        let end_char = self.rope.line_to_char(last_line) + self.line_len_chars(last_line);
+        let mut replacement = String::with_capacity(
+            (end_char.saturating_sub(start_char)) + (last_line - first_line + 1) * tab_width,
+        );
+        let mut deltas = Vec::with_capacity(last_line - first_line + 1);
+        let mut any_changed = false;
+
+        for line in first_line..=last_line {
+            let content = self.line_text(line);
+            let delta = if indent {
+                if multi_line && content.is_empty() {
+                    0
+                } else {
+                    replacement.push_str(&unit);
+                    replacement.push_str(&content);
+                    any_changed = true;
+                    unit_chars
+                }
+            } else {
+                let removed = if content.starts_with('\t') {
+                    1
+                } else {
+                    content
+                        .chars()
+                        .take(tab_width)
+                        .take_while(|&c| c == ' ')
+                        .count()
+                };
+                if removed > 0 {
+                    replacement.push_str(&content[removed..]);
+                    any_changed = true;
+                    -(removed as isize)
+                } else {
+                    replacement.push_str(&content);
+                    0
+                }
+            };
+            deltas.push(delta);
+
+            if line < last_line {
+                let raw = self.rope.line(line);
+                let content_len = self.line_len_chars(line);
+                for chunk in raw.slice(content_len..).chunks() {
+                    replacement.push_str(chunk);
+                }
+            }
+        }
+
+        if !any_changed {
+            return None;
+        }
+
+        let prev_rev = self.revision;
+        self.replace_chars(
+            start_char..end_char,
+            &replacement,
+            cursor_before,
+            anchor_before,
+            EditGroup::Discrete,
+        );
+
+        let adjust_pos = |pos: Pos, is_sel_start: bool| -> Pos {
+            if pos.line < first_line || pos.line > last_line {
+                return self.clamp_pos(pos);
+            }
+            let delta = deltas[pos.line - first_line];
+            let new_col = if is_sel_start && pos.col == 0 && delta > 0 {
+                0
+            } else {
+                (pos.col as isize + delta).max(0) as usize
+            };
+            let max_col = self.line_len_chars(pos.line);
+            Pos {
+                line: pos.line,
+                col: new_col.min(max_col),
+            }
+        };
+
+        let cursor_is_start = has_selection && cursor_clamped < anchor_clamped.unwrap();
+        let anchor_is_start = has_selection && anchor_clamped.unwrap() < cursor_clamped;
+        let cursor_after = adjust_pos(cursor_clamped, cursor_is_start);
+        let anchor_after = anchor_clamped.map(|a| adjust_pos(a, anchor_is_start));
+
+        if self.revision != prev_rev {
+            if let Some(last) = self.undo.last_mut() {
+                last.cursor_after = cursor_after;
+                last.anchor_after = anchor_after;
+            }
+        }
+        Some((cursor_after, anchor_after))
+    }
+
     pub fn word_bounds_at(&self, pos: Pos) -> (Pos, Pos) {
         let clamped = self.clamp_pos(pos);
         let text = self.line_text(clamped.line);
@@ -634,25 +768,27 @@ impl TextBuffer {
             return (clamped, clamped);
         }
         let pivot = clamped.col.min(chars.len() - 1);
-        let cls = char_class(chars[pivot]);
-        let mut start = pivot;
-        while start > 0 && char_class(chars[start - 1]) == cls {
-            start -= 1;
+        word_bounds_from_pivot(&chars, clamped.line, pivot)
+    }
+
+    /// Selects the identifier/word at `pos`, preferring an adjacent word character
+    /// immediately to the left when `pos` sits right after a word (e.g. `foo| bar`
+    /// or end-of-line `foo|`), and falling back to `word_bounds_at` otherwise.
+    pub fn select_word_bounds_at(&self, pos: Pos) -> (Pos, Pos) {
+        let clamped = self.clamp_pos(pos);
+        let text = self.line_text(clamped.line);
+        let chars: Vec<char> = text.chars().collect();
+        if chars.is_empty() {
+            return (clamped, clamped);
         }
-        let mut end = pivot + 1;
-        while end < chars.len() && char_class(chars[end]) == cls {
-            end += 1;
-        }
-        (
-            Pos {
-                line: clamped.line,
-                col: start,
-            },
-            Pos {
-                line: clamped.line,
-                col: end,
-            },
-        )
+        let pivot = if clamped.col < chars.len() && char_class(chars[clamped.col]) == 1 {
+            clamped.col
+        } else if clamped.col > 0 && char_class(chars[clamped.col - 1]) == 1 {
+            clamped.col - 1
+        } else {
+            clamped.col.min(chars.len() - 1)
+        };
+        word_bounds_from_pivot(&chars, clamped.line, pivot)
     }
 
     pub fn find_next(
@@ -936,6 +1072,19 @@ fn char_class(ch: char) -> u8 {
     } else {
         2
     }
+}
+
+fn word_bounds_from_pivot(chars: &[char], line: usize, pivot: usize) -> (Pos, Pos) {
+    let cls = char_class(chars[pivot]);
+    let mut start = pivot;
+    while start > 0 && char_class(chars[start - 1]) == cls {
+        start -= 1;
+    }
+    let mut end = pivot + 1;
+    while end < chars.len() && char_class(chars[end]) == cls {
+        end += 1;
+    }
+    (Pos { line, col: start }, Pos { line, col: end })
 }
 
 pub fn read_chunk_full(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
@@ -1521,5 +1670,131 @@ mod tests {
         assert!(buf.can_undo());
         assert!(!buf.can_redo());
         assert!(buf.redo().is_none());
+    }
+
+    #[test]
+    fn indent_lines_handles_spaces_tabs_multiline_selection_and_undo() {
+        let mut buf = TextBuffer::from_str_content("alpha\r\n\r\nbeta\r\ngamma\r\n");
+        // Selection ending at col 0 of line 3 covers lines 0..=2 and skips the blank line 1.
+        let (cur, anc) = buf
+            .indent_lines(
+                Pos { line: 3, col: 0 },
+                Some(Pos { line: 0, col: 0 }),
+                true,
+                true,
+                4,
+            )
+            .unwrap();
+        assert_eq!(buf.rope().to_string(), "    alpha\r\n\r\n    beta\r\ngamma\r\n");
+        assert_eq!(anc, Some(Pos { line: 0, col: 0 }));
+        assert_eq!(cur, Pos { line: 3, col: 0 });
+
+        // Unindent removes up to tab_width spaces and restores the original text as one undoable step.
+        let (cur2, anc2) = buf
+            .indent_lines(cur, anc, false, true, 4)
+            .unwrap();
+        assert_eq!(buf.rope().to_string(), "alpha\r\n\r\nbeta\r\ngamma\r\n");
+        assert_eq!(anc2, Some(Pos { line: 0, col: 0 }));
+        assert_eq!(cur2, Pos { line: 3, col: 0 });
+
+        // Unindenting already flush-left lines is a no-op (no extra undo entry).
+        let undo_before = buf.undo_len();
+        assert_eq!(buf.indent_lines(cur2, anc2, false, true, 4), None);
+        assert_eq!(buf.undo_len(), undo_before);
+
+        // Tab mode indents with '\t' and Shift+Tab removes a leading '\t' or partial spaces.
+        let mut tab_buf = TextBuffer::from_str_content("  one\n\ttwo\n");
+        let (c_t, a_t) = tab_buf
+            .indent_lines(
+                Pos { line: 1, col: 4 },
+                Some(Pos { line: 0, col: 3 }),
+                true,
+                false,
+                4,
+            )
+            .unwrap();
+        assert_eq!(tab_buf.rope().to_string(), "\t  one\n\t\ttwo\n");
+        assert_eq!(a_t, Some(Pos { line: 0, col: 4 }));
+        assert_eq!(c_t, Pos { line: 1, col: 5 });
+
+        let (c_u, a_u) = tab_buf.indent_lines(c_t, a_t, false, false, 4).unwrap();
+        assert_eq!(tab_buf.rope().to_string(), "  one\n\ttwo\n");
+        assert_eq!(a_u, Some(Pos { line: 0, col: 3 }));
+        assert_eq!(c_u, Pos { line: 1, col: 4 });
+
+        // Single undo restores the indented state and selection.
+        let (u_cur, u_anc) = tab_buf.undo().unwrap();
+        assert_eq!(tab_buf.rope().to_string(), "\t  one\n\t\ttwo\n");
+        assert_eq!(u_cur, c_t);
+        assert_eq!(u_anc, a_t);
+
+        // Single redo reapplies the unindent and selection.
+        let (r_cur, r_anc) = tab_buf.redo().unwrap();
+        assert_eq!(tab_buf.rope().to_string(), "  one\n\ttwo\n");
+        assert_eq!(r_cur, c_u);
+        assert_eq!(r_anc, a_u);
+
+        // Reverse selection (anchor > cursor), lone '\r' endings, multibyte UTF-8,
+        // partial-space unindent, and tab_width == 0 guard.
+        let mut edge_buf = TextBuffer::from_str_content("  αβ\r   γδ\r");
+        let (rev_cur, rev_anc) = edge_buf
+            .indent_lines(
+                Pos { line: 0, col: 0 },
+                Some(Pos { line: 1, col: 4 }),
+                true,
+                true,
+                0, // clamps to 1
+            )
+            .unwrap();
+        assert_eq!(edge_buf.rope().to_string(), "   αβ\r    γδ\r");
+        assert_eq!(rev_cur, Pos { line: 0, col: 0 });
+        assert_eq!(rev_anc, Some(Pos { line: 1, col: 5 }));
+
+        let (un_cur, un_anc) = edge_buf
+            .indent_lines(rev_cur, rev_anc, false, true, 4)
+            .unwrap();
+        assert_eq!(edge_buf.rope().to_string(), "αβ\rγδ\r");
+        assert_eq!(un_cur, Pos { line: 0, col: 0 });
+        assert_eq!(un_anc, Some(Pos { line: 1, col: 1 }));
+    }
+
+    #[test]
+    fn select_word_bounds_at_prefers_adjacent_word_at_word_end() {
+        let buf = TextBuffer::from_str_content("foo_bar(baz)   \n\nαβ_1");
+        // Inside word.
+        assert_eq!(
+            buf.select_word_bounds_at(Pos { line: 0, col: 2 }),
+            (Pos { line: 0, col: 0 }, Pos { line: 0, col: 7 })
+        );
+        // Immediately after word (at '(') selects the preceding word `foo_bar`.
+        assert_eq!(
+            buf.select_word_bounds_at(Pos { line: 0, col: 7 }),
+            (Pos { line: 0, col: 0 }, Pos { line: 0, col: 7 })
+        );
+        // Immediately before `baz` (col 8) selects `baz`.
+        assert_eq!(
+            buf.select_word_bounds_at(Pos { line: 0, col: 8 }),
+            (Pos { line: 0, col: 8 }, Pos { line: 0, col: 11 })
+        );
+        // Immediately after `baz` (at ')') selects `baz`.
+        assert_eq!(
+            buf.select_word_bounds_at(Pos { line: 0, col: 11 }),
+            (Pos { line: 0, col: 8 }, Pos { line: 0, col: 11 })
+        );
+        // Surrounded by whitespace falls back to the whitespace run.
+        assert_eq!(
+            buf.select_word_bounds_at(Pos { line: 0, col: 13 }),
+            (Pos { line: 0, col: 12 }, Pos { line: 0, col: 15 })
+        );
+        // Empty line returns empty bounds.
+        assert_eq!(
+            buf.select_word_bounds_at(Pos { line: 1, col: 0 }),
+            (Pos { line: 1, col: 0 }, Pos { line: 1, col: 0 })
+        );
+        // End-of-line right after a multibyte UTF-8 identifier selects it.
+        assert_eq!(
+            buf.select_word_bounds_at(Pos { line: 2, col: 4 }),
+            (Pos { line: 2, col: 0 }, Pos { line: 2, col: 4 })
+        );
     }
 }
