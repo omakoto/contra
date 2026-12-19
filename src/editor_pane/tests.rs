@@ -1,0 +1,1337 @@
+use super::line_layout::{build_line_layout_jobs, build_line_layout_jobs_for_row, expand_tabs, slice_char_segments};
+use super::wrap_layout::WrapLayout;
+use super::*;
+use eframe::egui::{CentralPanel, PointerButton, RawInput};
+
+fn run_pane_frame_with_opts(
+    ctx: &egui::Context,
+    pane: &mut EditorPane,
+    id: Id,
+    raw_input: RawInput,
+    request_focus: bool,
+    view_opts: EditorViewOptions,
+) -> PaneRenderOutput {
+    let mut out = None;
+    let _ = ctx.run(raw_input, |ctx| {
+        let palette = Palette::dark();
+        let font_id = FontId::monospace(13.0);
+        CentralPanel::default().show(ctx, |ui| {
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
+            out = Some(pane.show(
+                ui,
+                id,
+                &font_id,
+                0,
+                view_opts,
+                &palette,
+                rect,
+                request_focus,
+                true,
+                EditorContextMenuState::default(),
+                |_| RowDecoration::default(),
+            ));
+        });
+    });
+    out.unwrap()
+}
+
+fn run_pane_frame(
+    ctx: &egui::Context,
+    pane: &mut EditorPane,
+    id: Id,
+    raw_input: RawInput,
+    request_focus: bool,
+) -> PaneRenderOutput {
+    run_pane_frame_with_opts(
+        ctx,
+        pane,
+        id,
+        raw_input,
+        request_focus,
+        EditorViewOptions::default(),
+    )
+}
+
+fn key_event(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn click_retains_focus_and_edits_without_space_or_enter_moving_caret() {
+    let ctx = egui::Context::default();
+    let id = Id::new("test_editor_pane");
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(TextBuffer::new(), None, &mappings);
+
+    // Initial frame to establish layout geometry.
+    run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
+
+    // Primary mouse press inside the text viewport (past the gutter) grants focus.
+    let click_pos = Pos2::new(120.0, 10.0);
+    let press = RawInput {
+        events: vec![
+            Event::PointerMoved(click_pos),
+            Event::PointerButton {
+                pos: click_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    };
+    assert!(run_pane_frame(&ctx, &mut pane, id, press, false).focused);
+
+    let release = RawInput {
+        events: vec![Event::PointerButton {
+            pos: click_pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    assert!(run_pane_frame(&ctx, &mut pane, id, release, false).focused);
+
+    // Focus persists across an idle frame instead of being dropped by egui's dead-man's-switch.
+    assert!(run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false).focused);
+
+    // Type text including Space and Enter while pointer hovers elsewhere.
+    let typing = RawInput {
+        events: vec![
+            Event::PointerMoved(Pos2::new(45.0, 10.0)),
+            Event::Text("hi".into()),
+            key_event(Key::Space),
+            Event::Text(" ".into()),
+            key_event(Key::Enter),
+            Event::Text("ok".into()),
+        ],
+        ..Default::default()
+    };
+    let out = run_pane_frame(&ctx, &mut pane, id, typing, false);
+    assert!(out.edited);
+    assert_eq!(pane.buf.rope().to_string(), "hi \nok");
+    assert_eq!(pane.cursor, Pos { line: 1, col: 2 });
+}
+
+#[test]
+fn page_down_and_page_up_scroll_full_page() {
+    let ctx = egui::Context::default();
+    let id = Id::new("test_editor_paging");
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+    let content: String = (0..200).map(|i| format!("line {i}\n")).collect();
+    pane.set_buffer(TextBuffer::from_str_content(&content), None, &mappings);
+
+    run_pane_frame(&ctx, &mut pane, id, RawInput::default(), true);
+    let down = RawInput {
+        events: vec![key_event(Key::PageDown)],
+        ..Default::default()
+    };
+    run_pane_frame(&ctx, &mut pane, id, down, false);
+    assert!(pane.cursor.line >= 5);
+    assert!(pane.scroll_y > 0.0);
+
+    let after_down = run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
+    assert!((after_down.used_scroll_y - pane.scroll_y).abs() < 1.0);
+
+    let up = RawInput {
+        events: vec![key_event(Key::PageUp)],
+        ..Default::default()
+    };
+    run_pane_frame(&ctx, &mut pane, id, up, false);
+    assert_eq!(pane.cursor.line, 0);
+    assert_eq!(pane.scroll_y, 0.0);
+}
+
+#[test]
+fn same_frame_tap_moves_caret_and_programmatic_focus_ignores_activation_key() {
+    let ctx = egui::Context::default();
+    let id = Id::new("test_editor_tap");
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(
+        TextBuffer::from_str_content("first line\nsecond line\nthird line\n"),
+        None,
+        &mappings,
+    );
+
+    let first_out = run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
+    let line_two_pos = Pos2::new(100.0, first_out.row_height * 2.5);
+    let tap = RawInput {
+        events: vec![
+            Event::PointerMoved(line_two_pos),
+            Event::PointerButton {
+                pos: line_two_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: line_two_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    };
+    let out = run_pane_frame(&ctx, &mut pane, id, tap, false);
+    assert!(out.focused);
+    assert_eq!(pane.cursor.line, 2);
+
+    let ctx2 = egui::Context::default();
+    let id2 = Id::new("test_editor_focus_key");
+    let mut pane2 = EditorPane::new("test2".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane2.set_buffer(TextBuffer::from_str_content("keep"), None, &mappings);
+    let activate = RawInput {
+        events: vec![key_event(Key::Enter), Event::Text(" ".into())],
+        ..Default::default()
+    };
+    let out2 = run_pane_frame(&ctx2, &mut pane2, id2, activate, true);
+    assert!(out2.focused);
+    assert!(!out2.edited);
+    assert_eq!(pane2.buf.rope().to_string(), "keep");
+}
+
+#[test]
+fn hard_wrap_computes_visual_rows_navigation_and_fractional_line_inverse() {
+    let ctx = egui::Context::default();
+    let id = Id::new("test_editor_wrap");
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+    // Line 0: 25 chars -> 3 visual rows at width 10; Line 1: 10 chars -> 1 visual row; Line 2: 5 chars -> 1 visual row.
+    pane.set_buffer(
+        TextBuffer::from_str_content("0123456789abcdefghij12345\nexact10chr\nshort"),
+        None,
+        &mappings,
+    );
+    let opts = EditorViewOptions {
+        wrap_lines: true,
+        wrap_width: 10,
+        show_line_numbers: false,
+        tab_width: 4,
+        ..EditorViewOptions::default()
+    };
+    let out = run_pane_frame_with_opts(&ctx, &mut pane, id, RawInput::default(), true, opts);
+    // Without line numbers, text viewport starts at the pane's left edge.
+    assert_eq!(out.viewport_rect.left(), 0.0);
+    assert_eq!(pane.total_visual_rows(), 5);
+    assert_eq!(pane.line_to_visual_start(0), 0);
+    assert_eq!(pane.line_to_visual_start(1), 3);
+    assert_eq!(pane.line_to_visual_start(2), 4);
+    assert_eq!(pane.line_to_visual_start(3), 5);
+
+    // Fractional line <-> visual row round-trip across wrapped segments.
+    for v in [0.0f32, 0.5, 1.5, 2.5, 3.5, 4.5] {
+        let line_f = pane.visual_row_to_fractional_line(v);
+        let round = pane.fractional_line_to_visual_row(line_f);
+        assert!((round - v).abs() < 1e-4, "v={v} -> line_f={line_f} -> round={round}");
+    }
+
+    // ArrowDown steps through wrapped segments of line 0 before entering line 1.
+    pane.cursor = Pos { line: 0, col: 3 };
+    let down = RawInput {
+        events: vec![key_event(Key::ArrowDown)],
+        ..Default::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut pane, id, down, false, opts);
+    assert_eq!(pane.cursor, Pos { line: 0, col: 13 });
+
+    let down2 = RawInput {
+        events: vec![key_event(Key::ArrowDown)],
+        ..Default::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut pane, id, down2, false, opts);
+    assert_eq!(pane.cursor, Pos { line: 0, col: 23 });
+
+    let down3 = RawInput {
+        events: vec![key_event(Key::ArrowDown)],
+        ..Default::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut pane, id, down3, false, opts);
+    assert_eq!(pane.cursor, Pos { line: 1, col: 3 });
+
+    // ArrowUp from EOL of exact-10-char line moves to the last segment of line 0.
+    pane.cursor = Pos { line: 1, col: 10 };
+    pane.desired_col = None;
+    let up = RawInput {
+        events: vec![key_event(Key::ArrowUp)],
+        ..Default::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut pane, id, up, false, opts);
+    assert_eq!(pane.cursor, Pos { line: 0, col: 25 });
+}
+
+#[test]
+fn hard_wrap_handles_multibyte_utf8_tabs_and_same_frame_edit_then_nav() {
+    // Multi-byte UTF-8 segment slicing preserves char boundaries.
+    let utf8 = "αβγδεζηθικλμ";
+    let segs = slice_char_segments(utf8, 5, 0..3);
+    let pieces: Vec<&str> = segs.into_iter().map(|(_, r)| &utf8[r]).collect();
+    assert_eq!(pieces, vec!["αβγδε", "ζηθικ", "λμ"]);
+
+    // Wrap-straddling tab: 8 ASCII chars + '\t' (vis cols 8..12) + "xy" (vis cols 12..14) at width 10.
+    let ctx = egui::Context::default();
+    let id = Id::new("test_editor_wrap_tab");
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(TextBuffer::from_str_content("12345678\txy\nnext"), None, &mappings);
+    let opts = EditorViewOptions {
+        wrap_lines: true,
+        wrap_width: 10,
+        show_line_numbers: true,
+        tab_width: 4,
+        ..EditorViewOptions::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut pane, id, RawInput::default(), true, opts);
+    assert_eq!(pane.total_visual_rows(), 3);
+
+    // ArrowDown from start of seg 0 lands on seg 1 past the straddling tab (raw col 9 = 'x').
+    pane.cursor = Pos { line: 0, col: 0 };
+    let down = RawInput {
+        events: vec![key_event(Key::ArrowDown)],
+        ..Default::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut pane, id, down, false, opts);
+    assert_eq!(pane.cursor, Pos { line: 0, col: 9 });
+
+    // ArrowUp from line 1 col 0 lands on seg 1 (not skipping back to seg 0).
+    pane.cursor = Pos { line: 1, col: 0 };
+    pane.desired_col = None;
+    let up = RawInput {
+        events: vec![key_event(Key::ArrowUp)],
+        ..Default::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut pane, id, up, false, opts);
+    assert_eq!(pane.cursor, Pos { line: 0, col: 9 });
+
+    // Same-frame edit creating a new wrapped segment followed immediately by ArrowDown.
+    let mut pane2 = EditorPane::new("test2".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane2.set_buffer(TextBuffer::from_str_content("short"), None, &mappings);
+    let id2 = Id::new("test_editor_same_frame_wrap");
+    run_pane_frame_with_opts(&ctx, &mut pane2, id2, RawInput::default(), true, opts);
+    let edit_then_down = RawInput {
+        events: vec![
+            Event::Text("0123456789".into()),
+            key_event(Key::Home),
+            key_event(Key::ArrowDown),
+        ],
+        ..Default::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut pane2, id2, edit_then_down, false, opts);
+    assert_eq!(pane2.total_visual_rows(), 2);
+    assert_eq!(pane2.cursor, Pos { line: 0, col: 10 });
+}
+
+#[test]
+fn tab_width_insert_spaces_and_show_whitespace_work_together() {
+    let ctx = egui::Context::default();
+    let id = Id::new("test_editor_spaces");
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(TextBuffer::from_str_content("ab"), None, &mappings);
+    pane.cursor = Pos { line: 0, col: 2 };
+    let opts = EditorViewOptions {
+        tab_width: 8,
+        insert_spaces_for_tabs: true,
+        show_whitespace: true,
+        ..EditorViewOptions::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut pane, id, RawInput::default(), true, opts);
+    // One follow-up frame activates egui's focus_lock_filter (tab: true) before sending Tab.
+    run_pane_frame_with_opts(&ctx, &mut pane, id, RawInput::default(), false, opts);
+    let tab_input = RawInput {
+        events: vec![key_event(Key::Tab)],
+        ..Default::default()
+    };
+    let out = run_pane_frame_with_opts(&ctx, &mut pane, id, tab_input, false, opts);
+    assert!(out.edited);
+    // From column 2 to tab stop 8 inserts 6 spaces.
+    assert_eq!(pane.buf.rope().to_string(), "ab      ");
+    assert_eq!(pane.cursor, Pos { line: 0, col: 8 });
+
+    // Show-whitespace visual expansion renders spaces as '·' and tabs as '→' without changing raw text.
+    let (vis, map, _, ws_spans) = expand_tabs("a\tb c", 4, true);
+    assert_eq!(vis, "a→  b·c");
+    assert_eq!(map.raw_to_vis(2), 4);
+    assert_eq!(ws_spans.len(), 2);
+}
+
+#[test]
+fn incremental_wrap_layout_matches_full_rebuild_across_blocks_and_edits() {
+    let mut initial = String::new();
+    for i in 0..200 {
+        let repeat = (i % 7) * 5 + 3;
+        initial.push_str(&"x".repeat(repeat));
+        if i % 9 == 0 {
+            initial.push('\t');
+            initial.push_str("tail");
+        }
+        initial.push('\n');
+    }
+    let mut buf = TextBuffer::from_str_content(&initial);
+    let mut layout = WrapLayout::default();
+    let wrap_w = Some(10);
+    let tab_w = 4;
+    layout.sync(&buf, wrap_w, tab_w);
+
+    let verify = |buf: &TextBuffer, layout: &WrapLayout| {
+        let mut reference = WrapLayout::default();
+        reference.sync(buf, wrap_w, tab_w);
+        let lc = buf.editor_line_count();
+        assert_eq!(layout.total_visual_rows(lc), reference.total_visual_rows(lc));
+        for line in 0..=lc {
+            assert_eq!(
+                layout.line_to_visual_start(line, lc),
+                reference.line_to_visual_start(line, lc),
+                "line_to_visual_start mismatch at line {line}"
+            );
+        }
+        for vis in 0..reference.total_visual_rows(lc) {
+            assert_eq!(
+                layout.visual_row_to_line(vis, lc),
+                reference.visual_row_to_line(vis, lc),
+                "visual_row_to_line mismatch at vis {vis}"
+            );
+        }
+    };
+
+    verify(&buf, &layout);
+
+    // Single-line edit crossing wrap width inside block 0 and block 2.
+    let c0 = buf.pos_to_char(Pos { line: 3, col: 0 });
+    buf.replace_chars(c0..c0, "0123456789abcdefghij", Pos::default(), None, EditGroup::Discrete);
+    layout.sync(&buf, wrap_w, tab_w);
+    verify(&buf, &layout);
+
+    let c1 = buf.pos_to_char(Pos { line: 130, col: 2 });
+    buf.replace_chars(c1..c1 + 3, "Z", Pos::default(), None, EditGroup::Discrete);
+    layout.sync(&buf, wrap_w, tab_w);
+    verify(&buf, &layout);
+
+    // Multi-line insertion (Enter / paste) shifting block boundaries.
+    let c2 = buf.pos_to_char(Pos { line: 63, col: 1 });
+    buf.replace_chars(
+        c2..c2,
+        "\nshort\nthis is a much longer wrapped line\n",
+        Pos::default(),
+        None,
+        EditGroup::Discrete,
+    );
+    layout.sync(&buf, wrap_w, tab_w);
+    verify(&buf, &layout);
+
+    // Multi-line deletion merging across block boundary.
+    let d0 = buf.pos_to_char(Pos { line: 62, col: 2 });
+    let d1 = buf.pos_to_char(Pos { line: 67, col: 1 });
+    buf.replace_chars(d0..d1, "", Pos::default(), None, EditGroup::Discrete);
+    layout.sync(&buf, wrap_w, tab_w);
+    verify(&buf, &layout);
+
+    // Undo and redo stay exact incrementally.
+    while buf.undo().is_some() {
+        layout.sync(&buf, wrap_w, tab_w);
+        verify(&buf, &layout);
+    }
+    while buf.redo().is_some() {
+        layout.sync(&buf, wrap_w, tab_w);
+        verify(&buf, &layout);
+    }
+}
+
+#[test]
+fn loading_pane_blocks_all_editing_and_cr_paste_preserves_cr() {
+    let ctx = egui::Context::default();
+    let id = Id::new("test_editor_loading_and_cr");
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(TextBuffer::from_str_content("a\rb"), None, &mappings);
+    pane.loading = true;
+    run_pane_frame(&ctx, &mut pane, id, RawInput::default(), true);
+    run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
+    let blocked = RawInput {
+        events: vec![
+            Event::Text("X".into()),
+            Event::Paste("p\nq".into()),
+            key_event(Key::Enter),
+            key_event(Key::Backspace),
+        ],
+        ..Default::default()
+    };
+    let out = run_pane_frame(&ctx, &mut pane, id, blocked, false);
+    assert!(!out.edited);
+    assert_eq!(pane.buf.rope().to_string(), "a\rb");
+    assert!(!pane.apply_hunk(0..1, "nope\r"));
+
+    pane.loading = false;
+    pane.cursor = Pos { line: 0, col: 1 };
+    let paste = RawInput {
+        events: vec![Event::Paste("x\r\ny\nz".into()), key_event(Key::Enter)],
+        ..Default::default()
+    };
+    let out2 = run_pane_frame(&ctx, &mut pane, id, paste, false);
+    assert!(out2.edited);
+    assert_eq!(pane.buf.rope().to_string(), "ax\ry\rz\r\rb");
+}
+
+#[test]
+fn disabling_syntax_highlight_clears_syntax_colors_and_invalidates_galley_cache() {
+    let ctx = egui::Context::default();
+    let id = Id::new("test_editor_syntax_toggle");
+    let path = Some(PathBuf::from("sample.rs"));
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane =
+        EditorPane::new("sample.rs".into(), path.clone(), path, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(
+        TextBuffer::from_str_content("fn main() { let x = 42; }\n"),
+        None,
+        &mappings,
+    );
+    let palette = Palette::dark();
+
+    let render = |pane: &mut EditorPane, syntax_highlight: bool| {
+        let opts = EditorViewOptions {
+            syntax_highlight,
+            ..EditorViewOptions::default()
+        };
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                pane.show(
+                    ui,
+                    id,
+                    &FontId::monospace(13.0),
+                    0,
+                    opts,
+                    &palette,
+                    rect,
+                    false,
+                    true,
+                    EditorContextMenuState::default(),
+                    |_| RowDecoration::default(),
+                );
+            });
+        });
+    };
+
+    render(&mut pane, true);
+    let highlighted_colors: Vec<Color32> = pane
+        .galley_cache
+        .get(&0)
+        .expect("line 0 galley should be cached")
+        .segments[&0]
+        .job
+        .sections
+        .iter()
+        .map(|s| s.format.color)
+        .collect();
+    assert!(
+        highlighted_colors.iter().any(|&c| c != palette.editor_text),
+        "expected syntax colors when syntax highlighting is enabled: {highlighted_colors:?}"
+    );
+
+    render(&mut pane, false);
+    let plain_colors: Vec<Color32> = pane
+        .galley_cache
+        .get(&0)
+        .expect("line 0 galley should be recached")
+        .segments[&0]
+        .job
+        .sections
+        .iter()
+        .map(|s| s.format.color)
+        .collect();
+    assert!(
+        !plain_colors.is_empty() && plain_colors.iter().all(|&c| c == palette.editor_text),
+        "expected plain editor text color when syntax highlighting is disabled: {plain_colors:?}"
+    );
+
+    // Editing while disabled and re-enabling must invalidate checkpoints and restore syntax colors.
+    let end = pane.buf.pos_to_char(Pos { line: 0, col: 0 });
+    pane.buf.replace_chars(
+        end..end,
+        "pub ",
+        Pos { line: 0, col: 0 },
+        None,
+        EditGroup::InsertWord,
+    );
+    render(&mut pane, false);
+    render(&mut pane, true);
+    let restored_colors: Vec<Color32> = pane
+        .galley_cache
+        .get(&0)
+        .expect("line 0 galley should be recached on re-enable")
+        .segments[&0]
+        .job
+        .sections
+        .iter()
+        .map(|s| s.format.color)
+        .collect();
+    assert!(
+        restored_colors.iter().any(|&c| c != palette.editor_text),
+        "expected syntax colors after editing while disabled and re-enabling: {restored_colors:?}"
+    );
+}
+
+fn find_text_center_in_shapes(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Pos2> {
+    fn visit(shape: &egui::epaint::Shape, label: &str) -> Option<Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(ts) if ts.galley.text() == label => {
+                Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+            }
+            egui::epaint::Shape::Vec(list) => list.iter().find_map(|s| visit(s, label)),
+            _ => None,
+        }
+    }
+    shapes.iter().find_map(|cs| visit(&cs.shape, label))
+}
+
+fn pointer_click_input(pos: Pos2, button: PointerButton) -> RawInput {
+    RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+        events: vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn context_menu_handles_copy_cut_paste_paths_and_read_only_gating() {
+    let mappings = CompiledFiletypeMappings::default();
+
+    // Path resolution covers absolute, relative, GitBlob syntax_hint, and absent panes.
+    let mut rel_pane = EditorPane::new(
+        "foo.rs".into(),
+        Some(PathBuf::from("sub/../src/foo.rs")),
+        None,
+        false,
+        &mappings,
+        ThemeId::Dark,
+    );
+    let cwd = Path::new("/workspace/repo");
+    assert_eq!(rel_pane.file_name_for_copy_with_cwd(Some(cwd)).as_deref(), Some("foo.rs"));
+    assert_eq!(
+        rel_pane.full_path_for_copy_with_cwd(Some(cwd)).as_deref(),
+        Some("/workspace/repo/src/foo.rs")
+    );
+
+    let mut blob_pane = EditorPane::new("HEAD:bar.rs".into(), None, None, true, &mappings, ThemeId::Dark);
+    assert_eq!(blob_pane.file_name_for_copy(), None);
+    assert_eq!(blob_pane.full_path_for_copy(), None);
+    blob_pane.set_syntax_hint(Some(PathBuf::from("/workspace/repo/src/bar.rs")));
+    assert_eq!(blob_pane.file_name_for_copy().as_deref(), Some("bar.rs"));
+    assert_eq!(
+        blob_pane.full_path_for_copy().as_deref(),
+        Some("/workspace/repo/src/bar.rs")
+    );
+
+    // End-to-end context menu interaction on an editable pane.
+    let ctx = egui::Context::default();
+    let id = Id::new("ctx_menu_pane");
+    rel_pane.path = Some(PathBuf::from("/workspace/repo/src/foo.rs"));
+    rel_pane.set_buffer(TextBuffer::from_str_content("hello world\n"), None, &mappings);
+    rel_pane.anchor = Some(Pos { line: 0, col: 0 });
+    rel_pane.cursor = Pos { line: 0, col: 5 };
+
+    let run_frame = |pane: &mut EditorPane, raw: RawInput, menu_state: EditorContextMenuState| {
+        let mut pane_out = None;
+        let full = ctx.run(raw, |ctx| {
+            let palette = Palette::dark();
+            let font_id = FontId::monospace(13.0);
+            CentralPanel::default().show(ctx, |ui| {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(450.0, 350.0));
+                pane_out = Some(pane.show(
+                    ui,
+                    id,
+                    &font_id,
+                    0,
+                    EditorViewOptions::default(),
+                    &palette,
+                    rect,
+                    false,
+                    true,
+                    menu_state,
+                    |_| RowDecoration::default(),
+                ));
+            });
+        });
+        (full, pane_out.unwrap())
+    };
+
+    let base_input = || RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+        ..Default::default()
+    };
+    let menu_state = EditorContextMenuState {
+        can_undo: true,
+        can_redo: true,
+    };
+    let _ = run_frame(&mut rel_pane, base_input(), menu_state);
+
+    // Right-click opens context menu without clearing the selection, and blocks typing.
+    let (full, out) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+        menu_state,
+    );
+    assert!(out.context_menu_open);
+    assert!(out.focused);
+    assert_eq!(rel_pane.selection(), Some((Pos { line: 0, col: 0 }, Pos { line: 0, col: 5 })));
+
+    // Typing while the context menu is open must not alter the buffer.
+    let mut typed = base_input();
+    typed.events.push(Event::Text("Z".into()));
+    let (full_menu, out_menu) = run_frame(&mut rel_pane, typed, menu_state);
+    assert!(out_menu.context_menu_open);
+    assert_eq!(rel_pane.buf.rope().to_string(), "hello world\n");
+
+    // All 7 expected menu labels are rendered in order (Undo..Copy File Full Path).
+    let mut last_y = -1.0_f32;
+    for label in [
+        "Undo",
+        "Redo",
+        "Cut",
+        "Copy",
+        "Paste",
+        "Copy File Name",
+        "Copy File Full Path",
+    ] {
+        let pos = find_text_center_in_shapes(&full_menu.shapes, label)
+            .unwrap_or_else(|| panic!("menu item '{label}' should be visible"));
+        assert!(pos.y > last_y, "menu item '{label}' should appear below previous item");
+        last_y = pos.y;
+    }
+    let _ = full;
+
+    // Click "Copy": copies selected text without modifying buffer.
+    let copy_pos = find_text_center_in_shapes(&full_menu.shapes, "Copy").unwrap();
+    let (full_copy, out_copy) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(copy_pos, PointerButton::Primary),
+        menu_state,
+    );
+    assert!(!out_copy.context_menu_open);
+    assert!(!out_copy.edited);
+    assert!(full_copy
+        .platform_output
+        .commands
+        .iter()
+        .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "hello")));
+
+    // Re-open menu and click "Cut": copies selection and deletes it.
+    let (full_open, _) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+        menu_state,
+    );
+    let cut_pos = find_text_center_in_shapes(&full_open.shapes, "Cut").unwrap();
+    let (full_cut, out_cut) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(cut_pos, PointerButton::Primary),
+        menu_state,
+    );
+    assert!(out_cut.edited);
+    assert_eq!(rel_pane.buf.rope().to_string(), " world\n");
+    assert!(full_cut
+        .platform_output
+        .commands
+        .iter()
+        .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "hello")));
+
+    // Re-open menu and click "Paste" using a realistic 2-frame press/release click:
+    // verifies focus restoration, RequestPaste emission, and delayed Event::Paste delivery.
+    let (full_open, _) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+        menu_state,
+    );
+    let paste_pos = find_text_center_in_shapes(&full_open.shapes, "Paste").unwrap();
+    let mut paste_press = base_input();
+    paste_press.events.push(Event::PointerMoved(paste_pos));
+    paste_press.events.push(Event::PointerButton {
+        pos: paste_pos,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_frame(&mut rel_pane, paste_press, menu_state);
+    let mut paste_release = base_input();
+    paste_release.events.push(Event::PointerMoved(paste_pos));
+    paste_release.events.push(Event::PointerButton {
+        pos: paste_pos,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (full_paste, out_paste_click) = run_frame(&mut rel_pane, paste_release, menu_state);
+    assert!(out_paste_click.focused);
+    let requested_paste = full_paste
+        .viewport_output
+        .values()
+        .any(|vo| vo.commands.iter().any(|c| matches!(c, ViewportCommand::RequestPaste)));
+    assert!(requested_paste, "Paste menu item should emit ViewportCommand::RequestPaste");
+    assert!(rel_pane.pending_paste_frames > 0);
+    // Simulate eframe's 1-frame delay before Event::Paste arrives.
+    let _ = run_frame(&mut rel_pane, base_input(), menu_state);
+    assert!(rel_pane.pending_paste_frames > 0);
+    let mut paste_event = base_input();
+    paste_event.events.push(Event::Paste("HELLO".into()));
+    let (_, out_pasted) = run_frame(&mut rel_pane, paste_event, menu_state);
+    assert!(out_pasted.edited);
+    assert_eq!(rel_pane.pending_paste_frames, 0);
+    assert_eq!(rel_pane.buf.rope().to_string(), "HELLO world\n");
+
+    // Pressing Escape to dismiss the context menu restores focus to the pane and consumes Escape.
+    let _ = run_frame(
+        &mut rel_pane,
+        pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+        menu_state,
+    );
+    let mut esc_input = base_input();
+    esc_input.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, out_esc) = run_frame(&mut rel_pane, esc_input, menu_state);
+    assert!(!out_esc.context_menu_open);
+    assert!(out_esc.focused, "Escape dismissing context menu must keep pane focused");
+    assert!(
+        !ctx.input(|i| i.key_pressed(Key::Escape)),
+        "Escape dismissing context menu must be consumed so modals/dialogs behind it stay open"
+    );
+
+    // Disabling the UI (e.g. a modal opening) closes any open context menu cleanly.
+    let (_, out_before_modal) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+        menu_state,
+    );
+    assert!(out_before_modal.context_menu_open);
+    let mut modal_closed_menu = false;
+    let _ = ctx.run(base_input(), |ctx| {
+        let palette = Palette::dark();
+        let font_id = FontId::monospace(13.0);
+        CentralPanel::default().show(ctx, |ui| {
+            ui.add_enabled_ui(false, |ui| {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(450.0, 350.0));
+                let out = rel_pane.show(
+                    ui,
+                    id,
+                    &font_id,
+                    0,
+                    EditorViewOptions::default(),
+                    &palette,
+                    rect,
+                    false,
+                    true,
+                    menu_state,
+                    |_| RowDecoration::default(),
+                );
+                modal_closed_menu = !out.context_menu_open;
+            });
+        });
+    });
+    assert!(modal_closed_menu, "disabling UI must close any open editor context menu");
+    let (_, out_after_modal) = run_frame(&mut rel_pane, base_input(), menu_state);
+    assert!(
+        !out_after_modal.context_menu_open,
+        "context menu must not reopen after UI is re-enabled"
+    );
+
+    // Re-open menu and click "Copy File Name" and "Copy File Full Path".
+    let (full_open, _) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+        menu_state,
+    );
+    let name_pos = find_text_center_in_shapes(&full_open.shapes, "Copy File Name").unwrap();
+    let (full_name, out_name) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(name_pos, PointerButton::Primary),
+        menu_state,
+    );
+    assert_eq!(
+        out_name.context_action,
+        Some(EditorContextAction::CopiedFileName("foo.rs".into()))
+    );
+    assert!(full_name
+        .platform_output
+        .commands
+        .iter()
+        .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "foo.rs")));
+
+    let (full_open, _) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+        menu_state,
+    );
+    let path_pos = find_text_center_in_shapes(&full_open.shapes, "Copy File Full Path").unwrap();
+    let (full_path, out_path) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(path_pos, PointerButton::Primary),
+        menu_state,
+    );
+    assert_eq!(
+        out_path.context_action,
+        Some(EditorContextAction::CopiedFullPath("/workspace/repo/src/foo.rs".into()))
+    );
+    assert!(full_path
+        .platform_output
+        .commands
+        .iter()
+        .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "/workspace/repo/src/foo.rs")));
+
+    // Read-only pane disables Cut and Paste while still allowing Copy.
+    rel_pane.read_only = true;
+    rel_pane.anchor = Some(Pos { line: 0, col: 0 });
+    rel_pane.cursor = Pos { line: 0, col: 5 };
+    let (full_open, _) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+        menu_state,
+    );
+    let ro_cut_pos = find_text_center_in_shapes(&full_open.shapes, "Cut").unwrap();
+    let (_, out_ro_cut) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(ro_cut_pos, PointerButton::Primary),
+        menu_state,
+    );
+    assert!(!out_ro_cut.edited);
+    assert_eq!(rel_pane.buf.rope().to_string(), "HELLO world\n");
+
+    let (full_open, _) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+        menu_state,
+    );
+    let ro_paste_pos = find_text_center_in_shapes(&full_open.shapes, "Paste").unwrap();
+    let (full_ro_paste, _) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(ro_paste_pos, PointerButton::Primary),
+        menu_state,
+    );
+    assert!(
+        !full_ro_paste
+            .viewport_output
+            .values()
+            .any(|vo| vo.commands.iter().any(|c| matches!(c, ViewportCommand::RequestPaste))),
+        "Paste must be disabled on read-only panes"
+    );
+
+    let (full_open, _) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(Pos2::new(100.0, 40.0), PointerButton::Secondary),
+        menu_state,
+    );
+    let ro_copy_pos = find_text_center_in_shapes(&full_open.shapes, "Copy").unwrap();
+    let (full_ro_copy, _) = run_frame(
+        &mut rel_pane,
+        pointer_click_input(ro_copy_pos, PointerButton::Primary),
+        menu_state,
+    );
+    assert!(full_ro_copy
+        .platform_output
+        .commands
+        .iter()
+        .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "HELLO")));
+}
+
+#[test]
+fn replace_content_is_undoable_normalizes_eols_and_updates_wrap_layout() {
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("msg".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(
+        TextBuffer::from_str_content("first line\nsecond line\n"),
+        None,
+        &mappings,
+    );
+    pane.sync_wrap_layout(EditorViewOptions {
+        wrap_lines: true,
+        wrap_width: 10,
+        ..EditorViewOptions::default()
+    });
+    pane.move_cursor_to_pos(1, 6);
+
+    // Identical text (even with CRLF normalized to LF) is a no-op and adds no undo entry.
+    assert!(!pane.replace_content("first line\r\nsecond line\r\n"));
+    assert!(!pane.buf.can_undo());
+
+    // Replacing with shorter CRLF content normalizes EOLs, clamps cursor, updates wrap layout,
+    // and preserves the clamped cursor position on redo.
+    assert!(pane.replace_content("updated\r\n"));
+    assert_eq!(pane.buf.rope().to_string(), "updated\n");
+    assert!(pane.buf.can_undo());
+    // `"updated\n"` has line 0 ("updated") and empty line 1, so (1, 6) clamps to (1, 0).
+    let expected_clamped = Pos { line: 1, col: 0 };
+    assert_eq!(pane.cursor, expected_clamped);
+    assert_eq!(pane.total_visual_rows(), 2);
+
+    assert!(pane.undo());
+    assert_eq!(pane.buf.rope().to_string(), "first line\nsecond line\n");
+    assert_eq!(pane.cursor, Pos { line: 1, col: 6 });
+
+    assert!(pane.redo());
+    assert_eq!(pane.buf.rope().to_string(), "updated\n");
+    assert_eq!(pane.cursor, expected_clamped);
+
+    // Replacing with a long line recomputes wrapped visual row count immediately.
+    assert!(pane.replace_content("0123456789012345678901234\n"));
+    assert!(pane.total_visual_rows() >= 3);
+
+    // Read-only panes refuse content replacement.
+    pane.read_only = true;
+    assert!(!pane.replace_content("blocked\n"));
+    assert_eq!(pane.buf.rope().to_string(), "0123456789012345678901234\n");
+}
+
+#[test]
+fn tab_shift_tab_adjusts_indent_and_alt_w_selects_current_word() {
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("edit".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(
+        TextBuffer::from_str_content("first_word second\nthird_line\n"),
+        None,
+        &mappings,
+    );
+    let ctx = egui::Context::default();
+    let palette = Palette::for_theme(ThemeId::Dark);
+    let font = FontId::monospace(13.0);
+    let pane_id = Id::new("indent_word_test_pane");
+    let space_opts = EditorViewOptions {
+        tab_width: 4,
+        insert_spaces_for_tabs: true,
+        ..EditorViewOptions::default()
+    };
+    let tab_opts = EditorViewOptions {
+        tab_width: 4,
+        insert_spaces_for_tabs: false,
+        ..EditorViewOptions::default()
+    };
+
+    let run_pane = |pane: &mut EditorPane,
+                    opts: EditorViewOptions,
+                    events: Vec<Event>,
+                    focus: bool| {
+        let mut edited = false;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = pane.show(
+                        ui,
+                        pane_id,
+                        &font,
+                        0,
+                        opts,
+                        &palette,
+                        rect,
+                        focus,
+                        true,
+                        EditorContextMenuState::default(),
+                        |_| RowDecoration::default(),
+                    );
+                    edited = out.edited;
+                });
+            },
+        );
+        edited
+    };
+    let selected_text = |pane: &EditorPane| -> Option<String> {
+        let (a, b) = pane.selection()?;
+        let s = pane.buf.pos_to_char(a);
+        let e = pane.buf.pos_to_char(b);
+        Some(pane.buf.rope().slice(s..e).to_string())
+    };
+
+    // Focus the pane.
+    let _ = run_pane(&mut pane, space_opts, vec![], true);
+    let _ = run_pane(&mut pane, space_opts, vec![], false);
+
+    // Alt+W with companion Text("w") selects `first_word` without mutating text.
+    pane.move_cursor_to_pos(0, 3);
+    let edited = run_pane(
+        &mut pane,
+        space_opts,
+        vec![
+            Event::Key {
+                key: Key::W,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::ALT,
+            },
+            Event::Text("w".into()),
+        ],
+        false,
+    );
+    assert!(!edited);
+    assert_eq!(selected_text(&pane).as_deref(), Some("first_word"));
+    assert_eq!(pane.buf.rope().to_string(), "first_word second\nthird_line\n");
+
+    // Tab with an active selection indents the selected line using spaces (tab_width = 4).
+    let tab_evt = |shift: bool| Event::Key {
+        key: Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: if shift { Modifiers::SHIFT } else { Modifiers::NONE },
+    };
+    assert!(run_pane(&mut pane, space_opts, vec![tab_evt(false)], false));
+    assert_eq!(
+        pane.buf.rope().to_string(),
+        "    first_word second\nthird_line\n"
+    );
+    assert_eq!(selected_text(&pane).as_deref(), Some("    first_word"));
+
+    // Shift+Tab unindents the selected line back to column 0.
+    assert!(run_pane(&mut pane, space_opts, vec![tab_evt(true)], false));
+    assert_eq!(pane.buf.rope().to_string(), "first_word second\nthird_line\n");
+
+    // Select across both lines, indent with tabs when insert_spaces_for_tabs == false,
+    // then unindent with Shift+Tab.
+    pane.anchor = Some(Pos { line: 0, col: 0 });
+    pane.cursor = Pos { line: 1, col: 5 };
+    assert!(run_pane(&mut pane, tab_opts, vec![tab_evt(false)], false));
+    assert_eq!(
+        pane.buf.rope().to_string(),
+        "\tfirst_word second\n\tthird_line\n"
+    );
+    // Clear selection and Shift+Tab on line 1 unindents the current line even without a selection.
+    pane.anchor = None;
+    pane.cursor = Pos { line: 1, col: 3 };
+    assert!(run_pane(&mut pane, tab_opts, vec![tab_evt(true)], false));
+    assert_eq!(pane.buf.rope().to_string(), "\tfirst_word second\nthird_line\n");
+    assert_eq!(pane.cursor, Pos { line: 1, col: 2 });
+
+    // Alt+W also works in a read-only pane.
+    pane.read_only = true;
+    pane.anchor = None;
+    pane.move_cursor_to_pos(1, 10);
+    let _ = run_pane(
+        &mut pane,
+        space_opts,
+        vec![Event::Key {
+            key: Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        }],
+        false,
+    );
+    assert_eq!(selected_text(&pane).as_deref(), Some("third_line"));
+}
+
+#[test]
+fn ime_output_preedit_and_commit_work_for_editable_focused_pane() {
+    let ctx = egui::Context::default();
+    let mappings = CompiledFiletypeMappings::default();
+    let palette = Palette::for_theme(ThemeId::Dark);
+    let font_id = FontId::monospace(13.0);
+    let opts = EditorViewOptions::default();
+
+    let mut pane = EditorPane::new("ime".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(TextBuffer::from_str_content("hello "), None, &mappings);
+    pane.move_cursor_to_pos(0, 6);
+
+    let run_frame = |pane: &mut EditorPane, events: Vec<Event>, request_focus: bool| {
+        let mut edited = false;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let pane_out = pane.show(
+                        ui,
+                        Id::new("ime_test_pane"),
+                        &font_id,
+                        0,
+                        opts,
+                        &palette,
+                        ui.available_rect_before_wrap(),
+                        request_focus,
+                        true,
+                        EditorContextMenuState::default(),
+                        |_| RowDecoration::default(),
+                    );
+                    edited = pane_out.edited;
+                });
+            },
+        );
+        (edited, out.platform_output.ime)
+    };
+
+    // Focus the pane: IME output is published immediately for editable panes.
+    let (_, ime_on_focus) = run_frame(&mut pane, vec![], true);
+    assert!(ime_on_focus.is_some(), "focused editable pane must emit IMEOutput");
+    // Stabilize focus lock filter on the next frame.
+    let (_, ime_steady) = run_frame(&mut pane, vec![], false);
+    assert!(ime_steady.is_some());
+
+    // Preedit updates transient composition without mutating the buffer.
+    let (edited_pre, ime_pre) = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("にほん".into()))],
+        false,
+    );
+    assert!(!edited_pre);
+    assert!(ime_pre.is_some());
+    assert_eq!(pane.ime_preedit.as_deref(), Some("にほん"));
+    assert_eq!(pane.buf.rope().to_string(), "hello ");
+
+    // Commit inserts composed text cleanly and clears preedit.
+    let (edited_commit, _) = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Commit("日本".into()))],
+        false,
+    );
+    assert!(edited_commit);
+    assert_eq!(pane.ime_preedit, None);
+    assert_eq!(pane.buf.rope().to_string(), "hello 日本");
+
+    // Disabled clears active preedit.
+    let _ = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("かな".into()))],
+        false,
+    );
+    assert_eq!(pane.ime_preedit.as_deref(), Some("かな"));
+    let _ = run_frame(&mut pane, vec![Event::Ime(egui::ImeEvent::Disabled)], false);
+    assert_eq!(pane.ime_preedit, None);
+
+    // Undo clears active preedit.
+    let _ = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("てすと".into()))],
+        false,
+    );
+    assert_eq!(pane.ime_preedit.as_deref(), Some("てすと"));
+    assert!(pane.undo());
+    assert_eq!(pane.ime_preedit, None);
+
+    // Pointer click inside the pane clears active preedit.
+    let _ = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("くりっく".into()))],
+        false,
+    );
+    assert_eq!(pane.ime_preedit.as_deref(), Some("くりっく"));
+    let _ = run_frame(
+        &mut pane,
+        vec![Event::PointerButton {
+            pos: Pos2::new(60.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+        false,
+    );
+    assert_eq!(pane.ime_preedit, None);
+
+    // Losing focus (blur) clears active preedit and stops emitting IMEOutput.
+    let _ = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("ぼかし".into()))],
+        false,
+    );
+    assert_eq!(pane.ime_preedit.as_deref(), Some("ぼかし"));
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    let (_, ime_blurred) = run_frame(&mut pane, vec![], false);
+    assert!(ime_blurred.is_none());
+    assert_eq!(pane.ime_preedit, None);
+
+    // Read-only panes do not advertise IMEOutput.
+    pane.read_only = true;
+    let (_, ime_ro) = run_frame(&mut pane, vec![], true);
+    assert!(ime_ro.is_none());
+}
+
+#[test]
+fn wrapped_windowed_layout_matches_full_line_layout_with_and_without_whitespace() {
+    let palette = Palette::for_theme(ThemeId::Dark);
+    let font_id = FontId::monospace(13.0);
+    let line = "alpha beta 日本語テスト gamma delta 中文测试 epsilon zeta 한국어 eta theta iota\n";
+    let buf = TextBuffer::from_str_content(line);
+    let raw = buf.line_text(0);
+    // Spans intentionally cross the visible segment window (2..5 at wrap_width=12, chars 24..60).
+    let syntax_spans = vec![(0..5, Color32::RED), (20..36, Color32::GREEN), (52..65, Color32::BLUE)];
+    let inline_spans = vec![(17..32, Color32::YELLOW), (44..62, Color32::LIGHT_BLUE)];
+    let search_span = Some(28..40);
+
+    for show_ws in [false, true] {
+        let (fast_jobs, fast_tab_map, fast_vis_len) = build_line_layout_jobs_for_row(
+            &buf,
+            0,
+            &syntax_spans,
+            &inline_spans,
+            search_span.as_ref(),
+            &font_id,
+            &palette,
+            Some(12),
+            4,
+            show_ws,
+            2..5,
+        );
+        let (full_jobs, _, full_vis_len) = build_line_layout_jobs(
+            &raw,
+            &syntax_spans,
+            &inline_spans,
+            search_span.as_ref(),
+            &font_id,
+            &palette,
+            Some(12),
+            4,
+            show_ws,
+            2..5,
+        );
+        assert!(fast_tab_map.is_none());
+        assert_eq!(fast_vis_len, full_vis_len);
+        assert_eq!(fast_jobs.len(), full_jobs.len());
+        for ((fi, fj), (gi, gj)) in fast_jobs.iter().zip(full_jobs.iter()) {
+            assert_eq!(fi, gi);
+            assert_eq!(fj.text, gj.text);
+            assert_eq!(fj.sections.len(), gj.sections.len());
+            for (fs, gs) in fj.sections.iter().zip(gj.sections.iter()) {
+                assert_eq!(fs.byte_range, gs.byte_range);
+                assert_eq!(fs.format.color, gs.format.color);
+                assert_eq!(fs.format.background, gs.format.background);
+            }
+        }
+    }
+}

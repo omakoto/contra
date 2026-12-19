@@ -21,6 +21,7 @@ use crate::filters::{CompiledFileFilters, FileFilterRule};
 use crate::fonts::{tree_arrow_width, tree_font_metrics};
 use crate::settings::DirDiffSettings;
 use crate::theme::Palette;
+use crate::tree_list::TreeListState;
 
 pub struct DirOpenAction {
     pub left: Option<PathBuf>,
@@ -85,11 +86,7 @@ pub struct DirDiffTab {
     expanded: HashSet<PathBuf>,
     has_completed_initial_scan: bool,
     flat_rows: Vec<FlatDirRow>,
-    selected_row: Option<usize>,
-    selected_path: Option<PathBuf>,
-    scroll_y: f32,
-    viewport_h: f32,
-    last_row_stride: Option<f32>,
+    list: TreeListState,
     scan: Option<DirScanHandle>,
     action_rx: Option<(&'static str, Receiver<DirActionOutcome>)>,
     pending_rescan: bool,
@@ -151,11 +148,7 @@ impl DirDiffTab {
             expanded: HashSet::new(),
             has_completed_initial_scan: false,
             flat_rows: Vec::new(),
-            selected_row: None,
-            selected_path: None,
-            scroll_y: 0.0,
-            viewport_h: 400.0,
-            last_row_stride: None,
+            list: TreeListState::new(),
             scan: Some(scan),
             action_rx: None,
             pending_rescan: false,
@@ -234,8 +227,7 @@ impl DirDiffTab {
         // stale left/right orientation while the rescan is in flight.
         self.nodes.clear();
         self.flat_rows.clear();
-        self.selected_row = None;
-        self.selected_path = None;
+        self.list.clear_selection();
         self.pending_confirm = None;
         self.status_message = Some("Swapped left and right directories.".into());
         self.restart_scan(ctx);
@@ -245,7 +237,12 @@ impl DirDiffTab {
         if self.action_rx.is_some() {
             return;
         }
-        let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)).cloned() else {
+        let Some(row) = self
+            .list
+            .selected_row
+            .and_then(|i| self.flat_rows.get(i))
+            .cloned()
+        else {
             return;
         };
         let (src_root, dst_root) = if to_right {
@@ -342,7 +339,12 @@ impl DirDiffTab {
         if self.action_rx.is_some() {
             return;
         }
-        let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)).cloned() else {
+        let Some(row) = self
+            .list
+            .selected_row
+            .and_then(|i| self.flat_rows.get(i))
+            .cloned()
+        else {
             return;
         };
         let left = checked_child_path(&self.left_root, &row.rel_path)
@@ -372,7 +374,12 @@ impl DirDiffTab {
     }
 
     fn open_selected_external(&mut self, external_editor: &ExternalEditorConfig) {
-        let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)).cloned() else {
+        let Some(row) = self
+            .list
+            .selected_row
+            .and_then(|i| self.flat_rows.get(i))
+            .cloned()
+        else {
             return;
         };
         let mut targets = Vec::new();
@@ -410,43 +417,20 @@ impl DirDiffTab {
     }
 
     fn step_change(&mut self, delta: i32, row_stride: f32) -> Option<f32> {
-        let changed: Vec<usize> = self
-            .flat_rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| !matches!(r.status, EntryStatus::Same))
-            .map(|(i, _)| i)
-            .collect();
-        if changed.is_empty() {
-            return None;
-        }
-        let target = match (self.selected_row, delta >= 0) {
-            (Some(cur), true) => *changed.iter().find(|&&i| i > cur).unwrap_or(&changed[0]),
-            (Some(cur), false) => *changed
-                .iter()
-                .rev()
-                .find(|&&i| i < cur)
-                .unwrap_or(changed.last().unwrap()),
-            (None, true) => changed[0],
-            (None, false) => *changed.last().unwrap(),
-        };
-        self.set_selected_row(Some(target));
-        crate::scroll_row_into_view(target, self.scroll_y, self.viewport_h, row_stride)
+        let rows = &self.flat_rows;
+        self.list.step_matching(
+            delta,
+            rows.len(),
+            row_stride,
+            |i| !matches!(rows[i].status, EntryStatus::Same),
+            |i| (rows[i].rel_path.clone(), rows[i].is_dir),
+        )
     }
 
     fn set_selected_row(&mut self, row: Option<usize>) {
-        self.selected_row = row.filter(|&i| i < self.flat_rows.len());
-        self.selected_path = self
-            .selected_row
-            .and_then(|i| self.flat_rows.get(i))
-            .map(|r| r.rel_path.clone());
-    }
-
-    fn sync_selected_path_from_row(&mut self) {
-        self.selected_path = self
-            .selected_row
-            .and_then(|i| self.flat_rows.get(i))
-            .map(|r| r.rel_path.clone());
+        let rows = &self.flat_rows;
+        self.list
+            .set_selected_row(row, rows.len(), |i| (rows[i].rel_path.clone(), rows[i].is_dir));
     }
 
     pub fn show_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
@@ -757,10 +741,10 @@ impl DirDiffTab {
 
     fn rebuild_flat(&mut self) {
         self.flat_rows = flatten_tree(&self.nodes, &self.expanded, &self.filter);
-        self.selected_row = self
-            .selected_path
-            .as_ref()
-            .and_then(|target| self.flat_rows.iter().position(|r| r.rel_path == *target));
+        let rows = &self.flat_rows;
+        self.list.restore_selection(rows.len(), |i, (path, is_dir)| {
+            rows[i].rel_path == *path && rows[i].is_dir == *is_dir
+        });
     }
 
     fn poll_scan(&mut self, ctx: &egui::Context) {
@@ -824,7 +808,7 @@ impl DirDiffTab {
     ) -> ToolbarOutcome {
         let mut out = ToolbarOutcome::default();
         let busy = self.action_rx.is_some();
-        let selected_row = self.selected_row.and_then(|i| self.flat_rows.get(i));
+        let selected_row = self.list.selected_row.and_then(|i| self.flat_rows.get(i));
         let can_copy_left = !busy
             && selected_row
                 .is_some_and(|r| !matches!(r.status, EntryStatus::LeftOnly | EntryStatus::Error(_)));
@@ -1048,14 +1032,9 @@ impl DirDiffTab {
         let row_h = tree_font.row_height;
         let item_spacing_y = ui.spacing().item_spacing.y;
         let row_stride = row_h + item_spacing_y;
-        let rescaled_scroll_y = crate::rescale_list_scroll(
-            &mut self.scroll_y,
-            &mut self.last_row_stride,
-            row_stride,
-            item_spacing_y,
-            self.flat_rows.len(),
-            self.viewport_h,
-        );
+        let rescaled_scroll_y =
+            self.list
+                .rescale_scroll(row_stride, item_spacing_y, self.flat_rows.len());
 
         let keys_active =
             ui.is_enabled() && shortcuts_enabled && !toolbar.filter_focused && !self.has_modal_open();
@@ -1065,26 +1044,21 @@ impl DirDiffTab {
             None
         };
 
-        let prev_selected = self.selected_row;
         let pending_scroll_y = change_scroll_y
             .or_else(|| {
-                crate::handle_list_keyboard_nav(
+                let rows = &self.flat_rows;
+                self.list.handle_keyboard_nav(
                     ui,
                     !keys_active,
-                    &mut self.selected_row,
-                    self.flat_rows.len(),
-                    self.scroll_y,
-                    self.viewport_h,
+                    rows.len(),
                     row_stride,
+                    |i| (rows[i].rel_path.clone(), rows[i].is_dir),
                 )
             })
             .or(rescaled_scroll_y);
-        if self.selected_row != prev_selected {
-            self.sync_selected_path_from_row();
-        }
         let no_mods = ui.input(|i| !i.modifiers.command && !i.modifiers.alt);
         if keys_active && no_mods {
-            if let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)) {
+            if let Some(row) = self.list.selected_row.and_then(|i| self.flat_rows.get(i)) {
                 if row.is_dir
                     && ((ui.input(|i| i.key_pressed(Key::ArrowRight)) && !row.expanded)
                         || (ui.input(|i| i.key_pressed(Key::ArrowLeft)) && row.expanded))
@@ -1103,7 +1077,7 @@ impl DirDiffTab {
         let scroll_out = scroll_area.show_rows(ui, row_h, self.flat_rows.len(), |ui, range| {
                 for idx in range {
                     let row = &self.flat_rows[idx];
-                    let selected = self.selected_row == Some(idx);
+                    let selected = self.list.selected_row == Some(idx);
                     let width = ui.available_width();
                     let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
                     if selected {
@@ -1190,11 +1164,14 @@ impl DirDiffTab {
                     }
                 }
             });
-        self.scroll_y = scroll_out.state.offset.y.max(0.0);
-        self.viewport_h = scroll_out.inner_rect.height().max(row_stride);
+        self.list.sync_viewport(
+            scroll_out.state.offset.y,
+            scroll_out.inner_rect.height(),
+            row_stride,
+        );
 
         if keys_active && no_mods && ui.input(|i| i.key_pressed(Key::Enter)) {
-            if let Some(idx) = self.selected_row {
+            if let Some(idx) = self.list.selected_row {
                 if let Some(row) = self.flat_rows.get(idx) {
                     if row.is_dir {
                         toggle_dir = Some(row.rel_path.clone());
@@ -1356,10 +1333,10 @@ mod tests {
 
         // step_change skips EntryStatus::Same and wraps around changed rows.
         tab.step_change(1, 20.0);
-        let first = tab.selected_row.unwrap();
+        let first = tab.list.selected_row.unwrap();
         assert!(!matches!(tab.flat_rows[first].status, EntryStatus::Same));
         tab.step_change(-1, 20.0);
-        let last = tab.selected_row.unwrap();
+        let last = tab.list.selected_row.unwrap();
         assert!(!matches!(tab.flat_rows[last].status, EntryStatus::Same));
         assert!(last > first);
 
@@ -1369,7 +1346,7 @@ mod tests {
             .iter()
             .position(|r| r.name == "b_left_only.txt")
             .unwrap();
-        tab.selected_row = Some(left_only_idx);
+        tab.list.selected_row = Some(left_only_idx);
         tab.request_copy(&ctx, true);
         assert!(!tab.has_modal_open());
         wait_for_scan(&ctx, &mut tab);
@@ -1384,7 +1361,7 @@ mod tests {
             .iter()
             .position(|r| r.name == "d_type")
             .unwrap();
-        tab.selected_row = Some(type_idx);
+        tab.list.selected_row = Some(type_idx);
         tab.request_copy(&ctx, true);
         assert!(tab.has_modal_open());
         match &tab.pending_confirm {
@@ -1422,7 +1399,7 @@ mod tests {
             .iter()
             .position(|r| r.name == "c_mod.txt")
             .unwrap();
-        tab.selected_row = Some(mod_idx);
+        tab.list.selected_row = Some(mod_idx);
         tab.request_delete();
         match &tab.pending_confirm {
             Some(DirConfirmAction::Delete { left, right, .. }) => {
@@ -1494,7 +1471,7 @@ mod tests {
         tab.rebuild_flat();
 
         // Selection must follow z_target.txt to its new row index instead of staying at the old index.
-        let new_z_idx = tab.selected_row.unwrap();
+        let new_z_idx = tab.list.selected_row.unwrap();
         assert!(new_z_idx > z_idx);
         assert_eq!(tab.flat_rows[new_z_idx].rel_path, std::path::Path::new("z_target.txt"));
 
@@ -1508,7 +1485,7 @@ mod tests {
             .flat_rows
             .iter()
             .any(|r| r.rel_path == std::path::Path::new("only_left_dir/item.txt")));
-        let after_rescan = tab.selected_row.unwrap();
+        let after_rescan = tab.list.selected_row.unwrap();
         assert_eq!(
             tab.flat_rows[after_rescan].rel_path,
             std::path::Path::new("z_target.txt")
@@ -1517,7 +1494,7 @@ mod tests {
         // Filtering out Modified hides z_target.txt -> selected_row clears to None instead of drifting.
         tab.filter.show_modified = false;
         tab.rebuild_flat();
-        assert_eq!(tab.selected_row, None);
+        assert_eq!(tab.list.selected_row, None);
     }
 
     #[test]
@@ -1684,7 +1661,7 @@ mod tests {
             &[],
         );
         wait_for_scan(&ctx, &mut tab);
-        tab.selected_row = Some(0);
+        tab.list.selected_row = Some(0);
 
         let tx = tab.start_test_in_flight_action();
         assert!(tab.is_mutating());

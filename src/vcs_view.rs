@@ -18,6 +18,7 @@ use crate::git_vcs::{
 };
 use crate::settings::GitVcsSettings;
 use crate::theme::Palette;
+use crate::tree_list::TreeListState;
 
 const MAX_MODAL_PREVIEW_PATHS: usize = 8;
 
@@ -83,8 +84,7 @@ pub struct GitVcsTab {
     expanded: HashSet<PathBuf>,
     has_completed_initial_scan: bool,
     flat_rows: Vec<FlatGitRow>,
-    selected_row: Option<usize>,
-    selected_path: Option<PathBuf>,
+    list: TreeListState,
     error: Option<String>,
     status_message: Option<String>,
     elapsed_ms: f32,
@@ -95,9 +95,6 @@ pub struct GitVcsTab {
     show_deleted: bool,
     show_conflicted: bool,
     query: String,
-    scroll_y: f32,
-    viewport_h: f32,
-    last_row_stride: Option<f32>,
     pending_confirm: Option<GitConfirmDialog>,
 }
 
@@ -135,8 +132,7 @@ impl GitVcsTab {
             expanded: HashSet::new(),
             has_completed_initial_scan: false,
             flat_rows: Vec::new(),
-            selected_row: None,
-            selected_path: None,
+            list: TreeListState::new(),
             error: None,
             status_message: None,
             elapsed_ms: 0.0,
@@ -147,9 +143,6 @@ impl GitVcsTab {
             show_deleted: prefs.show_deleted,
             show_conflicted: prefs.show_conflicted,
             query: String::new(),
-            scroll_y: 0.0,
-            viewport_h: 400.0,
-            last_row_stride: None,
             pending_confirm: None,
         }
     }
@@ -214,18 +207,9 @@ impl GitVcsTab {
     }
 
     fn set_selected_row(&mut self, row: Option<usize>) {
-        self.selected_row = row.filter(|&i| i < self.flat_rows.len());
-        self.selected_path = self
-            .selected_row
-            .and_then(|i| self.flat_rows.get(i))
-            .map(|r| r.tree_path.clone());
-    }
-
-    fn sync_selected_path_from_row(&mut self) {
-        self.selected_path = self
-            .selected_row
-            .and_then(|i| self.flat_rows.get(i))
-            .map(|r| r.tree_path.clone());
+        let rows = &self.flat_rows;
+        self.list
+            .set_selected_row(row, rows.len(), |i| (rows[i].tree_path.clone(), rows[i].is_dir));
     }
 
     fn open_entry_external(
@@ -259,6 +243,7 @@ impl GitVcsTab {
 
     fn open_selected_external(&mut self, external_editor: &ExternalEditorConfig) {
         let Some(entry_idx) = self
+            .list
             .selected_row
             .and_then(|i| self.flat_rows.get(i))
             .and_then(|r| r.entry_idx)
@@ -269,37 +254,23 @@ impl GitVcsTab {
     }
 
     fn step_change(&mut self, delta: i32, row_stride: f32) -> Option<f32> {
-        let file_rows: Vec<usize> = self
-            .flat_rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| !r.is_dir)
-            .map(|(i, _)| i)
-            .collect();
-        if file_rows.is_empty() {
-            return None;
-        }
-        let target = match (self.selected_row, delta >= 0) {
-            (Some(cur), true) => *file_rows.iter().find(|&&i| i > cur).unwrap_or(&file_rows[0]),
-            (Some(cur), false) => *file_rows
-                .iter()
-                .rev()
-                .find(|&&i| i < cur)
-                .unwrap_or(file_rows.last().unwrap()),
-            (None, true) => file_rows[0],
-            (None, false) => *file_rows.last().unwrap(),
-        };
-        self.set_selected_row(Some(target));
-        crate::scroll_row_into_view(target, self.scroll_y, self.viewport_h, row_stride)
+        let rows = &self.flat_rows;
+        self.list.step_matching(
+            delta,
+            rows.len(),
+            row_stride,
+            |i| !rows[i].is_dir,
+            |i| (rows[i].tree_path.clone(), rows[i].is_dir),
+        )
     }
 
     fn rebuild_flat(&mut self) {
         let filter = self.filter();
         self.flat_rows = flatten_git_tree(&self.tree, &self.entries, &self.expanded, &filter);
-        self.selected_row = self
-            .selected_path
-            .as_ref()
-            .and_then(|target| self.flat_rows.iter().position(|r| r.tree_path == *target));
+        let rows = &self.flat_rows;
+        self.list.restore_selection(rows.len(), |i, (path, is_dir)| {
+            rows[i].tree_path == *path && rows[i].is_dir == *is_dir
+        });
     }
 
     fn entry_indices_for_row(&self, row_idx: usize) -> Vec<usize> {
@@ -572,9 +543,11 @@ impl GitVcsTab {
     fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) -> ToolbarOutcome {
         let mut out = ToolbarOutcome::default();
         let can_revert = self
+            .list
             .selected_row
             .is_some_and(|idx| self.row_can_revert(idx));
         let can_delete = self
+            .list
             .selected_row
             .is_some_and(|idx| self.row_can_delete(idx));
         let left_label = self.request.left.label().to_owned();
@@ -769,12 +742,12 @@ impl GitVcsTab {
             VcsShortcut::StepChange(delta) => return self.step_change(delta, row_stride),
             VcsShortcut::OpenExternal => self.open_selected_external(external_editor),
             VcsShortcut::Revert => {
-                if let Some(idx) = self.selected_row {
+                if let Some(idx) = self.list.selected_row {
                     self.request_revert_row(idx);
                 }
             }
             VcsShortcut::Delete => {
-                if let Some(idx) = self.selected_row {
+                if let Some(idx) = self.list.selected_row {
                     self.request_delete_row(idx);
                 }
             }
@@ -804,7 +777,7 @@ impl GitVcsTab {
     ) {
         let row = &self.flat_rows[row_pos];
         let entry = row.entry_idx.and_then(|idx| self.entries.get(idx));
-        let selected = self.selected_row == Some(row_pos);
+        let selected = self.list.selected_row == Some(row_pos);
         let width = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
         if selected {
@@ -1024,11 +997,11 @@ impl GitVcsTab {
             self.rebuild_flat();
         }
         if toolbar.revert_selected {
-            if let Some(idx) = self.selected_row {
+            if let Some(idx) = self.list.selected_row {
                 self.request_revert_row(idx);
             }
         } else if toolbar.delete_selected {
-            if let Some(idx) = self.selected_row {
+            if let Some(idx) = self.list.selected_row {
                 self.request_delete_row(idx);
             }
         }
@@ -1053,14 +1026,9 @@ impl GitVcsTab {
         let row_h = tree_font.row_height;
         let item_spacing_y = ui.spacing().item_spacing.y;
         let row_stride = row_h + item_spacing_y;
-        let rescaled_scroll_y = crate::rescale_list_scroll(
-            &mut self.scroll_y,
-            &mut self.last_row_stride,
-            row_stride,
-            item_spacing_y,
-            self.flat_rows.len(),
-            self.viewport_h,
-        );
+        let rescaled_scroll_y =
+            self.list
+                .rescale_scroll(row_stride, item_spacing_y, self.flat_rows.len());
 
         let change_scroll_y = if keys_active {
             self.handle_shortcuts(ui, row_stride, external_editor)
@@ -1068,28 +1036,23 @@ impl GitVcsTab {
             None
         };
 
-        let prev_selected = self.selected_row;
         let pending_scroll_y = change_scroll_y
             .or_else(|| {
-                crate::handle_list_keyboard_nav(
+                let rows = &self.flat_rows;
+                self.list.handle_keyboard_nav(
                     ui,
                     !keys_active,
-                    &mut self.selected_row,
-                    self.flat_rows.len(),
-                    self.scroll_y,
-                    self.viewport_h,
+                    rows.len(),
                     row_stride,
+                    |i| (rows[i].tree_path.clone(), rows[i].is_dir),
                 )
             })
             .or(rescaled_scroll_y);
-        if self.selected_row != prev_selected {
-            self.sync_selected_path_from_row();
-        }
 
         let mut row_action: Option<RowAction> = None;
         let no_mods = ui.input(|i| !i.modifiers.command && !i.modifiers.alt);
         if keys_active && no_mods {
-            if let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)) {
+            if let Some(row) = self.list.selected_row.and_then(|i| self.flat_rows.get(i)) {
                 if row.is_dir
                     && ((ui.input(|i| i.key_pressed(Key::ArrowRight)) && !row.expanded)
                         || (ui.input(|i| i.key_pressed(Key::ArrowLeft)) && row.expanded))
@@ -1120,8 +1083,8 @@ impl GitVcsTab {
                 );
             }
         });
-        self.scroll_y = scroll_out.state.offset.y.max(0.0);
-        self.viewport_h = scroll_out.inner_rect.height().max(row_stride);
+        self.list
+            .sync_viewport(scroll_out.state.offset.y, scroll_out.inner_rect.height(), row_stride);
 
         if let Some(pos) = clicked_row {
             self.set_selected_row(Some(pos));
@@ -1129,7 +1092,7 @@ impl GitVcsTab {
 
         if row_action.is_none() && keys_active && no_mods && ui.input(|i| i.key_pressed(Key::Enter))
         {
-            if let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)) {
+            if let Some(row) = self.list.selected_row.and_then(|i| self.flat_rows.get(i)) {
                 if row.is_dir {
                     row_action = Some(RowAction::ToggleDir(row.tree_path.clone()));
                 } else if let Some(entry_idx) = row.entry_idx {
@@ -1333,13 +1296,13 @@ mod tests {
         assert!(tab.flat_rows[0].is_dir);
 
         tab.step_change(1, 20.0);
-        assert_eq!(tab.selected_row, Some(1));
+        assert_eq!(tab.list.selected_row, Some(1));
         tab.step_change(1, 20.0);
-        assert_eq!(tab.selected_row, Some(2));
+        assert_eq!(tab.list.selected_row, Some(2));
         tab.step_change(1, 20.0);
-        assert_eq!(tab.selected_row, Some(1));
+        assert_eq!(tab.list.selected_row, Some(1));
         tab.step_change(-1, 20.0);
-        assert_eq!(tab.selected_row, Some(2));
+        assert_eq!(tab.list.selected_row, Some(2));
 
         let (_tx, rx) = mpsc::channel();
         let cancel_token = std::sync::Arc::new(crate::git_vcs::LfsCancelToken::new());

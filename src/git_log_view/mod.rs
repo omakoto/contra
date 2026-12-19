@@ -1,0 +1,1196 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, CentralPanel, EventFilter, Id, Key, Label, Layout, Modifiers, RichText,
+    ScrollArea, TopBottomPanel, Ui,
+};
+
+use crate::fonts::{tree_font_metrics, TreeFontMetrics};
+use crate::git_log::{
+    build_all_submodules_diff_request, build_diff_request_for_targets, build_header_rows,
+    check_commit_on_remote, check_repo_ready_for_rewrite, get_commit_message,
+    spawn_git_log_preview, spawn_git_log_stream, spawn_prepare_inject, DiffTarget, GitLogCommit,
+    GitLogEvent, GitLogMutationEvent, GitLogMutationHandle, GitLogMutationOutcome,
+    GitLogPreviewResult, GitLogRow, GitLogStreamHandle, PreparedInjectData, SubmoduleInfo,
+};
+use crate::git_vcs::GitDiffRequest;
+use crate::settings::{MAX_GIT_LOG_PREVIEW_HEIGHT, MIN_GIT_LOG_PREVIEW_HEIGHT};
+use crate::theme::{Palette, ThemeId};
+
+mod ansi;
+mod modals;
+
+#[cfg(test)]
+mod tests;
+
+use ansi::{cached_preview_galley, paint_log_row, PreviewGalleyCache};
+pub use modals::AmendEditorConfig;
+use modals::{
+    AmendModalState, InjectModalState, MutationModalState, MutationStatus, SubmodulePickerState,
+};
+
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(75);
+const MAX_MUTATION_EVENTS_PER_FRAME: usize = 512;
+const MAX_MUTATION_BYTES_PER_FRAME: usize = 256 * 1024;
+
+pub struct GitLogOpenDiff {
+    pub request: GitDiffRequest,
+}
+
+
+enum RowTrigger {
+    Select(usize),
+    Activate(usize),
+    ToggleBase(usize),
+    Inject(usize),
+    AmendMessage(usize),
+}
+
+
+pub struct GitLogTab {
+    id: Id,
+    title: String,
+    repo_root: PathBuf,
+    subdir: Option<PathBuf>,
+    rows: Vec<GitLogRow>,
+    header_count: usize,
+    upstream_bases: HashSet<String>,
+    submodules: Vec<SubmoduleInfo>,
+    commit_count: usize,
+    elapsed_ms: f32,
+    selected_row: Option<usize>,
+    selected_key: Option<String>,
+    user_selected: bool,
+    pending_restore_key: Option<String>,
+    base_target: Option<DiffTarget>,
+    error: Option<String>,
+    status_message: Option<String>,
+    load_handle: Option<GitLogStreamHandle>,
+    mutation_generation: u64,
+    mutation_modal: Option<MutationModalState>,
+    preview_generation: u64,
+    preview_loaded_key: Option<String>,
+    preview_debounce: Option<(String, Instant)>,
+    preview_text: String,
+    preview_galley_cache: PreviewGalleyCache,
+    preview_rx: Option<Receiver<GitLogPreviewResult>>,
+    inject_prep_rx: Option<Receiver<Result<PreparedInjectData, String>>>,
+    scroll_y: f32,
+    pending_scroll_to: Option<f32>,
+    viewport_h: f32,
+    last_row_stride: Option<f32>,
+    submodule_picker: Option<SubmodulePickerState>,
+    inject_modal: Option<InjectModalState>,
+    amend_modal: Option<AmendModalState>,
+    /// Preserves an applied `AmendModalState` while its `MutationModalState` runs so
+    /// hook rejections, rebase failures, or user cancellations restore the user's draft.
+    stashed_amend_modal: Option<(u64, AmendModalState)>,
+    repo_changed: bool,
+}
+
+fn format_tab_title(repo_root: &Path, subdir: Option<&Path>) -> String {
+    let base = crate::path_display_name(repo_root);
+    match subdir {
+        Some(sub) if !sub.as_os_str().is_empty() && sub != Path::new(".") => {
+            format!("log: {base}/{}", sub.display())
+        }
+        _ => format!("log: {base}"),
+    }
+}
+
+impl GitLogTab {
+    pub fn new(
+        ctx: &egui::Context,
+        id_seed: u64,
+        repo_root: PathBuf,
+        subdir: Option<PathBuf>,
+    ) -> Self {
+        let load_handle = spawn_git_log_stream(
+            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            repo_root.clone(),
+            subdir.clone(),
+        );
+        Self::new_with_stream(id_seed, repo_root, subdir, load_handle)
+    }
+
+    pub fn new_with_stream(
+        id_seed: u64,
+        repo_root: PathBuf,
+        subdir: Option<PathBuf>,
+        load_handle: GitLogStreamHandle,
+    ) -> Self {
+        let title = format_tab_title(&repo_root, subdir.as_deref());
+        Self {
+            id: Id::new(("git_log_tab", id_seed)),
+            title,
+            repo_root,
+            subdir,
+            rows: Vec::new(),
+            header_count: 0,
+            upstream_bases: HashSet::new(),
+            submodules: Vec::new(),
+            commit_count: 0,
+            elapsed_ms: 0.0,
+            selected_row: None,
+            selected_key: None,
+            user_selected: false,
+            pending_restore_key: None,
+            base_target: None,
+            error: None,
+            status_message: None,
+            load_handle: Some(load_handle),
+            mutation_generation: 0,
+            mutation_modal: None,
+            preview_generation: 0,
+            preview_loaded_key: None,
+            preview_debounce: None,
+            preview_text: String::new(),
+            preview_galley_cache: None,
+            preview_rx: None,
+            inject_prep_rx: None,
+            scroll_y: 0.0,
+            pending_scroll_to: None,
+            viewport_h: 300.0,
+            last_row_stride: None,
+            submodule_picker: None,
+            inject_modal: None,
+            amend_modal: None,
+            stashed_amend_modal: None,
+            repo_changed: false,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn repo_root(&self) -> &Path {
+        &self.repo_root
+    }
+
+    pub fn has_modal_open(&self) -> bool {
+        self.submodule_picker.is_some()
+            || self.inject_modal.is_some()
+            || self.amend_modal.is_some()
+            || self.mutation_modal.is_some()
+    }
+
+    /// Returns `true` when the Amend Commit Message editor (or a stashed draft
+    /// awaiting failure/cancellation review) has unsaved edits.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.amend_modal
+            .as_ref()
+            .is_some_and(|modal| modal.editor.buf.is_dirty())
+            || self
+                .stashed_amend_modal
+                .as_ref()
+                .is_some_and(|(_, modal)| modal.editor.buf.is_dirty())
+    }
+
+    /// Forces an immediate reload check if an Amend Commit Message draft is open
+    /// in an external editor, so unsaved-close checks reflect just-saved edits.
+    pub fn sync_external_amend_file(&mut self) {
+        if let Some(modal) = &mut self.amend_modal {
+            modal.sync_from_external_file(true);
+        }
+        if let Some((_, modal)) = &mut self.stashed_amend_modal {
+            modal.sync_from_external_file(true);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_test_amend_modal(&mut self, make_dirty: bool) {
+        let commit = GitLogCommit {
+            full_hash: "1234567890abcdef1234567890abcdef12345678".into(),
+            short_hash: "1234567".into(),
+            date: "2026-12-18".into(),
+            author_email: "dev@example.com".into(),
+            branches: Vec::new(),
+            is_upstream_base: false,
+            subject: "Initial commit".into(),
+        };
+        let mut modal = AmendModalState::new(commit, "Initial commit\n", ThemeId::Dark);
+        if make_dirty {
+            modal.editor.replace_content("Edited commit message\n");
+        }
+        self.amend_modal = Some(modal);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_test_in_flight_mutation(&mut self) -> std::sync::mpsc::Sender<GitLogMutationEvent> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(crate::git_vcs::LfsCancelToken::new());
+        self.start_mutation(
+            "Rebasing...".into(),
+            "Running git rebase...".into(),
+            GitLogMutationHandle::from_parts(rx, cancel),
+        );
+        tx
+    }
+
+    pub fn is_mutating(&self) -> bool {
+        self.mutation_modal
+            .as_ref()
+            .is_some_and(|modal| modal.status.is_in_flight())
+    }
+
+    pub fn notify_close_blocked_by_mutation(&mut self) {
+        const NOTICE: &str =
+            "[Wait for the Git operation to finish or click Cancel before closing.]\n";
+        if let Some(modal) = &mut self.mutation_modal {
+            if !modal.log.ends_with(NOTICE) {
+                modal.append_output(&format!("\n{NOTICE}"));
+            }
+        }
+        self.status_message =
+            Some("Wait for the Git operation to finish (or cancel it) before closing.".into());
+    }
+
+    fn start_mutation(
+        &mut self,
+        title: String,
+        activity_label: String,
+        handle: GitLogMutationHandle,
+    ) {
+        self.inject_prep_rx = None;
+        self.mutation_generation = self.mutation_generation.wrapping_add(1);
+        self.mutation_modal = Some(MutationModalState::new(
+            self.mutation_generation,
+            title,
+            activity_label,
+            handle,
+        ));
+    }
+
+    pub fn take_repo_changed(&mut self) -> bool {
+        std::mem::take(&mut self.repo_changed)
+    }
+
+    fn refresh(&mut self, ctx: &egui::Context) {
+        self.load_handle = None;
+        self.pending_restore_key = self.selected_key.clone();
+        self.rows.clear();
+        self.header_count = 0;
+        self.upstream_bases.clear();
+        self.submodules.clear();
+        self.commit_count = 0;
+        self.selected_row = None;
+        self.user_selected = false;
+        self.error = None;
+        self.status_message = None;
+        self.preview_loaded_key = None;
+        self.preview_debounce = None;
+        self.preview_text.clear();
+        self.preview_galley_cache = None;
+        self.preview_rx = None;
+        self.inject_prep_rx = None;
+        self.pending_scroll_to = None;
+        self.load_handle = Some(spawn_git_log_stream(
+            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.repo_root.clone(),
+            self.subdir.clone(),
+        ));
+    }
+
+    fn switch_repo(&mut self, ctx: &egui::Context, new_root: PathBuf) {
+        if self.is_mutating() {
+            return;
+        }
+        self.load_handle = None;
+        self.repo_root = new_root;
+        self.subdir = None;
+        self.title = format_tab_title(&self.repo_root, None);
+        self.rows.clear();
+        self.header_count = 0;
+        self.upstream_bases.clear();
+        self.submodules.clear();
+        self.commit_count = 0;
+        self.selected_row = None;
+        self.selected_key = None;
+        self.user_selected = false;
+        self.pending_restore_key = None;
+        self.base_target = None;
+        self.error = None;
+        self.status_message = None;
+        self.preview_loaded_key = None;
+        self.preview_debounce = None;
+        self.preview_text.clear();
+        self.preview_galley_cache = None;
+        self.preview_rx = None;
+        self.inject_prep_rx = None;
+        self.scroll_y = 0.0;
+        self.pending_scroll_to = None;
+        self.submodule_picker = None;
+        self.inject_modal = None;
+        self.amend_modal = None;
+        self.stashed_amend_modal = None;
+        self.mutation_modal = None;
+        self.repo_changed = true;
+        self.load_handle = Some(spawn_git_log_stream(
+            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.repo_root.clone(),
+            None,
+        ));
+    }
+
+    fn set_selected_row(&mut self, row: Option<usize>) {
+        self.selected_row = row.filter(|&i| i < self.rows.len());
+        self.selected_key = self
+            .selected_row
+            .and_then(|i| self.rows.get(i))
+            .map(GitLogRow::stable_key);
+    }
+
+    pub(crate) fn poll_mutation(&mut self, ctx: &egui::Context) {
+        enum PollOutcome {
+            None,
+            MorePending,
+            Succeeded(String),
+            SucceededWithWarnings(String),
+            FinishedOpen,
+        }
+
+        let mut outcome = PollOutcome::None;
+        if let Some(modal) = &mut self.mutation_modal {
+            if let Some(handle) = modal.handle.take() {
+                let mut keep_handle = false;
+                let mut drained_events = 0usize;
+                let mut drained_bytes = 0usize;
+                loop {
+                    if drained_events >= MAX_MUTATION_EVENTS_PER_FRAME
+                        || drained_bytes >= MAX_MUTATION_BYTES_PER_FRAME
+                    {
+                        keep_handle = true;
+                        outcome = PollOutcome::MorePending;
+                        break;
+                    }
+                    match handle.rx.try_recv() {
+                        Ok(GitLogMutationEvent::Output(chunk)) => {
+                            drained_events += 1;
+                            drained_bytes += chunk.len();
+                            modal.append_output(&chunk);
+                        }
+                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Succeeded {
+                            summary,
+                            has_warnings: false,
+                        })) => {
+                            outcome = PollOutcome::Succeeded(summary);
+                            break;
+                        }
+                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Succeeded {
+                            summary,
+                            has_warnings: true,
+                        })) => {
+                            modal.status = MutationStatus::SucceededWithWarnings(summary.clone());
+                            modal.scroll_to_bottom = true;
+                            outcome = PollOutcome::SucceededWithWarnings(summary);
+                            break;
+                        }
+                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Cancelled(msg))) => {
+                            modal.status = MutationStatus::Cancelled(msg);
+                            modal.scroll_to_bottom = true;
+                            outcome = PollOutcome::FinishedOpen;
+                            break;
+                        }
+                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Failed(err))) => {
+                            modal.status = MutationStatus::Failed(err);
+                            modal.scroll_to_bottom = true;
+                            outcome = PollOutcome::FinishedOpen;
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => {
+                            keep_handle = true;
+                            break;
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            let err = "Git operation worker terminated unexpectedly.".to_owned();
+                            modal.append_output(&format!("{err}\n"));
+                            modal.status = MutationStatus::Failed(err);
+                            modal.scroll_to_bottom = true;
+                            outcome = PollOutcome::FinishedOpen;
+                            break;
+                        }
+                    }
+                }
+                if keep_handle {
+                    modal.handle = Some(handle);
+                }
+            }
+        }
+
+        match outcome {
+            PollOutcome::None => {}
+            PollOutcome::MorePending => {
+                ctx.request_repaint();
+            }
+            PollOutcome::Succeeded(msg) => {
+                self.stashed_amend_modal = None;
+                self.mutation_modal = None;
+                self.refresh(ctx);
+                self.status_message = Some(msg);
+                ctx.request_repaint();
+            }
+            PollOutcome::SucceededWithWarnings(msg) => {
+                self.stashed_amend_modal = None;
+                self.refresh(ctx);
+                self.status_message = Some(msg);
+                ctx.request_repaint();
+            }
+            PollOutcome::FinishedOpen => {
+                self.refresh(ctx);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        self.poll_mutation(ctx);
+
+        let mut finished = false;
+        let mut events = Vec::new();
+        if let Some(handle) = &self.load_handle {
+            loop {
+                match handle.rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        for event in events {
+            match event {
+                GitLogEvent::UpstreamBases(bases) => {
+                    self.upstream_bases = bases;
+                    for row in &mut self.rows[self.header_count..] {
+                        if let GitLogRow::Commit(c) = row {
+                            if self.upstream_bases.contains(&c.full_hash) {
+                                c.is_upstream_base = true;
+                            }
+                        }
+                    }
+                }
+                GitLogEvent::Meta {
+                    main_dirty,
+                    parent_repo,
+                    submodules,
+                } => {
+                    let new_headers = build_header_rows(main_dirty, parent_repo, &submodules);
+                    let old_header_count = self.header_count;
+                    let new_header_count = new_headers.len();
+                    self.rows.splice(0..old_header_count, new_headers);
+                    self.header_count = new_header_count;
+                    self.submodules = submodules;
+
+                    // Keep the viewport anchored when header rows are inserted above scrolled content.
+                    let delta_rows = new_header_count as isize - old_header_count as isize;
+                    if delta_rows != 0 && self.scroll_y > 0.0 {
+                        if let Some(stride) = self.last_row_stride {
+                            let next_y = (self.scroll_y + delta_rows as f32 * stride).max(0.0);
+                            self.scroll_y = next_y;
+                            self.pending_scroll_to = Some(next_y);
+                        }
+                    }
+
+                    // Restore a pending post-refresh selection if it landed in the new headers;
+                    // while pending_restore_key is still unresolved (or before any user selection),
+                    // keep provisional/initial focus on row 0 (e.g., [Local changes]); otherwise
+                    // keep the user's selected commit stable across header insertion.
+                    if let Some(restore_key) = self.pending_restore_key.clone() {
+                        if let Some(pos) = self.rows[..new_header_count]
+                            .iter()
+                            .position(|r| r.stable_key() == restore_key)
+                        {
+                            self.pending_restore_key = None;
+                            self.user_selected = true;
+                            self.set_selected_row(Some(pos));
+                        } else {
+                            self.set_selected_row((!self.rows.is_empty()).then_some(0));
+                        }
+                    } else if !self.user_selected {
+                        self.set_selected_row((!self.rows.is_empty()).then_some(0));
+                    } else if let Some(idx) = self.selected_row {
+                        if idx >= old_header_count {
+                            let shifted = idx - old_header_count + new_header_count;
+                            self.set_selected_row(Some(shifted));
+                        } else if let Some(key) = self.selected_key.clone() {
+                            let restored = self
+                                .rows
+                                .iter()
+                                .position(|r| r.stable_key() == key)
+                                .or_else(|| (!self.rows.is_empty()).then_some(0));
+                            self.set_selected_row(restored);
+                        }
+                    } else if !self.rows.is_empty() {
+                        self.set_selected_row(Some(0));
+                    }
+                }
+                GitLogEvent::CommitsBatch(batch) => {
+                    let start_idx = self.rows.len();
+                    for mut commit in batch {
+                        if self.upstream_bases.contains(&commit.full_hash) {
+                            commit.is_upstream_base = true;
+                        }
+                        self.rows.push(GitLogRow::Commit(commit));
+                        self.commit_count += 1;
+                    }
+                    if let Some(restore_key) = self.pending_restore_key.clone() {
+                        if let Some(rel) = self.rows[start_idx..]
+                            .iter()
+                            .position(|r| r.stable_key() == restore_key)
+                        {
+                            self.pending_restore_key = None;
+                            self.user_selected = true;
+                            self.set_selected_row(Some(start_idx + rel));
+                        } else if self.selected_row.is_none() && !self.rows.is_empty() {
+                            self.set_selected_row(Some(0));
+                        }
+                    } else if self.selected_row.is_none() && !self.rows.is_empty() {
+                        self.set_selected_row(Some(0));
+                    }
+                }
+                GitLogEvent::Error(err) => {
+                    self.error = Some(err);
+                    self.pending_restore_key = None;
+                    finished = true;
+                }
+                GitLogEvent::Done { elapsed_ms } => {
+                    self.elapsed_ms = elapsed_ms;
+                    self.pending_restore_key = None;
+                    finished = true;
+                    if let Some(base) = &self.base_target {
+                        let still_exists = self
+                            .rows
+                            .iter()
+                            .any(|r| r.diff_target().as_ref() == Some(base));
+                        if !still_exists {
+                            self.base_target = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        if finished {
+            self.load_handle = None;
+        }
+
+        if let Some(rx) = &self.preview_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.preview_rx = None;
+                    if result.generation == self.preview_generation {
+                        self.preview_text = result.text;
+                        self.preview_galley_cache = None;
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.preview_rx = None;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.inject_prep_rx {
+            match rx.try_recv() {
+                Ok(Ok(prepared)) => {
+                    self.inject_prep_rx = None;
+                    if !self.has_modal_open() {
+                        let default_checked = prepared.files.len() == 1
+                            && prepared.injectable.first().copied().unwrap_or(false);
+                        let checked = vec![default_checked; prepared.files.len()];
+                        self.status_message = None;
+                        self.inject_modal = Some(InjectModalState {
+                            target_hash: prepared.commit.full_hash,
+                            target_short: prepared.commit.short_hash,
+                            target_subject: prepared.commit.subject,
+                            files: prepared.files,
+                            injectable: prepared.injectable,
+                            checked,
+                            selected_idx: 0,
+                            preview_generation: 0,
+                            preview_loaded_idx: None,
+                            preview_text: String::new(),
+                            preview_galley_cache: None,
+                            preview_rx: None,
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.inject_prep_rx = None;
+                    self.status_message = Some(err);
+                    ctx.request_repaint();
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.inject_prep_rx = None;
+                    self.status_message = Some("Failed to inspect uncommitted files.".into());
+                }
+            }
+        }
+    }
+
+    fn ensure_preview_for_selection(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.selected_row else {
+            self.preview_loaded_key = None;
+            self.preview_debounce = None;
+            self.preview_text.clear();
+            self.preview_galley_cache = None;
+            self.preview_rx = None;
+            return;
+        };
+        let Some(row) = self.rows.get(idx) else {
+            return;
+        };
+        let key = row.stable_key();
+        if self.preview_loaded_key.as_deref() == Some(key.as_str()) {
+            self.preview_debounce = None;
+            return;
+        }
+        // Load immediately on initial selection; debounce rapid selection changes
+        // (e.g. holding ArrowDown) so only the settled row spawns a `git show` worker.
+        if self.preview_loaded_key.is_some() {
+            let now = Instant::now();
+            match &self.preview_debounce {
+                Some((pending_key, deadline)) if *pending_key == key => {
+                    if now < *deadline {
+                        ctx.request_repaint_after(*deadline - now);
+                        return;
+                    }
+                }
+                _ => {
+                    self.preview_debounce = Some((key, now + PREVIEW_DEBOUNCE));
+                    ctx.request_repaint_after(PREVIEW_DEBOUNCE);
+                    return;
+                }
+            }
+        }
+        self.preview_debounce = None;
+        self.preview_loaded_key = Some(key);
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.preview_text = "Loading preview...".into();
+        self.preview_galley_cache = None;
+        self.preview_rx = Some(spawn_git_log_preview(
+            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.preview_generation,
+            self.repo_root.clone(),
+            row.clone(),
+            self.submodules.clone(),
+        ));
+    }
+
+    fn toggle_base_on_selected(&mut self) {
+        let Some(idx) = self.selected_row else {
+            return;
+        };
+        let Some(row) = self.rows.get(idx) else {
+            return;
+        };
+        self.pending_restore_key = None;
+        self.user_selected = true;
+        let Some(target) = row.diff_target() else {
+            self.status_message = Some(
+                "Base selection is only available on commits and [Local changes].".into(),
+            );
+            return;
+        };
+        if self.base_target.as_ref() == Some(&target) {
+            self.base_target = None;
+            self.status_message = Some("Cleared base commit.".into());
+        } else {
+            let label = target.short_label().to_owned();
+            self.base_target = Some(target);
+            self.status_message = Some(format!(
+                "Base set to {label}. Select another commit and press Enter for inclusive diff."
+            ));
+        }
+    }
+
+    fn activate_row(&mut self, ctx: &egui::Context, idx: usize) -> Option<GitLogOpenDiff> {
+        let row = self.rows.get(idx)?.clone();
+        match row {
+            GitLogRow::SubmodulesMenu => {
+                if !self.submodules.is_empty() {
+                    self.inject_prep_rx = None;
+                    self.submodule_picker = Some(SubmodulePickerState { selected: 0 });
+                }
+                None
+            }
+            GitLogRow::ParentRepo(parent_dir) => {
+                self.switch_repo(ctx, parent_dir);
+                None
+            }
+            GitLogRow::DirtySubmodule(sub) => {
+                self.switch_repo(ctx, sub.abs_path);
+                None
+            }
+            GitLogRow::AllSubmodules => {
+                let request = build_all_submodules_diff_request(&self.repo_root);
+                self.base_target = None;
+                Some(GitLogOpenDiff { request })
+            }
+            GitLogRow::LocalChanges | GitLogRow::Commit(_) => {
+                let target = row.diff_target()?;
+                let base = self.base_target.take();
+                match build_diff_request_for_targets(&self.repo_root, base.as_ref(), &target) {
+                    Ok(request) => {
+                        self.status_message = None;
+                        Some(GitLogOpenDiff { request })
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    fn selected_commit(&self) -> Option<&GitLogCommit> {
+        self.selected_row
+            .and_then(|i| self.rows.get(i))
+            .and_then(|r| match r {
+                GitLogRow::Commit(c) => Some(c),
+                _ => None,
+            })
+    }
+
+    fn start_inject_for_row(&mut self, ctx: &egui::Context, idx: usize) {
+        if self.mutation_modal.is_some() || self.inject_prep_rx.is_some() {
+            return;
+        }
+        let Some(GitLogRow::Commit(commit)) = self.rows.get(idx).cloned() else {
+            self.status_message = Some("Select a commit to inject local changes into.".into());
+            return;
+        };
+        self.status_message = Some("Checking uncommitted changes...".into());
+        self.inject_prep_rx = Some(spawn_prepare_inject(
+            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.repo_root.clone(),
+            commit,
+        ));
+    }
+
+    fn start_amend_for_row(&mut self, idx: usize, theme_id: ThemeId) {
+        if self.mutation_modal.is_some() {
+            return;
+        }
+        let Some(GitLogRow::Commit(commit)) = self.rows.get(idx).cloned() else {
+            self.status_message = Some("Select a commit to amend its message.".into());
+            return;
+        };
+        if let Err(err) = check_repo_ready_for_rewrite(&self.repo_root) {
+            self.status_message = Some(err);
+            return;
+        }
+        match check_commit_on_remote(&self.repo_root, &commit.full_hash) {
+            Ok(true) => {
+                self.status_message =
+                    Some("Cannot amend commit message of commits already on remote.".into());
+                return;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.status_message = Some(err);
+                return;
+            }
+        }
+        let msg = match get_commit_message(&self.repo_root, &commit.full_hash) {
+            Ok(m) => m,
+            Err(err) => {
+                self.status_message = Some(err);
+                return;
+            }
+        };
+        self.inject_prep_rx = None;
+        self.status_message = None;
+        self.amend_modal = Some(AmendModalState::new(commit, &msg, theme_id));
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        tree_font_size: f32,
+        font_generation: u64,
+        preview_height: &mut f32,
+        shortcuts_enabled: bool,
+    ) -> Option<GitLogOpenDiff> {
+        self.poll_background(ui.ctx());
+        self.ensure_preview_for_selection(ui.ctx());
+
+        if shortcuts_enabled && !self.has_modal_open() && crate::refresh_shortcut_pressed(ui) {
+            self.refresh(ui.ctx());
+        }
+
+        self.show_toolbar(ui, palette);
+
+        if let Some(err) = &self.error {
+            ui.colored_label(palette.status_error, err);
+            return None;
+        }
+
+        let metrics = tree_font_metrics(ui, tree_font_size);
+
+        // Resizable bottom preview pane with height persisted in Settings
+        let clamped_default =
+            preview_height.clamp(MIN_GIT_LOG_PREVIEW_HEIGHT, MAX_GIT_LOG_PREVIEW_HEIGHT);
+        let panel_resp = TopBottomPanel::bottom(self.id.with("preview_panel"))
+            .resizable(true)
+            .default_height(clamped_default)
+            .min_height(MIN_GIT_LOG_PREVIEW_HEIGHT)
+            .max_height(MAX_GIT_LOG_PREVIEW_HEIGHT)
+            .frame(egui::Frame::NONE.fill(palette.gutter_bg).inner_margin(6.0))
+            .show_inside(ui, |ui| {
+                self.show_preview_pane(ui, palette, &metrics, font_generation);
+            });
+        if !ui.ctx().input(|i| i.pointer.any_down()) {
+            let actual_h = panel_resp
+                .response
+                .rect
+                .height()
+                .clamp(MIN_GIT_LOG_PREVIEW_HEIGHT, MAX_GIT_LOG_PREVIEW_HEIGHT);
+            if actual_h.is_finite() && (actual_h - *preview_height).abs() >= 1.0 {
+                *preview_height = actual_h;
+            }
+        }
+
+        let trigger = self.show_commit_list(ui, palette, &metrics, shortcuts_enabled);
+
+        let mut open_diff = None;
+        if let Some(trig) = trigger {
+            self.pending_restore_key = None;
+            self.user_selected = true;
+            match trig {
+                RowTrigger::Select(idx) => self.set_selected_row(Some(idx)),
+                RowTrigger::Activate(idx) => {
+                    self.set_selected_row(Some(idx));
+                    open_diff = self.activate_row(ui.ctx(), idx);
+                }
+                RowTrigger::ToggleBase(idx) => {
+                    self.set_selected_row(Some(idx));
+                    self.toggle_base_on_selected();
+                }
+                RowTrigger::Inject(idx) => {
+                    self.set_selected_row(Some(idx));
+                    self.start_inject_for_row(ui.ctx(), idx);
+                }
+                RowTrigger::AmendMessage(idx) => {
+                    self.set_selected_row(Some(idx));
+                    self.start_amend_for_row(idx, palette.id);
+                }
+            }
+        }
+
+        // Refresh preview immediately if selection changed this frame.
+        self.ensure_preview_for_selection(ui.ctx());
+
+        open_diff
+    }
+
+    fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) {
+        ui.horizontal(|ui| {
+            let is_loading = self.load_handle.is_some();
+            let is_mutating = self.is_mutating();
+            let is_preparing_inject = self.inject_prep_rx.is_some();
+            let has_commit_selected = self.selected_commit().is_some();
+            if ui
+                .add_enabled(!is_mutating, egui::Button::new("Refresh"))
+                .on_hover_text("Reload git log (Ctrl+R / F5)")
+                .clicked()
+            {
+                self.refresh(ui.ctx());
+            }
+            if ui
+                .add_enabled(
+                    !is_mutating && !is_preparing_inject && has_commit_selected,
+                    egui::Button::new("Inject (Ctrl+K)"),
+                )
+                .on_hover_text("Fix up selected commit with local dirty files (Ctrl+K)")
+                .clicked()
+            {
+                if let Some(idx) = self.selected_row {
+                    self.pending_restore_key = None;
+                    self.user_selected = true;
+                    self.start_inject_for_row(ui.ctx(), idx);
+                }
+            }
+            if ui
+                .add_enabled(
+                    !is_mutating && has_commit_selected,
+                    egui::Button::new("Amend msg (Ctrl+G)"),
+                )
+                .on_hover_text("Edit selected commit message (Ctrl+G)")
+                .clicked()
+            {
+                if let Some(idx) = self.selected_row {
+                    self.pending_restore_key = None;
+                    self.user_selected = true;
+                    self.start_amend_for_row(idx, palette.id);
+                }
+            }
+            if is_loading || is_mutating || is_preparing_inject {
+                ui.spinner();
+            }
+            if let Some(modal) = &self.mutation_modal {
+                if modal.status.is_in_flight() {
+                    let label = if matches!(modal.status, MutationStatus::Cancelling) {
+                        "Cancelling..."
+                    } else {
+                        modal.activity_label.as_str()
+                    };
+                    ui.label(
+                        RichText::new(label)
+                            .small()
+                            .color(palette.status_modified),
+                    );
+                }
+            }
+            ui.separator();
+            let repo_label = match &self.subdir {
+                Some(sub) if !sub.as_os_str().is_empty() && sub != Path::new(".") => {
+                    format!("{} ({})", self.repo_root.display(), sub.display())
+                }
+                _ => self.repo_root.display().to_string(),
+            };
+            ui.label(RichText::new(repo_label).small().color(palette.muted));
+
+            if let Some(base) = self.base_target.clone() {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("Base: {}", base.short_label()))
+                        .strong()
+                        .color(palette.status_error),
+                );
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Clear base selection (Esc)")
+                    .clicked()
+                {
+                    self.base_target = None;
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.error.is_none() {
+                    let count_text = if is_loading {
+                        format!("Loading... ({} commits)", self.commit_count)
+                    } else {
+                        format!("{} commits ({:.1} ms)", self.commit_count, self.elapsed_ms)
+                    };
+                    ui.label(RichText::new(count_text).small().color(palette.muted));
+                }
+                if let Some(msg) = &self.status_message {
+                    ui.separator();
+                    ui.label(RichText::new(msg).small().color(palette.status_modified));
+                }
+            });
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(
+                    "Enter: Open diff  |  Tab: Toggle base  |  Esc: Clear base  |  Ctrl+R / F5: Refresh",
+                )
+                .small()
+                .color(palette.muted),
+            );
+        });
+        ui.separator();
+    }
+
+    fn show_commit_list(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        metrics: &TreeFontMetrics,
+        shortcuts_enabled: bool,
+    ) -> Option<RowTrigger> {
+        let mut trigger: Option<RowTrigger> = None;
+        let list_focus_id = self.id.with("log_list_focus");
+        CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(palette.editor_bg))
+            .show_inside(ui, |ui| {
+                let row_height = metrics.row_height;
+                let spacing_y = ui.spacing().item_spacing.y;
+                let row_stride = row_height + spacing_y;
+                let mut scroll_to = self.pending_scroll_to.take().or_else(|| {
+                    crate::rescale_list_scroll(
+                        &mut self.scroll_y,
+                        &mut self.last_row_stride,
+                        row_stride,
+                        spacing_y,
+                        self.rows.len(),
+                        self.viewport_h,
+                    )
+                });
+
+                let popup_open = ui.ctx().memory(|m| m.any_popup_open());
+                if shortcuts_enabled && !self.has_modal_open() && !popup_open {
+                    // Hold focus on the log list with Tab locked so pressing Tab toggles the base
+                    // commit instead of moving focus onto toolbar buttons that Enter would click.
+                    ui.memory_mut(|m| {
+                        if m.focused() != Some(list_focus_id) {
+                            m.request_focus(list_focus_id);
+                        }
+                        m.set_focus_lock_filter(
+                            list_focus_id,
+                            EventFilter {
+                                tab: true,
+                                vertical_arrows: true,
+                                horizontal_arrows: false,
+                                escape: false,
+                            },
+                        );
+                    });
+
+                    let prev_sel = self.selected_row;
+                    if let Some(y) = crate::handle_list_keyboard_nav(
+                        ui,
+                        false,
+                        &mut self.selected_row,
+                        self.rows.len(),
+                        self.scroll_y,
+                        self.viewport_h,
+                        row_stride,
+                    ) {
+                        scroll_to = Some(y);
+                    }
+                    if self.selected_row != prev_sel {
+                        self.pending_restore_key = None;
+                        self.user_selected = true;
+                    }
+                    self.selected_key = self
+                        .selected_row
+                        .and_then(|i| self.rows.get(i))
+                        .map(GitLogRow::stable_key);
+
+                    #[derive(Clone, Copy)]
+                    enum LogKey {
+                        Enter,
+                        Tab,
+                        Escape,
+                        Inject,
+                        AmendMessage,
+                    }
+                    const LOG_BINDINGS: &[(Modifiers, Key, LogKey)] = &[
+                        (Modifiers::NONE, Key::Enter, LogKey::Enter),
+                        (Modifiers::NONE, Key::Tab, LogKey::Tab),
+                        (Modifiers::NONE, Key::Escape, LogKey::Escape),
+                        (Modifiers::COMMAND, Key::K, LogKey::Inject),
+                        (Modifiers::COMMAND, Key::G, LogKey::AmendMessage),
+                    ];
+                    if let Some(action) =
+                        ui.input_mut(|i| crate::consume_exact_binding(i, LOG_BINDINGS))
+                    {
+                        match action {
+                            LogKey::Enter => {
+                                if let Some(idx) = self.selected_row {
+                                    trigger = Some(RowTrigger::Activate(idx));
+                                }
+                            }
+                            LogKey::Tab => {
+                                self.toggle_base_on_selected();
+                            }
+                            LogKey::Escape => {
+                                if self.base_target.is_some() {
+                                    self.base_target = None;
+                                    self.status_message = Some("Cleared base commit.".into());
+                                } else {
+                                    self.status_message = None;
+                                }
+                            }
+                            LogKey::Inject => {
+                                if let Some(idx) = self.selected_row {
+                                    trigger = Some(RowTrigger::Inject(idx));
+                                }
+                            }
+                            LogKey::AmendMessage => {
+                                if let Some(idx) = self.selected_row {
+                                    trigger = Some(RowTrigger::AmendMessage(idx));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut scroll = ScrollArea::both()
+                    .id_salt(self.id.with("log_scroll"))
+                    .auto_shrink([false, false]);
+                if let Some(y) = scroll_to {
+                    scroll = scroll.vertical_scroll_offset(y);
+                }
+                let out = scroll.show_rows(ui, row_height, self.rows.len(), |ui, range| {
+                    for idx in range {
+                        let row = &self.rows[idx];
+                        let is_selected = self.selected_row == Some(idx);
+                        let is_base = self.base_target.is_some()
+                            && row.diff_target().as_ref() == self.base_target.as_ref();
+                        if let Some(row_trig) =
+                            paint_log_row(ui, idx, row, is_selected, is_base, palette, metrics)
+                        {
+                            trigger = Some(row_trig);
+                        }
+                    }
+                });
+                self.scroll_y = out.state.offset.y;
+                self.viewport_h = out.inner_rect.height().max(row_height);
+            });
+        trigger
+    }
+
+    fn show_preview_pane(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        metrics: &TreeFontMetrics,
+        font_generation: u64,
+    ) {
+        if let (Some(base), Some(sel_target)) = (
+            &self.base_target,
+            self.selected_row
+                .and_then(|i| self.rows.get(i))
+                .and_then(GitLogRow::diff_target),
+        ) {
+            if base != &sel_target {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Inclusive range diff: {}  ↔  {}  (press Enter to open)",
+                            base.short_label(),
+                            sel_target.short_label()
+                        ))
+                        .small()
+                        .strong()
+                        .color(palette.status_error),
+                    );
+                });
+                ui.separator();
+            }
+        }
+
+        let preview_galley = cached_preview_galley(
+            ui,
+            &mut self.preview_galley_cache,
+            self.preview_generation,
+            font_generation,
+            &self.preview_text,
+            &metrics.mono_small,
+            palette,
+        );
+        ScrollArea::both()
+            .id_salt(self.id.with("preview_scroll"))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add(Label::new(preview_galley).selectable(true).extend());
+            });
+    }
+
+}

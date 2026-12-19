@@ -1,0 +1,2187 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::git_vcs::{repo_relative_path, GitDiffRequest, GitEntry, GitSide, GitStatusKind};
+use crate::normalize_path;
+
+use super::launch::format_window_title;
+use super::launcher::LauncherMode;
+use super::*;
+
+#[test]
+fn user_zoom_steps_relative_to_base_scale_without_dead_boundary_steps() {
+    let base = 1.5;
+    let zoomed_in = step_user_zoom(base, 1.0, USER_ZOOM_STEP);
+    assert!((zoomed_in - 1.1).abs() < 1e-6);
+    let zoomed_back = step_user_zoom(base, zoomed_in, -USER_ZOOM_STEP);
+    assert!((zoomed_back - 1.0).abs() < 1e-6);
+
+    let max_zoom = MAX_UI_ZOOM / base;
+    let clamped_high = step_user_zoom(base, max_zoom, USER_ZOOM_STEP);
+    assert!((clamped_high - max_zoom).abs() < 1e-6);
+    let stepped_down = step_user_zoom(base, clamped_high, -USER_ZOOM_STEP);
+    assert!(stepped_down < clamped_high);
+    assert!((base * stepped_down) < MAX_UI_ZOOM);
+
+    // At base_scale=1.0, zoom caps cleanly at [MIN_UI_ZOOM, MAX_UI_ZOOM] (0.1..=4.0).
+    assert!((step_user_zoom(1.0, 0.2, -USER_ZOOM_STEP) - MIN_UI_ZOOM).abs() < 1e-6);
+    assert!((step_user_zoom(1.0, MIN_UI_ZOOM, -USER_ZOOM_STEP) - MIN_UI_ZOOM).abs() < 1e-6);
+    assert!((step_user_zoom(1.0, 3.9, USER_ZOOM_STEP) - MAX_UI_ZOOM).abs() < 1e-6);
+    assert!((step_user_zoom(1.0, MAX_UI_ZOOM, USER_ZOOM_STEP) - MAX_UI_ZOOM).abs() < 1e-6);
+
+    // Pressing zoom further into an already-saturated direction leaves an out-of-range
+    // persisted zoom untouched, while stepping inward responds immediately with no dead step.
+    assert_eq!(
+        step_user_zoom(base, MAX_UI_ZOOM, USER_ZOOM_STEP).to_bits(),
+        MAX_UI_ZOOM.to_bits()
+    );
+    assert_eq!(
+        step_user_zoom(0.5, MIN_UI_ZOOM, -USER_ZOOM_STEP).to_bits(),
+        MIN_UI_ZOOM.to_bits()
+    );
+    let stepped_from_overshoot = step_user_zoom(base, MAX_UI_ZOOM, -USER_ZOOM_STEP);
+    assert!((base * stepped_from_overshoot) < MAX_UI_ZOOM);
+}
+
+#[test]
+fn contra_app_initializes_zoom_factor_from_base_scale_and_persisted_zoom() {
+    let ctx = egui::Context::default();
+    let _app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.5);
+    assert_eq!(ctx.zoom_factor(), 1.5);
+    assert!(!ctx.options(|o| o.zoom_with_keyboard));
+
+    let ctx_saved = egui::Context::default();
+    let mut loaded_saved = test_loaded_settings();
+    loaded_saved.settings.ui_zoom = 1.2;
+    let _app_saved = ContraApp::new(&ctx_saved, LaunchTarget::Empty, loaded_saved, 1.5);
+    assert!((ctx_saved.zoom_factor() - 1.8).abs() < 1e-5);
+
+    // Effective zoom is capped at MAX_UI_ZOOM even when base_scale * ui_zoom exceeds it.
+    let ctx_capped = egui::Context::default();
+    let mut loaded_capped = test_loaded_settings();
+    loaded_capped.settings.ui_zoom = MAX_UI_ZOOM;
+    let _app_capped = ContraApp::new(&ctx_capped, LaunchTarget::Empty, loaded_capped, 1.5);
+    assert!((ctx_capped.zoom_factor() - MAX_UI_ZOOM).abs() < 1e-5);
+
+    for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let ctx = egui::Context::default();
+        let _app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), invalid);
+        assert_eq!(ctx.zoom_factor(), 1.0);
+    }
+}
+
+#[test]
+fn zoom_shortcuts_scale_reset_and_mark_persisted_zoom_dirty() {
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.5);
+
+    let send_ctrl_key = |ctx: &egui::Context, app: &mut ContraApp, key: Key| {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.handle_zoom_shortcuts(ctx);
+        });
+        // Run one follow-up pass so Context::begin_pass applies queued set_zoom_factor.
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+    };
+
+    send_ctrl_key(&ctx, &mut app, Key::Equals);
+    assert!((ctx.zoom_factor() - 1.65).abs() < 1e-5);
+    assert!((app.settings.ui_zoom - 1.1).abs() < 1e-6);
+    assert!(app.prefs_dirty);
+
+    app.prefs_dirty = false;
+    send_ctrl_key(&ctx, &mut app, Key::Minus);
+    assert!((ctx.zoom_factor() - 1.5).abs() < 1e-5);
+    assert!((app.settings.ui_zoom - 1.0).abs() < 1e-6);
+    assert!(app.prefs_dirty);
+
+    app.prefs_dirty = false;
+    send_ctrl_key(&ctx, &mut app, Key::Minus);
+    assert!((ctx.zoom_factor() - 1.35).abs() < 1e-5);
+    assert!((app.settings.ui_zoom - 0.9).abs() < 1e-6);
+    assert!(app.prefs_dirty);
+
+    app.prefs_dirty = false;
+    send_ctrl_key(&ctx, &mut app, Key::Num0);
+    assert!((ctx.zoom_factor() - 1.5).abs() < 1e-5);
+    assert!((app.settings.ui_zoom - DEFAULT_UI_ZOOM).abs() < 1e-6);
+    assert!(app.prefs_dirty);
+
+    // Resetting again when already at default does not re-dirty settings.
+    app.prefs_dirty = false;
+    send_ctrl_key(&ctx, &mut app, Key::Num0);
+    assert!(!app.prefs_dirty);
+
+    // AltGr+0 (Ctrl+Alt+0, e.g. typing `}` on European keyboards) must not reset zoom.
+    app.settings.ui_zoom = 1.2;
+    ctx.set_zoom_factor(effective_zoom(1.5, 1.2));
+    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    app.prefs_dirty = false;
+    let altgr_zero = egui::RawInput {
+        events: vec![
+            egui::Event::Key {
+                key: Key::Num0,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND.plus(Modifiers::ALT),
+            },
+            egui::Event::Text("}".into()),
+        ],
+        ..Default::default()
+    };
+    let _ = ctx.run(altgr_zero, |ctx| {
+        app.handle_zoom_shortcuts(ctx);
+    });
+    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    assert!((app.settings.ui_zoom - 1.2).abs() < 1e-6);
+    assert!(!app.prefs_dirty);
+}
+
+#[test]
+fn capture_window_size_skips_stale_inner_rect_on_zoom_transition_frame() {
+    let ctx = egui::Context::default();
+    let mut loaded = test_loaded_settings();
+    loaded.settings.window_size = [1200.0, 800.0];
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+
+    // Queue a zoom change from 1.0 -> 2.0 (takes effect in begin_pass of the next frame).
+    ctx.set_zoom_factor(2.0);
+
+    // Simulate the transition frame where egui-winit computed `vp.inner_rect` at the old
+    // zoom (1.0 -> 1200x800 points) before `begin_pass` switched `zoom_factor` to 2.0.
+    let mut stale_input = egui::RawInput::default();
+    stale_input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .inner_rect = Some(egui::Rect::from_min_size(
+        egui::pos2(0.0, 0.0),
+        egui::vec2(1200.0, 800.0),
+    ));
+    let _ = ctx.run(stale_input, |ctx| {
+        app.capture_window_size(ctx);
+    });
+    assert_eq!(app.settings.window_size, [1200.0, 800.0]);
+    assert!(!app.window_size_dirty);
+
+    // On the following steady-state frame (`inner_rect` computed at zoom 2.0 -> 700x450 pts
+    // for a 1400x900 logical window), resizing is captured accurately.
+    let mut steady_input = egui::RawInput::default();
+    steady_input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .inner_rect = Some(egui::Rect::from_min_size(
+        egui::pos2(0.0, 0.0),
+        egui::vec2(700.0, 450.0),
+    ));
+    let _ = ctx.run(steady_input, |ctx| {
+        app.capture_window_size(ctx);
+    });
+    assert_eq!(app.settings.window_size, [1400.0, 900.0]);
+    assert!(app.window_size_dirty);
+}
+
+#[test]
+fn tab_navigation_move_and_fullscreen_shortcuts_work() {
+    let ctx = egui::Context::default();
+    let loaded = LoadedSettings {
+        settings: Settings::default(),
+        load_failed: false,
+    };
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+    app.push_launcher_tab();
+    app.push_launcher_tab();
+    let ids: Vec<u64> = app.tabs.iter().map(|t| t.id).collect();
+    assert_eq!(app.active, 2);
+
+    let send = |ctx: &egui::Context, app: &mut ContraApp, modifiers: Modifiers, key: Key| {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.handle_window_shortcuts(ctx);
+        });
+    };
+
+    // Ctrl+Alt+PageUp / PageDown step across tabs.
+    let cmd_alt = Modifiers::COMMAND.plus(Modifiers::ALT);
+    send(&ctx, &mut app, cmd_alt, Key::PageUp);
+    assert_eq!(app.active, 1);
+    send(&ctx, &mut app, cmd_alt, Key::PageDown);
+    assert_eq!(app.active, 2);
+
+    // Shift+Ctrl+Alt+PageUp / PageDown reorder the active tab.
+    let cmd_alt_shift = cmd_alt.plus(Modifiers::SHIFT);
+    send(&ctx, &mut app, cmd_alt_shift, Key::PageUp);
+    assert_eq!(app.active, 1);
+    assert_eq!(app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![ids[0], ids[2], ids[1]]);
+    send(&ctx, &mut app, cmd_alt_shift, Key::PageDown);
+    assert_eq!(app.active, 2);
+    assert_eq!(app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), ids);
+
+    // F11 toggles fullscreen state.
+    assert!(!app.is_fullscreen);
+    send(&ctx, &mut app, Modifiers::NONE, Key::F11);
+    assert!(app.is_fullscreen);
+    send(&ctx, &mut app, Modifiers::NONE, Key::F11);
+    assert!(!app.is_fullscreen);
+
+    // Alt+X toggles maximized state, and exits fullscreen into maximized when fullscreen.
+    assert!(!app.is_maximized);
+    send(&ctx, &mut app, Modifiers::ALT, Key::X);
+    assert!(app.is_maximized);
+    send(&ctx, &mut app, Modifiers::ALT, Key::X);
+    assert!(!app.is_maximized);
+    send(&ctx, &mut app, Modifiers::NONE, Key::F11);
+    assert!(app.is_fullscreen);
+    send(&ctx, &mut app, Modifiers::ALT, Key::X);
+    assert!(!app.is_fullscreen);
+    assert!(app.is_maximized);
+
+    // Ctrl+? (Shift+Ctrl+/) opens Settings directly on the Shortcuts tab; plain Ctrl+/ does not.
+    let cmd_shift = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    assert!(!app.settings_dialog.open);
+    send(&ctx, &mut app, Modifiers::COMMAND, Key::Slash);
+    assert!(!app.settings_dialog.open);
+
+    for (mods, key) in [
+        (cmd_shift, Key::Slash),
+        (cmd_shift, Key::Questionmark),
+        (Modifiers::COMMAND, Key::Questionmark),
+    ] {
+        app.settings_dialog = SettingsDialog::default();
+        send(&ctx, &mut app, mods, key);
+        assert!(app.settings_dialog.open);
+        assert!(app.settings_dialog.is_shortcuts_tab_active());
+    }
+
+    // Pressing Shift+Ctrl+/ while Settings is open on another tab switches to Shortcuts,
+    // while tab-management shortcuts (Ctrl+N, Ctrl+W, Alt+1..0) are blocked behind Settings.
+    app.settings_dialog = SettingsDialog::default();
+    app.settings_dialog.open();
+    let tab_count_before = app.tabs.len();
+    send(&ctx, &mut app, Modifiers::COMMAND, Key::N);
+    assert_eq!(app.tabs.len(), tab_count_before);
+    send(&ctx, &mut app, Modifiers::COMMAND, Key::W);
+    assert_eq!(app.tabs.len(), tab_count_before);
+    assert!(!app.settings_dialog.is_shortcuts_tab_active());
+    send(&ctx, &mut app, cmd_shift, Key::Slash);
+    assert!(app.settings_dialog.open);
+    assert!(app.settings_dialog.is_shortcuts_tab_active());
+    app.settings_dialog.open = false;
+
+    // Escape dismisses the unsaved-changes confirmation dialog.
+    app.pending_quit = true;
+    assert!(app.has_modal_open());
+    let esc_input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(esc_input, |ctx| {
+        app.show_unsaved_dialog(ctx);
+    });
+    assert!(!app.pending_quit);
+    assert!(!app.has_modal_open());
+}
+
+#[test]
+fn git_entry_specs_pairs_renamed_paths_and_sets_right_worktree_match() {
+    let entry = GitEntry {
+        repo_root: PathBuf::from("/repo"),
+        tree_path: PathBuf::from("src/new.rs"),
+        rel_path: PathBuf::from("src/new.rs"),
+        orig_path: Some(PathBuf::from("src/old.rs")),
+        status_code: "R95".into(),
+        similarity: Some(95),
+        kind: GitStatusKind::Renamed,
+        left_present: true,
+        right_present: true,
+        right_is_symlink: false,
+    };
+    let left = GitSide::Tree {
+        rev: "abc1234".into(),
+        label: "abc1234".into(),
+    };
+    let right = GitSide::Tree {
+        rev: "def5678".into(),
+        label: "def5678".into(),
+    };
+    let specs = git_entry_specs(&left, &right, &entry);
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].label, "abc1234:src/old.rs");
+    assert!(specs[0].save_path.is_none());
+    assert_eq!(specs[1].label, "def5678:src/new.rs");
+    assert!(specs[1].save_path.is_none());
+    assert!(matches!(
+        specs[0].source,
+        PaneSource::GitBlob {
+            worktree_match: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &specs[1].source,
+        PaneSource::GitBlob {
+            worktree_match: Some(p),
+            ..
+        } if p == std::path::Path::new("/repo/src/new.rs")
+    ));
+
+    // Added files on the right also allow worktree matching (both Tree and Index).
+    let added = GitEntry {
+        repo_root: PathBuf::from("/repo"),
+        tree_path: PathBuf::from("src/added.rs"),
+        rel_path: PathBuf::from("src/added.rs"),
+        orig_path: None,
+        status_code: "A".into(),
+        similarity: None,
+        kind: GitStatusKind::Added,
+        left_present: false,
+        right_present: true,
+        right_is_symlink: false,
+    };
+    let added_specs = git_entry_specs(&left, &GitSide::Index, &added);
+    assert!(matches!(
+        added_specs[0].source,
+        PaneSource::Empty { read_only: true, .. }
+    ));
+    assert!(matches!(
+        &added_specs[1].source,
+        PaneSource::GitBlob {
+            worktree_match: Some(p),
+            ..
+        } if p == std::path::Path::new("/repo/src/added.rs")
+    ));
+
+    // Deleted files and right-side symlinks never set worktree_match.
+    let deleted = GitEntry {
+        repo_root: PathBuf::from("/repo"),
+        tree_path: PathBuf::from("src/gone.rs"),
+        rel_path: PathBuf::from("src/gone.rs"),
+        orig_path: None,
+        status_code: "D".into(),
+        similarity: None,
+        kind: GitStatusKind::Deleted,
+        left_present: true,
+        right_present: false,
+        right_is_symlink: false,
+    };
+    let deleted_specs = git_entry_specs(&left, &right, &deleted);
+    assert!(matches!(
+        deleted_specs[1].source,
+        PaneSource::Empty { read_only: true, .. }
+    ));
+    assert!(matches!(
+        deleted_specs[1].reload_source,
+        Some(PaneSource::GitBlob {
+            worktree_match: None,
+            ..
+        })
+    ));
+
+    let symlink_entry = GitEntry {
+        repo_root: PathBuf::from("/repo"),
+        tree_path: PathBuf::from("link.txt"),
+        rel_path: PathBuf::from("link.txt"),
+        orig_path: None,
+        status_code: "T".into(),
+        similarity: None,
+        kind: GitStatusKind::Modified,
+        left_present: true,
+        right_present: true,
+        right_is_symlink: true,
+    };
+    let sym_specs = git_entry_specs(&left, &right, &symlink_entry);
+    assert!(matches!(
+        sym_specs[1].source,
+        PaneSource::GitBlob {
+            worktree_match: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn alt_x_maximize_does_not_insert_x_into_focused_editable_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    // Use paths that do not exist yet so both panes open synchronously as editable
+    // empty buffers without waiting on the background file loader thread.
+    let left_path = dir.path().join("left.txt");
+    let right_path = dir.path().join("right.txt");
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![left_path, right_path],
+            labels: Vec::new(),
+            output: None,
+        },
+        LoadedSettings {
+            settings: Settings::default(),
+            load_failed: false,
+        },
+        1.0,
+    );
+    let run_frame = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.handle_window_shortcuts(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let palette = Palette::for_theme(app.settings.theme)
+                    .with_diff_color_strength(app.settings.diff_color_strength);
+                let ext_editor = app.settings.external_editor_config();
+                let view_opts = crate::editor_pane::EditorViewOptions::default();
+                let mut appearance = crate::diff_view::DiffAppearance {
+                    theme: &mut app.settings.theme,
+                    diff_color_strength: &mut app.settings.diff_color_strength,
+                    font_family: &mut app.settings.font_family,
+                    font_size: &mut app.settings.font_size,
+                    syntax_highlight: &mut app.settings.syntax_highlight,
+                    wrap_lines: &mut app.settings.wrap_lines,
+                    wrap_to_window: &mut app.settings.wrap_to_window,
+                    wrap_width: &mut app.settings.wrap_width,
+                    font_catalog: &app.font_catalog,
+                };
+                if let Tab::FileDiff(tab) = &mut app.tabs[0].kind {
+                    tab.show(
+                        ui,
+                        &mut app.settings.file_diff,
+                        &mut appearance,
+                        &palette,
+                        app.font_generation,
+                        view_opts,
+                        &ext_editor,
+                        true,
+                    );
+                }
+            });
+        });
+    };
+
+    // Run initial frames so the editable right pane finishes loading and acquires focus.
+    run_frame(&ctx, &mut app, Vec::new());
+    run_frame(&ctx, &mut app, Vec::new());
+
+    // Simulate `egui-winit` emitting both `Event::Key(X, ALT)` and `Event::Text("x")`.
+    run_frame(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::Key {
+                key: Key::X,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::ALT,
+            },
+            egui::Event::Text("x".into()),
+        ],
+    );
+
+    assert!(app.is_maximized);
+    assert!(!app.tabs[0].kind.has_unsaved());
+
+    // Confirm the pane actually had focus and accepts ordinary text on the next frame.
+    run_frame(&ctx, &mut app, vec![egui::Event::Text("q".into())]);
+    assert!(app.tabs[0].kind.has_unsaved());
+}
+
+#[test]
+fn window_title_formats_git_repo_and_nearest_common_parent_dirs() {
+    let cwd = Path::new("/home/omakoto/src/meldrs");
+    let home = Path::new("/home/omakoto");
+
+    assert_eq!(
+        LaunchTarget::Empty.window_title_with_env(Some(cwd), Some(home)),
+        "contra"
+    );
+    assert_eq!(
+        LaunchTarget::GitLog {
+            repo_root: PathBuf::from("/home/omakoto/src/meldrs"),
+            subdir: None,
+        }
+        .window_title_with_env(Some(cwd), Some(home)),
+        "contra [~/src/meldrs]"
+    );
+    assert_eq!(
+        LaunchTarget::GitLog {
+            repo_root: PathBuf::from("/home/omakoto/src/meldrs"),
+            subdir: Some(PathBuf::from("src")),
+        }
+        .window_title_with_env(Some(cwd), Some(home)),
+        "contra [~/src/meldrs]"
+    );
+    assert_eq!(
+        LaunchTarget::GitDiff(GitDiffRequest::status(PathBuf::from("/android/main/f/b")))
+            .window_title_with_env(Some(cwd), Some(home)),
+        "contra [/android/main/f/b]"
+    );
+    assert_eq!(
+        LaunchTarget::GitFile {
+            repo_root: PathBuf::from("/home/omakoto"),
+            rel_path: PathBuf::from("notes.txt"),
+            abs_path: PathBuf::from("/home/omakoto/notes.txt"),
+            left_label: None,
+            right_label: None,
+        }
+        .window_title_with_env(Some(cwd), Some(home)),
+        "contra [~]"
+    );
+
+    // Sibling directories inside and outside HOME (avoiding false prefix match on home name).
+    assert_eq!(
+        LaunchTarget::Dirs {
+            left: PathBuf::from("."),
+            right: PathBuf::from("../other"),
+        }
+        .window_title_with_env(Some(cwd), Some(home)),
+        "contra [~/src]"
+    );
+    assert_eq!(
+        LaunchTarget::Dirs {
+            left: PathBuf::from("/home/omakoto2/a"),
+            right: PathBuf::from("/home/omakoto2/b"),
+        }
+        .window_title_with_env(Some(cwd), Some(home)),
+        "contra [/home/omakoto2]"
+    );
+
+    // Files in same dir, nested subdirs, 3-way, and sharing only root `/`.
+    assert_eq!(
+        LaunchTarget::Files {
+            paths: vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")],
+            labels: Vec::new(),
+            output: None,
+        }
+        .window_title_with_env(Some(cwd), Some(home)),
+        "contra [~/src/meldrs]"
+    );
+    assert_eq!(
+        LaunchTarget::Files {
+            paths: vec![
+                PathBuf::from("/home/omakoto/proj/src/a.rs"),
+                PathBuf::from("/home/omakoto/proj/tests/b.rs"),
+                PathBuf::from("/home/omakoto/proj/benches/c.rs"),
+            ],
+            labels: Vec::new(),
+            output: None,
+        }
+        .window_title_with_env(Some(cwd), Some(home)),
+        "contra [~/proj]"
+    );
+    assert_eq!(
+        LaunchTarget::Files {
+            paths: vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/var/b.txt")],
+            labels: Vec::new(),
+            output: None,
+        }
+        .window_title_with_env(Some(cwd), Some(home)),
+        "contra [/]"
+    );
+
+    // Edge cases: HOME=/ does not abbreviate paths, trailing slash on HOME, home=None,
+    // `..` clamped above `/`, and relative `.` vs `sub` when cwd is unavailable.
+    assert_eq!(
+        format_window_title(Some(Path::new("/etc/foo")), Some(Path::new("/"))),
+        "contra [/etc/foo]"
+    );
+    assert_eq!(
+        format_window_title(
+            Some(Path::new("/home/omakoto/src")),
+            Some(Path::new("/home/omakoto/"))
+        ),
+        "contra [~/src]"
+    );
+    assert_eq!(
+        format_window_title(Some(Path::new("/home/omakoto/src")), None),
+        "contra [/home/omakoto/src]"
+    );
+    assert_eq!(
+        normalize_path(Path::new("/../../tmp/a"), None),
+        PathBuf::from("/tmp/a")
+    );
+    assert_eq!(
+        LaunchTarget::Files {
+            paths: vec![PathBuf::from("a.txt"), PathBuf::from("sub/b.txt")],
+            labels: Vec::new(),
+            output: None,
+        }
+        .window_title_with_env(None, Some(home)),
+        "contra [.]"
+    );
+    assert_eq!(
+        LaunchTarget::Dirs {
+            left: PathBuf::from("."),
+            right: PathBuf::from("sub"),
+        }
+        .window_title_with_env(None, Some(home)),
+        "contra [.]"
+    );
+}
+
+#[test]
+fn sync_window_title_updates_viewport_only_when_active_tab_title_changes() {
+    let ctx = egui::Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("a.txt");
+    let right_path = dir.path().join("b.txt");
+    let loaded = LoadedSettings {
+        settings: Settings::default(),
+        load_failed: false,
+    };
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![left_path, right_path],
+            labels: Vec::new(),
+            output: None,
+        },
+        loaded,
+        1.0,
+    );
+    let expected_files_title = window_title_for_dir(dir.path());
+    assert_eq!(app.active_window_title(), expected_files_title);
+
+    let collect_title_cmds = |ctx: &egui::Context, app: &mut ContraApp| -> Vec<String> {
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            app.sync_window_title(ctx);
+        });
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| {
+                v.commands
+                    .iter()
+                    .filter_map(|cmd| match cmd {
+                        egui::ViewportCommand::Title(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // Initial title matches startup ViewportBuilder title, so no redundant command is emitted.
+    assert!(collect_title_cmds(&ctx, &mut app).is_empty());
+
+    // Switching to a new launcher tab emits `"contra"`.
+    app.push_launcher_tab();
+    assert_eq!(collect_title_cmds(&ctx, &mut app), vec!["contra".to_owned()]);
+    // Staying on the same tab emits nothing.
+    assert!(collect_title_cmds(&ctx, &mut app).is_empty());
+
+    // Opening a two-sided and single-sided dir action computes the right parent dir title.
+    let sub_a = dir.path().join("dir_a/sub");
+    let sub_b = dir.path().join("dir_b/sub");
+    app.open_dir_action(
+        &ctx,
+        DirOpenAction {
+            rel_path: PathBuf::from("sub/f.txt"),
+            left: Some(sub_a.join("f.txt")),
+            right: Some(sub_b.join("f.txt")),
+        },
+    );
+    assert_eq!(
+        collect_title_cmds(&ctx, &mut app),
+        vec![expected_files_title.clone()]
+    );
+    app.open_dir_action(
+        &ctx,
+        DirOpenAction {
+            rel_path: PathBuf::from("sub/only.txt"),
+            left: Some(sub_a.join("only.txt")),
+            right: None,
+        },
+    );
+    assert_eq!(
+        collect_title_cmds(&ctx, &mut app),
+        vec![window_title_for_dir(&sub_a)]
+    );
+
+    // Opening a git action uses the entry's repo_root (e.g. submodule root).
+    let submod_root = dir.path().join("submod");
+    app.open_git_action(
+        &ctx,
+        GitOpenAction {
+            left: GitSide::Tree {
+                rev: "HEAD".into(),
+                label: "HEAD".into(),
+            },
+            right: GitSide::Worktree,
+            entry: GitEntry {
+                repo_root: submod_root.clone(),
+                tree_path: PathBuf::from("submod/file.rs"),
+                rel_path: PathBuf::from("file.rs"),
+                orig_path: None,
+                status_code: "M".into(),
+                similarity: None,
+                kind: GitStatusKind::Modified,
+                left_present: true,
+                right_present: true,
+                right_is_symlink: false,
+            },
+        },
+    );
+    assert_eq!(
+        collect_title_cmds(&ctx, &mut app),
+        vec![window_title_for_dir(&submod_root)]
+    );
+
+    // Closing non-last tabs restores the remaining tab's title; closing the last
+    // tab requests window close without resetting the title to `"contra"`.
+    while app.tabs.len() > 1 {
+        app.force_close_tab(&ctx, app.tabs.len() - 1);
+    }
+    assert_eq!(
+        collect_title_cmds(&ctx, &mut app),
+        vec![expected_files_title]
+    );
+    let close_output = ctx.run(egui::RawInput::default(), |ctx| {
+        app.force_close_tab(ctx, 0);
+        app.sync_window_title(ctx);
+    });
+    assert!(app.allow_close);
+    assert!(root_viewport_cmds(&close_output)
+        .contains(&egui::ViewportCommand::Close));
+    assert!(!root_viewport_cmds(&close_output)
+        .iter()
+        .any(|cmd| matches!(cmd, egui::ViewportCommand::Title(_))));
+}
+
+fn test_loaded_settings() -> LoadedSettings {
+    LoadedSettings {
+        settings: Settings::default(),
+        load_failed: true,
+    }
+}
+
+fn key_press_event(key: Key, modifiers: Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn primary_click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        },
+    ]
+}
+
+fn run_app_frame(
+    ctx: &egui::Context,
+    app: &mut ContraApp,
+    events: Vec<egui::Event>,
+    close_requested: bool,
+) -> egui::FullOutput {
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1000.0, 600.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    if close_requested {
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+    }
+    ctx.run(input, |ctx| {
+        app.update_ui(ctx);
+    })
+}
+
+fn root_viewport_cmds(output: &egui::FullOutput) -> &[egui::ViewportCommand] {
+    output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|v| v.commands.as_slice())
+        .unwrap_or(&[])
+}
+
+fn find_label_center(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<egui::Pos2> {
+    fn visit(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(ts) if ts.galley.text() == label => {
+                Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+            }
+            egui::epaint::Shape::Vec(list) => list.iter().find_map(|s| visit(s, label)),
+            _ => None,
+        }
+    }
+    shapes.iter().find_map(|cs| visit(&cs.shape, label))
+}
+
+#[test]
+fn closing_last_clean_tab_closes_app_via_shortcut_and_tab_bar_button() {
+    // Closing a single Launcher tab with Ctrl+W closes the app cleanly.
+    let ctx = egui::Context::default();
+    let mut launcher_app =
+        ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    let out = run_app_frame(
+        &ctx,
+        &mut launcher_app,
+        vec![key_press_event(Key::W, Modifiers::COMMAND)],
+        false,
+    );
+    assert!(launcher_app.allow_close);
+    assert!(root_viewport_cmds(&out).contains(&egui::ViewportCommand::Close));
+    let confirm_out = run_app_frame(&ctx, &mut launcher_app, Vec::new(), true);
+    assert!(!root_viewport_cmds(&confirm_out).contains(&egui::ViewportCommand::CancelClose));
+
+    // With two tabs open, closing the first tab keeps the app open; clicking the
+    // remaining tab's close button closes the app.
+    let dir = tempfile::tempdir().unwrap();
+    let ctx2 = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx2,
+        LaunchTarget::Files {
+            paths: vec![dir.path().join("a.txt"), dir.path().join("b.txt")],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    app.push_launcher_tab();
+    assert_eq!(app.tabs.len(), 2);
+
+    let first_close = run_app_frame(
+        &ctx2,
+        &mut app,
+        vec![key_press_event(Key::W, Modifiers::COMMAND)],
+        false,
+    );
+    assert_eq!(app.tabs.len(), 1);
+    assert!(!app.allow_close);
+    assert!(!root_viewport_cmds(&first_close).contains(&egui::ViewportCommand::Close));
+
+    let close_btn = find_label_center(&first_close.shapes, "×")
+        .expect("tab bar close button should be rendered");
+    let last_close = run_app_frame(&ctx2, &mut app, primary_click_events(close_btn), false);
+    assert!(app.allow_close);
+    assert!(root_viewport_cmds(&last_close).contains(&egui::ViewportCommand::Close));
+    let confirm_out = run_app_frame(&ctx2, &mut app, Vec::new(), true);
+    assert!(!root_viewport_cmds(&confirm_out).contains(&egui::ViewportCommand::CancelClose));
+}
+
+#[test]
+fn closing_last_dirty_tab_prompts_and_handles_cancel_failed_save_and_discard() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.txt");
+    let right_path = dir.path().join("right.txt");
+    std::fs::write(&left_path, "left\n").unwrap();
+    std::fs::write(&right_path, "right\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![left_path, right_path.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    let mut loaded = false;
+    for _ in 0..200 {
+        let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+        if matches!(&app.tabs[0].kind, Tab::FileDiff(tab) if !tab.is_loading()) {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(loaded, "file diff tab should finish loading");
+    // Run one extra frame so the loaded editable right pane acquires focus.
+    let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    let _ = run_app_frame(&ctx, &mut app, vec![egui::Event::Text("X".into())], false);
+    assert!(app.tabs[0].kind.has_unsaved());
+
+    // Ctrl+W on the last dirty tab opens confirmation instead of closing.
+    let prompt_out = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::W, Modifiers::COMMAND)],
+        false,
+    );
+    assert!(app.pending_close_id.is_some());
+    assert!(!app.allow_close);
+    assert!(!root_viewport_cmds(&prompt_out).contains(&egui::ViewportCommand::Close));
+
+    // Escape cancels closing and keeps the tab and app open.
+    let cancel_out = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Escape, Modifiers::NONE)],
+        false,
+    );
+    assert!(app.pending_close_id.is_none());
+    assert!(!app.allow_close);
+    assert!(!root_viewport_cmds(&cancel_out).contains(&egui::ViewportCommand::Close));
+
+    // External disk modification makes "Save & Close" fail and open a conflict modal
+    // without closing the app (even if an OS close request also set pending_quit).
+    std::fs::write(&right_path, "modified externally on disk!\n").unwrap();
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::W, Modifiers::COMMAND)],
+        false,
+    );
+    // Send an overlapping OS close request while the tab-close modal is open.
+    let prompt_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+    assert!(app.pending_close_id.is_some());
+    assert!(app.pending_quit);
+    let save_pos = find_label_center(&prompt_out.shapes, "Save & Close")
+        .expect("Save & Close button should be visible");
+    let failed_save_out =
+        run_app_frame(&ctx, &mut app, primary_click_events(save_pos), false);
+    assert!(app.pending_close_id.is_none());
+    assert!(!app.pending_quit);
+    assert!(!app.allow_close);
+    assert!(app.has_modal_open());
+    assert!(!root_viewport_cmds(&failed_save_out).contains(&egui::ViewportCommand::Close));
+
+    // Dismiss the conflict modal, trigger tab close again, then send an OS close request
+    // while the tab-close prompt is open and confirm Discard closes the app cleanly
+    // without triggering a second quit prompt.
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Escape, Modifiers::NONE)],
+        false,
+    );
+    assert!(!app.has_modal_open());
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::W, Modifiers::COMMAND)],
+        false,
+    );
+    let prompt_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+    assert!(app.pending_close_id.is_some());
+    assert!(app.pending_quit);
+    let discard_pos = find_label_center(&prompt_out.shapes, "Discard")
+        .expect("Discard button should be visible");
+    let discard_out = run_app_frame(&ctx, &mut app, primary_click_events(discard_pos), false);
+    assert!(app.allow_close);
+    assert!(app.pending_close_id.is_none());
+    assert!(!app.pending_quit);
+    assert!(root_viewport_cmds(&discard_out).contains(&egui::ViewportCommand::Close));
+
+    let shutdown_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+    assert!(!root_viewport_cmds(&shutdown_out).contains(&egui::ViewportCommand::CancelClose));
+    assert!(!app.pending_quit);
+}
+
+#[test]
+fn closing_last_dirty_tab_with_save_and_close_saves_then_closes_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.txt");
+    let right_path = dir.path().join("right.txt");
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![left_path, right_path.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    // Non-existent files open synchronously; run two frames so the right pane gets focus.
+    let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    let _ = run_app_frame(&ctx, &mut app, vec![egui::Event::Text("saved!".into())], false);
+    assert!(app.tabs[0].kind.has_unsaved());
+
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::W, Modifiers::COMMAND)],
+        false,
+    );
+    // Run one follow-up frame so the newly opened egui::Window finishes its initial sizing pass.
+    let prompt_out = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    let save_pos = find_label_center(&prompt_out.shapes, "Save & Close")
+        .expect("Save & Close button should be visible");
+    let save_out = run_app_frame(&ctx, &mut app, primary_click_events(save_pos), false);
+    assert!(app.allow_close);
+    assert!(app.pending_close_id.is_none());
+    assert!(root_viewport_cmds(&save_out).contains(&egui::ViewportCommand::Close));
+    assert_eq!(std::fs::read_to_string(&right_path).unwrap(), "saved!");
+
+    let shutdown_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+    assert!(!root_viewport_cmds(&shutdown_out).contains(&egui::ViewportCommand::CancelClose));
+}
+
+#[test]
+fn discarding_only_dirty_tab_with_pending_quit_completes_shutdown_across_multiple_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![dir.path().join("left.txt"), dir.path().join("right.txt")],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    let _ = run_app_frame(&ctx, &mut app, vec![egui::Event::Text("edit".into())], false);
+    assert!(app.tabs[0].kind.has_unsaved());
+
+    // Add a second clean tab while keeping the dirty tab active.
+    app.push_launcher_tab();
+    app.active = 0;
+    assert_eq!(app.tabs.len(), 2);
+
+    // Open tab-close modal for the dirty tab, then trigger an OS close request.
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::W, Modifiers::COMMAND)],
+        false,
+    );
+    let prompt_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+    assert!(app.pending_close_id.is_some());
+    assert!(app.pending_quit);
+
+    // Discarding the only dirty tab leaves only clean tabs, so the pending quit completes
+    // immediately without prompting again.
+    let discard_pos = find_label_center(&prompt_out.shapes, "Discard")
+        .expect("Discard button should be visible");
+    let discard_out = run_app_frame(&ctx, &mut app, primary_click_events(discard_pos), false);
+    assert!(app.allow_close);
+    assert!(app.pending_close_id.is_none());
+    assert!(!app.pending_quit);
+    assert!(root_viewport_cmds(&discard_out).contains(&egui::ViewportCommand::Close));
+
+    let shutdown_out = run_app_frame(&ctx, &mut app, Vec::new(), true);
+    assert!(!root_viewport_cmds(&shutdown_out).contains(&egui::ViewportCommand::CancelClose));
+}
+
+#[test]
+fn launcher_tab_paints_embedded_app_icon() {
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    let out = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    let app_icon_id = crate::icon::ui_texture(&ctx)
+        .expect("app icon texture should be cached")
+        .id();
+    let icon_rect = crate::icon::find_texture_bounds(&out.shapes, app_icon_id)
+        .expect("Launcher tab should paint the embedded app icon");
+    assert!((icon_rect.width() - 56.0).abs() <= 1.0);
+    assert!((icon_rect.height() - 56.0).abs() <= 1.0);
+    assert!(icon_rect.left() >= 0.0 && icon_rect.right() <= 1000.0);
+    let heading_center = find_label_center(&out.shapes, "contra — New Comparison")
+        .expect("Launcher heading should be visible");
+    assert!(
+        icon_rect.bottom() <= heading_center.y,
+        "Launcher icon should appear above the heading: icon={icon_rect:?}, heading={heading_center:?}"
+    );
+
+    // Verify Launcher stays functional in ThreeWayFile mode at MIN_WINDOW_SIZE with large UI fonts.
+    crate::fonts::apply_ui_font_size(&ctx, 32.0);
+    if let Tab::Launcher(state) = &mut app.tabs[0].kind {
+        state.mode = LauncherMode::ThreeWayFile;
+    }
+    let min_rect = egui::Rect::from_min_size(
+        egui::pos2(0.0, 0.0),
+        egui::vec2(
+            crate::settings::MIN_WINDOW_SIZE[0],
+            crate::settings::MIN_WINDOW_SIZE[1],
+        ),
+    );
+    let compact_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(min_rect),
+            ..Default::default()
+        },
+        |ctx| {
+            app.update_ui(ctx);
+        },
+    );
+    let compact_icon = crate::icon::find_texture_bounds(&compact_out.shapes, app_icon_id)
+        .expect("Launcher icon should render at MIN_WINDOW_SIZE");
+    assert!(compact_icon.left() >= 0.0 && compact_icon.right() <= min_rect.right() + 1.0);
+}
+
+#[test]
+fn first_frame_defers_syntax_highlighting_and_requests_repaint_for_file_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("a.rs");
+    let right = dir.path().join("b.rs");
+    std::fs::write(&left, "fn main() { let x = 1; }\n").unwrap();
+    std::fs::write(&right, "fn main() { let x = 2; }\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&repaints);
+    ctx.set_request_repaint_callback(move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    let mut loaded = test_loaded_settings();
+    loaded.settings.syntax_highlight = true;
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![left, right],
+            labels: vec![],
+            output: None,
+        },
+        loaded,
+        1.0,
+    );
+    assert!(!app.has_presented_first_frame);
+
+    let before = repaints.load(std::sync::atomic::Ordering::SeqCst);
+    let run_frame = |app: &mut ContraApp| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1000.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                app.update_ui(ctx);
+            },
+        );
+    };
+    // Give the background loader a moment to finish before Frame 0 so Frame 0
+    // actually renders loaded panes with syntax highlighting suppressed.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    run_frame(&mut app);
+    assert!(app.has_presented_first_frame);
+    assert!(
+        repaints.load(std::sync::atomic::Ordering::SeqCst) > before,
+        "Frame 0 should request a repaint so Frame 1 applies syntax highlighting"
+    );
+    // The persisted user setting remains enabled while Frame 0 defers highlighting.
+    assert!(app.settings.syntax_highlight);
+    if let Tab::FileDiff(file_tab) = &app.tabs[0].kind {
+        assert_eq!(
+            file_tab.last_rendered_syntax_highlight(),
+            Some(false),
+            "Frame 0 must render without syntax highlighting"
+        );
+    } else {
+        panic!("expected FileDiff tab");
+    }
+
+    // Frame 1 restores syntax highlighting automatically.
+    run_frame(&mut app);
+    if let Tab::FileDiff(file_tab) = &app.tabs[0].kind {
+        assert_eq!(
+            file_tab.last_rendered_syntax_highlight(),
+            Some(true),
+            "Frame 1 must re-enable syntax highlighting"
+        );
+    } else {
+        panic!("expected FileDiff tab");
+    }
+}
+
+#[test]
+fn ctrl_question_opens_shortcuts_surrenders_focus_and_closes_on_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.txt");
+    let right_path = dir.path().join("right.txt");
+    std::fs::write(&left_path, "left content\n").unwrap();
+    std::fs::write(&right_path, "right content\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let loaded = LoadedSettings {
+        settings: Settings::default(),
+        load_failed: false,
+    };
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![left_path, right_path],
+            labels: vec![],
+            output: None,
+        },
+        loaded,
+        1.0,
+    );
+    let run_frame = |app: &mut ContraApp, events: Vec<egui::Event>| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1000.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.update_ui(ctx);
+            },
+        );
+    };
+    let key_evt = |modifiers: Modifiers, key: Key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+
+    // Wait for background file load and let the default focused editor pane gain focus.
+    for _ in 0..40 {
+        run_frame(&mut app, vec![]);
+        if !app.tabs[0].kind.has_unsaved() && ctx.memory(|m| m.focused()).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(ctx.memory(|m| m.focused()).is_some(), "editor pane should be focused");
+
+    // Shift+Ctrl+/ with companion '?' text opens Settings on Shortcuts, drops '?' and
+    // surrenders editor focus so the background buffer is not mutated.
+    let cmd_shift = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    run_frame(
+        &mut app,
+        vec![key_evt(cmd_shift, Key::Slash), egui::Event::Text("?".into())],
+    );
+    assert!(app.settings_dialog.open);
+    assert!(app.settings_dialog.is_shortcuts_tab_active());
+    assert!(!app.tabs[0].kind.has_unsaved());
+    assert!(ctx.memory(|m| m.focused()).is_none());
+
+    // Subsequent typing while Shortcuts is open must not mutate the background editor pane.
+    run_frame(&mut app, vec![egui::Event::Text("x".into())]);
+    assert!(!app.tabs[0].kind.has_unsaved());
+
+    // A single Escape closes Settings and restores focus to the active FileDiff pane.
+    run_frame(&mut app, vec![key_evt(Modifiers::NONE, Key::Escape)]);
+    assert!(!app.settings_dialog.open);
+    run_frame(&mut app, vec![]);
+    assert!(ctx.memory(|m| m.focused()).is_some());
+
+    // Ctrl+? is ignored while a modal confirmation dialog is open.
+    app.pending_quit = true;
+    run_frame(&mut app, vec![key_evt(cmd_shift, Key::Slash)]);
+    assert!(!app.settings_dialog.open);
+}
+
+#[test]
+fn custom_titlebar_handles_window_controls_drag_and_resize_edges() {
+    use egui::viewport::ResizeDirection;
+
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    assert_eq!(window_resize_direction(rect, egui::pos2(400.0, 300.0)), None);
+    assert_eq!(window_resize_direction(rect, egui::pos2(-1.0, 300.0)), None);
+    assert_eq!(
+        window_resize_direction(rect, egui::pos2(2.0, 2.0)),
+        Some(ResizeDirection::NorthWest)
+    );
+    assert_eq!(
+        window_resize_direction(rect, egui::pos2(798.0, 2.0)),
+        Some(ResizeDirection::NorthEast)
+    );
+    assert_eq!(
+        window_resize_direction(rect, egui::pos2(2.0, 598.0)),
+        Some(ResizeDirection::SouthWest)
+    );
+    assert_eq!(
+        window_resize_direction(rect, egui::pos2(798.0, 598.0)),
+        Some(ResizeDirection::SouthEast)
+    );
+    assert_eq!(
+        window_resize_direction(rect, egui::pos2(400.0, 2.0)),
+        Some(ResizeDirection::North)
+    );
+    assert_eq!(
+        window_resize_direction(rect, egui::pos2(400.0, 598.0)),
+        Some(ResizeDirection::South)
+    );
+    assert_eq!(
+        window_resize_direction(rect, egui::pos2(2.0, 300.0)),
+        Some(ResizeDirection::West)
+    );
+    assert_eq!(
+        window_resize_direction(rect, egui::pos2(798.0, 300.0)),
+        Some(ResizeDirection::East)
+    );
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0)
+        .with_custom_titlebar(true);
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let sim_time = std::cell::Cell::new(1.0_f64);
+    let run_events = |app: &mut ContraApp, events: Vec<egui::Event>| {
+        let t = sim_time.get();
+        sim_time.set(t + 0.02);
+        ctx.run(
+            egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.update_ui(ctx),
+        )
+    };
+    let click_at = |app: &mut ContraApp, pos: egui::Pos2| -> Vec<egui::ViewportCommand> {
+        let _ = run_events(app, vec![egui::Event::PointerMoved(pos)]);
+        let press_out = run_events(
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let release_out = run_events(
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let mut cmds = root_viewport_cmds(&press_out).to_vec();
+        cmds.extend_from_slice(root_viewport_cmds(&release_out));
+        cmds
+    };
+
+    // Initial layout frame.
+    let _ = run_events(&mut app, vec![]);
+
+    // Clicking Close in the 3..4pt overlap zone inside `controls_rect` sends Close,
+    // NOT BeginResize (testing both press and release frames).
+    let close_overlap_pos = egui::pos2(800.0 - 3.5, 3.5);
+    let close_cmds = click_at(&mut app, close_overlap_pos);
+    assert!(close_cmds.contains(&egui::ViewportCommand::Close));
+    assert!(!close_cmds
+        .iter()
+        .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+
+    // Clicking Maximize toggles maximized state, sends Maximized(true), and disables edge resize.
+    sim_time.set(sim_time.get() + 1.0);
+    let max_pos = egui::pos2(800.0 - TITLEBAR_RESIZE_INSET - TITLEBAR_BUTTON_WIDTH * 1.5, 14.0);
+    let max_cmds = click_at(&mut app, max_pos);
+    assert!(max_cmds.contains(&egui::ViewportCommand::Maximized(true)));
+    assert!(app.is_maximized);
+
+    let corner = egui::pos2(798.0, 598.0);
+    let _ = run_events(&mut app, vec![egui::Event::PointerMoved(corner)]);
+    let max_resize_out = run_events(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(corner),
+            egui::Event::PointerButton {
+                pos: corner,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(!root_viewport_cmds(&max_resize_out)
+        .iter()
+        .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+    let _ = run_events(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: corner,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+
+    // Clicking Minimize sends Minimized(true).
+    sim_time.set(sim_time.get() + 1.0);
+    let min_pos = egui::pos2(800.0 - TITLEBAR_BUTTON_WIDTH * 2.5, 14.0);
+    let min_cmds = click_at(&mut app, min_pos);
+    assert!(min_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+
+    // Restore unmaximized state so edge resize is active, then press bottom-right corner.
+    sim_time.set(sim_time.get() + 1.0);
+    let _ = click_at(&mut app, egui::pos2(800.0 - TITLEBAR_BUTTON_WIDTH * 1.5, 14.0));
+    assert!(!app.is_maximized);
+    sim_time.set(sim_time.get() + 1.0);
+    let _ = run_events(&mut app, vec![egui::Event::PointerMoved(corner)]);
+    let resize_out = run_events(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(corner),
+            egui::Event::PointerButton {
+                pos: corner,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(root_viewport_cmds(&resize_out)
+        .contains(&egui::ViewportCommand::BeginResize(ResizeDirection::SouthEast)));
+    let _ = run_events(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: corner,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+
+    // Double-clicking the titlebar with the primary button toggles maximize.
+    sim_time.set(sim_time.get() + 1.0);
+    let dbl_pos = egui::pos2(240.0, 14.0);
+    let _ = click_at(&mut app, dbl_pos);
+    let dbl_cmds = click_at(&mut app, dbl_pos);
+    assert!(dbl_cmds.contains(&egui::ViewportCommand::Maximized(true)));
+    assert!(app.is_maximized);
+    sim_time.set(sim_time.get() + 1.0);
+    let _ = click_at(&mut app, egui::pos2(800.0 - TITLEBAR_BUTTON_WIDTH * 1.5, 14.0));
+    assert!(!app.is_maximized);
+
+    // Fullscreen hides the custom titlebar (clicking where Close sat emits nothing).
+    sim_time.set(sim_time.get() + 1.0);
+    app.is_fullscreen = true;
+    let _ = run_events(&mut app, vec![]);
+    let fs_cmds = click_at(&mut app, close_overlap_pos);
+    assert!(!fs_cmds.contains(&egui::ViewportCommand::Close));
+    app.is_fullscreen = false;
+    let _ = run_events(&mut app, vec![]);
+
+    // A floating modal touching the viewport edge prevents outer BeginResize hijacking.
+    sim_time.set(sim_time.get() + 1.0);
+    let modal_edge_pos = egui::pos2(2.0, 300.0);
+    let run_with_edge_modal = |app: &mut ContraApp, events: Vec<egui::Event>| {
+        let t = sim_time.get();
+        sim_time.set(t + 0.02);
+        ctx.run(
+            egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                Window::new("Edge Modal")
+                    .fixed_pos(egui::pos2(0.0, 260.0))
+                    .fixed_size(egui::vec2(200.0, 120.0))
+                    .show(ctx, |ui| {
+                        ui.label("modal");
+                    });
+                app.update_ui(ctx);
+            },
+        )
+    };
+    // First frame registers the modal's Order::Middle layer bounds; second frame presses it.
+    let _ = run_with_edge_modal(&mut app, vec![egui::Event::PointerMoved(modal_edge_pos)]);
+    let modal_press_out = run_with_edge_modal(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(modal_edge_pos),
+            egui::Event::PointerButton {
+                pos: modal_edge_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(!root_viewport_cmds(&modal_press_out)
+        .iter()
+        .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+    let _ = run_events(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: modal_edge_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+
+    // Dragging on the titlebar sends StartDrag.
+    sim_time.set(sim_time.get() + 1.0);
+    let drag_start = egui::pos2(200.0, 14.0);
+    let drag_end = egui::pos2(215.0, 14.0);
+    let _ = run_events(&mut app, vec![egui::Event::PointerMoved(drag_start)]);
+    let _ = run_events(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(drag_start),
+            egui::Event::PointerButton {
+                pos: drag_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let drag_out = run_events(&mut app, vec![egui::Event::PointerMoved(drag_end)]);
+    assert!(root_viewport_cmds(&drag_out).contains(&egui::ViewportCommand::StartDrag));
+}
+
+#[test]
+fn git_log_amend_draft_prompts_before_closing_tab_or_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::GitLog {
+            repo_root: dir.path().to_path_buf(),
+            subdir: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+
+    let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+        fn visit(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| visit(s, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for c in shapes {
+            visit(&c.shape, &mut texts);
+        }
+        texts
+    };
+
+    // Clean Amend modal does not count as unsaved.
+    if let Tab::GitLog(log_tab) = &mut app.tabs[0].kind {
+        log_tab.open_test_amend_modal(false);
+    }
+    assert!(!app.tabs[0].kind.has_unsaved());
+
+    // Edited Amend modal counts as unsaved and intercepts window close.
+    if let Tab::GitLog(log_tab) = &mut app.tabs[0].kind {
+        log_tab.open_test_amend_modal(true);
+    }
+    assert!(app.tabs[0].kind.has_unsaved());
+
+    let mut close_input = egui::RawInput::default();
+    close_input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let out = ctx.run(close_input, |ctx| app.update_ui(ctx));
+    let root_cmds = &out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .unwrap()
+        .commands;
+    assert!(
+        root_cmds.contains(&egui::ViewportCommand::CancelClose),
+        "closing window with unsaved Amend draft must cancel close"
+    );
+    assert!(app.pending_quit);
+    // Second frame paints the newly opened confirmation window after egui's sizing pass.
+    let quit_out = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    let texts = collect_texts(&quit_out.shapes);
+    assert!(
+        texts.iter().any(|t| t == "Discard & Quit"),
+        "expected Discard & Quit button, got {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t == "Save All & Quit"),
+        "Amend-only quit dialog must not offer Save All & Quit"
+    );
+
+    // Cancel quit, then test closing just the GitLog tab.
+    app.pending_quit = false;
+    app.request_close_tab(&ctx, 0);
+    assert_eq!(app.pending_close_id, Some(app.tabs[0].id));
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    let tab_close_out = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    let tab_texts = collect_texts(&tab_close_out.shapes);
+    assert!(
+        tab_texts.iter().any(|t| t == "Discard & Close"),
+        "expected Discard & Close button, got {tab_texts:?}"
+    );
+    assert!(
+        !tab_texts.iter().any(|t| t == "Save & Close"),
+        "GitLog tab close dialog must not offer Save & Close"
+    );
+}
+
+#[test]
+fn from_cli_defaults_to_git_log_for_repo_cwd_and_dirs_while_preserving_file_and_multi_path_diffs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let st = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let canon_root = root.canonicalize().unwrap();
+    let subdir = root.join("src").join("nested");
+    let other_dir = root.join("other");
+    std::fs::create_dir_all(&subdir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let file_a = subdir.join("a.rs");
+    let file_b = subdir.join("b.rs");
+    let file_c = subdir.join("c.rs");
+    std::fs::write(&file_a, "a\n").unwrap();
+    std::fs::write(&file_b, "b\n").unwrap();
+    std::fs::write(&file_c, "c\n").unwrap();
+
+    let non_repo = tempfile::tempdir().unwrap();
+
+    // 0 args outside a git repo (and inside `.git`) falls back to the empty launcher,
+    // while `-L`/`-o` without file paths is rejected regardless of cwd.
+    assert!(matches!(
+        LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(non_repo.path())).unwrap(),
+        LaunchTarget::Empty
+    ));
+    assert!(matches!(
+        LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(&root.join(".git"))).unwrap(),
+        LaunchTarget::Empty
+    ));
+    assert!(LaunchTarget::from_cli_with_cwd(
+        vec![],
+        vec!["L".into()],
+        None,
+        Some(non_repo.path()),
+    )
+    .is_err());
+    assert!(LaunchTarget::from_cli_with_cwd(
+        vec![],
+        vec![],
+        Some(file_a.clone()),
+        Some(non_repo.path()),
+    )
+    .is_err());
+
+    // 0 args inside a git repo (including nested subdirectories) opens Git log at repo root.
+    match LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(root)).unwrap() {
+        LaunchTarget::GitLog { repo_root, subdir } => {
+            assert_eq!(repo_root, canon_root);
+            assert_eq!(subdir, None);
+        }
+        other => panic!("expected GitLog at repo root, got {other:?}"),
+    }
+    match LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(&subdir)).unwrap() {
+        LaunchTarget::GitLog { repo_root, subdir } => {
+            assert_eq!(repo_root, canon_root);
+            assert_eq!(subdir, None);
+        }
+        other => panic!("expected 0-arg GitLog to target repo root, got {other:?}"),
+    }
+    assert!(
+        LaunchTarget::from_cli_with_cwd(vec![], vec!["L".into()], None, Some(&subdir)).is_err()
+    );
+    assert!(
+        LaunchTarget::from_cli_with_cwd(vec![], vec![], Some(file_a.clone()), Some(&subdir))
+            .is_err()
+    );
+
+    // 1 directory arg opens Git log scoped to that directory (repo root -> None, subdir -> Some).
+    match LaunchTarget::from_cli_with_cwd(vec![root.to_path_buf()], vec![], None, None).unwrap()
+    {
+        LaunchTarget::GitLog { repo_root, subdir } => {
+            assert_eq!(repo_root, canon_root);
+            assert_eq!(subdir, None);
+        }
+        other => panic!("expected GitLog at repo root, got {other:?}"),
+    }
+    let dot_path = subdir.join(".");
+    match LaunchTarget::from_cli_with_cwd(vec![dot_path], vec![], None, None).unwrap() {
+        LaunchTarget::GitLog {
+            repo_root,
+            subdir: Some(rel),
+        } => {
+            assert_eq!(repo_root, canon_root);
+            assert_eq!(rel, PathBuf::from("src/nested"));
+        }
+        other => panic!("expected GitLog with subdir src/nested, got {other:?}"),
+    }
+    let rel_parent = subdir.join("..").join("nested");
+    match LaunchTarget::from_cli_with_cwd(vec![rel_parent], vec![], None, None).unwrap() {
+        LaunchTarget::GitLog {
+            repo_root,
+            subdir: Some(rel),
+        } => {
+            assert_eq!(repo_root, canon_root);
+            assert_eq!(rel, PathBuf::from("src/nested"));
+        }
+        other => panic!("expected GitLog with subdir src/nested, got {other:?}"),
+    }
+    assert!(LaunchTarget::from_cli_with_cwd(
+        vec![subdir.clone()],
+        vec!["L".into()],
+        None,
+        None,
+    )
+    .is_err());
+    assert!(LaunchTarget::from_cli_with_cwd(
+        vec![non_repo.path().to_path_buf()],
+        vec![],
+        None,
+        None,
+    )
+    .is_err());
+
+    // 1 file arg inside a git repo opens a HEAD vs. working-tree file diff.
+    match LaunchTarget::from_cli_with_cwd(
+        vec![file_a.clone()],
+        vec!["Worktree".into()],
+        None,
+        None,
+    )
+    .unwrap()
+    {
+        LaunchTarget::GitFile {
+            repo_root,
+            rel_path,
+            abs_path,
+            left_label,
+            right_label,
+        } => {
+            assert_eq!(repo_root, canon_root);
+            assert_eq!(rel_path, PathBuf::from("src/nested/a.rs"));
+            assert_eq!(abs_path, file_a);
+            assert_eq!(left_label, None);
+            assert_eq!(right_label.as_deref(), Some("Worktree"));
+        }
+        other => panic!("expected GitFile for single file arg, got {other:?}"),
+    }
+
+    // Two positional `-L` labels map to left (HEAD) and right (Worktree) panes,
+    // while `-o` or >2 labels on a single-file Git diff are rejected.
+    match LaunchTarget::from_cli_with_cwd(
+        vec![file_a.clone()],
+        vec!["HEAD-custom".into(), "WT-custom".into()],
+        None,
+        None,
+    )
+    .unwrap()
+    {
+        LaunchTarget::GitFile {
+            left_label,
+            right_label,
+            ..
+        } => {
+            assert_eq!(left_label.as_deref(), Some("HEAD-custom"));
+            assert_eq!(right_label.as_deref(), Some("WT-custom"));
+            let (_, specs) = build_git_file_pane_specs(
+                &canon_root,
+                Path::new("src/nested/a.rs"),
+                &file_a,
+                left_label.as_deref(),
+                right_label.as_deref(),
+            );
+            assert_eq!(specs[0].label, "HEAD-custom");
+            assert_eq!(specs[1].label, "WT-custom");
+        }
+        other => panic!("expected GitFile, got {other:?}"),
+    }
+    assert!(LaunchTarget::from_cli_with_cwd(
+        vec![file_a.clone()],
+        vec![],
+        Some(file_b.clone()),
+        None,
+    )
+    .is_err());
+    assert!(LaunchTarget::from_cli_with_cwd(
+        vec![file_a.clone()],
+        vec!["1".into(), "2".into(), "3".into()],
+        None,
+        None,
+    )
+    .is_err());
+
+    // Direct Git Log helper rejects non-directory paths.
+    assert!(LaunchTarget::git_log_for_dir(&file_a).is_err());
+
+    // 2-way and 3-way paths inside a git repo remain direct file/directory comparisons.
+    assert!(matches!(
+        LaunchTarget::from_cli_with_cwd(
+            vec![file_a.clone(), file_b.clone()],
+            vec!["a".into(), "b".into()],
+            None,
+            Some(&subdir),
+        )
+        .unwrap(),
+        LaunchTarget::Files { paths, .. } if paths.len() == 2
+    ));
+    assert!(matches!(
+        LaunchTarget::from_cli_with_cwd(
+            vec![subdir.clone(), other_dir.clone()],
+            vec![],
+            None,
+            Some(&subdir),
+        )
+        .unwrap(),
+        LaunchTarget::Dirs { .. }
+    ));
+    // 2-dir mode rejects `-L` and `-o`, and file comparisons reject directory `-o` targets.
+    assert!(LaunchTarget::from_cli_with_cwd(
+        vec![subdir.clone(), other_dir.clone()],
+        vec!["L".into()],
+        None,
+        Some(&subdir),
+    )
+    .is_err());
+    assert!(LaunchTarget::from_cli_with_cwd(
+        vec![subdir.clone(), other_dir.clone()],
+        vec![],
+        Some(file_a.clone()),
+        Some(&subdir),
+    )
+    .is_err());
+    assert!(LaunchTarget::from_cli_with_cwd(
+        vec![file_a.clone(), file_b.clone()],
+        vec![],
+        Some(other_dir.clone()),
+        Some(&subdir),
+    )
+    .is_err());
+    assert!(matches!(
+        LaunchTarget::from_cli_with_cwd(
+            vec![file_a.clone(), file_b.clone(), file_c.clone()],
+            vec!["L".into(), "B".into(), "R".into()],
+            Some(file_b.clone()),
+            Some(&subdir),
+        )
+        .unwrap(),
+        LaunchTarget::Files { paths, .. } if paths.len() == 3
+    ));
+
+    // Also verify `repo_relative_path` directly with a canonicalized subdir path.
+    let canon_sub = subdir.canonicalize().unwrap();
+    assert_eq!(
+        repo_relative_path(&canon_root, &canon_sub).unwrap(),
+        PathBuf::from("src/nested")
+    );
+}
+
+#[test]
+fn active_git_mutation_blocks_tab_and_window_close_until_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::GitLog {
+            repo_root: dir.path().to_path_buf(),
+            subdir: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    let tx = match &mut app.tabs[0].kind {
+        Tab::GitLog(log_tab) => log_tab.start_test_in_flight_mutation(),
+        other => panic!("expected GitLog tab, got {:?}", other.title()),
+    };
+
+    // Attempting to close the tab while mutating keeps the tab open and allow_close false.
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        app.request_close_tab(ctx, 0);
+    });
+    assert_eq!(app.tabs.len(), 1);
+    assert!(!app.allow_close);
+
+    // OS window close (`ViewportEvent::Close`) is cancelled with `ViewportCommand::CancelClose`.
+    let mut close_input = egui::RawInput::default();
+    close_input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let close_out = ctx.run(close_input, |ctx| {
+        app.update_ui(ctx);
+    });
+    let cmds = &close_out
+        .platform_output
+        .commands;
+    let _ = cmds;
+    let vp_cmds = &close_out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .unwrap()
+        .commands;
+    assert!(vp_cmds.contains(&egui::ViewportCommand::CancelClose));
+    assert!(!app.allow_close);
+    assert!(!app.pending_quit);
+
+    // Once the mutation finishes cleanly, closing succeeds immediately without an intermediate UI frame.
+    tx.send(crate::git_log::GitLogMutationEvent::Finished(
+        crate::git_log::GitLogMutationOutcome::Succeeded {
+            summary: "done".into(),
+            has_warnings: false,
+        },
+    ))
+    .unwrap();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        app.request_close_tab(ctx, 0);
+    });
+    assert!(app.allow_close);
+}
+
+#[test]
+fn active_dir_mutation_blocks_tab_and_window_close_until_finished() {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Dirs {
+            left: left.path().to_path_buf(),
+            right: right.path().to_path_buf(),
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    let tx = match &mut app.tabs[0].kind {
+        Tab::DirDiff(dir_tab) => dir_tab.start_test_in_flight_action(),
+        other => panic!("expected DirDiff tab, got {:?}", other.title()),
+    };
+
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        app.request_close_tab(ctx, 0);
+    });
+    assert_eq!(app.tabs.len(), 1);
+    assert!(!app.allow_close);
+
+    let mut close_input = egui::RawInput::default();
+    close_input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let close_out = ctx.run(close_input, |ctx| {
+        app.update_ui(ctx);
+    });
+    let vp_cmds = &close_out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .unwrap()
+        .commands;
+    assert!(vp_cmds.contains(&egui::ViewportCommand::CancelClose));
+    assert!(!app.allow_close);
+
+    tx.send(crate::dir_view::DirActionOutcome {
+        status_message: "Copied".into(),
+        rescan: false,
+    })
+    .unwrap();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        app.request_close_tab(ctx, 0);
+    });
+    assert!(app.allow_close);
+}
+
+#[test]
+fn background_editor_ignores_typing_while_settings_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left.txt");
+    let right = dir.path().join("right.txt");
+    std::fs::write(&left, "hello\n").unwrap();
+    std::fs::write(&right, "world\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![left, right],
+            labels: vec![],
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    // Render once so the editor pane is mounted and focused, then open Settings.
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        app.update_ui(ctx);
+    });
+    app.settings_dialog.open();
+
+    let mut input = egui::RawInput::default();
+    input.events.push(egui::Event::Text("SHOULD_NOT_TYPE".into()));
+    let _ = ctx.run(input, |ctx| {
+        app.update_ui(ctx);
+    });
+
+    let Tab::FileDiff(file_tab) = &app.tabs[0].kind else {
+        panic!("expected FileDiff tab");
+    };
+    assert!(
+        !file_tab.has_unsaved_changes(),
+        "background editor must not receive typing while Settings dialog is open"
+    );
+}
+
+#[test]
+fn poll_startup_fonts_skips_slot_changed_by_user() {
+    let ctx = egui::Context::default();
+    let mut settings = test_loaded_settings();
+    *settings.settings.font_family_mut(FontSlot::Editor) = Some("OriginalMono".into());
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, settings, 1.0);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.startup_fonts_rx = Some(rx);
+    // Simulate the user changing the editor font slot before startup font I/O completes.
+    *app.settings.font_family_mut(FontSlot::Editor) = Some("UserPickedMono".into());
+    let gen_before = app.font_generation;
+
+    tx.send(crate::fonts::StartupFontLoad {
+        slots: [
+            Some((
+                "OriginalMono".into(),
+                Err("stale startup error should be ignored".into()),
+            )),
+            None,
+            None,
+        ],
+        fallback: None,
+    })
+    .unwrap();
+    app.poll_startup_fonts(&ctx);
+    assert!(app.startup_fonts_rx.is_none());
+    assert_eq!(app.font_generation, gen_before);
+}
+
+#[test]
+fn launcher_mode_button_enter_does_not_also_submit_compare() {
+    let dir = tempfile::tempdir().unwrap();
+    let f1 = dir.path().join("a.txt");
+    let f2 = dir.path().join("b.txt");
+    std::fs::write(&f1, "a\n").unwrap();
+    std::fs::write(&f2, "b\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut state = LauncherState {
+        mode: LauncherMode::TwoWayFile,
+        path_a: f1.display().to_string(),
+        path_b: f2.display().to_string(),
+        ..LauncherState::default()
+    };
+
+    // First frame to lay out the launcher widgets.
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = show_launcher(ui, &mut state, true);
+        });
+    });
+
+    // Press Tab twice to focus the second mode button ("3-Way File"), then press Enter.
+    let mut submitted = None;
+    for _ in 0..2 {
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    submitted = show_launcher(ui, &mut state, true);
+                });
+            },
+        );
+        assert!(submitted.is_none());
+    }
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                submitted = show_launcher(ui, &mut state, true);
+            });
+        },
+    );
+    assert_eq!(state.mode, LauncherMode::ThreeWayFile);
+    assert!(
+        submitted.is_none(),
+        "pressing Enter on a launcher mode button must switch modes without also submitting Compare"
+    );
+}

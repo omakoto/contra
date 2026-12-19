@@ -1,0 +1,369 @@
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, text::LayoutJob, vec2, Color32, FontId, Galley, Sense, Stroke, TextFormat, Ui,
+};
+
+use crate::fonts::TreeFontMetrics;
+use crate::git_log::GitLogRow;
+use crate::theme::{Palette, ThemeId};
+
+use super::RowTrigger;
+
+type PreviewGalleyKey = (u64, u64, ThemeId, u32, u32, u32, u32);
+pub(super) type PreviewGalleyCache = Option<(PreviewGalleyKey, Arc<Galley>)>;
+
+pub(super) fn cached_preview_galley(
+    ui: &Ui,
+    cache: &mut PreviewGalleyCache,
+    generation: u64,
+    font_generation: u64,
+    text: &str,
+    font_id: &FontId,
+    palette: &Palette,
+) -> Arc<Galley> {
+    let (ppp_bits, row_h_bits, glyph_w_bits) = ui.fonts(|f| {
+        (
+            f.pixels_per_point().to_bits(),
+            f.row_height(font_id).to_bits(),
+            f.glyph_width(font_id, 'M').to_bits(),
+        )
+    });
+    let key = (
+        generation,
+        font_generation,
+        palette.id,
+        font_id.size.to_bits(),
+        ppp_bits,
+        row_h_bits,
+        glyph_w_bits,
+    );
+    if let Some((cached_key, galley)) = cache {
+        if *cached_key == key {
+            return Arc::clone(galley);
+        }
+    }
+    let job = ansi_to_layout_job(text, font_id, palette);
+    let galley = ui.fonts(|f| f.layout_job(job));
+    *cache = Some((key, Arc::clone(&galley)));
+    galley
+}
+
+
+fn ansi_color_for_code(code: u8, palette: &Palette) -> Option<Color32> {
+    let magenta = if palette.dark {
+        Color32::from_rgb(198, 138, 232)
+    } else {
+        Color32::from_rgb(142, 68, 173)
+    };
+    let cyan = if palette.dark {
+        Color32::from_rgb(102, 204, 214)
+    } else {
+        Color32::from_rgb(0, 128, 148)
+    };
+    match code {
+        30 | 90 => Some(palette.muted),
+        31 | 91 => Some(palette.status_deleted),
+        32 | 92 => Some(palette.status_added),
+        33 | 93 => Some(palette.status_error),
+        34 | 94 => Some(palette.status_modified),
+        35 | 95 => Some(magenta),
+        36 | 96 => Some(cyan),
+        37 | 97 => Some(palette.editor_text),
+        _ => None,
+    }
+}
+
+fn ansi_256_color(idx: u8, palette: &Palette) -> Color32 {
+    const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    match idx {
+        0..=7 => ansi_color_for_code(30 + idx, palette).unwrap_or(palette.editor_text),
+        8..=15 => ansi_color_for_code(90 + (idx - 8), palette).unwrap_or(palette.editor_text),
+        16..=231 => {
+            let n = (idx - 16) as usize;
+            let r = CUBE_LEVELS[n / 36];
+            let g = CUBE_LEVELS[(n % 36) / 6];
+            let b = CUBE_LEVELS[n % 6];
+            Color32::from_rgb(r, g, b)
+        }
+        232..=255 => {
+            let v = 8 + (idx - 232) * 10;
+            Color32::from_rgb(v, v, v)
+        }
+    }
+}
+
+fn parse_sgr_token(tok: &str) -> Option<u16> {
+    if tok.is_empty() {
+        Some(0)
+    } else {
+        tok.parse::<u16>().ok()
+    }
+}
+
+fn apply_sgr_params(params: &str, fg: &mut Color32, dim: &mut bool, palette: &Palette) {
+    if params.is_empty() {
+        *fg = palette.editor_text;
+        *dim = false;
+        return;
+    }
+    let mut iter = params.split(';');
+    while let Some(tok) = iter.next() {
+        let Some(code) = parse_sgr_token(tok) else {
+            continue;
+        };
+        match code {
+            0 => {
+                *fg = palette.editor_text;
+                *dim = false;
+            }
+            2 => *dim = true,
+            22 => *dim = false,
+            39 => *fg = palette.editor_text,
+            38 => match iter.next().and_then(parse_sgr_token) {
+                Some(5) => {
+                    if let Some(n) = iter.next().and_then(parse_sgr_token) {
+                        *fg = ansi_256_color(n.min(255) as u8, palette);
+                    }
+                }
+                Some(2) => {
+                    if let (Some(r), Some(g), Some(b)) = (
+                        iter.next().and_then(parse_sgr_token),
+                        iter.next().and_then(parse_sgr_token),
+                        iter.next().and_then(parse_sgr_token),
+                    ) {
+                        *fg = Color32::from_rgb(
+                            r.min(255) as u8,
+                            g.min(255) as u8,
+                            b.min(255) as u8,
+                        );
+                    }
+                }
+                _ => {}
+            },
+            // Consume extended background (48) and underline (58) color args without mutating fg.
+            48 | 58 => match iter.next().and_then(parse_sgr_token) {
+                Some(5) => {
+                    let _ = iter.next();
+                }
+                Some(2) => {
+                    let _ = iter.next();
+                    let _ = iter.next();
+                    let _ = iter.next();
+                }
+                _ => {}
+            },
+            c if (30..=37).contains(&c) || (90..=97).contains(&c) => {
+                if let Some(color) = ansi_color_for_code(c as u8, palette) {
+                    *fg = color;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Converts text containing ANSI SGR escape sequences into a theme-aware `LayoutJob`.
+pub(super) fn ansi_to_layout_job(input: &str, font: &FontId, palette: &Palette) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let mut fg = palette.editor_text;
+    let mut dim = false;
+    let bytes = input.as_bytes();
+    let mut pos = 0;
+    let mut chunk_start = 0;
+
+    while pos < bytes.len() {
+        if bytes[pos] == 0x1b && pos + 1 < bytes.len() && bytes[pos + 1] == b'[' {
+            if pos > chunk_start {
+                let color = if dim { palette.muted } else { fg };
+                append_span(&mut job, &input[chunk_start..pos], font, color);
+            }
+            let seq_start = pos + 2;
+            let mut end = seq_start;
+            while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) {
+                end += 1;
+            }
+            if end < bytes.len() {
+                if bytes[end] == b'm' {
+                    apply_sgr_params(&input[seq_start..end], &mut fg, &mut dim, palette);
+                }
+                pos = end + 1;
+            } else {
+                pos = bytes.len();
+            }
+            chunk_start = pos;
+        } else {
+            pos += 1;
+        }
+    }
+    if chunk_start < bytes.len() {
+        let color = if dim { palette.muted } else { fg };
+        append_span(&mut job, &input[chunk_start..], font, color);
+    }
+    job
+}
+
+fn append_span(job: &mut LayoutJob, text: &str, font: &FontId, color: Color32) {
+    job.append(
+        text,
+        0.0,
+        TextFormat {
+            font_id: font.clone(),
+            color,
+            ..Default::default()
+        },
+    );
+}
+
+fn build_row_layout_job(
+    row: &GitLogRow,
+    is_base: bool,
+    palette: &Palette,
+    metrics: &TreeFontMetrics,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    if is_base {
+        append_span(&mut job, "[BASE] ", &metrics.mono, palette.status_error);
+    }
+    match row {
+        GitLogRow::AllSubmodules => {
+            append_span(&mut job, "[All submodules]", &metrics.primary, palette.status_modified);
+            append_span(&mut job, " (dirty)", &metrics.primary, palette.status_deleted);
+        }
+        GitLogRow::LocalChanges => {
+            append_span(&mut job, "[Local changes]", &metrics.primary, palette.status_error);
+        }
+        GitLogRow::ParentRepo(parent) => {
+            append_span(&mut job, "[Parent]", &metrics.primary, palette.status_modified);
+            append_span(
+                &mut job,
+                &format!("  {}", parent.display()),
+                &metrics.secondary,
+                palette.muted,
+            );
+        }
+        GitLogRow::DirtySubmodule(sub) => {
+            append_span(&mut job, "[Submodule] ", &metrics.primary, palette.status_modified);
+            append_span(
+                &mut job,
+                &sub.rel_path.display().to_string(),
+                &metrics.primary,
+                palette.editor_text,
+            );
+            append_span(&mut job, " (dirty)", &metrics.primary, palette.status_deleted);
+        }
+        GitLogRow::SubmodulesMenu => {
+            append_span(&mut job, "[Submodules]", &metrics.primary, palette.status_modified);
+        }
+        GitLogRow::Commit(commit) => {
+            append_span(&mut job, &commit.short_hash, &metrics.mono, palette.status_error);
+            append_span(&mut job, " ", &metrics.mono, palette.editor_text);
+            append_span(
+                &mut job,
+                &format!("[{}]", commit.date),
+                &metrics.mono,
+                palette.status_modified,
+            );
+            append_span(&mut job, " ", &metrics.mono, palette.editor_text);
+            append_span(
+                &mut job,
+                &format!("<{}>", commit.author_email),
+                &metrics.primary,
+                palette.muted,
+            );
+            if !commit.branches.is_empty() || commit.is_upstream_base {
+                append_span(&mut job, " [", &metrics.primary, palette.status_added);
+                let mut first = true;
+                for branch in &commit.branches {
+                    if !first {
+                        append_span(&mut job, ", ", &metrics.primary, palette.status_added);
+                    }
+                    first = false;
+                    append_span(&mut job, branch, &metrics.primary, palette.status_added);
+                }
+                if commit.is_upstream_base {
+                    if !first {
+                        append_span(&mut job, ", ", &metrics.primary, palette.status_added);
+                    }
+                    append_span(&mut job, "upstream-base", &metrics.primary, palette.status_error);
+                }
+                append_span(&mut job, "]", &metrics.primary, palette.status_added);
+            }
+            append_span(&mut job, " ", &metrics.primary, palette.editor_text);
+            append_span(&mut job, &commit.subject, &metrics.primary, palette.editor_text);
+        }
+    }
+    job
+}
+
+pub(super) fn paint_log_row(
+    ui: &mut Ui,
+    idx: usize,
+    row: &GitLogRow,
+    is_selected: bool,
+    is_base: bool,
+    palette: &Palette,
+    metrics: &TreeFontMetrics,
+) -> Option<RowTrigger> {
+    let job = build_row_layout_job(row, is_base, palette, metrics);
+    let galley = ui.painter().layout_job(job);
+    let desired_w = (galley.size().x + 16.0).max(ui.available_width());
+    let (rect, resp) = ui.allocate_exact_size(vec2(desired_w, metrics.row_height), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if is_selected {
+            painter.rect_filled(rect, 2.0, palette.selection_bg);
+        } else if is_base {
+            painter.rect_filled(rect, 2.0, palette.search_match_bg);
+        } else if resp.hovered() {
+            painter.rect_filled(rect, 2.0, palette.active_line_tint);
+        }
+        if is_base && is_selected {
+            painter.rect_stroke(
+                rect.shrink(0.5),
+                2.0,
+                Stroke::new(1.0_f32, palette.status_error),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let text_pos = egui::pos2(
+            rect.min.x + 8.0,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, palette.editor_text);
+    }
+
+    let mut trig = if resp.double_clicked() {
+        Some(RowTrigger::Activate(idx))
+    } else if resp.clicked() {
+        Some(RowTrigger::Select(idx))
+    } else {
+        None
+    };
+
+    if matches!(row, GitLogRow::Commit(_)) {
+        resp.context_menu(|ui| {
+            if ui.button("Open Diff (Enter)").clicked() {
+                trig = Some(RowTrigger::Activate(idx));
+                ui.close_menu();
+            }
+            if ui.button("Toggle Base Commit (Tab)").clicked() {
+                trig = Some(RowTrigger::ToggleBase(idx));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Inject Local Changes... (Ctrl+K)").clicked() {
+                trig = Some(RowTrigger::Inject(idx));
+                ui.close_menu();
+            }
+            if ui.button("Amend Commit Message... (Ctrl+G)").clicked() {
+                trig = Some(RowTrigger::AmendMessage(idx));
+                ui.close_menu();
+            }
+        });
+    }
+
+    trig
+}
+
