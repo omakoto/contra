@@ -30,7 +30,9 @@ impl ExternalEditorConfig {
             }
             LaunchPlan::Command(program, args) => (program, args),
         };
-        let mut child = Command::new(&program)
+        let mut cmd = Command::new(&program);
+        crate::clear_inherited_gl_fallback(&mut cmd);
+        let mut child = cmd
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

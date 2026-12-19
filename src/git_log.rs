@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 use crate::git_vcs::{
-    get_submodule_paths, git_command, git_literal_command, has_head_commit, GitDiffMode,
-    GitDiffRequest, GitSide, EMPTY_TREE_SHA,
+    configure_isolated_process_group, get_submodule_paths, git_command, git_literal_command,
+    has_head_commit, GitDiffMode, GitDiffRequest, GitSide, LfsCancelToken, EMPTY_TREE_SHA,
 };
 
 pub const DEFAULT_MAX_COMMITS: usize = 5000;
@@ -157,10 +157,38 @@ pub struct DirtyFileItem {
     pub is_untracked: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitLogMutationOutcome {
+    Succeeded { summary: String, has_warnings: bool },
+    Cancelled(String),
+    Failed(String),
+}
+
 #[derive(Debug)]
 pub enum GitLogMutationEvent {
     Output(String),
-    Finished(Result<String, String>),
+    Finished(GitLogMutationOutcome),
+}
+
+/// Handle for a running Inject or Amend background mutation, providing streamed
+/// output events and process-tree cancellation.
+pub struct GitLogMutationHandle {
+    pub rx: Receiver<GitLogMutationEvent>,
+    cancel: Arc<LfsCancelToken>,
+}
+
+impl GitLogMutationHandle {
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        rx: Receiver<GitLogMutationEvent>,
+        cancel: Arc<LfsCancelToken>,
+    ) -> Self {
+        Self { rx, cancel }
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
 }
 
 pub fn build_header_rows(
@@ -978,10 +1006,183 @@ pub fn strip_commit_message_comments(raw: &str) -> String {
     out
 }
 
-/// Serializes streamed command output and tracks whether a trailing newline is
-/// needed before emitting synthetic headers or status lines.
+/// Returns `true` when any merge commit exists in the history rewritten by
+/// rebasing from `target_hash` (`<target_hash>^..HEAD`, or `HEAD` for a root
+/// commit), including when `target_hash` itself is a merge commit.
+fn has_merges_in_rebase_range(
+    repo_root: &Path,
+    target_hash: &str,
+    has_parent: bool,
+) -> Result<bool, String> {
+    let range = if has_parent {
+        format!("{target_hash}^..HEAD")
+    } else {
+        "HEAD".to_owned()
+    };
+    let output = git_command(repo_root)
+        .args(["rev-list", "--merges", "--max-count=1", &range])
+        .output()
+        .map_err(|err| format!("Failed to check for merge commits: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Failed to check for merge commits: {}",
+            stderr.trim()
+        ));
+    }
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
+/// Non-interactive `GIT_EDITOR` command so automated git operations fail fast
+/// instead of launching a user's interactive editor headless and hanging.
+const NON_INTERACTIVE_GIT_EDITOR: &str = "sh -c 'exit 1' --";
+
+/// Sequence editor for Inject: moves only `$CONTRA_FIXUP_COMMIT` immediately
+/// after `$CONTRA_FIXUP_TARGET` as `fixup`, leaving any other `fixup!`/`squash!`
+/// commits in the range untouched.
+const INJECT_SEQUENCE_EDITOR: &str = "sh -c '
+tmp=\"$1.tmp\"
+fixup_rest=\"\"
+while IFS= read -r line || [ -n \"$line\" ]; do
+  case \"$line\" in
+    pick\\ *)
+      rest=\"${line#pick }\"
+      sha=\"${rest%% *}\"
+      if [ -n \"$sha\" ]; then
+        case \"$CONTRA_FIXUP_COMMIT\" in
+          \"$sha\"*) fixup_rest=\"$rest\" ;;
+        esac
+      fi
+      ;;
+  esac
+done < \"$1\"
+if [ -z \"$fixup_rest\" ]; then
+  printf \"contra: fixup commit not found in rebase todo\\n\" >&2
+  exit 1
+fi
+found_target=0
+while IFS= read -r line || [ -n \"$line\" ]; do
+  case \"$line\" in
+    pick\\ *)
+      rest=\"${line#pick }\"
+      sha=\"${rest%% *}\"
+      if [ -n \"$sha\" ]; then
+        case \"$CONTRA_FIXUP_COMMIT\" in
+          \"$sha\"*) continue ;;
+        esac
+        case \"$CONTRA_FIXUP_TARGET\" in
+          \"$sha\"*)
+            printf \"%s\\n\" \"$line\"
+            printf \"fixup %s\\n\" \"$fixup_rest\"
+            found_target=1
+            continue
+            ;;
+        esac
+      fi
+      ;;
+  esac
+  printf \"%s\\n\" \"$line\"
+done < \"$1\" > \"$tmp\"
+if [ \"$found_target\" -ne 1 ]; then
+  rm -f \"$tmp\"
+  printf \"contra: target commit not found in rebase todo\\n\" >&2
+  exit 1
+fi
+mv \"$tmp\" \"$1\"
+' --";
+
+/// Sequence editor for Amend: changes only `$CONTRA_REWORD_TARGET`'s `pick`
+/// line to `reword` and fails if the target commit is not present.
+const AMEND_SEQUENCE_EDITOR: &str = "sh -c '
+tmp=\"$1.tmp\"
+found_target=0
+while IFS= read -r line || [ -n \"$line\" ]; do
+  case \"$line\" in
+    pick\\ *)
+      rest=\"${line#pick }\"
+      sha=\"${rest%% *}\"
+      if [ -n \"$sha\" ]; then
+        case \"$CONTRA_REWORD_TARGET\" in
+          \"$sha\"*)
+            printf \"reword %s\\n\" \"$rest\"
+            found_target=1
+            ;;
+          *) printf \"%s\\n\" \"$line\" ;;
+        esac
+      else
+        printf \"%s\\n\" \"$line\"
+      fi
+      ;;
+    *) printf \"%s\\n\" \"$line\" ;;
+  esac
+done < \"$1\" > \"$tmp\"
+if [ \"$found_target\" -ne 1 ]; then
+  rm -f \"$tmp\"
+  printf \"contra: target commit not found in rebase todo\\n\" >&2
+  exit 1
+fi
+mv \"$tmp\" \"$1\"
+' --";
+
+/// Splits selected dirty items into paths needing `git add` (unstaged or
+/// untracked worktree changes only, excluding rename/copy origins) and the full
+/// pathspec list needed by `git commit --fixup -- <paths>`.
+fn collect_inject_paths<'a>(items: &'a [DirtyFileItem]) -> (Vec<&'a Path>, Vec<&'a Path>) {
+    let mut add_paths: Vec<&'a Path> = Vec::with_capacity(items.len());
+    let mut add_seen: HashSet<&'a Path> = HashSet::with_capacity(items.len());
+    let mut commit_paths: Vec<&'a Path> = Vec::with_capacity(items.len());
+    let mut commit_seen: HashSet<&'a Path> = HashSet::with_capacity(items.len());
+
+    for item in items {
+        let path = item.path.as_path();
+        if commit_seen.insert(path) {
+            commit_paths.push(path);
+        }
+        // Only staged renames (`R`) need the old path in `git commit -- <paths>`
+        // so the deletion of the source path is committed; staged copies (`C`)
+        // leave the original path intact and must not commit unrelated edits to it.
+        if item.status_xy.starts_with('R') {
+            if let Some(orig) = &item.orig_path {
+                let orig_path = orig.as_path();
+                if commit_seen.insert(orig_path) {
+                    commit_paths.push(orig_path);
+                }
+            }
+        }
+        // Only paths with worktree changes (porcelain column Y != ' ') or
+        // untracked files need `git add`. Staged deletions (`D `) and rename
+        // origins (`orig_path`) do not exist in the worktree or index and
+        // would cause `git add` to fail with a pathspec error.
+        let worktree_status = item.status_xy.as_bytes().get(1).copied().unwrap_or(b' ');
+        if (item.is_untracked || worktree_status != b' ') && add_seen.insert(path) {
+            add_paths.push(path);
+        }
+    }
+
+    (add_paths, commit_paths)
+}
+
+/// Returns `true` when a line emitted by a git subprocess indicates a warning
+/// or recoverable conflict (such as an autostash conflict) that should remain
+/// visible even if git exits with status 0.
+fn line_indicates_git_warning(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("warning:")
+        || lower.starts_with("error:")
+        || trimmed.starts_with("CONFLICT (")
+        || trimmed.starts_with("CONFLICT:")
+        || lower.contains("applying autostash resulted in conflicts")
+        || lower.contains("applying autostash failed")
+        || lower.contains("your changes are safe in the stash")
+}
+
+/// Serializes streamed command output, tracks whether a trailing newline is
+/// needed before emitting synthetic headers or status lines, and records
+/// whether subprocess output contained any warning/conflict diagnostics.
 struct MutationLogSink<'a> {
     needs_newline: Mutex<bool>,
+    has_warnings: AtomicBool,
     emit: &'a (dyn Fn(String) + Sync),
 }
 
@@ -989,13 +1190,21 @@ impl<'a> MutationLogSink<'a> {
     fn new(emit: &'a (dyn Fn(String) + Sync)) -> Self {
         Self {
             needs_newline: Mutex::new(false),
+            has_warnings: AtomicBool::new(false),
             emit,
         }
     }
 
-    fn emit_raw(&self, text: String) {
+    fn has_warnings(&self) -> bool {
+        self.has_warnings.load(Ordering::Relaxed)
+    }
+
+    fn emit_subprocess_chunk(&self, text: String, at_line_start: bool) {
         if text.is_empty() {
             return;
+        }
+        if at_line_start && line_indicates_git_warning(&text) {
+            self.has_warnings.store(true, Ordering::Relaxed);
         }
         let mut needs_nl = self.needs_newline.lock().unwrap_or_else(|e| e.into_inner());
         *needs_nl = !text.ends_with('\n');
@@ -1086,13 +1295,14 @@ fn decode_utf8_prefix_lossy(buf: &mut Vec<u8>, eof: bool) -> String {
     out
 }
 
-/// Streams a subprocess pipe into `sink` in bounded chunks, splitting on both
+/// Streams a subprocess pipe into `on_chunk` in bounded chunks, splitting on both
 /// `\n` and `\r` (collapsing `\r\n` across buffer boundaries) so live progress
 /// updates appear immediately without unbounded line buffering.
-fn stream_pipe_lines<R: Read>(reader: R, sink: &MutationLogSink<'_>) {
+fn stream_pipe_lines<R: Read>(reader: R, mut on_chunk: impl FnMut(String, bool)) {
     let mut buf_reader = BufReader::new(reader);
     let mut raw = Vec::new();
     let mut pending_cr = false;
+    let mut at_line_start = true;
 
     loop {
         let avail = match buf_reader.fill_buf() {
@@ -1125,21 +1335,23 @@ fn stream_pipe_lines<R: Read>(reader: R, sink: &MutationLogSink<'_>) {
             };
             buf_reader.consume(consumed);
             let text = decode_utf8_prefix_lossy(&mut raw, false);
-            sink.emit_raw(text);
+            on_chunk(text, at_line_start);
+            at_line_start = true;
         } else {
             raw.extend_from_slice(window);
             let consumed = window.len();
             buf_reader.consume(consumed);
             if raw.len() >= MAX_STREAM_CHUNK_BYTES {
                 let text = decode_utf8_prefix_lossy(&mut raw, false);
-                sink.emit_raw(text);
+                on_chunk(text, at_line_start);
+                at_line_start = false;
             }
         }
     }
 
     if !raw.is_empty() {
         let text = decode_utf8_prefix_lossy(&mut raw, true);
-        sink.emit_raw(text);
+        on_chunk(text, at_line_start);
     }
 }
 
@@ -1150,70 +1362,177 @@ fn format_exit_status(status: ExitStatus) -> String {
     }
 }
 
-/// Runs a git command with non-interactive stdio, streaming combined stdout and
-/// stderr line-by-line into `sink` as the process executes.
+enum StreamingCommandError {
+    Cancelled,
+    Failed(String),
+}
+
+enum PipeEvent {
+    Chunk { text: String, at_line_start: bool },
+    Eof,
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    name: &str,
+    pipe: R,
+    tx: mpsc::Sender<PipeEvent>,
+) -> bool {
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            stream_pipe_lines(pipe, |text, at_line_start| {
+                let _ = tx.send(PipeEvent::Chunk {
+                    text,
+                    at_line_start,
+                });
+            });
+            let _ = tx.send(PipeEvent::Eof);
+        })
+        .is_ok()
+}
+
+/// Runs a git command with non-interactive stdio in an isolated process group,
+/// streaming combined stdout and stderr into `sink` concurrently with child
+/// wait and cancellation checks so orphaned pipe holders cannot block exit or
+/// cancellation.
 fn run_streaming_git_command(
     cmd: &mut Command,
     label: &str,
     sink: &MutationLogSink<'_>,
-) -> Result<(), String> {
+    cancel: &LfsCancelToken,
+) -> Result<(), StreamingCommandError> {
+    const POST_EXIT_PIPE_DRAIN_WAIT: Duration = Duration::from_millis(250);
+
+    if cancel.is_cancelled() {
+        sink.emit_line(&format!("[Cancelled before running {label}]"));
+        return Err(StreamingCommandError::Cancelled);
+    }
+
     sink.emit_line(&format_git_command_for_log(cmd));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0");
+    configure_isolated_process_group(cmd);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
             let msg = format!("Failed to run {label}: {err}");
             sink.emit_line(&msg);
-            return Err(msg);
+            return Err(StreamingCommandError::Failed(msg));
         }
     };
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    thread::scope(|scope| {
-        let stderr_handle = stderr.map(|err_pipe| {
-            scope.spawn(move || {
-                stream_pipe_lines(err_pipe, sink);
-            })
-        });
-        if let Some(out_pipe) = stdout {
-            stream_pipe_lines(out_pipe, sink);
-        }
-        if let Some(handle) = stderr_handle {
-            let _ = handle.join();
-        }
-    });
+    if !cancel.register_pid(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        sink.emit_line(&format!("[{label} cancelled]"));
+        return Err(StreamingCommandError::Cancelled);
+    }
 
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(err) => {
-            let msg = format!("Failed to wait for {label}: {err}");
-            sink.emit_line(&msg);
-            return Err(msg);
+    let (pipe_tx, pipe_rx) = mpsc::channel();
+    let mut open_pipes = 0usize;
+    if let Some(out_pipe) = child.stdout.take() {
+        if spawn_pipe_reader("contra-git-stdout", out_pipe, pipe_tx.clone()) {
+            open_pipes += 1;
+        }
+    }
+    if let Some(err_pipe) = child.stderr.take() {
+        if spawn_pipe_reader("contra-git-stderr", err_pipe, pipe_tx.clone()) {
+            open_pipes += 1;
+        }
+    }
+    drop(pipe_tx);
+
+    let mut poll_ms = 5u64;
+    let status = loop {
+        while let Ok(ev) = pipe_rx.try_recv() {
+            match ev {
+                PipeEvent::Chunk {
+                    text,
+                    at_line_start,
+                } => sink.emit_subprocess_chunk(text, at_line_start),
+                PipeEvent::Eof => open_pipes = open_pipes.saturating_sub(1),
+            }
+        }
+        if cancel.is_cancelled() {
+            cancel.terminate_and_clear(&mut child);
+            sink.emit_line(&format!("[{label} cancelled]"));
+            return Err(StreamingCommandError::Cancelled);
+        }
+        match cancel.try_wait_and_clear(&mut child) {
+            Ok(Some(status)) => break status,
+            Ok(None) => match pipe_rx.recv_timeout(Duration::from_millis(poll_ms)) {
+                Ok(PipeEvent::Chunk {
+                    text,
+                    at_line_start,
+                }) => sink.emit_subprocess_chunk(text, at_line_start),
+                Ok(PipeEvent::Eof) => open_pipes = open_pipes.saturating_sub(1),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    poll_ms = 25;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    open_pipes = 0;
+                    thread::sleep(Duration::from_millis(poll_ms));
+                    poll_ms = 25;
+                }
+            },
+            Err(err) => {
+                cancel.terminate_and_clear(&mut child);
+                let msg = format!("Failed to wait for {label}: {err}");
+                sink.emit_line(&msg);
+                return Err(StreamingCommandError::Failed(msg));
+            }
         }
     };
+
+    // Drain any buffered output produced just before child exit, bounded so an
+    // escaped background grandchild holding stdout/stderr open cannot hang the UI.
+    let drain_deadline = Instant::now() + POST_EXIT_PIPE_DRAIN_WAIT;
+    while open_pipes > 0 && !cancel.is_cancelled() {
+        let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match pipe_rx.recv_timeout(remaining) {
+            Ok(PipeEvent::Chunk {
+                text,
+                at_line_start,
+            }) => sink.emit_subprocess_chunk(text, at_line_start),
+            Ok(PipeEvent::Eof) => open_pipes = open_pipes.saturating_sub(1),
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    if cancel.is_cancelled() {
+        sink.emit_line(&format!("[{label} cancelled]"));
+        return Err(StreamingCommandError::Cancelled);
+    }
+
     if !status.success() {
         let status_desc = format_exit_status(status);
         sink.emit_line(&format!("[{label} failed ({status_desc})]"));
-        return Err(format!("{label} failed ({status_desc})."));
+        return Err(StreamingCommandError::Failed(format!(
+            "{label} failed ({status_desc})."
+        )));
     }
     Ok(())
 }
 
 #[cfg(test)]
 fn collect_mutation_result(
-    work: impl FnOnce(&(dyn Fn(String) + Sync)) -> Result<String, String>,
+    work: impl FnOnce(&(dyn Fn(String) + Sync), &LfsCancelToken) -> GitLogMutationOutcome,
 ) -> Result<String, String> {
     let log = Mutex::new(String::new());
-    match work(&|chunk| {
-        log.lock().unwrap_or_else(|e| e.into_inner()).push_str(&chunk);
-    }) {
-        Ok(ok) => Ok(ok),
-        Err(err) => {
+    let cancel = LfsCancelToken::new();
+    match work(
+        &|chunk| {
+            log.lock().unwrap_or_else(|e| e.into_inner()).push_str(&chunk);
+        },
+        &cancel,
+    ) {
+        GitLogMutationOutcome::Succeeded { summary, .. } => Ok(summary),
+        GitLogMutationOutcome::Cancelled(err) | GitLogMutationOutcome::Failed(err) => {
             let captured = log.into_inner().unwrap_or_else(|e| e.into_inner());
             let trimmed = captured.trim();
             if trimmed.is_empty() || trimmed == err.trim() {
@@ -1225,34 +1544,39 @@ fn collect_mutation_result(
     }
 }
 
-fn spawn_mutation<F>(notifier: crate::RepaintNotifier, work: F) -> Receiver<GitLogMutationEvent>
+fn spawn_mutation<F>(notifier: crate::RepaintNotifier, work: F) -> GitLogMutationHandle
 where
-    F: FnOnce(&(dyn Fn(String) + Sync)) -> Result<String, String> + Send + 'static,
+    F: FnOnce(&(dyn Fn(String) + Sync), &LfsCancelToken) -> GitLogMutationOutcome + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(LfsCancelToken::new());
+    let cancel_worker = Arc::clone(&cancel);
     thread::spawn(move || {
         let out_tx = tx.clone();
         let out_notifier = notifier.clone();
-        let outcome = work(&move |chunk| {
-            let _ = out_tx.send(GitLogMutationEvent::Output(chunk));
-            out_notifier.request_repaint();
-        });
+        let outcome = work(
+            &move |chunk| {
+                let _ = out_tx.send(GitLogMutationEvent::Output(chunk));
+                out_notifier.request_repaint();
+            },
+            &cancel_worker,
+        );
         let _ = tx.send(GitLogMutationEvent::Finished(outcome));
         notifier.request_repaint();
     });
-    rx
+    GitLogMutationHandle { rx, cancel }
 }
 
 /// Fixes up `target_hash` with the selected dirty files via `git add`,
-/// `git commit --fixup`, and non-interactive `git rebase -i --autosquash --autostash`.
+/// `git commit --fixup`, and non-interactive `git rebase -i --no-autosquash --autostash`.
 #[cfg(test)]
 pub fn inject_files_into_commit(
     repo_root: &Path,
     target_hash: &str,
     items: &[DirtyFileItem],
 ) -> Result<String, String> {
-    collect_mutation_result(|emit| {
-        inject_files_into_commit_streaming(repo_root, target_hash, items, emit)
+    collect_mutation_result(|emit, cancel| {
+        inject_files_into_commit_streaming(repo_root, target_hash, items, emit, cancel)
     })
 }
 
@@ -1261,56 +1585,123 @@ pub fn inject_files_into_commit_streaming(
     target_hash: &str,
     items: &[DirtyFileItem],
     on_output: &(dyn Fn(String) + Sync),
-) -> Result<String, String> {
+    cancel: &LfsCancelToken,
+) -> GitLogMutationOutcome {
     let sink = MutationLogSink::new(on_output);
     if items.is_empty() {
         let msg = "Select at least one file to inject.";
         sink.emit_line(msg);
-        return Err(msg.into());
+        return GitLogMutationOutcome::Failed(msg.into());
     }
     if is_commit_on_remote(repo_root, target_hash) {
         let msg = "Cannot inject into commits already on remote (@{u}).";
         sink.emit_line(msg);
-        return Err(msg.into());
+        return GitLogMutationOutcome::Failed(msg.into());
+    }
+    if !is_ancestor(repo_root, target_hash, "HEAD") {
+        let msg = "Target commit is no longer an ancestor of HEAD. Refresh the Git log and try again.";
+        sink.emit_line(msg);
+        return GitLogMutationOutcome::Failed(msg.into());
     }
 
-    let mut paths: Vec<&Path> = Vec::with_capacity(items.len());
-    for item in items {
-        paths.push(item.path.as_path());
-        if let Some(orig) = &item.orig_path {
-            paths.push(orig.as_path());
+    let has_parent = commit_has_parent(repo_root, target_hash);
+    match has_merges_in_rebase_range(repo_root, target_hash, has_parent) {
+        Ok(true) => {
+            let msg = "Cannot inject into this commit because the rebase range contains merge commits.";
+            sink.emit_line(msg);
+            return GitLogMutationOutcome::Failed(msg.into());
+        }
+        Ok(false) => {}
+        Err(err) => {
+            sink.emit_line(&err);
+            return GitLogMutationOutcome::Failed(err);
         }
     }
 
-    let mut add_cmd = git_literal_command(repo_root);
-    add_cmd.args(["add", "--"]).args(&paths);
-    run_streaming_git_command(&mut add_cmd, "git add", &sink)?;
+    let (add_paths, commit_paths) = collect_inject_paths(items);
+
+    if !add_paths.is_empty() {
+        let mut add_cmd = git_literal_command(repo_root);
+        add_cmd.args(["add", "--"]).args(&add_paths);
+        match run_streaming_git_command(&mut add_cmd, "git add", &sink, cancel) {
+            Ok(()) => {}
+            Err(StreamingCommandError::Cancelled) => {
+                return GitLogMutationOutcome::Cancelled(
+                    "Inject cancelled before creating fixup commit. Check 'git status' to verify repository state."
+                        .into(),
+                );
+            }
+            Err(StreamingCommandError::Failed(err)) => {
+                return GitLogMutationOutcome::Failed(err);
+            }
+        }
+    }
 
     let mut commit_cmd = git_literal_command(repo_root);
     commit_cmd
         .arg("commit")
         .arg(format!("--fixup={target_hash}"))
         .arg("--")
-        .args(&paths);
-    run_streaming_git_command(&mut commit_cmd, "git commit --fixup", &sink)?;
+        .args(&commit_paths)
+        .env("GIT_EDITOR", NON_INTERACTIVE_GIT_EDITOR);
+    match run_streaming_git_command(&mut commit_cmd, "git commit --fixup", &sink, cancel) {
+        Ok(()) => {}
+        Err(StreamingCommandError::Cancelled) => {
+            return GitLogMutationOutcome::Cancelled(
+                "Inject cancelled during git commit --fixup. Check 'git status' to verify repository state."
+                    .into(),
+            );
+        }
+        Err(StreamingCommandError::Failed(err)) => {
+            return GitLogMutationOutcome::Failed(err);
+        }
+    }
+
+    let fixup_hash = run_git_text(repo_root, &["rev-parse", "--verify", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    if fixup_hash.is_empty() || fixup_hash == target_hash {
+        let msg = "Failed to determine newly created fixup commit hash.";
+        sink.emit_line(msg);
+        return GitLogMutationOutcome::Failed(msg.into());
+    }
 
     let mut rebase_cmd = git_command(repo_root);
-    rebase_cmd.args(["rebase", "-i", "--autosquash", "--autostash"]);
-    if commit_has_parent(repo_root, target_hash) {
+    rebase_cmd.args([
+        "-c",
+        "rebase.abbreviateCommands=false",
+        "rebase",
+        "-i",
+        "--no-autosquash",
+        "--autostash",
+    ]);
+    if has_parent {
         rebase_cmd.arg(format!("{target_hash}^"));
     } else {
         rebase_cmd.arg("--root");
     }
-    rebase_cmd.env("GIT_SEQUENCE_EDITOR", ":");
+    rebase_cmd
+        .env("CONTRA_FIXUP_TARGET", target_hash)
+        .env("CONTRA_FIXUP_COMMIT", &fixup_hash)
+        .env("GIT_SEQUENCE_EDITOR", INJECT_SEQUENCE_EDITOR)
+        .env("GIT_EDITOR", NON_INTERACTIVE_GIT_EDITOR);
 
-    if let Err(err) = run_streaming_git_command(&mut rebase_cmd, "git rebase", &sink) {
-        return Err(format!(
+    match run_streaming_git_command(&mut rebase_cmd, "git rebase", &sink, cancel) {
+        Ok(()) => {
+            let short = &target_hash[..target_hash.len().min(7)];
+            GitLogMutationOutcome::Succeeded {
+                summary: format!("Injected {} file(s) into {short}.", items.len()),
+                has_warnings: sink.has_warnings(),
+            }
+        }
+        Err(StreamingCommandError::Cancelled) => GitLogMutationOutcome::Cancelled(
+            "Inject cancelled during git rebase. Run 'git rebase --abort' if a rebase is in progress, and 'git reset HEAD~1' to undo the fixup commit if needed."
+                .into(),
+        ),
+        Err(StreamingCommandError::Failed(err)) => GitLogMutationOutcome::Failed(format!(
             "{err} Resolve conflicts and run 'git rebase --continue', or abort with 'git rebase --abort' and undo the fixup commit with 'git reset HEAD~1'."
-        ));
+        )),
     }
-
-    let short = &target_hash[..target_hash.len().min(7)];
-    Ok(format!("Injected {} file(s) into {short}.", items.len()))
 }
 
 pub fn spawn_inject_files(
@@ -1318,9 +1709,9 @@ pub fn spawn_inject_files(
     repo_root: PathBuf,
     target_hash: String,
     items: Vec<DirtyFileItem>,
-) -> Receiver<GitLogMutationEvent> {
-    spawn_mutation(notifier, move |emit| {
-        inject_files_into_commit_streaming(&repo_root, &target_hash, &items, emit)
+) -> GitLogMutationHandle {
+    spawn_mutation(notifier, move |emit, cancel| {
+        inject_files_into_commit_streaming(&repo_root, &target_hash, &items, emit, cancel)
     })
 }
 
@@ -1361,8 +1752,8 @@ pub fn amend_commit_message(
     target_hash: &str,
     raw_message: &str,
 ) -> Result<String, String> {
-    collect_mutation_result(|emit| {
-        amend_commit_message_streaming(repo_root, target_hash, raw_message, emit)
+    collect_mutation_result(|emit, cancel| {
+        amend_commit_message_streaming(repo_root, target_hash, raw_message, emit, cancel)
     })
 }
 
@@ -1371,19 +1762,49 @@ pub fn amend_commit_message_streaming(
     target_hash: &str,
     raw_message: &str,
     on_output: &(dyn Fn(String) + Sync),
-) -> Result<String, String> {
+    cancel: &LfsCancelToken,
+) -> GitLogMutationOutcome {
     let sink = MutationLogSink::new(on_output);
     if is_commit_on_remote(repo_root, target_hash) {
         let msg = "Cannot amend commit message of commits already on remote (@{u}).";
         sink.emit_line(msg);
-        return Err(msg.into());
+        return GitLogMutationOutcome::Failed(msg.into());
     }
     let cleaned = strip_commit_message_comments(raw_message);
     if cleaned.trim().is_empty() {
         let msg = "Aborting amend: commit message is empty.";
         sink.emit_line(msg);
-        return Err(msg.into());
+        return GitLogMutationOutcome::Failed(msg.into());
     }
+
+    let head_hash = run_git_text(repo_root, &["rev-parse", "--verify", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+
+    let is_head = head_hash == target_hash;
+    let has_parent = if is_head {
+        false
+    } else {
+        if !is_ancestor(repo_root, target_hash, "HEAD") {
+            let msg =
+                "Target commit is no longer an ancestor of HEAD. Refresh the Git log and try again.";
+            sink.emit_line(msg);
+            return GitLogMutationOutcome::Failed(msg.into());
+        }
+        let hp = commit_has_parent(repo_root, target_hash);
+        match has_merges_in_rebase_range(repo_root, target_hash, hp) {
+            Ok(true) => {
+                let msg = "Cannot amend this commit message because the rebase range contains merge commits.";
+                sink.emit_line(msg);
+                return GitLogMutationOutcome::Failed(msg.into());
+            }
+            Ok(false) => hp,
+            Err(err) => {
+                sink.emit_line(&err);
+                return GitLogMutationOutcome::Failed(err);
+            }
+        }
+    };
 
     let msg_path = match create_private_temp_file(
         &format!("contra-amend-apply-{}", &target_hash[..target_hash.len().min(12)]),
@@ -1392,38 +1813,46 @@ pub fn amend_commit_message_streaming(
         Ok(path) => path,
         Err(err) => {
             sink.emit_line(&err);
-            return Err(err);
+            return GitLogMutationOutcome::Failed(err);
         }
     };
 
-    let head_hash = run_git_text(repo_root, &["rev-parse", "--verify", "HEAD"])
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default();
-
-    let result = if head_hash == target_hash {
+    let result = if is_head {
+        // Use `--cleanup=whitespace` because `#` comments were already stripped by
+        // `strip_commit_message_comments`, preventing a custom `core.commentChar`
+        // from deleting non-`#` lines unexpectedly.
         let mut cmd = git_command(repo_root);
-        cmd.args(["commit", "--amend", "--only", "-F"])
-            .arg(&msg_path);
-        run_streaming_git_command(&mut cmd, "git commit --amend", &sink).map(|()| {
-            let short = &target_hash[..target_hash.len().min(7)];
-            format!("Amended commit message for {short}.")
-        })
+        cmd.args(["commit", "--amend", "--only", "--cleanup=whitespace", "-F"])
+            .arg(&msg_path)
+            .env("GIT_EDITOR", NON_INTERACTIVE_GIT_EDITOR);
+        match run_streaming_git_command(&mut cmd, "git commit --amend", &sink, cancel) {
+            Ok(()) => {
+                let short = &target_hash[..target_hash.len().min(7)];
+                GitLogMutationOutcome::Succeeded {
+                    summary: format!("Amended commit message for {short}."),
+                    has_warnings: sink.has_warnings(),
+                }
+            }
+            Err(StreamingCommandError::Cancelled) => GitLogMutationOutcome::Cancelled(
+                "Amend cancelled. Check 'git status' to verify repository state.".into(),
+            ),
+            Err(StreamingCommandError::Failed(err)) => GitLogMutationOutcome::Failed(err),
+        }
     } else {
-        // Rewrite `pick <abbrev>` matching $CONTRA_REWORD_TARGET to `reword` via POSIX sh
-        // so any core.abbrev length is handled without external dependencies.
-        let seq_editor = "sh -c 'tmp=\"$1.tmp\"; while IFS= read -r line; do case \"$line\" in pick\\ *) rest=\"${line#pick }\"; sha=\"${rest%% *}\"; if [ -n \"$sha\" ]; then case \"$CONTRA_REWORD_TARGET\" in \"$sha\"*) printf \"reword %s\\n\" \"$rest\" ;; *) printf \"%s\\n\" \"$line\" ;; esac; else printf \"%s\\n\" \"$line\"; fi ;; *) printf \"%s\\n\" \"$line\" ;; esac; done < \"$1\" > \"$tmp\" && mv \"$tmp\" \"$1\"' --";
-        let msg_editor = "sh -c 'cp \"$CONTRA_COMMIT_MSG_FILE\" \"$1\"' --";
+        let msg_editor = "sh -c 'cp -- \"$CONTRA_COMMIT_MSG_FILE\" \"$1\"' --";
 
         let mut rebase_cmd = git_command(repo_root);
         rebase_cmd.args([
             "-c",
             "rebase.abbreviateCommands=false",
+            "-c",
+            "commit.cleanup=whitespace",
             "rebase",
             "-i",
             "--no-autosquash",
             "--autostash",
         ]);
-        if commit_has_parent(repo_root, target_hash) {
+        if has_parent {
             rebase_cmd.arg(format!("{target_hash}^"));
         } else {
             rebase_cmd.arg("--root");
@@ -1431,15 +1860,22 @@ pub fn amend_commit_message_streaming(
         rebase_cmd
             .env("CONTRA_REWORD_TARGET", target_hash)
             .env("CONTRA_COMMIT_MSG_FILE", &msg_path)
-            .env("GIT_SEQUENCE_EDITOR", seq_editor)
+            .env("GIT_SEQUENCE_EDITOR", AMEND_SEQUENCE_EDITOR)
             .env("GIT_EDITOR", msg_editor);
 
-        match run_streaming_git_command(&mut rebase_cmd, "git rebase", &sink) {
+        match run_streaming_git_command(&mut rebase_cmd, "git rebase", &sink, cancel) {
             Ok(()) => {
                 let short = &target_hash[..target_hash.len().min(7)];
-                Ok(format!("Amended commit message for {short}."))
+                GitLogMutationOutcome::Succeeded {
+                    summary: format!("Amended commit message for {short}."),
+                    has_warnings: sink.has_warnings(),
+                }
             }
-            Err(err) => Err(format!(
+            Err(StreamingCommandError::Cancelled) => GitLogMutationOutcome::Cancelled(
+                "Amend cancelled during git rebase. Run 'git rebase --abort' if a rebase is in progress."
+                    .into(),
+            ),
+            Err(StreamingCommandError::Failed(err)) => GitLogMutationOutcome::Failed(format!(
                 "{err} Resolve in your terminal with 'git rebase --continue' or 'git rebase --abort'."
             )),
         }
@@ -1454,9 +1890,9 @@ pub fn spawn_amend_commit_message(
     repo_root: PathBuf,
     target_hash: String,
     raw_message: String,
-) -> Receiver<GitLogMutationEvent> {
-    spawn_mutation(notifier, move |emit| {
-        amend_commit_message_streaming(&repo_root, &target_hash, &raw_message, emit)
+) -> GitLogMutationHandle {
+    spawn_mutation(notifier, move |emit, cancel| {
+        amend_commit_message_streaming(&repo_root, &target_hash, &raw_message, emit, cancel)
     })
 }
 
@@ -1810,17 +2246,30 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         fs::write(root.join("a.txt"), "conflicting\n").unwrap();
         let dirty = list_dirty_files(root).unwrap();
         let log = Mutex::new(String::new());
-        let res = inject_files_into_commit_streaming(root, &c1, &dirty, &|chunk| {
-            log.lock().unwrap().push_str(&chunk);
-        });
-        assert!(res.is_err(), "expected rebase conflict error");
+        let cancel = LfsCancelToken::new();
+        let res = inject_files_into_commit_streaming(
+            root,
+            &c1,
+            &dirty,
+            &|chunk| {
+                log.lock().unwrap().push_str(&chunk);
+            },
+            &cancel,
+        );
+        assert!(
+            matches!(res, GitLogMutationOutcome::Failed(_)),
+            "expected rebase conflict error, got {res:?}"
+        );
         let full_log = log.into_inner().unwrap();
         assert!(full_log.contains("$ git add -- a.txt"), "log:\n{full_log}");
         assert!(
             full_log.contains(&format!("$ git commit --fixup={c1}")),
             "log:\n{full_log}"
         );
-        assert!(full_log.contains("$ git rebase"), "log:\n{full_log}");
+        assert!(
+            full_log.contains("$ git -c rebase.abbreviateCommands=false rebase -i"),
+            "log:\n{full_log}"
+        );
         assert!(
             full_log.contains("CONFLICT"),
             "expected stdout CONFLICT details in streamed log:\n{full_log}"
@@ -1853,13 +2302,23 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
 
         let log = Mutex::new(String::new());
-        let res = amend_commit_message_streaming(root, &head, "updated message\n", &|chunk| {
-            log.lock().unwrap().push_str(&chunk);
-        });
-        assert!(res.is_err(), "expected commit-msg hook failure");
+        let cancel = LfsCancelToken::new();
+        let res = amend_commit_message_streaming(
+            root,
+            &head,
+            "updated message\n",
+            &|chunk| {
+                log.lock().unwrap().push_str(&chunk);
+            },
+            &cancel,
+        );
+        assert!(
+            matches!(res, GitLogMutationOutcome::Failed(_)),
+            "expected commit-msg hook failure, got {res:?}"
+        );
         let full_log = log.into_inner().unwrap();
         assert!(
-            full_log.contains("$ git commit --amend --only -F"),
+            full_log.contains("$ git commit --amend --only --cleanup=whitespace -F"),
             "log:\n{full_log}"
         );
         assert!(
@@ -1893,7 +2352,9 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
             chunks.lock().unwrap().push(chunk);
         };
         let sink = MutationLogSink::new(&emit);
-        stream_pipe_lines(std::io::Cursor::new(payload), &sink);
+        stream_pipe_lines(std::io::Cursor::new(payload), |text, at_line_start| {
+            sink.emit_subprocess_chunk(text, at_line_start);
+        });
         sink.emit_line("[done]");
 
         let chunks = chunks.into_inner().unwrap();
@@ -1933,19 +2394,402 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         run_git(root, &["commit", "-q", "-m", "second"]);
 
         let log = Mutex::new(String::new());
-        amend_commit_message_streaming(root, &c1, "reworded earlier\n", &|chunk| {
-            log.lock().unwrap().push_str(&chunk);
-        })
-        .unwrap();
+        let cancel = LfsCancelToken::new();
+        let res = amend_commit_message_streaming(
+            root,
+            &c1,
+            "reworded earlier\n",
+            &|chunk| {
+                log.lock().unwrap().push_str(&chunk);
+            },
+            &cancel,
+        );
+        assert!(
+            matches!(
+                res,
+                GitLogMutationOutcome::Succeeded {
+                    has_warnings: false,
+                    ..
+                }
+            ),
+            "expected clean success, got {res:?}"
+        );
         let full_log = log.into_inner().unwrap();
         assert!(
-            full_log.contains("$ git -c rebase.abbreviateCommands=false rebase -i"),
+            full_log.contains(
+                "$ git -c rebase.abbreviateCommands=false -c commit.cleanup=whitespace rebase -i"
+            ),
             "log:\n{full_log}"
         );
         let new_root = run_git(root, &["rev-list", "--max-parents=0", "HEAD"]);
         assert_eq!(
             run_git(root, &["log", "-1", "--format=%s", &new_root]),
             "reworded earlier"
+        );
+    }
+
+    #[test]
+    fn inject_handles_staged_rename_modified_rename_and_staged_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        fs::write(root.join("c.txt"), "charlie\n").unwrap();
+        fs::write(root.join("e.txt"), "echo\n").unwrap();
+        run_git(root, &["add", "a.txt", "c.txt", "e.txt"]);
+        run_git(root, &["commit", "-q", "-m", "first"]);
+        let c1 = run_git(root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("later.txt"), "later\n").unwrap();
+        run_git(root, &["add", "later.txt"]);
+        run_git(root, &["commit", "-q", "-m", "second"]);
+
+        // Stage a clean rename (`R `), a rename with an unstaged edit (`RM`),
+        // and a staged deletion (`D `).
+        run_git(root, &["mv", "a.txt", "b.txt"]);
+        run_git(root, &["mv", "c.txt", "d.txt"]);
+        fs::write(root.join("d.txt"), "charlie-edited\n").unwrap();
+        run_git(root, &["rm", "-q", "e.txt"]);
+
+        let dirty = list_dirty_files(root).unwrap();
+        assert_eq!(dirty.len(), 3, "unexpected dirty items: {dirty:?}");
+        inject_files_into_commit(root, &c1, &dirty).unwrap();
+
+        assert!(run_git(root, &["status", "--porcelain"]).is_empty());
+        let new_root = run_git(root, &["rev-list", "--max-parents=0", "HEAD"]);
+        let files_in_root = run_git(root, &["ls-tree", "--name-only", &new_root]);
+        assert!(!files_in_root.contains("a.txt"));
+        assert!(files_in_root.contains("b.txt"));
+        assert!(!files_in_root.contains("c.txt"));
+        assert!(files_in_root.contains("d.txt"));
+        assert!(!files_in_root.contains("e.txt"));
+        assert_eq!(
+            run_git(root, &["show", &format!("{new_root}:d.txt")]),
+            "charlie-edited"
+        );
+    }
+
+    #[test]
+    fn inject_and_amend_refuse_merge_commits_in_rebase_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        fs::write(root.join("base.txt"), "v1\n").unwrap();
+        run_git(root, &["add", "base.txt"]);
+        run_git(root, &["commit", "-q", "-m", "base"]);
+        let base = run_git(root, &["rev-parse", "HEAD"]);
+
+        run_git(root, &["checkout", "-q", "-b", "side"]);
+        fs::write(root.join("side.txt"), "side\n").unwrap();
+        run_git(root, &["add", "side.txt"]);
+        run_git(root, &["commit", "-q", "-m", "side commit"]);
+
+        run_git(root, &["checkout", "-q", "-"]);
+        fs::write(root.join("main.txt"), "main\n").unwrap();
+        run_git(root, &["add", "main.txt"]);
+        run_git(root, &["commit", "-q", "-m", "main commit"]);
+
+        run_git(root, &["merge", "-q", "--no-ff", "side", "-m", "merge side"]);
+        let merge_hash = run_git(root, &["rev-parse", "HEAD"]);
+
+        // Amending HEAD when HEAD is a merge commit uses `git commit --amend`,
+        // which safely preserves both parents.
+        amend_commit_message(root, &merge_hash, "reworded merge head\n").unwrap();
+        let amended_merge = run_git(root, &["rev-parse", "HEAD"]);
+        let parents = run_git(root, &["show", "-s", "--format=%P", &amended_merge]);
+        assert_eq!(parents.split_whitespace().count(), 2);
+
+        // Add one more commit above the merge so both `base` and `amended_merge`
+        // require a rebase to rewrite.
+        fs::write(root.join("after.txt"), "after\n").unwrap();
+        run_git(root, &["add", "after.txt"]);
+        run_git(root, &["commit", "-q", "-m", "after merge"]);
+        let head_before = run_git(root, &["rev-parse", "HEAD"]);
+
+        let amend_base = amend_commit_message(root, &base, "try reword base\n");
+        assert!(amend_base.is_err());
+        assert!(amend_base.unwrap_err().contains("merge commits"));
+
+        let amend_merge = amend_commit_message(root, &amended_merge, "try reword merge\n");
+        assert!(amend_merge.is_err());
+        assert!(amend_merge.unwrap_err().contains("merge commits"));
+
+        fs::write(root.join("dirty.txt"), "dirty\n").unwrap();
+        let dirty = list_dirty_files(root).unwrap();
+        let inject_base = inject_files_into_commit(root, &base, &dirty);
+        assert!(inject_base.is_err());
+        assert!(inject_base.unwrap_err().contains("merge commits"));
+
+        let inject_merge = inject_files_into_commit(root, &amended_merge, &dirty);
+        assert!(inject_merge.is_err());
+        assert!(inject_merge.unwrap_err().contains("merge commits"));
+
+        // History must remain completely untouched.
+        assert_eq!(run_git(root, &["rev-parse", "HEAD"]), head_before);
+    }
+
+    #[test]
+    fn inject_leaves_unrelated_squash_and_fixup_commits_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "target commit"]);
+        let c1 = run_git(root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("b.txt"), "v1\n").unwrap();
+        run_git(root, &["add", "b.txt"]);
+        run_git(root, &["commit", "-q", "-m", "middle commit"]);
+        let c2 = run_git(root, &["rev-parse", "HEAD"]);
+
+        // Create both an unrelated `squash!` commit and an unrelated `fixup!` commit.
+        fs::write(root.join("b.txt"), "v2\n").unwrap();
+        run_git(root, &["add", "b.txt"]);
+        run_git(root, &["commit", "-q", &format!("--squash={c2}"), "-m", "wip squash"]);
+
+        fs::write(root.join("b.txt"), "v3\n").unwrap();
+        run_git(root, &["add", "b.txt"]);
+        run_git(root, &["commit", "-q", &format!("--fixup={c2}")]);
+
+        // Inject a new file into c1; unrelated squash!/fixup! commits must not be
+        // autosquashed (and must never hang waiting on GIT_EDITOR).
+        fs::write(root.join("a.txt"), "v1-injected\n").unwrap();
+        let dirty = list_dirty_files(root).unwrap();
+        inject_files_into_commit(root, &c1, &dirty).unwrap();
+
+        let subjects = run_git(root, &["log", "--format=%s"]);
+        let lines: Vec<&str> = subjects.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "fixup! middle commit",
+                "squash! middle commit",
+                "middle commit",
+                "target commit",
+            ]
+        );
+        let new_root = run_git(root, &["rev-list", "--max-parents=0", "HEAD"]);
+        assert_eq!(
+            run_git(root, &["show", &format!("{new_root}:a.txt")]),
+            "v1-injected"
+        );
+    }
+
+    #[test]
+    fn amend_strips_hash_lines_but_preserves_custom_comment_char() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        run_git(root, &["config", "core.commentChar", ";"]);
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "first"]);
+        let c1 = run_git(root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("b.txt"), "v2\n").unwrap();
+        run_git(root, &["add", "b.txt"]);
+        run_git(root, &["commit", "-q", "-m", "second"]);
+        let c2 = run_git(root, &["rev-parse", "HEAD"]);
+
+        let msg = "Subject\n\n# ignored comment\n; keep semicolon line\n";
+        amend_commit_message(root, &c2, msg).unwrap();
+        assert_eq!(
+            run_git(root, &["log", "-1", "--format=%B", "HEAD"]),
+            "Subject\n\n; keep semicolon line"
+        );
+
+        amend_commit_message(root, &c1, msg).unwrap();
+        let new_root = run_git(root, &["rev-list", "--max-parents=0", "HEAD"]);
+        assert_eq!(
+            run_git(root, &["log", "-1", "--format=%B", &new_root]),
+            "Subject\n\n; keep semicolon line"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_mutation_can_be_cancelled_when_hook_hangs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "initial"]);
+        let head = run_git(root, &["rev-parse", "HEAD"]);
+
+        let hook_path = root.join(".git/hooks/commit-msg");
+        fs::write(&hook_path, "#!/bin/sh\necho 'hook-started'\nsleep 60\n").unwrap();
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let handle = spawn_amend_commit_message(
+            crate::RepaintNotifier::new(),
+            root.to_path_buf(),
+            head,
+            "updated message\n".into(),
+        );
+
+        let started = Instant::now();
+        let mut saw_hook_start = false;
+        let mut final_outcome = None;
+        while started.elapsed() < Duration::from_secs(5) {
+            match handle.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(GitLogMutationEvent::Output(chunk)) => {
+                    if !saw_hook_start && chunk.contains("hook-started") {
+                        saw_hook_start = true;
+                        handle.cancel();
+                    }
+                }
+                Ok(GitLogMutationEvent::Finished(outcome)) => {
+                    final_outcome = Some(outcome);
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_hook_start, "hook should have started before cancellation");
+        assert!(
+            matches!(final_outcome, Some(GitLogMutationOutcome::Cancelled(_))),
+            "expected Cancelled outcome, got {final_outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancellation must terminate hanging hook promptly"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_mutation_flags_exit_zero_warnings() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(line_indicates_git_warning("warning: something went wrong"));
+        assert!(line_indicates_git_warning(
+            "Applying autostash resulted in conflicts."
+        ));
+        assert!(line_indicates_git_warning(
+            "Your changes are safe in the stash."
+        ));
+        assert!(line_indicates_git_warning(
+            "CONFLICT (content): Merge conflict in foo.rs"
+        ));
+        assert!(!line_indicates_git_warning("Created autostash: 1234567"));
+        assert!(!line_indicates_git_warning("Applied autostash."));
+        assert!(!line_indicates_git_warning(
+            "[main abc1234] Fix warning: typo"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "initial"]);
+        let head = run_git(root, &["rev-parse", "HEAD"]);
+
+        let hook_path = root.join(".git/hooks/commit-msg");
+        fs::write(
+            &hook_path,
+            "#!/bin/sh\necho 'warning: trailing whitespace' >&2\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = LfsCancelToken::new();
+        let outcome = amend_commit_message_streaming(root, &head, "updated\n", &|_| {}, &cancel);
+        assert!(
+            matches!(
+                outcome,
+                GitLogMutationOutcome::Succeeded {
+                    has_warnings: true,
+                    ..
+                }
+            ),
+            "expected Succeeded with has_warnings=true, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn collect_inject_paths_handles_copies_renames_and_staged_deletions() {
+        let items = vec![
+            DirtyFileItem {
+                status_xy: "C ".into(),
+                path: PathBuf::from("copy.txt"),
+                orig_path: Some(PathBuf::from("orig.txt")),
+                is_untracked: false,
+            },
+            DirtyFileItem {
+                status_xy: "R ".into(),
+                path: PathBuf::from("new_name.txt"),
+                orig_path: Some(PathBuf::from("old_name.txt")),
+                is_untracked: false,
+            },
+            DirtyFileItem {
+                status_xy: "D ".into(),
+                path: PathBuf::from("removed.txt"),
+                orig_path: None,
+                is_untracked: false,
+            },
+            DirtyFileItem {
+                status_xy: "RM".into(),
+                path: PathBuf::from("ren_mod.txt"),
+                orig_path: Some(PathBuf::from("ren_src.txt")),
+                is_untracked: false,
+            },
+        ];
+        let (add_paths, commit_paths) = collect_inject_paths(&items);
+        assert_eq!(add_paths, vec![Path::new("ren_mod.txt")]);
+        assert_eq!(
+            commit_paths,
+            vec![
+                Path::new("copy.txt"),
+                Path::new("new_name.txt"),
+                Path::new("old_name.txt"),
+                Path::new("removed.txt"),
+                Path::new("ren_mod.txt"),
+                Path::new("ren_src.txt"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_mutation_does_not_hang_when_detached_grandchild_holds_pipes_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "initial"]);
+        let head = run_git(root, &["rev-parse", "HEAD"]);
+
+        // Hook spawns a background sleeper inheriting stdout/stderr and exits immediately.
+        let hook_path = root.join(".git/hooks/commit-msg");
+        fs::write(&hook_path, "#!/bin/sh\necho 'hook-done'\nsleep 5 &\nexit 0\n").unwrap();
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let cancel = LfsCancelToken::new();
+        let outcome = amend_commit_message_streaming(root, &head, "updated\n", &|_| {}, &cancel);
+        assert!(
+            matches!(
+                outcome,
+                GitLogMutationOutcome::Succeeded {
+                    has_warnings: false,
+                    ..
+                }
+            ),
+            "expected Succeeded, got {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded pipe drain should prevent hanging on background pipe holder (took {:?})",
+            started.elapsed()
         );
     }
 }

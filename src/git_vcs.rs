@@ -230,11 +230,13 @@ pub struct GitDiffRequest {
     pub mode: GitDiffMode,
 }
 
-/// Pure-Rust `--git-diff` CLI specification validated without spawning `git`
-/// subprocesses, so repository and revision resolution can run in the background.
+/// `--git-diff` CLI specification validated at startup without full diff
+/// resolution so normal invocations can resolve revisions in the background
+/// while invalid repositories and conflicting flags still fail with exit code 2.
 #[derive(Clone, Debug)]
 pub struct GitDiffCliSpec {
     pub work_dir: PathBuf,
+    pub repo_root: PathBuf,
     pub raw_diff_args: Vec<OsString>,
     pub include_untracked: bool,
     pub all_submodules: bool,
@@ -250,8 +252,34 @@ impl GitDiffCliSpec {
         no_rename_detection: bool,
     ) -> Result<Self, String> {
         validate_git_diff_args(&raw_diff_args)?;
+        let repo_root = find_repo_root(&work_dir)?;
+        let prescan = prescan_git_diff_args(&raw_diff_args);
+        if all_submodules
+            && (prescan.is_cached
+                || !prescan.positional_before_sep.is_empty()
+                || prescan.has_pathspec_after_sep)
+        {
+            return Err(
+                "--all-submodules cannot be combined with revisions, paths, --cached, or --staged."
+                    .into(),
+            );
+        }
+        // Only invoke `git rev-parse` eagerly when `--cached`/`--staged` is combined
+        // with a range or multiple positional arguments that could form an invalid
+        // multi-commit cached diff.
+        if prescan.is_cached
+            && (prescan.positional_before_sep.len() >= 2
+                || prescan
+                    .positional_before_sep
+                    .iter()
+                    .any(|arg| arg.contains("..")))
+        {
+            let parsed = parse_git_diff_args(&repo_root, &raw_diff_args);
+            let _ = resolve_diff_sides(&repo_root, &parsed.revisions, parsed.is_cached)?;
+        }
         Ok(Self {
             work_dir,
+            repo_root,
             raw_diff_args,
             include_untracked,
             all_submodules,
@@ -259,10 +287,9 @@ impl GitDiffCliSpec {
         })
     }
 
-    /// Best-effort repository root found via a fast `.git` ancestor walk without
-    /// spawning `git`, falling back to `work_dir` for the initial window title.
+    /// Repository root validated during CLI parsing, used for the initial window title.
     pub fn initial_repo_root(&self) -> PathBuf {
-        find_repo_root_fast(&self.work_dir).unwrap_or_else(|| self.work_dir.clone())
+        self.repo_root.clone()
     }
 
     /// Placeholder request used while the background thread resolves revisions
@@ -411,6 +438,66 @@ fn tree_side(rev: String) -> GitSide {
 }
 
 #[derive(Debug, Default)]
+struct PrescannedDiffArgs<'a> {
+    is_cached: bool,
+    positional_before_sep: Vec<&'a str>,
+    has_pathspec_after_sep: bool,
+}
+
+/// If `args[i]` is a `git diff` option token (short or long flag, excluding bare
+/// `-` and `--`), returns `Some((arg_str, next_index))` advancing past any value
+/// consumed by that flag; otherwise returns `None`.
+fn step_git_diff_option(args: &[OsString], i: usize) -> Option<(&str, usize)> {
+    let s = args.get(i)?.to_str()?;
+    if !s.starts_with('-') || s == "-" || s == "--" {
+        return None;
+    }
+    let advance = if !s.starts_with("--") {
+        let takes_next = scan_short_flag_cluster(s).unwrap_or(false);
+        if takes_next { 2 } else { 1 }
+    } else if OPTIONS_WITH_ARGS.contains(&s) {
+        2
+    } else {
+        1
+    };
+    Some((s, i + advance))
+}
+
+fn prescan_git_diff_args<'a>(args: &'a [OsString]) -> PrescannedDiffArgs<'a> {
+    let mut out = PrescannedDiffArgs::default();
+    let mut i = 0usize;
+    let mut in_paths = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if in_paths {
+            out.has_pathspec_after_sep = true;
+            break;
+        }
+        if arg == "--" {
+            in_paths = true;
+            i += 1;
+            continue;
+        }
+        if let Some((s, next_i)) = step_git_diff_option(args, i) {
+            if matches!(s, "--cached" | "--staged") {
+                out.is_cached = true;
+            }
+            i = next_i;
+            continue;
+        }
+        if let Some(s) = arg.to_str() {
+            out.positional_before_sep.push(s);
+            i += 1;
+            continue;
+        }
+        // Non-UTF-8 positional argument (treated as a pathspec).
+        out.has_pathspec_after_sep = true;
+        i += 1;
+    }
+    out
+}
+
+#[derive(Debug, Default)]
 struct ParsedDiffArgs {
     revisions: Vec<String>,
     pathspecs: Vec<OsString>,
@@ -434,25 +521,16 @@ fn parse_git_diff_args(repo_root: &Path, args: &[OsString]) -> ParsedDiffArgs {
             i += 1;
             continue;
         }
-        if let Some(s) = arg.to_str() {
-            if s.starts_with('-') && s != "-" {
-                if matches!(s, "--cached" | "--staged") {
-                    out.is_cached = true;
-                } else if matches!(s, "--no-renames" | "--no-rename-detection") {
-                    out.no_renames = true;
-                }
-                if !s.starts_with("--") {
-                    let takes_next = scan_short_flag_cluster(s).unwrap_or(false);
-                    i += if takes_next { 2 } else { 1 };
-                    continue;
-                }
-                if OPTIONS_WITH_ARGS.contains(&s) {
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                continue;
+        if let Some((s, next_i)) = step_git_diff_option(args, i) {
+            if matches!(s, "--cached" | "--staged") {
+                out.is_cached = true;
+            } else if matches!(s, "--no-renames" | "--no-rename-detection") {
+                out.no_renames = true;
             }
+            i = next_i;
+            continue;
+        }
+        if let Some(s) = arg.to_str() {
             let has_range = out
                 .revisions
                 .iter()
@@ -1084,6 +1162,7 @@ fn bytes_to_path_buf(bytes: &[u8]) -> PathBuf {
 /// always targets the intended repository even when launched from hooks or aliases.
 pub(crate) fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
+    crate::clear_inherited_gl_fallback(&mut cmd);
     cmd.env("LC_ALL", "C")
         .env_remove("LANGUAGE")
         .env_remove("GIT_DIR")
@@ -1143,6 +1222,96 @@ pub struct GitScanResult {
     pub elapsed_ms: f32,
 }
 
+#[cfg(any(test, windows))]
+fn is_windows_reserved_component(component: &str) -> bool {
+    if component.ends_with('.') || component.ends_with(' ') {
+        return true;
+    }
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Strips a Windows verbatim path prefix (`\\?\C:\...` or `\\?\UNC\server\share\...`)
+/// when the resulting Win32 path is safe under `MAX_PATH` and contains no reserved
+/// device names or trailing dots/spaces, so user-visible repo roots and `git -C`
+/// arguments stay readable.
+#[cfg(any(test, windows))]
+fn strip_windows_verbatim_str(raw: &str) -> Option<String> {
+    const WINDOWS_MAX_PATH: usize = 260;
+    let (candidate, components_str) = if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        if unc_rest.is_empty() {
+            return None;
+        }
+        (format!(r"\\{unc_rest}"), unc_rest)
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || (bytes[2] != b'\\' && bytes[2] != b'/')
+        {
+            return None;
+        }
+        (rest.to_owned(), &rest[3..])
+    } else {
+        return None;
+    };
+
+    if candidate.len() >= WINDOWS_MAX_PATH {
+        return None;
+    }
+    if components_str
+        .split(['\\', '/'])
+        .filter(|c| !c.is_empty())
+        .any(is_windows_reserved_component)
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+#[cfg(windows)]
+fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    path.to_str()
+        .and_then(strip_windows_verbatim_str)
+        .map(PathBuf::from)
+        .unwrap_or(path)
+}
+
+#[cfg(not(windows))]
+fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    path
+}
+
 /// Fast pure-Rust repository root lookup that walks ancestors for a `.git`
 /// directory or gitfile without spawning a `git` subprocess. Returns `None`
 /// when Git path overrides (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_CEILING_DIRECTORIES`)
@@ -1160,7 +1329,7 @@ pub fn find_repo_root_fast(path: &Path) -> Option<PathBuf> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
     };
-    let canon = dir.canonicalize().ok()?;
+    let canon = normalize_canonical_path(dir.canonicalize().ok()?);
     if canon
         .components()
         .any(|c| matches!(c, std::path::Component::Normal(name) if name == ".git"))
@@ -1218,7 +1387,9 @@ pub fn repo_relative_path(repo_root: &Path, file_path: &Path) -> Result<PathBuf,
                 .map(|p| p.join(name))
                 .unwrap_or_else(|_| file_path.to_path_buf())
         }
-        _ => file_path.to_path_buf(),
+        _ => file_path
+            .canonicalize()
+            .unwrap_or_else(|_| file_path.to_path_buf()),
     };
     let rel = abs_file.strip_prefix(&abs_root).map_err(|_| {
         format!(
@@ -1985,11 +2156,12 @@ fn remove_tracked_process(list: &mut Vec<TrackedProcess>, pid: u32) -> Option<Tr
     Some(list.swap_remove(pos))
 }
 
-/// Shared cancellation token for background Git LFS fetch operations.
+/// Shared cancellation token for background Git subprocesses (Git LFS fetches
+/// and Git Log Inject/Amend mutations).
 ///
 /// Tracks active subprocess PIDs under a mutex shared with reaping so `cancel()`
-/// can terminate each subprocess tree (including `git-lfs` grandchildren) without
-/// risking signals to a reaped or reused PID.
+/// can terminate each subprocess tree (including hooks and `git-lfs` grandchildren)
+/// without risking signals to a reaped or reused PID.
 #[derive(Default)]
 pub struct LfsCancelToken {
     cancelled: AtomicBool,
@@ -2023,7 +2195,7 @@ impl LfsCancelToken {
         }
     }
 
-    fn register_pid(&self, pid: u32) -> bool {
+    pub(crate) fn register_pid(&self, pid: u32) -> bool {
         let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancelled.load(Ordering::SeqCst) {
             drop(guard);
@@ -2044,7 +2216,7 @@ impl LfsCancelToken {
         true
     }
 
-    fn try_wait_and_clear(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
+    pub(crate) fn try_wait_and_clear(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
         let pid = child.id();
         let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
         let res = child.try_wait()?;
@@ -2062,7 +2234,7 @@ impl LfsCancelToken {
         Ok(res)
     }
 
-    fn terminate_and_clear(&self, child: &mut Child) {
+    pub(crate) fn terminate_and_clear(&self, child: &mut Child) {
         let pid = child.id();
         #[cfg(windows)]
         {
@@ -2091,6 +2263,29 @@ impl LfsCancelToken {
         let _ = child.wait();
     }
 }
+
+#[cfg(unix)]
+pub(crate) fn configure_isolated_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn setsid() -> i32;
+    }
+    // SAFETY: `setsid()` is async-signal-safe. Running the child in its own session
+    // both creates a dedicated process group (`pgid == pid`) for clean tree cancellation
+    // and detaches `/dev/tty` so `ssh`, hooks, or credential helpers cannot freeze on
+    // `SIGTTIN` / `SIGTTOU` when `contra` is launched from a terminal.
+    unsafe {
+        cmd.pre_exec(|| {
+            if setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn configure_isolated_process_group(_cmd: &mut Command) {}
 
 #[cfg(unix)]
 fn terminate_process_tree(pid: u32) {
@@ -2348,25 +2543,7 @@ pub fn fetch_local_lfs_object(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        extern "C" {
-            fn setsid() -> i32;
-        }
-        // SAFETY: `setsid()` is async-signal-safe. Running the child in its own session
-        // both creates a dedicated process group (`pgid == pid`) for clean tree cancellation
-        // and detaches `/dev/tty` so `ssh` or credential helpers cannot freeze on `SIGTTIN`
-        // / `SIGTTOU` when `contra` is launched from a terminal.
-        unsafe {
-            cmd.pre_exec(|| {
-                if setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    configure_isolated_process_group(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -4086,10 +4263,29 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].rel_path, PathBuf::from("a/b/hello.txt"));
 
-        // Invalid `--git-diff` combinations report their error via the scan result.
-        let bad_spec = GitDiffCliSpec::new(
+        // Local flag conflicts fail synchronously in `GitDiffCliSpec::new` so the CLI
+        // exits with status 2 before opening a window.
+        assert!(GitDiffCliSpec::new(
             repo.path().to_path_buf(),
             vec![OsString::from("--cached"), OsString::from("HEAD^..HEAD")],
+            false,
+            false,
+            false,
+        )
+        .is_err());
+
+        // Deferred resolution errors (e.g. triple-dot range with no common ancestor)
+        // still report their error through the scan result.
+        run_git(repo.path(), &["branch", "-M", "main"]);
+        run_git(repo.path(), &["checkout", "-q", "--orphan", "unrelated"]);
+        std::fs::write(repo.path().join("orphan.txt"), "x\n").unwrap();
+        run_git(repo.path(), &["add", "orphan.txt"]);
+        run_git(repo.path(), &["commit", "-q", "-m", "orphan"]);
+        run_git(repo.path(), &["checkout", "-q", "main"]);
+
+        let bad_spec = GitDiffCliSpec::new(
+            repo.path().to_path_buf(),
+            vec![OsString::from("unrelated...HEAD")],
             false,
             false,
             false,
@@ -4099,5 +4295,37 @@ mod tests {
         let bad_result = bad_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(bad_result.resolved_request.is_none());
         assert!(bad_result.entries.is_err());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_str_normalizes_safe_paths_only() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\work\repo").as_deref(),
+            Some(r"C:\work\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\repo").as_deref(),
+            Some(r"\\server\share\repo")
+        );
+        // Non-verbatim, volume GUID, reserved device names, trailing dots/spaces,
+        // and paths >= MAX_PATH must remain untouched.
+        assert_eq!(strip_windows_verbatim_str(r"C:\work\repo"), None);
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\Volume{1234}\repo"),
+            None
+        );
+        assert_eq!(strip_windows_verbatim_str(r"\\?\C:\work\CON\repo"), None);
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\work\CON .txt"),
+            None
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\work\nul.txt"),
+            None
+        );
+        assert_eq!(strip_windows_verbatim_str(r"\\?\C:\work\trail.\repo"), None);
+        assert_eq!(strip_windows_verbatim_str(r"\\?\C:\work\trail \repo"), None);
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(260));
+        assert_eq!(strip_windows_verbatim_str(&long_path), None);
     }
 }

@@ -316,7 +316,9 @@ fn resolve_single_font(family: &str) -> Result<SystemFont, String> {
 }
 
 fn query_fc_list(pattern: &str) -> Result<Vec<SystemFont>, String> {
-    let output = Command::new("fc-list")
+    let mut cmd = Command::new("fc-list");
+    crate::clear_inherited_gl_fallback(&mut cmd);
+    let output = cmd
         .args([pattern, "-f", FC_NUL_FORMAT])
         .output()
         .map_err(|err| format!("Failed to run fc-list to discover fonts: {err}"))?;

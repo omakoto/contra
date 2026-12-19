@@ -129,7 +129,9 @@ fn desktop_allows_gnome_settings(
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn query_gsettings_text_scale() -> Option<f32> {
-    let output = Command::new("gsettings")
+    let mut cmd = Command::new("gsettings");
+    crate::clear_inherited_gl_fallback(&mut cmd);
+    let output = cmd
         .env("LC_ALL", "C")
         .args(["get", "org.gnome.desktop.interface", "text-scaling-factor"])
         .output()
@@ -145,7 +147,9 @@ fn query_gsettings_text_scale() -> Option<f32> {
 fn query_portal_text_scale() -> Option<f32> {
     // Fallback for sandboxed/Flatpak sessions where `gsettings` cannot read host dconf.
     // `--timeout 1` bounds D-Bus waits so startup cannot stall on an unresponsive bus.
-    let output = Command::new("gdbus")
+    let mut cmd = Command::new("gdbus");
+    crate::clear_inherited_gl_fallback(&mut cmd);
+    let output = cmd
         .env("LC_ALL", "C")
         .args([
             "call",
