@@ -552,31 +552,119 @@ fn parse_linux_backend_override(raw: &str) -> Result<Option<LinuxBackend>, ()> {
     }
 }
 
-/// Returns `true` when `dir` (normally `/dev/dri`) contains at least one DRM
-/// GPU device node (`card*` or `renderD*`).
+/// Parses a DRM GPU device node name into a sort key so `renderD<N>` nodes are
+/// probed in ascending numeric order before `card<N>` nodes. Preferring `renderD`
+/// first avoids briefly acquiring DRM master on `card<N>` and avoids waking a
+/// sleeping secondary dGPU (`card1`/`renderD129`) on hybrid-graphics laptops.
 #[cfg(any(test, target_os = "linux"))]
-fn dir_has_drm_gpu_device(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn drm_device_sort_key(name: &str) -> Option<(u8, u32)> {
+    if let Some(rest) = name.strip_prefix("renderD") {
+        let num = rest.parse::<u32>().ok()?;
+        return Some((0, num));
+    }
+    if let Some(rest) = name.strip_prefix("card") {
+        let num = rest.parse::<u32>().ok()?;
+        return Some((1, num));
+    }
+    None
+}
+
+/// Returns `true` when `target` names a software-only virtual DRM device or driver
+/// (`vgem` or `vkms`, including numbered or configfs variants) that cannot provide
+/// hardware 3D acceleration.
+#[cfg(any(test, target_os = "linux"))]
+fn is_virtual_drm_target(target: &Path) -> bool {
+    let Some(name) = target.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    entries.flatten().any(|entry| {
-        entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with("card") || name.starts_with("renderD"))
+    let lower = name.to_ascii_lowercase();
+    lower == "vgem"
+        || lower == "vkms"
+        || lower.starts_with("vgem.")
+        || lower.starts_with("vgem-")
+        || lower.starts_with("vkms.")
+        || lower.starts_with("vkms-")
+}
+
+/// Inspects sysfs (`/sys/class/drm/<name>/{device,device/driver}`) to detect
+/// software-only virtual DRM devices (`vgem`, `vkms`). Returns `false` when
+/// sysfs metadata is absent (for example in minimal containers) so real GPUs
+/// are not misclassified.
+#[cfg(any(test, target_os = "linux"))]
+fn is_virtual_drm_device(sys_drm_dir: &Path, name: &str) -> bool {
+    let dev_link = sys_drm_dir.join(name).join("device");
+    if std::fs::read_link(&dev_link)
+        .ok()
+        .is_some_and(|target| is_virtual_drm_target(&target))
+    {
+        return true;
+    }
+    let driver_link = dev_link.join("driver");
+    std::fs::read_link(&driver_link)
+        .ok()
+        .is_some_and(|target| is_virtual_drm_target(&target))
+}
+
+/// Returns `true` when `dri_dir` (normally `/dev/dri`) contains at least one
+/// non-virtual DRM GPU device node (`renderD<N>` or `card<N>`) that the current
+/// process can open for read/write (as Mesa requires for hardware DRM rendering).
+/// On WSL2, `/dev/dri` only exposes `vgem`, so this intentionally returns `false`
+/// (skipping noisy failing DRI2/Zink probes) unless the user opts into a driver
+/// explicitly (e.g. `GALLIUM_DRIVER=d3d12`).
+#[cfg(any(test, target_os = "linux"))]
+fn dir_has_drm_gpu_device(dri_dir: &Path, sys_drm_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dri_dir) else {
+        return false;
+    };
+    let mut candidates: Vec<((u8, u32), String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let key = drm_device_sort_key(&name)?;
+            Some((key, name, entry.path()))
+        })
+        .collect();
+    candidates.sort_by_key(|(key, _, _)| *key);
+
+    candidates.into_iter().any(|(_, name, path)| {
+        !is_virtual_drm_device(sys_drm_dir, &name)
+            && std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .is_ok()
     })
 }
 
 #[cfg(target_os = "linux")]
 fn has_drm_gpu_device() -> bool {
-    dir_has_drm_gpu_device(Path::new("/dev/dri"))
+    dir_has_drm_gpu_device(Path::new("/dev/dri"), Path::new("/sys/class/drm"))
+}
+
+/// Mesa/GL environment overrides that opt out of automatic `LIBGL_ALWAYS_SOFTWARE=1`.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Default)]
+struct GlEnvOverrides {
+    libgl_always_software: bool,
+    gallium_driver: bool,
+    mesa_loader_driver_override: bool,
+}
+
+/// Returns `true` when `contra` should force Mesa software rendering (`LIBGL_ALWAYS_SOFTWARE=1`)
+/// to skip failing DRI2/Zink hardware probes while honoring explicit user driver overrides.
+#[cfg(any(test, target_os = "linux"))]
+fn should_force_software_gl(has_gpu: bool, overrides: GlEnvOverrides) -> bool {
+    !has_gpu
+        && !overrides.libgl_always_software
+        && !overrides.gallium_driver
+        && !overrides.mesa_loader_driver_override
 }
 
 /// Resolves the Linux display backend.
 /// - `CONTRA_BACKEND=wayland|x11` always takes precedence.
 /// - On WSL with `DISPLAY`, defaults to X11 because WSLg's Weston Wayland
 ///   compositor can drop `winit`/EGL connections at startup (`EPIPE`).
-/// - On GPU-less hosts (no `/dev/dri/card*` or `renderD*`) with `DISPLAY`,
+/// - On hosts without an accessible hardware DRM GPU and with `DISPLAY`,
 ///   defaults to X11 to avoid slower Wayland software-EGL and CSD startup.
 #[cfg(any(test, target_os = "linux"))]
 fn resolve_linux_backend(
@@ -654,20 +742,6 @@ fn build_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
 }
 
 fn main() -> ExitCode {
-    #[cfg(target_os = "linux")]
-    let (event_loop_builder, may_use_wayland) = {
-        let has_gpu = has_drm_gpu_device();
-        // Set before spawning any background threads so Mesa skips failing DRI2/Zink
-        // hardware probes on GPU-less hosts while still honoring explicit user overrides.
-        if !has_gpu && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() {
-            std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
-        }
-        let backend = select_linux_backend(has_gpu);
-        (build_event_loop_hook(backend), backend != LinuxBackend::X11)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let (event_loop_builder, may_use_wayland) = (build_event_loop_hook(), false);
-
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     let target = if is_git_diff_invocation(&raw_args) {
         if has_show_git_log_flag(&raw_args) {
@@ -708,6 +782,28 @@ fn main() -> ExitCode {
             }
         }
     };
+
+    // Probe DRM devices and apply `LIBGL_ALWAYS_SOFTWARE` after CLI validation
+    // (so `--help`/`--version` and invalid invocations never touch `/dev/dri`),
+    // and strictly before `StartupPrefetch::start` spawns any background threads.
+    #[cfg(target_os = "linux")]
+    let (event_loop_builder, may_use_wayland) = {
+        let has_gpu = has_drm_gpu_device();
+        if should_force_software_gl(
+            has_gpu,
+            GlEnvOverrides {
+                libgl_always_software: has_non_empty_env("LIBGL_ALWAYS_SOFTWARE"),
+                gallium_driver: has_non_empty_env("GALLIUM_DRIVER"),
+                mesa_loader_driver_override: has_non_empty_env("MESA_LOADER_DRIVER_OVERRIDE"),
+            },
+        ) {
+            std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+        }
+        let backend = select_linux_backend(has_gpu);
+        (build_event_loop_hook(backend), backend != LinuxBackend::X11)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (event_loop_builder, may_use_wayland) = (build_event_loop_hook(), false);
 
     let loaded_settings = Settings::load();
     // Start background file/dir/git scans and Wayland DPI detection before
@@ -1046,14 +1142,118 @@ mod tests {
             LinuxBackend::X11
         );
 
-        // DRM GPU device detection recognizes card* and renderD* nodes only.
+        // DRM device name parsing and sort order (renderD<N> before card<N>, numeric order).
+        assert_eq!(drm_device_sort_key("renderD128"), Some((0, 128)));
+        assert_eq!(drm_device_sort_key("renderD129"), Some((0, 129)));
+        assert_eq!(drm_device_sort_key("card0"), Some((1, 0)));
+        assert_eq!(drm_device_sort_key("card1"), Some((1, 1)));
+        assert!(drm_device_sort_key("renderD128") < drm_device_sort_key("renderD129"));
+        assert!(drm_device_sort_key("renderD129") < drm_device_sort_key("card0"));
+        assert!(drm_device_sort_key("card2") < drm_device_sort_key("card10"));
+        assert_eq!(drm_device_sort_key("card"), None);
+        assert_eq!(drm_device_sort_key("renderD"), None);
+        assert_eq!(drm_device_sort_key("card0a"), None);
+        assert_eq!(drm_device_sort_key("card0-DP-1"), None);
+        assert_eq!(drm_device_sort_key("controlD64"), None);
+
+        // Virtual DRM target matching handles vgem/vkms variants case-insensitively.
+        assert!(is_virtual_drm_target(Path::new("../../../vgem")));
+        assert!(is_virtual_drm_target(Path::new("../../../VGEM")));
+        assert!(is_virtual_drm_target(Path::new("../../../vgem.0")));
+        assert!(is_virtual_drm_target(Path::new("../../../vkms")));
+        assert!(is_virtual_drm_target(Path::new("../../../vkms.0")));
+        assert!(is_virtual_drm_target(Path::new("../../../vkms-custom")));
+        assert!(!is_virtual_drm_target(Path::new("../../../0000:00:02.0")));
+        assert!(!is_virtual_drm_target(Path::new("../../../i915")));
+
+        // DRM GPU device detection recognizes accessible, non-virtual renderD<N>/card<N> nodes.
         let dri_dir = tempfile::tempdir().unwrap();
-        assert!(!dir_has_drm_gpu_device(&dri_dir.path().join("missing")));
-        assert!(!dir_has_drm_gpu_device(dri_dir.path()));
+        let sys_drm = tempfile::tempdir().unwrap();
+        assert!(!dir_has_drm_gpu_device(
+            &dri_dir.path().join("missing"),
+            sys_drm.path()
+        ));
+        assert!(!dir_has_drm_gpu_device(dri_dir.path(), sys_drm.path()));
         std::fs::write(dri_dir.path().join("by-path"), "").unwrap();
-        assert!(!dir_has_drm_gpu_device(dri_dir.path()));
-        std::fs::write(dri_dir.path().join("renderD128"), "").unwrap();
-        assert!(dir_has_drm_gpu_device(dri_dir.path()));
+        std::fs::write(dri_dir.path().join("card0-DP-1"), "").unwrap();
+        assert!(!dir_has_drm_gpu_device(dri_dir.path(), sys_drm.path()));
+
+        // Missing sysfs metadata fails open (e.g. minimal containers without /sys).
+        let card0_node = dri_dir.path().join("card0");
+        std::fs::write(&card0_node, "").unwrap();
+        assert!(dir_has_drm_gpu_device(
+            dri_dir.path(),
+            &sys_drm.path().join("absent")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            // Virtual software-only DRM devices (vgem/vkms) are excluded via `device`
+            // or `device/driver` symlinks in sysfs.
+            let card0_sys = sys_drm.path().join("card0");
+            std::fs::create_dir_all(&card0_sys).unwrap();
+            symlink("../../../vgem", card0_sys.join("device")).unwrap();
+            assert!(!dir_has_drm_gpu_device(dri_dir.path(), sys_drm.path()));
+
+            let card1_node = dri_dir.path().join("card1");
+            std::fs::write(&card1_node, "").unwrap();
+            let card1_dev_dir = sys_drm.path().join("card1").join("device");
+            std::fs::create_dir_all(&card1_dev_dir).unwrap();
+            symlink("../../../../bus/platform/drivers/vkms", card1_dev_dir.join("driver"))
+                .unwrap();
+            assert!(!dir_has_drm_gpu_device(dri_dir.path(), sys_drm.path()));
+
+            // A real PCI DRM node with read/write access counts as a hardware GPU.
+            let render_node = dri_dir.path().join("renderD128");
+            std::fs::write(&render_node, "").unwrap();
+            let render_sys = sys_drm.path().join("renderD128");
+            std::fs::create_dir_all(&render_sys).unwrap();
+            symlink("../../../0000:00:02.0", render_sys.join("device")).unwrap();
+            assert!(dir_has_drm_gpu_device(dri_dir.path(), sys_drm.path()));
+
+            // Unwritable nodes (e.g. missing render group membership) are rejected.
+            std::fs::set_permissions(&render_node, std::fs::Permissions::from_mode(0o444))
+                .unwrap();
+            if std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&render_node)
+                .is_err()
+            {
+                assert!(!dir_has_drm_gpu_device(dri_dir.path(), sys_drm.path()));
+            }
+            std::fs::set_permissions(&render_node, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+
+        // Software-GL fallback activates only when no usable DRM GPU is present and
+        // no explicit Mesa/Gallium override is configured.
+        let no_overrides = GlEnvOverrides::default();
+        assert!(should_force_software_gl(false, no_overrides));
+        assert!(!should_force_software_gl(true, no_overrides));
+        assert!(!should_force_software_gl(
+            false,
+            GlEnvOverrides {
+                libgl_always_software: true,
+                ..no_overrides
+            }
+        ));
+        assert!(!should_force_software_gl(
+            false,
+            GlEnvOverrides {
+                gallium_driver: true,
+                ..no_overrides
+            }
+        ));
+        assert!(!should_force_software_gl(
+            false,
+            GlEnvOverrides {
+                mesa_loader_driver_override: true,
+                ..no_overrides
+            }
+        ));
     }
 
     #[test]
