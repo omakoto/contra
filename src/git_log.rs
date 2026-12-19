@@ -128,6 +128,14 @@ impl GitLogStreamHandle {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_receiver(rx: Receiver<GitLogEvent>) -> Self {
+        Self {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl Drop for GitLogStreamHandle {
