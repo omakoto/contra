@@ -493,6 +493,46 @@ pub fn editor_row_height(ui: &Ui, font_id: &FontId) -> f32 {
     ui.fonts(|f| (f.row_height(font_id) + ROW_PAD_Y).ceil().max(12.0))
 }
 
+/// Drains all `Ctrl+Z` (undo) and `Ctrl+Shift+Z`/`Ctrl+Y` (redo) key presses in
+/// event order so rapid or held repeats are never collapsed into a single step.
+pub fn drain_undo_redo_shortcuts(ctx: &egui::Context) -> Vec<bool> {
+    const CMD: Modifiers = Modifiers::COMMAND;
+    const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    let mut actions = Vec::new();
+    ctx.input_mut(|i| {
+        i.events.retain(|event| {
+            let matched = match event {
+                Event::Key {
+                    key: Key::Z,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } if modifiers.matches_exact(CMD) => Some(false),
+                Event::Key {
+                    key: Key::Z,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } if modifiers.matches_exact(CMD_SHIFT) => Some(true),
+                Event::Key {
+                    key: Key::Y,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } if modifiers.matches_exact(CMD) => Some(true),
+                _ => None,
+            };
+            if let Some(is_redo) = matched {
+                actions.push(is_redo);
+                false
+            } else {
+                true
+            }
+        });
+    });
+    actions
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RowDecoration {
     pub bg: Option<Color32>,
@@ -970,6 +1010,30 @@ impl EditorPane {
     pub fn set_scroll_x(&mut self, value: f32) {
         self.scroll_x = value.max(0.0);
         self.scroll_dirty_x = true;
+    }
+
+    /// Replaces the entire buffer contents as a single undoable edit when `text`
+    /// (normalized to the buffer's line ending) differs from the current buffer.
+    /// Returns `true` if the buffer changed.
+    pub fn replace_content(&mut self, text: &str) -> bool {
+        if !self.is_editable() {
+            return false;
+        }
+        let Some(landing) = self.buf.replace_all_text(text, self.cursor, self.anchor) else {
+            return false;
+        };
+        self.cursor = landing;
+        self.anchor = None;
+        self.desired_col = None;
+        self.search_match = None;
+        self.estimated_max_cols = self
+            .buf
+            .estimate_max_line_cols(INITIAL_WIDTH_SAMPLE_LINES)
+            .max(40);
+        self.max_line_px = 0.0;
+        self.wrap_layout.sync_current(&self.buf);
+        self.pending_scroll_to_cursor = true;
+        true
     }
 
     pub fn apply_hunk(&mut self, range: Range<usize>, replacement: &str) -> bool {
@@ -3679,5 +3743,53 @@ mod tests {
             .commands
             .iter()
             .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "HELLO")));
+    }
+
+    #[test]
+    fn replace_content_is_undoable_normalizes_eols_and_updates_wrap_layout() {
+        let mappings = CompiledFiletypeMappings::default();
+        let mut pane = EditorPane::new("msg".into(), None, None, false, &mappings, ThemeId::Dark);
+        pane.set_buffer(
+            TextBuffer::from_str_content("first line\nsecond line\n"),
+            None,
+            &mappings,
+        );
+        pane.sync_wrap_layout(EditorViewOptions {
+            wrap_lines: true,
+            wrap_width: 10,
+            ..EditorViewOptions::default()
+        });
+        pane.move_cursor_to_pos(1, 6);
+
+        // Identical text (even with CRLF normalized to LF) is a no-op and adds no undo entry.
+        assert!(!pane.replace_content("first line\r\nsecond line\r\n"));
+        assert!(!pane.buf.can_undo());
+
+        // Replacing with shorter CRLF content normalizes EOLs, clamps cursor, updates wrap layout,
+        // and preserves the clamped cursor position on redo.
+        assert!(pane.replace_content("updated\r\n"));
+        assert_eq!(pane.buf.rope().to_string(), "updated\n");
+        assert!(pane.buf.can_undo());
+        // `"updated\n"` has line 0 ("updated") and empty line 1, so (1, 6) clamps to (1, 0).
+        let expected_clamped = Pos { line: 1, col: 0 };
+        assert_eq!(pane.cursor, expected_clamped);
+        assert_eq!(pane.total_visual_rows(), 2);
+
+        assert!(pane.undo());
+        assert_eq!(pane.buf.rope().to_string(), "first line\nsecond line\n");
+        assert_eq!(pane.cursor, Pos { line: 1, col: 6 });
+
+        assert!(pane.redo());
+        assert_eq!(pane.buf.rope().to_string(), "updated\n");
+        assert_eq!(pane.cursor, expected_clamped);
+
+        // Replacing with a long line recomputes wrapped visual row count immediately.
+        assert!(pane.replace_content("0123456789012345678901234\n"));
+        assert!(pane.total_visual_rows() >= 3);
+
+        // Read-only panes refuse content replacement.
+        pane.read_only = true;
+        assert!(!pane.replace_content("blocked\n"));
+        assert_eq!(pane.buf.rope().to_string(), "0123456789012345678901234\n");
     }
 }

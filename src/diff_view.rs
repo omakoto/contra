@@ -22,8 +22,9 @@ use crate::diff_engine::{
     InlineDiff, MoveDetectionMode, WhitespaceMode,
 };
 use crate::editor_pane::{
-    editor_row_height, gutter_width_for_lines, wrap_cols_for_pane_width, EditorContextAction,
-    EditorContextMenuState, EditorPane, EditorViewOptions, PaneRenderOutput, RowDecoration,
+    drain_undo_redo_shortcuts, editor_row_height, gutter_width_for_lines, wrap_cols_for_pane_width,
+    EditorContextAction, EditorContextMenuState, EditorPane, EditorViewOptions, PaneRenderOutput,
+    RowDecoration,
 };
 use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledTextFilters, TextFilterRule};
@@ -1696,7 +1697,7 @@ impl FileDiffTab {
         }
         if !self.bar_input_focused() {
             let mut changed = false;
-            for is_redo in drain_undo_redo_shortcuts(ui) {
+            for is_redo in drain_undo_redo_shortcuts(ui.ctx()) {
                 changed |= if is_redo {
                     self.redo_last()
                 } else {
@@ -5015,46 +5016,6 @@ fn mini_action_button(
     painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, palette.gutter_border), StrokeKind::Inside);
     paint_mini_button_icon(&painter, rect, icon, fg);
     resp.clicked()
-}
-
-/// Drains all `Ctrl+Z` (undo) and `Ctrl+Shift+Z`/`Ctrl+Y` (redo) key presses in
-/// event order so rapid or held repeats are never collapsed into a single step.
-fn drain_undo_redo_shortcuts(ui: &Ui) -> Vec<bool> {
-    const CMD: Modifiers = Modifiers::COMMAND;
-    const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
-    let mut actions = Vec::new();
-    ui.input_mut(|i| {
-        i.events.retain(|event| {
-            let matched = match event {
-                egui::Event::Key {
-                    key: Key::Z,
-                    modifiers,
-                    pressed: true,
-                    ..
-                } if modifiers.matches_exact(CMD) => Some(false),
-                egui::Event::Key {
-                    key: Key::Z,
-                    modifiers,
-                    pressed: true,
-                    ..
-                } if modifiers.matches_exact(CMD_SHIFT) => Some(true),
-                egui::Event::Key {
-                    key: Key::Y,
-                    modifiers,
-                    pressed: true,
-                    ..
-                } if modifiers.matches_exact(CMD) => Some(true),
-                _ => None,
-            };
-            if let Some(is_redo) = matched {
-                actions.push(is_redo);
-                false
-            } else {
-                true
-            }
-        });
-    });
-    actions
 }
 
 fn parse_positive_1based(s: &str) -> Option<usize> {

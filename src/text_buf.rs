@@ -503,6 +503,37 @@ impl TextBuffer {
         landing
     }
 
+    /// Replaces the entire buffer with `replacement` (normalized to this buffer's
+    /// line ending) as a single undoable edit whose redo cursor lands at the clamped
+    /// `cursor_before`. Returns `None` when the normalized text is unchanged.
+    pub fn replace_all_text(
+        &mut self,
+        replacement: &str,
+        cursor_before: Pos,
+        anchor_before: Option<Pos>,
+    ) -> Option<Pos> {
+        let normalized = self.normalize_text_eols(replacement);
+        if self.rope == normalized.as_str() {
+            return None;
+        }
+        let prev_rev = self.revision;
+        let len_chars = self.rope.len_chars();
+        self.replace_chars(
+            0..len_chars,
+            &normalized,
+            cursor_before,
+            anchor_before,
+            EditGroup::Discrete,
+        );
+        let landing = self.clamp_pos(cursor_before);
+        if self.revision != prev_rev {
+            if let Some(last) = self.undo.last_mut() {
+                last.cursor_after = landing;
+            }
+        }
+        Some(landing)
+    }
+
     pub fn undo(&mut self) -> Option<(Pos, Option<Pos>)> {
         let record = self.undo.pop()?;
         self.undo_bytes = self.undo_bytes.saturating_sub(record.byte_len());

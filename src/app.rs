@@ -19,7 +19,7 @@ use crate::filters::{
 };
 use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState};
 use crate::git_log::{spawn_git_log_stream, GitLogStreamHandle};
-use crate::git_log_view::{GitLogOpenDiff, GitLogTab};
+use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
 use crate::git_vcs::{
     find_repo_root, git_blob_spec, repo_relative_path, spawn_deferred_git_diff_scan,
     spawn_git_scan_with_notifier, GitDiffCliSpec, GitDiffRequest, GitEntry, GitScanResult, GitSide,
@@ -271,13 +271,13 @@ impl LaunchTarget {
                 }
                 if !p.is_dir() {
                     return Err(format!(
-                        "--show-git-log requires a Git repository directory: {}",
+                        "--git-log requires a Git repository directory: {}",
                         p.display()
                     ));
                 }
                 p
             }
-            _ => return Err("--show-git-log accepts at most one directory path.".into()),
+            _ => return Err("--git-log accepts at most one directory path.".into()),
         };
         let repo_root = find_repo_root(&target_dir)?;
         let subdir = repo_relative_path(&repo_root, &target_dir)
@@ -438,8 +438,169 @@ pub struct ContraApp {
     allow_close: bool,
     is_fullscreen: bool,
     is_maximized: bool,
+    custom_titlebar: bool,
     last_window_title: String,
     has_presented_first_frame: bool,
+}
+
+const WINDOW_RESIZE_EDGE_MARGIN: f32 = 4.0;
+const WINDOW_RESIZE_CORNER_MARGIN: f32 = 10.0;
+/// Top/right inset applied to unmaximized titlebar controls so the outer 3pt
+/// edge stays available for North/East/NorthEast resizing while `controls_rect`
+/// still protects the 3..4pt overlap against accidental `BeginResize` hits.
+const TITLEBAR_RESIZE_INSET: f32 = 3.0;
+const TITLEBAR_BUTTON_WIDTH: f32 = 34.0;
+const TITLEBAR_MIN_HEIGHT: f32 = 28.0;
+
+#[derive(Clone, Copy)]
+enum TitlebarControl {
+    Minimize,
+    Maximize { maximized: bool },
+    Close,
+}
+
+fn window_resize_direction(
+    rect: egui::Rect,
+    pos: egui::Pos2,
+) -> Option<egui::viewport::ResizeDirection> {
+    use egui::viewport::ResizeDirection;
+
+    if !rect.contains(pos)
+        || rect.width() <= 2.0 * WINDOW_RESIZE_EDGE_MARGIN
+        || rect.height() <= 2.0 * WINDOW_RESIZE_EDGE_MARGIN
+    {
+        return None;
+    }
+    let near_left = pos.x - rect.left() <= WINDOW_RESIZE_EDGE_MARGIN;
+    let near_right = rect.right() - pos.x <= WINDOW_RESIZE_EDGE_MARGIN;
+    let near_top = pos.y - rect.top() <= WINDOW_RESIZE_EDGE_MARGIN;
+    let near_bottom = rect.bottom() - pos.y <= WINDOW_RESIZE_EDGE_MARGIN;
+    if !(near_left || near_right || near_top || near_bottom) {
+        return None;
+    }
+
+    let left = near_left || ((near_top || near_bottom) && pos.x - rect.left() <= WINDOW_RESIZE_CORNER_MARGIN);
+    let right =
+        near_right || ((near_top || near_bottom) && rect.right() - pos.x <= WINDOW_RESIZE_CORNER_MARGIN);
+    let top = near_top || ((near_left || near_right) && pos.y - rect.top() <= WINDOW_RESIZE_CORNER_MARGIN);
+    let bottom = near_bottom
+        || ((near_left || near_right) && rect.bottom() - pos.y <= WINDOW_RESIZE_CORNER_MARGIN);
+
+    match (left, right, top, bottom) {
+        (true, false, true, false) => Some(ResizeDirection::NorthWest),
+        (false, true, true, false) => Some(ResizeDirection::NorthEast),
+        (true, false, false, true) => Some(ResizeDirection::SouthWest),
+        (false, true, false, true) => Some(ResizeDirection::SouthEast),
+        (true, false, false, false) => Some(ResizeDirection::West),
+        (false, true, false, false) => Some(ResizeDirection::East),
+        (false, false, true, false) => Some(ResizeDirection::North),
+        (false, false, false, true) => Some(ResizeDirection::South),
+        _ => None,
+    }
+}
+
+fn resize_cursor_icon(dir: egui::viewport::ResizeDirection) -> egui::CursorIcon {
+    use egui::viewport::ResizeDirection;
+
+    match dir {
+        ResizeDirection::North | ResizeDirection::South => egui::CursorIcon::ResizeVertical,
+        ResizeDirection::East | ResizeDirection::West => egui::CursorIcon::ResizeHorizontal,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => egui::CursorIcon::ResizeNwSe,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => egui::CursorIcon::ResizeNeSw,
+    }
+}
+
+fn paint_titlebar_control_button(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    control: TitlebarControl,
+    is_focused: bool,
+) -> egui::Response {
+    let (id_salt, tooltip) = match control {
+        TitlebarControl::Minimize => ("custom_title_bar_min", "Minimize"),
+        TitlebarControl::Maximize { maximized: true } => ("custom_title_bar_max", "Restore (Alt+X)"),
+        TitlebarControl::Maximize { maximized: false } => {
+            ("custom_title_bar_max", "Maximize (Alt+X)")
+        }
+        TitlebarControl::Close => ("custom_title_bar_close", "Close (Ctrl+Q)"),
+    };
+    let resp = ui
+        .interact(rect, egui::Id::new(id_salt), egui::Sense::click())
+        .on_hover_text(tooltip);
+
+    let visuals = ui.visuals();
+    let is_close = matches!(control, TitlebarControl::Close);
+    let bg = if resp.is_pointer_button_down_on() {
+        if is_close {
+            egui::Color32::from_rgb(190, 44, 44)
+        } else {
+            visuals.widgets.active.weak_bg_fill
+        }
+    } else if resp.hovered() {
+        if is_close {
+            egui::Color32::from_rgb(220, 62, 62)
+        } else {
+            visuals.widgets.hovered.weak_bg_fill
+        }
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    if bg != egui::Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 0.0, bg);
+    }
+
+    let icon_color = if is_close && (resp.hovered() || resp.is_pointer_button_down_on()) {
+        egui::Color32::WHITE
+    } else if is_focused || resp.hovered() {
+        visuals.strong_text_color()
+    } else {
+        visuals.weak_text_color()
+    };
+    let stroke = egui::Stroke::new(1.25_f32, icon_color);
+    let c = rect.center();
+    let painter = ui.painter();
+
+    match control {
+        TitlebarControl::Minimize => {
+            painter.line_segment(
+                [egui::pos2(c.x - 4.5, c.y + 1.0), egui::pos2(c.x + 4.5, c.y + 1.0)],
+                stroke,
+            );
+        }
+        TitlebarControl::Maximize { maximized: false } => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(c, egui::vec2(9.0, 9.0)),
+                0.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        }
+        TitlebarControl::Maximize { maximized: true } => {
+            let front = egui::Rect::from_center_size(
+                egui::pos2(c.x - 1.0, c.y + 1.0),
+                egui::vec2(7.0, 7.0),
+            );
+            painter.rect_stroke(front, 0.0, stroke, egui::StrokeKind::Middle);
+            let back = front.translate(egui::vec2(2.0, -2.0));
+            painter.line_segment([egui::pos2(back.left(), back.top()), back.right_top()], stroke);
+            painter.line_segment(
+                [back.right_top(), egui::pos2(back.right(), back.bottom())],
+                stroke,
+            );
+        }
+        TitlebarControl::Close => {
+            let r = 4.0;
+            painter.line_segment(
+                [egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - r, c.y + r), egui::pos2(c.x + r, c.y - r)],
+                stroke,
+            );
+        }
+    }
+    resp
 }
 
 impl ContraApp {
@@ -524,12 +685,18 @@ impl ContraApp {
             allow_close: false,
             is_fullscreen: false,
             is_maximized: false,
+            custom_titlebar: false,
             last_window_title: String::new(),
             has_presented_first_frame: false,
         };
         app.open_target_with_prefetch(ctx, initial, prefetch.work);
         app.last_window_title = app.active_window_title().to_owned();
         app
+    }
+
+    pub fn with_custom_titlebar(mut self, enabled: bool) -> Self {
+        self.custom_titlebar = enabled;
+        self
     }
 
     fn prefs_snapshot(&self) -> PrefsSnapshot {
@@ -1004,28 +1171,10 @@ impl ContraApp {
             }
             Some(WinAction::CloseTab) => self.request_close_tab(ctx, self.active),
             Some(WinAction::ToggleFullscreen) => {
-                let current = ctx
-                    .input(|i| i.viewport().fullscreen)
-                    .unwrap_or(self.is_fullscreen);
-                self.is_fullscreen = !current;
+                self.is_fullscreen = !self.is_fullscreen(ctx);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
             }
-            Some(WinAction::ToggleMaximize) => {
-                let current_fullscreen = ctx
-                    .input(|i| i.viewport().fullscreen)
-                    .unwrap_or(self.is_fullscreen);
-                if current_fullscreen {
-                    self.is_fullscreen = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                    self.is_maximized = true;
-                } else {
-                    let current = ctx
-                        .input(|i| i.viewport().maximized)
-                        .unwrap_or(self.is_maximized);
-                    self.is_maximized = !current;
-                }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
-            }
+            Some(WinAction::ToggleMaximize) => self.toggle_maximize(ctx),
             Some(WinAction::OpenShortcuts) => {
                 // Surrender background widget focus and dismiss any popup so typing
                 // cannot mutate a background editor behind Settings and Escape closes
@@ -1112,6 +1261,261 @@ impl ContraApp {
             self.active = self.tabs.len() - 1;
         }
         self.focus_active_file_tab();
+    }
+
+    fn is_fullscreen(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.viewport().fullscreen)
+            .unwrap_or(self.is_fullscreen)
+    }
+
+    fn is_maximized(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.viewport().maximized)
+            .unwrap_or(self.is_maximized)
+    }
+
+    fn toggle_maximize(&mut self, ctx: &egui::Context) {
+        if self.is_fullscreen(ctx) {
+            self.is_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.is_maximized = true;
+        } else {
+            self.is_maximized = !self.is_maximized(ctx);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+    }
+
+    /// Renders an in-app titlebar when native/winit window decorations are disabled
+    /// (e.g., on WSLg Wayland to avoid Weston 9's `wl_shm_pool.resize` crash).
+    /// Returns the bounding rectangle of the window-control buttons so resize edge
+    /// detection does not steal clicks from the Close/Maximize/Minimize buttons.
+    fn show_custom_title_bar(&mut self, ctx: &egui::Context) -> Option<egui::Rect> {
+        if self.is_fullscreen(ctx) {
+            return None;
+        }
+        let is_maximized = self.is_maximized(ctx);
+        let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let title = self.active_window_title().to_owned();
+        let bar_height = (ctx.style().spacing.interact_size.y + 6.0).max(TITLEBAR_MIN_HEIGHT);
+        let top_inset = if is_maximized {
+            0.0
+        } else {
+            TITLEBAR_RESIZE_INSET
+        };
+        let right_inset = if is_maximized {
+            0.0
+        } else {
+            TITLEBAR_RESIZE_INSET
+        };
+
+        let visuals = ctx.style().visuals.clone();
+        let bar_fill = visuals.panel_fill;
+        let sep_color = visuals.widgets.noninteractive.bg_stroke.color;
+        let title_color = if is_focused {
+            visuals.strong_text_color()
+        } else {
+            visuals.weak_text_color()
+        };
+
+        let mut want_minimize = false;
+        let mut want_toggle_maximize = false;
+        let mut want_close = false;
+        let mut want_start_drag = false;
+        let mut controls_rect = None;
+
+        TopBottomPanel::top("custom_title_bar")
+            .exact_height(bar_height)
+            .frame(
+                egui::Frame::NONE
+                    .fill(bar_fill)
+                    .stroke(egui::Stroke::NONE),
+            )
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                let full_rect = ui.max_rect();
+                ui.painter().hline(
+                    full_rect.x_range(),
+                    full_rect.bottom() - 0.5,
+                    egui::Stroke::new(1.0_f32, sep_color),
+                );
+
+                let controls_w = TITLEBAR_BUTTON_WIDTH * 3.0;
+                let btn_rect = egui::Rect::from_min_max(
+                    egui::pos2(
+                        (full_rect.right() - right_inset - controls_w).max(full_rect.left()),
+                        full_rect.top() + top_inset,
+                    ),
+                    egui::pos2(full_rect.right() - right_inset, full_rect.bottom() - 1.0),
+                );
+                controls_rect = Some(btn_rect);
+
+                // Leave the outer resize margin free on unmaximized windows so dragging
+                // the top/left border starts a compositor resize instead of a window move.
+                let drag_min_x = full_rect.left()
+                    + if is_maximized {
+                        0.0
+                    } else {
+                        WINDOW_RESIZE_EDGE_MARGIN
+                    };
+                let drag_min_y = full_rect.top()
+                    + if is_maximized {
+                        0.0
+                    } else {
+                        WINDOW_RESIZE_EDGE_MARGIN
+                    };
+                let drag_rect = egui::Rect::from_min_max(
+                    egui::pos2(drag_min_x, drag_min_y),
+                    egui::pos2(btn_rect.left().max(drag_min_x), full_rect.bottom() - 1.0),
+                );
+                let drag_resp = ui.interact(
+                    drag_rect,
+                    egui::Id::new("custom_title_bar_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag_resp.double_clicked_by(egui::PointerButton::Primary) {
+                    want_toggle_maximize = true;
+                } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    want_start_drag = true;
+                }
+
+                // Paint app icon and ellipsized window title inside the left portion of the bar.
+                let title_area = egui::Rect::from_min_max(
+                    egui::pos2(full_rect.left() + 8.0, full_rect.top()),
+                    egui::pos2(
+                        (btn_rect.left() - 6.0).max(full_rect.left() + 8.0),
+                        full_rect.bottom() - 1.0,
+                    ),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(title_area), |ui| {
+                    ui.set_clip_rect(title_area.intersect(ui.clip_rect()));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let _ = crate::icon::show_app_icon(ui, 16.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(&title).color(title_color))
+                                .truncate()
+                                .selectable(false),
+                        );
+                    });
+                });
+
+                // Paint Minimize, Maximize/Restore, and Close controls on the right.
+                let btn_h = btn_rect.height().max(1.0);
+                let min_rect = egui::Rect::from_min_size(
+                    btn_rect.min,
+                    egui::vec2(TITLEBAR_BUTTON_WIDTH, btn_h),
+                );
+                let max_rect = egui::Rect::from_min_size(
+                    egui::pos2(min_rect.right(), btn_rect.top()),
+                    egui::vec2(TITLEBAR_BUTTON_WIDTH, btn_h),
+                );
+                let close_rect = egui::Rect::from_min_size(
+                    egui::pos2(max_rect.right(), btn_rect.top()),
+                    egui::vec2(TITLEBAR_BUTTON_WIDTH, btn_h),
+                );
+                if paint_titlebar_control_button(
+                    ui,
+                    min_rect,
+                    TitlebarControl::Minimize,
+                    is_focused,
+                )
+                .clicked()
+                {
+                    want_minimize = true;
+                }
+                if paint_titlebar_control_button(
+                    ui,
+                    max_rect,
+                    TitlebarControl::Maximize {
+                        maximized: is_maximized,
+                    },
+                    is_focused,
+                )
+                .clicked()
+                {
+                    want_toggle_maximize = true;
+                }
+                if paint_titlebar_control_button(
+                    ui,
+                    close_rect,
+                    TitlebarControl::Close,
+                    is_focused,
+                )
+                .clicked()
+                {
+                    want_close = true;
+                }
+            });
+
+        if !self.allow_close {
+            if want_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if want_minimize {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            } else if want_toggle_maximize {
+                self.toggle_maximize(ctx);
+            } else if want_start_drag {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
+        controls_rect
+    }
+
+    /// Handles outer-edge resize cursors, `ViewportCommand::BeginResize`, and a
+    /// subtle 1px frame outline when using the in-app borderless window chrome.
+    fn handle_window_resize_borders(
+        &self,
+        ctx: &egui::Context,
+        controls_rect: Option<egui::Rect>,
+    ) {
+        if self.is_maximized(ctx) || self.is_fullscreen(ctx) {
+            return;
+        }
+
+        let screen_rect = ctx.screen_rect();
+        let border_color = ctx.style().visuals.widgets.noninteractive.bg_stroke.color;
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("custom_window_border"),
+        ));
+        painter.rect_stroke(
+            screen_rect,
+            0.0,
+            egui::Stroke::new(1.0_f32, border_color),
+            egui::StrokeKind::Inside,
+        );
+
+        let (hover_pos, any_down, primary_pressed) = ctx.input(|i| {
+            (
+                i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()),
+                i.pointer.any_down(),
+                i.pointer.primary_pressed(),
+            )
+        });
+        // Do not hijack an in-progress drag (e.g., text selection or scrollbar drag)
+        // that started inside the window and crossed near an edge.
+        if any_down && !primary_pressed {
+            return;
+        }
+        let Some(pos) = hover_pos else {
+            return;
+        };
+        if controls_rect.is_some_and(|r| r.contains(pos)) {
+            return;
+        }
+        // Do not intercept pointer hovers/clicks over floating modals or popups
+        // whose edges touch the viewport border.
+        if ctx
+            .layer_id_at(pos)
+            .is_some_and(|id| id.order > egui::Order::Background)
+        {
+            return;
+        }
+        if let Some(dir) = window_resize_direction(screen_rect, pos) {
+            ctx.set_cursor_icon(resize_cursor_icon(dir));
+            if primary_pressed && !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        }
     }
 
     fn show_tab_bar(&mut self, ctx: &egui::Context) {
@@ -1339,6 +1743,11 @@ impl ContraApp {
         let prefs_before = self.prefs_snapshot();
         self.capture_window_size(ctx);
 
+        let titlebar_controls_rect = if self.custom_titlebar {
+            self.show_custom_title_bar(ctx)
+        } else {
+            None
+        };
         self.show_tab_bar(ctx);
         // Re-evaluate after the tab bar so clicking a dirty tab's close button hides
         // the Settings dialog in the same frame the confirmation window opens.
@@ -1441,7 +1850,6 @@ impl ContraApp {
                                 &palette,
                                 self.settings.tree_font_size,
                                 &mut self.settings.git_log_preview_height,
-                                &external_editor,
                                 tab_shortcuts_enabled,
                             );
                             if log_tab.take_repo_changed() {
@@ -1599,10 +2007,17 @@ impl ContraApp {
                     Tab::DirDiff(dir_tab) => dir_tab.show_modal(ctx, &palette),
                     Tab::GitVcs(vcs_tab) => vcs_tab.show_modal(ctx, &palette),
                     Tab::GitLog(log_tab) => {
+                        let amend_editor_cfg = AmendEditorConfig {
+                            font_size: self.settings.font_size,
+                            font_generation: self.font_generation,
+                            view_opts: editor_view_opts,
+                            wrap_to_window: self.settings.wrap_to_window,
+                        };
                         log_tab.show_modal(
                             ctx,
                             &palette,
                             self.settings.tree_font_size,
+                            amend_editor_cfg,
                             &external_editor,
                         );
                         if log_tab.take_repo_changed() {
@@ -1618,6 +2033,9 @@ impl ContraApp {
             self.handle_zoom_shortcuts(ctx);
         }
         self.sync_window_title(ctx);
+        if self.custom_titlebar {
+            self.handle_window_resize_borders(ctx, titlebar_controls_rect);
+        }
     }
 }
 
@@ -3274,5 +3692,268 @@ mod tests {
         app.pending_quit = true;
         run_frame(&mut app, vec![key_evt(cmd_shift, Key::Slash)]);
         assert!(!app.settings_dialog.open);
+    }
+
+    #[test]
+    fn custom_titlebar_handles_window_controls_drag_and_resize_edges() {
+        use egui::viewport::ResizeDirection;
+
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        assert_eq!(window_resize_direction(rect, egui::pos2(400.0, 300.0)), None);
+        assert_eq!(window_resize_direction(rect, egui::pos2(-1.0, 300.0)), None);
+        assert_eq!(
+            window_resize_direction(rect, egui::pos2(2.0, 2.0)),
+            Some(ResizeDirection::NorthWest)
+        );
+        assert_eq!(
+            window_resize_direction(rect, egui::pos2(798.0, 2.0)),
+            Some(ResizeDirection::NorthEast)
+        );
+        assert_eq!(
+            window_resize_direction(rect, egui::pos2(2.0, 598.0)),
+            Some(ResizeDirection::SouthWest)
+        );
+        assert_eq!(
+            window_resize_direction(rect, egui::pos2(798.0, 598.0)),
+            Some(ResizeDirection::SouthEast)
+        );
+        assert_eq!(
+            window_resize_direction(rect, egui::pos2(400.0, 2.0)),
+            Some(ResizeDirection::North)
+        );
+        assert_eq!(
+            window_resize_direction(rect, egui::pos2(400.0, 598.0)),
+            Some(ResizeDirection::South)
+        );
+        assert_eq!(
+            window_resize_direction(rect, egui::pos2(2.0, 300.0)),
+            Some(ResizeDirection::West)
+        );
+        assert_eq!(
+            window_resize_direction(rect, egui::pos2(798.0, 300.0)),
+            Some(ResizeDirection::East)
+        );
+
+        let ctx = egui::Context::default();
+        let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0)
+            .with_custom_titlebar(true);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let sim_time = std::cell::Cell::new(1.0_f64);
+        let run_events = |app: &mut ContraApp, events: Vec<egui::Event>| {
+            let t = sim_time.get();
+            sim_time.set(t + 0.02);
+            ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.update_ui(ctx),
+            )
+        };
+        let click_at = |app: &mut ContraApp, pos: egui::Pos2| -> Vec<egui::ViewportCommand> {
+            let _ = run_events(app, vec![egui::Event::PointerMoved(pos)]);
+            let press_out = run_events(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            let release_out = run_events(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            let mut cmds = root_viewport_cmds(&press_out).to_vec();
+            cmds.extend_from_slice(root_viewport_cmds(&release_out));
+            cmds
+        };
+
+        // Initial layout frame.
+        let _ = run_events(&mut app, vec![]);
+
+        // Clicking Close in the 3..4pt overlap zone inside `controls_rect` sends Close,
+        // NOT BeginResize (testing both press and release frames).
+        let close_overlap_pos = egui::pos2(800.0 - 3.5, 3.5);
+        let close_cmds = click_at(&mut app, close_overlap_pos);
+        assert!(close_cmds.contains(&egui::ViewportCommand::Close));
+        assert!(!close_cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+
+        // Clicking Maximize toggles maximized state, sends Maximized(true), and disables edge resize.
+        sim_time.set(sim_time.get() + 1.0);
+        let max_pos = egui::pos2(800.0 - TITLEBAR_RESIZE_INSET - TITLEBAR_BUTTON_WIDTH * 1.5, 14.0);
+        let max_cmds = click_at(&mut app, max_pos);
+        assert!(max_cmds.contains(&egui::ViewportCommand::Maximized(true)));
+        assert!(app.is_maximized);
+
+        let corner = egui::pos2(798.0, 598.0);
+        let _ = run_events(&mut app, vec![egui::Event::PointerMoved(corner)]);
+        let max_resize_out = run_events(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(corner),
+                egui::Event::PointerButton {
+                    pos: corner,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!root_viewport_cmds(&max_resize_out)
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+        let _ = run_events(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: corner,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+
+        // Clicking Minimize sends Minimized(true).
+        sim_time.set(sim_time.get() + 1.0);
+        let min_pos = egui::pos2(800.0 - TITLEBAR_BUTTON_WIDTH * 2.5, 14.0);
+        let min_cmds = click_at(&mut app, min_pos);
+        assert!(min_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+
+        // Restore unmaximized state so edge resize is active, then press bottom-right corner.
+        sim_time.set(sim_time.get() + 1.0);
+        let _ = click_at(&mut app, egui::pos2(800.0 - TITLEBAR_BUTTON_WIDTH * 1.5, 14.0));
+        assert!(!app.is_maximized);
+        sim_time.set(sim_time.get() + 1.0);
+        let _ = run_events(&mut app, vec![egui::Event::PointerMoved(corner)]);
+        let resize_out = run_events(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(corner),
+                egui::Event::PointerButton {
+                    pos: corner,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(root_viewport_cmds(&resize_out)
+            .contains(&egui::ViewportCommand::BeginResize(ResizeDirection::SouthEast)));
+        let _ = run_events(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: corner,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+
+        // Double-clicking the titlebar with the primary button toggles maximize.
+        sim_time.set(sim_time.get() + 1.0);
+        let dbl_pos = egui::pos2(240.0, 14.0);
+        let _ = click_at(&mut app, dbl_pos);
+        let dbl_cmds = click_at(&mut app, dbl_pos);
+        assert!(dbl_cmds.contains(&egui::ViewportCommand::Maximized(true)));
+        assert!(app.is_maximized);
+        sim_time.set(sim_time.get() + 1.0);
+        let _ = click_at(&mut app, egui::pos2(800.0 - TITLEBAR_BUTTON_WIDTH * 1.5, 14.0));
+        assert!(!app.is_maximized);
+
+        // Fullscreen hides the custom titlebar (clicking where Close sat emits nothing).
+        sim_time.set(sim_time.get() + 1.0);
+        app.is_fullscreen = true;
+        let _ = run_events(&mut app, vec![]);
+        let fs_cmds = click_at(&mut app, close_overlap_pos);
+        assert!(!fs_cmds.contains(&egui::ViewportCommand::Close));
+        app.is_fullscreen = false;
+        let _ = run_events(&mut app, vec![]);
+
+        // A floating modal touching the viewport edge prevents outer BeginResize hijacking.
+        sim_time.set(sim_time.get() + 1.0);
+        let modal_edge_pos = egui::pos2(2.0, 300.0);
+        let run_with_edge_modal = |app: &mut ContraApp, events: Vec<egui::Event>| {
+            let t = sim_time.get();
+            sim_time.set(t + 0.02);
+            ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    Window::new("Edge Modal")
+                        .fixed_pos(egui::pos2(0.0, 260.0))
+                        .fixed_size(egui::vec2(200.0, 120.0))
+                        .show(ctx, |ui| {
+                            ui.label("modal");
+                        });
+                    app.update_ui(ctx);
+                },
+            )
+        };
+        // First frame registers the modal's Order::Middle layer bounds; second frame presses it.
+        let _ = run_with_edge_modal(&mut app, vec![egui::Event::PointerMoved(modal_edge_pos)]);
+        let modal_press_out = run_with_edge_modal(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(modal_edge_pos),
+                egui::Event::PointerButton {
+                    pos: modal_edge_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!root_viewport_cmds(&modal_press_out)
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+        let _ = run_events(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: modal_edge_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+
+        // Dragging on the titlebar sends StartDrag.
+        sim_time.set(sim_time.get() + 1.0);
+        let drag_start = egui::pos2(200.0, 14.0);
+        let drag_end = egui::pos2(215.0, 14.0);
+        let _ = run_events(&mut app, vec![egui::Event::PointerMoved(drag_start)]);
+        let _ = run_events(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let drag_out = run_events(&mut app, vec![egui::Event::PointerMoved(drag_end)]);
+        assert!(root_viewport_cmds(&drag_out).contains(&egui::ViewportCommand::StartDrag));
     }
 }
