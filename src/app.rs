@@ -61,7 +61,8 @@ pub enum LaunchTarget {
         repo_root: PathBuf,
         rel_path: PathBuf,
         abs_path: PathBuf,
-        label: Option<String>,
+        left_label: Option<String>,
+        right_label: Option<String>,
     },
 }
 
@@ -131,10 +132,16 @@ impl StartupPrefetch {
                 repo_root,
                 rel_path,
                 abs_path,
-                label,
+                left_label,
+                right_label,
             } => {
-                let (title, specs) =
-                    build_git_file_pane_specs(repo_root, rel_path, abs_path, label.as_deref());
+                let (title, specs) = build_git_file_pane_specs(
+                    repo_root,
+                    rel_path,
+                    abs_path,
+                    left_label.as_deref(),
+                    right_label.as_deref(),
+                );
                 let load = prefetch_file_load(notifier.clone(), &specs);
                 PrefetchedTargetWork::FileLoad {
                     title,
@@ -227,7 +234,29 @@ impl LaunchTarget {
 
     fn reject_file_diff_options(labels: &[String], output: Option<&PathBuf>) -> Result<(), String> {
         if !labels.is_empty() || output.is_some() {
-            return Err("-L/--label and -o/--output require file paths.".into());
+            return Err("-L/--label and -o/--output require file comparison paths.".into());
+        }
+        Ok(())
+    }
+
+    fn validate_file_diff_options(
+        pane_count: usize,
+        labels: &[String],
+        output: Option<&PathBuf>,
+    ) -> Result<(), String> {
+        if labels.len() > pane_count {
+            return Err(format!(
+                "Too many -L/--label options ({} given for {pane_count} panes).",
+                labels.len()
+            ));
+        }
+        if let Some(out) = output {
+            if out.as_os_str().is_empty() {
+                return Err("Output path must not be empty.".into());
+            }
+            if out.is_dir() {
+                return Err(format!("Output path is a directory: {}", out.display()));
+            }
         }
         Ok(())
     }
@@ -265,13 +294,32 @@ impl LaunchTarget {
                     Self::reject_file_diff_options(&labels, output.as_ref())?;
                     Self::git_log_for_dir(&p)
                 } else {
+                    if output.is_some() {
+                        return Err(
+                            "-o/--output is only supported when comparing 2 or 3 files.".into(),
+                        );
+                    }
+                    if labels.len() > 2 {
+                        return Err(format!(
+                            "Too many -L/--label options ({} given for 2 panes).",
+                            labels.len()
+                        ));
+                    }
+                    let mut label_iter = labels.into_iter();
+                    let (left_label, right_label) = match (label_iter.next(), label_iter.next()) {
+                        (None, None) => (None, None),
+                        (Some(only), None) => (None, Some(only)),
+                        (Some(left), Some(right)) => (Some(left), Some(right)),
+                        (None, Some(_)) => unreachable!(),
+                    };
                     let repo_root = find_repo_root(&p)?;
                     let rel_path = repo_relative_path(&repo_root, &p)?;
                     Ok(Self::GitFile {
                         repo_root,
                         rel_path,
                         abs_path: p,
-                        label: labels.into_iter().next(),
+                        left_label,
+                        right_label,
                     })
                 }
             }
@@ -279,15 +327,21 @@ impl LaunchTarget {
                 let a = &paths[0];
                 let b = &paths[1];
                 match (a.is_dir(), b.is_dir()) {
-                    (true, true) => Ok(Self::Dirs {
-                        left: paths[0].clone(),
-                        right: paths[1].clone(),
-                    }),
-                    (false, false) => Ok(Self::Files {
-                        paths,
-                        labels,
-                        output,
-                    }),
+                    (true, true) => {
+                        Self::reject_file_diff_options(&labels, output.as_ref())?;
+                        Ok(Self::Dirs {
+                            left: paths[0].clone(),
+                            right: paths[1].clone(),
+                        })
+                    }
+                    (false, false) => {
+                        Self::validate_file_diff_options(2, &labels, output.as_ref())?;
+                        Ok(Self::Files {
+                            paths,
+                            labels,
+                            output,
+                        })
+                    }
                     _ => Err("Cannot compare a directory with a regular file.".into()),
                 }
             }
@@ -295,6 +349,7 @@ impl LaunchTarget {
                 if paths.iter().any(|p| p.is_dir()) {
                     return Err("3-way comparison is supported for files only.".into());
                 }
+                Self::validate_file_diff_options(3, &labels, output.as_ref())?;
                 Ok(Self::Files {
                     paths,
                     labels,
@@ -371,6 +426,22 @@ impl Tab {
 
     fn has_unsaved_amend_draft(&self) -> bool {
         matches!(self, Self::GitLog(tab) if tab.has_unsaved_changes())
+    }
+
+    fn has_active_mutation(&self) -> bool {
+        match self {
+            Self::GitLog(tab) => tab.is_mutating(),
+            Self::GitVcs(tab) => tab.is_mutating(),
+            _ => false,
+        }
+    }
+
+    fn notify_close_blocked_by_mutation(&mut self) {
+        match self {
+            Self::GitLog(tab) => tab.notify_close_blocked_by_mutation(),
+            Self::GitVcs(tab) => tab.notify_close_blocked_by_mutation(),
+            _ => {}
+        }
     }
 }
 
@@ -1057,12 +1128,18 @@ impl ContraApp {
                     repo_root,
                     rel_path,
                     abs_path,
-                    label,
+                    left_label,
+                    right_label,
                 },
                 _,
             ) => {
-                let (title, specs) =
-                    build_git_file_pane_specs(&repo_root, &rel_path, &abs_path, label.as_deref());
+                let (title, specs) = build_git_file_pane_specs(
+                    &repo_root,
+                    &rel_path,
+                    &abs_path,
+                    left_label.as_deref(),
+                    right_label.as_deref(),
+                );
                 let tab = self.new_file_diff_tab(ctx, id, title, specs);
                 self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, true);
             }
@@ -1130,11 +1207,30 @@ impl ContraApp {
         }
     }
 
+    /// Drains completed background Git mutation channels across all tabs (including
+    /// inactive ones) so finished operations never block tab or window close checks.
+    fn poll_tab_mutations(&mut self, ctx: &egui::Context) {
+        for entry in &mut self.tabs {
+            match &mut entry.kind {
+                Tab::GitLog(log_tab) => log_tab.poll_mutation(ctx),
+                Tab::GitVcs(vcs_tab) => vcs_tab.poll_action(ctx),
+                _ => {}
+            }
+        }
+    }
+
     fn request_close_tab(&mut self, ctx: &egui::Context, index: usize) {
         if self.allow_close {
             return;
         }
+        self.poll_tab_mutations(ctx);
         if let Some(entry) = self.tabs.get_mut(index) {
+            if entry.kind.has_active_mutation() {
+                entry.kind.notify_close_blocked_by_mutation();
+                self.active = index;
+                ctx.request_repaint();
+                return;
+            }
             if let Tab::GitLog(log_tab) = &mut entry.kind {
                 log_tab.sync_external_amend_file();
             }
@@ -1801,10 +1897,18 @@ fn show_confirm_dialog(
 impl ContraApp {
     fn update_ui(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            self.sync_external_amend_files();
-            if self.tabs.iter().any(|t| t.kind.has_unsaved()) {
+            self.poll_tab_mutations(ctx);
+            if let Some(idx) = self.tabs.iter().position(|t| t.kind.has_active_mutation()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.pending_quit = true;
+                self.active = idx;
+                self.tabs[idx].kind.notify_close_blocked_by_mutation();
+                ctx.request_repaint();
+            } else {
+                self.sync_external_amend_files();
+                if self.tabs.iter().any(|t| t.kind.has_unsaved()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.pending_quit = true;
+                }
             }
         }
 
@@ -2353,15 +2457,19 @@ fn build_git_file_pane_specs(
     repo_root: &Path,
     rel_path: &Path,
     abs_path: &Path,
-    label: Option<&str>,
+    left_label: Option<&str>,
+    right_label: Option<&str>,
 ) -> (String, Vec<PaneSpec>) {
     let rel_display = rel_path.display().to_string();
-    let right_label = label
+    let left_label = left_label
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("HEAD:{rel_display}"));
+    let right_label = right_label
         .map(str::to_owned)
         .unwrap_or_else(|| rel_display.clone());
     let specs = vec![
         PaneSpec {
-            label: format!("HEAD:{rel_display}"),
+            label: left_label,
             path: None,
             save_path: None,
             source: PaneSource::GitBlob {
@@ -3104,7 +3212,8 @@ mod tests {
                 repo_root: PathBuf::from("/home/omakoto"),
                 rel_path: PathBuf::from("notes.txt"),
                 abs_path: PathBuf::from("/home/omakoto/notes.txt"),
-                label: None,
+                left_label: None,
+                right_label: None,
             }
             .window_title_with_env(Some(cwd), Some(home)),
             "contra [~]"
@@ -4359,15 +4468,61 @@ mod tests {
                 repo_root,
                 rel_path,
                 abs_path,
-                label,
+                left_label,
+                right_label,
             } => {
                 assert_eq!(repo_root, canon_root);
                 assert_eq!(rel_path, PathBuf::from("src/nested/a.rs"));
                 assert_eq!(abs_path, file_a);
-                assert_eq!(label.as_deref(), Some("Worktree"));
+                assert_eq!(left_label, None);
+                assert_eq!(right_label.as_deref(), Some("Worktree"));
             }
             other => panic!("expected GitFile for single file arg, got {other:?}"),
         }
+
+        // Two positional `-L` labels map to left (HEAD) and right (Worktree) panes,
+        // while `-o` or >2 labels on a single-file Git diff are rejected.
+        match LaunchTarget::from_cli_with_cwd(
+            vec![file_a.clone()],
+            vec!["HEAD-custom".into(), "WT-custom".into()],
+            None,
+            None,
+        )
+        .unwrap()
+        {
+            LaunchTarget::GitFile {
+                left_label,
+                right_label,
+                ..
+            } => {
+                assert_eq!(left_label.as_deref(), Some("HEAD-custom"));
+                assert_eq!(right_label.as_deref(), Some("WT-custom"));
+                let (_, specs) = build_git_file_pane_specs(
+                    &canon_root,
+                    Path::new("src/nested/a.rs"),
+                    &file_a,
+                    left_label.as_deref(),
+                    right_label.as_deref(),
+                );
+                assert_eq!(specs[0].label, "HEAD-custom");
+                assert_eq!(specs[1].label, "WT-custom");
+            }
+            other => panic!("expected GitFile, got {other:?}"),
+        }
+        assert!(LaunchTarget::from_cli_with_cwd(
+            vec![file_a.clone()],
+            vec![],
+            Some(file_b.clone()),
+            None,
+        )
+        .is_err());
+        assert!(LaunchTarget::from_cli_with_cwd(
+            vec![file_a.clone()],
+            vec!["1".into(), "2".into(), "3".into()],
+            None,
+            None,
+        )
+        .is_err());
 
         // Direct Git Log helper rejects non-directory paths.
         assert!(LaunchTarget::git_log_for_dir(&file_a).is_err());
@@ -4393,6 +4548,28 @@ mod tests {
             .unwrap(),
             LaunchTarget::Dirs { .. }
         ));
+        // 2-dir mode rejects `-L` and `-o`, and file comparisons reject directory `-o` targets.
+        assert!(LaunchTarget::from_cli_with_cwd(
+            vec![subdir.clone(), other_dir.clone()],
+            vec!["L".into()],
+            None,
+            Some(&subdir),
+        )
+        .is_err());
+        assert!(LaunchTarget::from_cli_with_cwd(
+            vec![subdir.clone(), other_dir.clone()],
+            vec![],
+            Some(file_a.clone()),
+            Some(&subdir),
+        )
+        .is_err());
+        assert!(LaunchTarget::from_cli_with_cwd(
+            vec![file_a.clone(), file_b.clone()],
+            vec![],
+            Some(other_dir.clone()),
+            Some(&subdir),
+        )
+        .is_err());
         assert!(matches!(
             LaunchTarget::from_cli_with_cwd(
                 vec![file_a.clone(), file_b.clone(), file_c.clone()],
@@ -4410,5 +4587,68 @@ mod tests {
             repo_relative_path(&canon_root, &canon_sub).unwrap(),
             PathBuf::from("src/nested")
         );
+    }
+
+    #[test]
+    fn active_git_mutation_blocks_tab_and_window_close_until_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ContraApp::new(
+            &ctx,
+            LaunchTarget::GitLog {
+                repo_root: dir.path().to_path_buf(),
+                subdir: None,
+            },
+            test_loaded_settings(),
+            1.0,
+        );
+        let tx = match &mut app.tabs[0].kind {
+            Tab::GitLog(log_tab) => log_tab.start_test_in_flight_mutation(),
+            other => panic!("expected GitLog tab, got {:?}", other.title()),
+        };
+
+        // Attempting to close the tab while mutating keeps the tab open and allow_close false.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.request_close_tab(ctx, 0);
+        });
+        assert_eq!(app.tabs.len(), 1);
+        assert!(!app.allow_close);
+
+        // OS window close (`ViewportEvent::Close`) is cancelled with `ViewportCommand::CancelClose`.
+        let mut close_input = egui::RawInput::default();
+        close_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let close_out = ctx.run(close_input, |ctx| {
+            app.update_ui(ctx);
+        });
+        let cmds = &close_out
+            .platform_output
+            .commands;
+        let _ = cmds;
+        let vp_cmds = &close_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .commands;
+        assert!(vp_cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!app.allow_close);
+        assert!(!app.pending_quit);
+
+        // Once the mutation finishes cleanly, closing succeeds immediately without an intermediate UI frame.
+        tx.send(crate::git_log::GitLogMutationEvent::Finished(
+            crate::git_log::GitLogMutationOutcome::Succeeded {
+                summary: "done".into(),
+                has_warnings: false,
+            },
+        ))
+        .unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.request_close_tab(ctx, 0);
+        });
+        assert!(app.allow_close);
     }
 }

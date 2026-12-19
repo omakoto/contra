@@ -47,6 +47,21 @@ const OPTIONS_WITH_ARGS: &[&str] = &[
     "--max-depth",
 ];
 
+/// Classifies a short `git diff` option that terminates a short-flag cluster by
+/// consuming any remaining attached characters (`-Sfoo`, `-C50%`), returning
+/// `Some(true)` when no characters follow in the cluster and the next CLI token is
+/// consumed as its value, `Some(false)` when its argument is optional/attached, or
+/// `None` for regular boolean short flags.
+fn short_flag_cluster_tail_consumes_next(ch: char, remaining: &str) -> Option<bool> {
+    if matches!(ch, 'S' | 'G' | 'O' | 'I' | 'l') {
+        Some(remaining.is_empty())
+    } else if matches!(ch, 'M' | 'C' | 'B') {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Scans a single-dash short option token (such as `-w`, `-C50%`, `-wSfoo`, or `-wS`),
 /// rejecting unsupported format/side-changing flags and returning `Ok(true)` when the
 /// trailing short option requires a separate following CLI token as its argument.
@@ -73,17 +88,32 @@ fn scan_short_flag_cluster(s: &str) -> Result<bool, String> {
                 "git diff flag {label} changes compared diff sides and is not supported in contra."
             ));
         }
-        if matches!(ch, 'S' | 'G' | 'O' | 'I' | 'l') {
-            // Remaining characters in this token form the attached argument; if none
-            // follow, the next CLI token is consumed as the argument.
-            return Ok(chars.as_str().is_empty());
-        }
-        if matches!(ch, 'M' | 'C' | 'B') {
-            // Optional similarity thresholds are always attached (`-C50%`, `-M90%`).
-            return Ok(false);
+        if let Some(consumes_next) = short_flag_cluster_tail_consumes_next(ch, chars.as_str()) {
+            return Ok(consumes_next);
         }
     }
     Ok(false)
+}
+
+/// Returns `true` when `arg` is a `git diff` option that consumes the next CLI token
+/// as its value (either a long option in `OPTIONS_WITH_ARGS` or a short option cluster
+/// ending in an unattached `-S`, `-G`, `-O`, `-I`, or `-l`).
+pub(crate) fn git_diff_arg_consumes_next(arg: &OsStr) -> bool {
+    let lossy = arg.to_string_lossy();
+    let s = lossy.as_ref();
+    if !s.starts_with('-') || s == "-" || s == "--" {
+        return false;
+    }
+    if s.starts_with("--") {
+        return OPTIONS_WITH_ARGS.contains(&s);
+    }
+    let mut chars = s[1..].chars();
+    while let Some(ch) = chars.next() {
+        if let Some(consumes_next) = short_flag_cluster_tail_consumes_next(ch, chars.as_str()) {
+            return consumes_next;
+        }
+    }
+    false
 }
 
 /// Rejects `git diff` flags that alter `--raw -z` framing, redirect output,
@@ -100,7 +130,7 @@ fn validate_git_diff_args(args: &[OsString]) -> Result<(), String> {
         if s.starts_with('-') && s != "-" {
             if s == "--relative" || s.starts_with("--relative=") {
                 return Err(format!(
-                    "git diff flag '{s}' is not supported in contra (pass a pathspec such as '.' or '-- -- <path>' to scope to a subdirectory)."
+                    "git diff flag '{s}' is not supported in contra (pass a pathspec such as '.' or '-- <path>' to scope to a subdirectory)."
                 ));
             }
             if matches!(
@@ -1505,7 +1535,7 @@ fn resolve_header_summary(request: &GitDiffRequest) -> Option<String> {
         _ => None,
     }?;
     let output = git_command(&request.repo_root)
-        .args(["log", "-1", "--format=%h %s", target_rev])
+        .args(["log", "-1", "--no-show-signature", "--format=%h %s", target_rev, "--"])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -2171,6 +2201,8 @@ pub fn find_local_lfs_object(
 
 struct TrackedProcess {
     pid: u32,
+    #[cfg(unix)]
+    soft_signaled_at: Option<Instant>,
     terminated: bool,
     #[cfg(windows)]
     killer: Option<Child>,
@@ -2220,6 +2252,36 @@ impl LfsCancelToken {
         }
     }
 
+    /// Signals active subprocess trees to shut down gracefully (`SIGTERM` on Unix so
+    /// Git's signal handlers can clean up `.lock` files before exiting), allowing
+    /// `terminate_gracefully_and_clear` on the worker thread to escalate to `SIGKILL`
+    /// only if the process ignores `SIGTERM` past the grace timeout.
+    pub fn cancel_graceful(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in guard.iter_mut() {
+            if !entry.terminated {
+                #[cfg(unix)]
+                {
+                    if entry.soft_signaled_at.is_none() {
+                        entry.soft_signaled_at = Some(Instant::now());
+                        soft_terminate_process_tree(entry.pid);
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    entry.terminated = true;
+                    entry.killer = spawn_terminate_process_tree(entry.pid);
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    entry.terminated = true;
+                    terminate_process_tree(entry.pid);
+                }
+            }
+        }
+    }
+
     pub(crate) fn register_pid(&self, pid: u32) -> bool {
         let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancelled.load(Ordering::SeqCst) {
@@ -2234,6 +2296,8 @@ impl LfsCancelToken {
         }
         guard.push(TrackedProcess {
             pid,
+            #[cfg(unix)]
+            soft_signaled_at: None,
             terminated: false,
             #[cfg(windows)]
             killer: None,
@@ -2241,9 +2305,42 @@ impl LfsCancelToken {
         true
     }
 
+    /// Registers `pid` for a mutating Git command; if cancellation was already
+    /// requested, sends `SIGTERM` on Unix instead of immediate `SIGKILL` so the
+    /// caller can wait cleanly via `terminate_gracefully_and_clear`.
+    pub(crate) fn register_pid_graceful(&self, pid: u32) -> bool {
+        let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+        let already_cancelled = self.cancelled.load(Ordering::SeqCst);
+        #[cfg(unix)]
+        let soft_signaled_at = if already_cancelled {
+            soft_terminate_process_tree(pid);
+            Some(Instant::now())
+        } else {
+            None
+        };
+        guard.push(TrackedProcess {
+            pid,
+            #[cfg(unix)]
+            soft_signaled_at,
+            terminated: false,
+            #[cfg(windows)]
+            killer: None,
+        });
+        !already_cancelled
+    }
+
     pub(crate) fn try_wait_and_clear(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
         let pid = child.id();
         let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(unix)]
+        if guard
+            .iter()
+            .any(|e| e.pid == pid && e.soft_signaled_at.is_some())
+        {
+            // Defer reaping to `terminate_gracefully_and_clear` so any surviving
+            // grandchildren in `-pgid` receive the full grace-and-SIGKILL lifecycle.
+            return Ok(None);
+        }
         let res = child.try_wait()?;
         if res.is_some() {
             #[cfg(windows)]
@@ -2287,6 +2384,78 @@ impl LfsCancelToken {
         let _ = child.kill();
         let _ = child.wait();
     }
+
+    /// Gives `child` and its isolated process group up to `grace` after `SIGTERM` to
+    /// remove Git lockfiles and exit cleanly, polling both `child` and any remaining
+    /// grandchildren in `-pgid` (`kill(-pgid, 0)`) and escalating to `SIGKILL` if any
+    /// member of the process group is still alive after `grace`.
+    pub(crate) fn terminate_gracefully_and_clear(&self, child: &mut Child, grace: Duration) {
+        #[cfg(unix)]
+        {
+            let pid = child.id();
+            let started = {
+                let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.iter_mut().find(|e| e.pid == pid) {
+                    if entry.terminated {
+                        None
+                    } else {
+                        Some(*entry.soft_signaled_at.get_or_insert_with(|| {
+                            soft_terminate_process_tree(pid);
+                            Instant::now()
+                        }))
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(started) = started {
+                let mut child_reaped = false;
+                loop {
+                    {
+                        let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+                        if !child_reaped {
+                            if let Ok(Some(_)) = child.try_wait() {
+                                child_reaped = true;
+                            }
+                        }
+                        // In POSIX kernels, a PGID/SID cannot be reused for a new process
+                        // while any live member remains in that process group, so probing
+                        // `-pgid` remains race-free even after `child` itself exits.
+                        let group_alive = process_group_has_live_members(pid);
+                        if child_reaped && !group_alive {
+                            let _ = remove_tracked_process(&mut guard, pid);
+                            return;
+                        }
+                        if started.elapsed() >= grace {
+                            let already_hard = remove_tracked_process(&mut guard, pid)
+                                .is_some_and(|e| e.terminated);
+                            if !already_hard && group_alive {
+                                terminate_process_tree(pid);
+                            }
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if !child_reaped {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let reap_wait = Instant::now();
+                while reap_wait.elapsed() < Duration::from_millis(250)
+                    && process_group_has_live_members(pid)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                return;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = grace;
+
+        self.terminate_and_clear(child);
+    }
 }
 
 #[cfg(unix)]
@@ -2313,8 +2482,23 @@ pub(crate) fn configure_isolated_process_group(cmd: &mut Command) {
 pub(crate) fn configure_isolated_process_group(_cmd: &mut Command) {}
 
 #[cfg(unix)]
-fn terminate_process_tree(pid: u32) {
-    const SIGKILL: i32 = 9;
+fn process_group_has_live_members(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pgid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: Signal `0` performs an existence check on `-pgid` without delivering a signal.
+    let rc = unsafe { kill(-pgid, 0) };
+    rc == 0 || io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
+}
+
+#[cfg(unix)]
+fn signal_process_tree(pid: u32, sig: i32) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
@@ -2324,10 +2508,22 @@ fn terminate_process_tree(pid: u32) {
             // `setsid()`, so `-pgid` targets only that child's process group while
             // `active_pids` is locked prior to reaping.
             unsafe {
-                kill(-pgid, SIGKILL);
+                kill(-pgid, sig);
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn soft_terminate_process_tree(pid: u32) {
+    const SIGTERM: i32 = 15;
+    signal_process_tree(pid, SIGTERM);
+}
+
+#[cfg(unix)]
+fn terminate_process_tree(pid: u32) {
+    const SIGKILL: i32 = 9;
+    signal_process_tree(pid, SIGKILL);
 }
 
 #[cfg(windows)]

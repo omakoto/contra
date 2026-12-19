@@ -55,7 +55,7 @@ The release binary is written to `target/release/contra`.
 
 ```text
 contra [OPTIONS] [PATH]...
-contra [-C <DIR>] --git-diff [--repo <DIR>] [--include-untracked] [--all-submodules] [--no-rename-detection] [--] [GIT_DIFF_ARGS...]
+contra [-C <DIR>] --git-diff [--repo <DIR>] [--include-untracked] [--all-submodules] [--no-rename-detection] [GIT_DIFF_ARGS...]
 
 Options:
   -L, --label <LABEL>     Custom pane label (repeatable, matched positionally)

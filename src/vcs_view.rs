@@ -171,6 +171,16 @@ impl GitVcsTab {
         self.pending_confirm.is_some()
     }
 
+    pub fn is_mutating(&self) -> bool {
+        self.action_rx.is_some()
+    }
+
+    pub fn notify_close_blocked_by_mutation(&mut self) {
+        self.status_message = Some(
+            "Wait for the running Git working-tree action to finish before closing.".into(),
+        );
+    }
+
     fn is_worktree_right(&self) -> bool {
         self.request.right.is_worktree()
     }
@@ -480,7 +490,7 @@ impl GitVcsTab {
         }
     }
 
-    fn poll_scan(&mut self, ctx: &egui::Context) {
+    pub fn poll_action(&mut self, ctx: &egui::Context) {
         if let Some((_, rx)) = &self.action_rx {
             match rx.try_recv() {
                 Ok(outcome) => {
@@ -498,6 +508,10 @@ impl GitVcsTab {
                 }
             }
         }
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        self.poll_action(ctx);
 
         let Some(rx) = &self.scan_rx else {
             return;

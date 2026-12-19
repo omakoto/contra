@@ -332,14 +332,14 @@ pub fn scroll_row_into_view(
 #[command(name = "contra", version, about = "Visual diff and merge tool")]
 struct Cli {
     /// Custom pane label (repeatable, matched positionally to input paths).
-    #[arg(short = 'L', long = "label", value_name = "LABEL")]
+    #[arg(short = 'L', long = "label", value_name = "LABEL", allow_hyphen_values = true)]
     labels: Vec<String>,
 
     /// Target file path when saving the merged result (middle pane for 3-way, right pane for 2-way).
     #[arg(short = 'o', long = "output", value_name = "OUTFILE")]
     output: Option<PathBuf>,
 
-    /// Open a native Git diff view (remaining arguments are passed to `git diff`, optionally after `--`).
+    /// Open a native Git diff view (remaining arguments are passed to `git diff`).
     #[arg(long = "git-diff")]
     git_diff: bool,
 
@@ -364,38 +364,80 @@ struct Cli {
     paths: Vec<PathBuf>,
 }
 
-/// Checks whether raw CLI arguments invoke `--git-diff` (without an early help/version flag).
-fn is_git_diff_invocation(args: &[OsString]) -> bool {
+/// Returns `true` when `arg` is a `contra` option that consumes the following CLI token.
+fn contra_opt_consumes_next(arg: &OsStr, before_git_diff: bool) -> bool {
+    arg == "-L"
+        || arg == "--label"
+        || arg == "-o"
+        || arg == "--output"
+        || arg == "--repo"
+        || (before_git_diff && arg == "-C")
+}
+
+/// Returns `true` when `arg` is any form of `-L`/`--label` or `-o`/`--output`.
+fn is_file_diff_only_flag(arg: &OsStr) -> bool {
+    arg == "-L"
+        || arg == "--label"
+        || arg == "-o"
+        || arg == "--output"
+        || strip_os_prefix(arg, "-L").is_some_and(|rest| !rest.is_empty())
+        || strip_os_prefix(arg, "--label=").is_some()
+        || strip_os_prefix(arg, "-o").is_some_and(|rest| !rest.is_empty())
+        || strip_os_prefix(arg, "--output=").is_some()
+}
+
+/// Scans raw CLI tokens (stepping over option values so values like `-L --git-diff`
+/// or `-S -V` are not mistaken for standalone flags) and reports whether `--git-diff`
+/// was requested alongside any top-level help/version flag.
+fn scan_cli_git_diff_and_help(args: &[OsString]) -> (bool, Option<&OsStr>) {
     let mut saw_git_diff = false;
-    for arg in args.iter().skip(1) {
+    let mut help_or_version: Option<&OsStr> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = args[i].as_os_str();
         if arg == "--" {
             break;
         }
         if arg == "-h" || arg == "--help" || arg == "-V" || arg == "--version" {
-            return false;
+            help_or_version.get_or_insert(arg);
+            i += 1;
+            continue;
         }
         if arg == "--git-diff" {
             saw_git_diff = true;
+            i += 1;
+            continue;
         }
+        if contra_opt_consumes_next(arg, !saw_git_diff)
+            || crate::git_vcs::git_diff_arg_consumes_next(arg)
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
     }
-    saw_git_diff
+    (saw_git_diff, help_or_version)
 }
 
-fn strip_os_prefix(arg: &OsStr, prefix: &[u8]) -> Option<OsString> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        arg.as_bytes()
-            .strip_prefix(prefix)
-            .map(|rest| OsStr::from_bytes(rest).to_os_string())
-    }
-    #[cfg(not(unix))]
-    {
-        let prefix_str = std::str::from_utf8(prefix).ok()?;
-        arg.to_str()?
-            .strip_prefix(prefix_str)
-            .map(OsString::from)
-    }
+/// Checks whether raw CLI arguments invoke `--git-diff` (without an unconsumed help/version flag).
+fn is_git_diff_invocation(args: &[OsString]) -> bool {
+    let (saw_git_diff, help_or_version) = scan_cli_git_diff_and_help(args);
+    saw_git_diff && help_or_version.is_none()
+}
+
+fn strip_os_prefix(arg: &OsStr, prefix: &str) -> Option<OsString> {
+    let rest = arg.as_encoded_bytes().strip_prefix(prefix.as_bytes())?;
+    // SAFETY: `prefix` is valid UTF-8 (`&str`), so `rest` begins on a valid UTF-8 /
+    // platform-encoded `OsStr` boundary within `arg.as_encoded_bytes()`.
+    Some(unsafe { OsStr::from_encoded_bytes_unchecked(rest) }.to_os_string())
+}
+
+fn push_repo_dir(repo_dir: &mut Option<PathBuf>, dir: &OsStr) {
+    let next = PathBuf::from(dir);
+    *repo_dir = Some(match repo_dir.take() {
+        Some(base) => base.join(next),
+        None => next,
+    });
 }
 
 /// Parses `--git-diff` mode directly from raw OS arguments without spawning `git`
@@ -413,16 +455,12 @@ fn parse_git_diff_cli_spec(args: &[OsString]) -> Result<GitDiffCliSpec, String> 
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
-            // A leading `--` before any `git diff` arg separates `contra` flags from
-            // `git diff` args (e.g. `contra --git-diff -- HEAD^..HEAD` as invoked by
-            // `git-meld`); once `git diff` args have started, `--` is forwarded to
-            // `git diff` as its pathspec delimiter.
-            if raw_diff_args.is_empty() {
-                raw_diff_args.extend_from_slice(&args[i + 1..]);
-            } else {
-                raw_diff_args.extend_from_slice(&args[i..]);
-            }
+            // Forward `--` and all trailing pathspecs directly to `git diff`.
+            raw_diff_args.extend_from_slice(&args[i..]);
             break;
+        }
+        if is_file_diff_only_flag(arg) {
+            return Err("-L/--label and -o/--output cannot be used with --git-diff.".into());
         }
         if arg == "--git-diff" {
             saw_git_diff = true;
@@ -454,28 +492,35 @@ fn parse_git_diff_cli_spec(args: &[OsString]) -> Result<GitDiffCliSpec, String> 
                     arg.to_string_lossy()
                 ));
             };
-            repo_dir = Some(PathBuf::from(dir));
+            push_repo_dir(&mut repo_dir, dir);
             i += 2;
             continue;
         }
-        if let Some(dir) = strip_os_prefix(arg, b"--repo=") {
+        if let Some(dir) = strip_os_prefix(arg, "--repo=") {
             if dir.is_empty() {
                 return Err("--repo= requires a non-empty directory argument.".into());
             }
-            repo_dir = Some(PathBuf::from(dir));
+            push_repo_dir(&mut repo_dir, &dir);
             i += 1;
             continue;
         }
         if !saw_git_diff {
-            if let Some(dir) = strip_os_prefix(arg, b"-C") {
+            if let Some(dir) = strip_os_prefix(arg, "-C") {
                 if !dir.is_empty() {
-                    repo_dir = Some(PathBuf::from(dir));
+                    push_repo_dir(&mut repo_dir, &dir);
                     i += 1;
                     continue;
                 }
             }
         }
         raw_diff_args.push(arg.clone());
+        if crate::git_vcs::git_diff_arg_consumes_next(arg) {
+            if let Some(val) = args.get(i + 1) {
+                raw_diff_args.push(val.clone());
+                i += 2;
+                continue;
+            }
+        }
         i += 1;
     }
 
@@ -780,6 +825,16 @@ fn main() -> ExitCode {
             }
         }
     } else {
+        if let (true, Some(help_or_ver)) = scan_cli_git_diff_and_help(&raw_args) {
+            let prog = raw_args
+                .first()
+                .map(OsString::as_os_str)
+                .unwrap_or_else(|| OsStr::new("contra"));
+            if let Err(err) = Cli::try_parse_from([prog, help_or_ver]) {
+                let _ = err.print();
+            }
+            return ExitCode::SUCCESS;
+        }
         let cli = Cli::parse_from(&raw_args);
         if cli.include_untracked
             || cli.all_submodules
@@ -987,7 +1042,6 @@ mod tests {
             "-C".into(),
             dir.path().as_os_str().to_os_string(),
             "--git-diff".into(),
-            "--".into(),
             "HEAD^..HEAD".into(),
         ];
         assert!(is_git_diff_invocation(&commit_range_args));
@@ -1004,24 +1058,86 @@ mod tests {
         assert_eq!(commit_entries.len(), 1);
         assert_eq!(commit_entries[0].rel_path, PathBuf::from("file.txt"));
 
+        // A single `--` after `--git-diff` is preserved as Git's pathspec delimiter
+        // so filenames colliding with branch names or starting with `-` disambiguate cleanly.
         let explicit_pathspec_args: Vec<OsString> = vec![
             "contra".into(),
             "-C".into(),
             dir.path().as_os_str().to_os_string(),
             "--git-diff".into(),
             "--".into(),
-            "--".into(),
-            "src/".into(),
+            "-dash.txt".into(),
         ];
         let explicit_req = parse_git_diff_cli(&explicit_pathspec_args).unwrap();
         match explicit_req.mode {
             GitDiffMode::Diff { raw_diff_args, .. } => {
                 assert_eq!(
                     raw_diff_args,
-                    vec![OsString::from("--"), OsString::from("src/")]
+                    vec![OsString::from("--"), OsString::from("-dash.txt")]
                 );
             }
             other => panic!("expected Diff mode, got {other:?}"),
+        }
+
+        // Option arguments (`-L --git-diff`, `-o --git-diff`, `-S -V`, `-S --repo`) are
+        // not mistaken for standalone flags, chained `-C` paths join in order, and
+        // `-L`/`-o` are rejected in `--git-diff` mode.
+        let label_named_git_diff: Vec<OsString> =
+            ["contra", "-L", "--git-diff", "left.txt", "right.txt"]
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+        assert!(!is_git_diff_invocation(&label_named_git_diff));
+        let parsed_cli = Cli::try_parse_from(&label_named_git_diff)
+            .expect("clap must accept hyphenated label values like --git-diff");
+        assert_eq!(parsed_cli.labels, vec!["--git-diff".to_owned()]);
+
+        let pickaxe_v: Vec<OsString> = ["contra", "--git-diff", "-S", "-V"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(is_git_diff_invocation(&pickaxe_v));
+
+        let help_after_diff_flag: Vec<OsString> = ["contra", "--git-diff", "-w", "--help"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(
+            scan_cli_git_diff_and_help(&help_after_diff_flag),
+            (true, Some(OsStr::new("--help")))
+        );
+
+        let pickaxe_repo_literal: Vec<OsString> = vec![
+            "contra".into(),
+            "-C".into(),
+            dir.path().parent().unwrap().as_os_str().to_os_string(),
+            "-C".into(),
+            dir.path().file_name().unwrap().to_os_string(),
+            "--git-diff".into(),
+            "-S".into(),
+            "--repo".into(),
+        ];
+        let pickaxe_req = parse_git_diff_cli(&pickaxe_repo_literal).unwrap();
+        assert_eq!(
+            pickaxe_req.repo_root,
+            dir.path().canonicalize().unwrap()
+        );
+        match pickaxe_req.mode {
+            GitDiffMode::Diff { raw_diff_args, .. } => {
+                assert_eq!(
+                    raw_diff_args,
+                    vec![OsString::from("-S"), OsString::from("--repo")]
+                );
+            }
+            other => panic!("expected Diff mode, got {other:?}"),
+        }
+
+        for rejected in [
+            vec!["contra", "-L", "lbl", "--git-diff"],
+            vec!["contra", "--git-diff", "-o", "out.txt"],
+        ] {
+            let v: Vec<OsString> = rejected.into_iter().map(OsString::from).collect();
+            assert!(parse_git_diff_cli(&v).is_err());
         }
 
         // Empty `--repo=`, non-existent `-C`, and missing `-C` argument before `--git-diff`
