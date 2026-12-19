@@ -2772,7 +2772,7 @@ impl FileDiffTab {
                 }
             })
             .response
-            .on_hover_text("Open file(s) in an external editor (Ctrl+Shift+O for focused pane)");
+            .on_hover_text("Open file(s) in an external editor (Alt+E for focused pane)");
             if ui
                 .selectable_label(self.find_open, "Find")
                 .on_hover_text("Find and replace text in focused pane (Ctrl+F / Ctrl+H)")
@@ -5067,7 +5067,7 @@ fn poll_tab_shortcut(ui: &Ui, bar_input_focused: bool) -> Option<TabShortcut> {
         (CMD, Key::S, TabShortcut::Save),
         (CMD_SHIFT, Key::S, TabShortcut::SaveAs),
         (CMD_SHIFT, Key::L, TabShortcut::SaveAll),
-        (CMD_SHIFT, Key::O, TabShortcut::OpenExternal),
+        (ALT, Key::E, TabShortcut::OpenExternal),
     ];
     const PANE_BINDINGS: &[(Modifiers, Key, TabShortcut)] = &[
         (NONE, Key::Escape, TabShortcut::StopAction),
@@ -8710,5 +8710,124 @@ mod tests {
         assert!(tab.find_open);
         send_events(&ctx, &mut tab, &mut prefs, vec![key_evt(Modifiers::NONE, Key::Escape)]);
         assert!(!tab.find_open);
+    }
+
+    #[test]
+    fn diff_view_alt_e_opens_external_editor_without_inserting_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+        std::fs::write(&left_path, "hello world\n").unwrap();
+        std::fs::write(&right_path, "hello world\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut prefs = FileDiffSettings::default();
+        let mut tab = FileDiffTab::new(
+            &ctx,
+            101,
+            "alt-e".into(),
+            vec![
+                PaneSpec {
+                    label: "left".into(),
+                    path: Some(left_path.clone()),
+                    save_path: Some(left_path.clone()),
+                    source: PaneSource::File(left_path),
+                    reload_source: None,
+                },
+                PaneSpec {
+                    label: "right".into(),
+                    path: Some(right_path.clone()),
+                    save_path: Some(right_path.clone()),
+                    source: PaneSource::File(right_path),
+                    reload_source: None,
+                },
+            ],
+            &prefs,
+            false,
+            Vec::new(),
+            &[],
+            ThemeId::Dark,
+        );
+        wait_for_tab_load(&mut tab);
+        let palette = Palette::for_theme(ThemeId::Dark);
+        let ext_cfg = ExternalEditorConfig {
+            use_default_system_editor: false,
+            command: if cfg!(windows) {
+                "cmd /c exit 0".into()
+            } else {
+                "/usr/bin/env true".into()
+            },
+        };
+        let run_with_events = |tab: &mut FileDiffTab,
+                               prefs: &mut FileDiffSettings,
+                               events: Vec<egui::Event>| {
+            let mut appearance = TestAppearance::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut diff_appearance = appearance.borrow();
+                        tab.show(
+                            ui,
+                            prefs,
+                            &mut diff_appearance,
+                            &palette,
+                            0,
+                            EditorViewOptions::default(),
+                            &ext_cfg,
+                            true,
+                        );
+                    });
+                },
+            );
+        };
+
+        // Focus pane cleanly.
+        run_with_events(&mut tab, &mut prefs, vec![]);
+        run_with_events(&mut tab, &mut prefs, vec![]);
+
+        // Shift+Ctrl+O is no longer bound to OpenExternal in FileDiffTab.
+        tab.status_message = None;
+        run_with_events(
+            &mut tab,
+            &mut prefs,
+            vec![egui::Event::Key {
+                key: Key::O,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND.plus(Modifiers::SHIFT),
+            }],
+        );
+        assert!(tab.status_message.is_none());
+
+        // Alt+E (even with a companion Text("e")) opens the external editor without mutating text.
+        run_with_events(
+            &mut tab,
+            &mut prefs,
+            vec![
+                egui::Event::Key {
+                    key: Key::E,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::ALT,
+                },
+                egui::Event::Text("e".into()),
+            ],
+        );
+        assert!(
+            tab.status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("Opened") && s.contains("external editor")),
+            "expected external editor status, got {:?}",
+            tab.status_message
+        );
+        assert_eq!(tab.panes[0].buf.rope().to_string(), "hello world\n");
+        assert_eq!(tab.panes[1].buf.rope().to_string(), "hello world\n");
     }
 }

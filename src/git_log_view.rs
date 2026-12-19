@@ -80,6 +80,41 @@ enum ExternalSyncOutcome {
 struct AmendShortcuts {
     cancel: bool,
     apply: bool,
+    open_external: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiscardConfirmChoice {
+    Discard,
+    KeepEditing,
+}
+
+fn show_amend_discard_dialog(ctx: &egui::Context, id: Id) -> Option<DiscardConfirmChoice> {
+    let mut choice = None;
+    let mut open = true;
+    Window::new("Discard changes?")
+        .id(id)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label("Discard unsaved commit message edits?");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Discard").clicked() {
+                    choice = Some(DiscardConfirmChoice::Discard);
+                }
+                if ui.button("Keep Editing").clicked() {
+                    choice = Some(DiscardConfirmChoice::KeepEditing);
+                }
+            });
+        });
+    if choice.is_none() && (!open || ctx.input_mut(crate::escape_shortcut_pressed)) {
+        return Some(DiscardConfirmChoice::KeepEditing);
+    }
+    choice
 }
 
 struct ExternalAmendFile {
@@ -101,6 +136,7 @@ struct AmendModalState {
     editor: EditorPane,
     request_focus: bool,
     editor_context_menu_open: bool,
+    confirm_discard: bool,
     external_file: Option<ExternalAmendFile>,
     notice: Option<(String, bool)>,
 }
@@ -124,6 +160,7 @@ impl AmendModalState {
             editor,
             request_focus: true,
             editor_context_menu_open: false,
+            confirm_discard: false,
             external_file: None,
             notice: None,
         }
@@ -133,6 +170,24 @@ impl AmendModalState {
         if self.notice.as_ref().is_some_and(|(_, is_err)| *is_err) {
             self.notice = None;
         }
+    }
+
+    /// Syncs any pending external-editor save and, when edits are dirty, opens
+    /// the discard confirmation dialog and surrenders focus from the background
+    /// editor. Returns `true` when the close attempt was intercepted.
+    fn prompt_discard_if_dirty(&mut self, ctx: &egui::Context) -> bool {
+        self.sync_from_external_file(true);
+        if !self.editor.buf.is_dirty() {
+            return false;
+        }
+        self.confirm_discard = true;
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        ctx.request_repaint();
+        true
     }
 
     /// Reloads external editor saves back into the internal `EditorPane` when the
@@ -280,12 +335,17 @@ impl AmendModalState {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) -> AmendShortcuts {
         let popup_open =
             self.editor_context_menu_open || ctx.memory(|m| m.any_popup_open());
-        if popup_open {
+        if popup_open || self.confirm_discard {
             return AmendShortcuts::default();
         }
         let cancel = ctx.input_mut(crate::escape_shortcut_pressed);
         let apply = !cancel && ctx.input_mut(apply_amend_shortcut_pressed);
-        if !cancel && !apply {
+        let open_external = !cancel
+            && !apply
+            && ctx
+                .input_mut(|i| crate::consume_exact_binding(i, &[(Modifiers::ALT, Key::E, ())]))
+                .is_some();
+        if !cancel && !apply && !open_external {
             let mut undo_changed = false;
             for is_redo in drain_undo_redo_shortcuts(ctx) {
                 undo_changed |= if is_redo {
@@ -299,7 +359,11 @@ impl AmendModalState {
                 ctx.request_repaint();
             }
         }
-        AmendShortcuts { cancel, apply }
+        AmendShortcuts {
+            cancel,
+            apply,
+            open_external,
+        }
     }
 
     fn resolve_editor_view_opts(
@@ -1369,90 +1433,135 @@ impl GitLogTab {
         let shortcuts = state.handle_shortcuts(ctx);
         let mut cancel = shortcuts.cancel;
         let mut apply = shortcuts.apply;
-        let mut open_external = false;
+        let mut open_external = shortcuts.open_external;
+
+        // If Esc was pressed while edits are dirty, keep the Amend window visible
+        // behind the discard-confirmation dialog on the same frame.
+        if cancel && !state.confirm_discard && state.prompt_discard_if_dirty(ctx) {
+            cancel = false;
+        }
+
         let mut open = !cancel;
 
         if open {
             let editor_id = self.id.with("amend_editor");
             let header_id = self.id.with("amend_header");
             let footer_id = self.id.with("amend_footer");
+            let enabled = !state.confirm_discard;
+            let mut window_open = true;
             Window::new(format!("Amend Commit Message ({})", state.target_short))
                 .id(self.id.with("amend_msg_modal"))
                 .collapsible(false)
-                .resizable(true)
+                .movable(enabled)
+                .resizable(enabled)
                 .default_size(vec2(680.0, 420.0))
                 .min_size(vec2(420.0, 260.0))
-                .open(&mut open)
+                .open(&mut window_open)
                 .show(ctx, |ui| {
                     TopBottomPanel::top(header_id)
                         .frame(egui::Frame::NONE)
                         .show_separator_line(false)
                         .show_inside(ui, |ui| {
-                            ui.label(RichText::new(&state.target_subject).strong());
-                            ui.label(
-                                RichText::new(
-                                    "Lines starting with '#' are ignored. Press Ctrl+Enter to apply.",
-                                )
-                                .small()
-                                .color(palette.muted),
-                            );
-                            if let Some((msg, is_err)) = &state.notice {
-                                let color = if *is_err {
-                                    palette.status_error
-                                } else {
-                                    palette.muted
-                                };
-                                ui.label(RichText::new(msg).small().color(color));
-                            }
-                            ui.add_space(4.0);
+                            ui.add_enabled_ui(enabled, |ui| {
+                                ui.label(RichText::new(&state.target_subject).strong());
+                                ui.label(
+                                    RichText::new(
+                                        "Lines starting with '#' are ignored. Press Ctrl+Enter to apply.",
+                                    )
+                                    .small()
+                                    .color(palette.muted),
+                                );
+                                if let Some((msg, is_err)) = &state.notice {
+                                    let color = if *is_err {
+                                        palette.status_error
+                                    } else {
+                                        palette.muted
+                                    };
+                                    ui.label(RichText::new(msg).small().color(color));
+                                }
+                                ui.add_space(4.0);
+                            });
                         });
 
                     TopBottomPanel::bottom(footer_id)
                         .frame(egui::Frame::NONE)
                         .show_separator_line(false)
                         .show_inside(ui, |ui| {
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .button("Apply")
-                                    .on_hover_text("Apply commit message (Ctrl+Enter)")
-                                    .clicked()
-                                {
-                                    apply = true;
-                                }
-                                let ext_tip = match &state.external_file {
-                                    Some(ext) => format!(
-                                        "Open in external editor ({})",
-                                        ext.path.display()
-                                    ),
-                                    None => {
-                                        "Open the commit message in your configured external editor"
-                                            .into()
+                            ui.add_enabled_ui(enabled, |ui| {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button("Apply")
+                                        .on_hover_text("Apply commit message (Ctrl+Enter)")
+                                        .clicked()
+                                    {
+                                        apply = true;
                                     }
-                                };
-                                if ui
-                                    .button("Open in External Editor")
-                                    .on_hover_text(ext_tip)
-                                    .clicked()
-                                {
-                                    open_external = true;
-                                }
-                                if ui
-                                    .button("Cancel")
-                                    .on_hover_text("Discard edits and close (Esc)")
-                                    .clicked()
-                                {
-                                    cancel = true;
-                                }
+                                    let ext_tip = match &state.external_file {
+                                        Some(ext) => format!(
+                                            "Open in external editor ({}, Alt+E)",
+                                            ext.path.display()
+                                        ),
+                                        None => {
+                                            "Open the commit message in your configured external editor (Alt+E)"
+                                                .into()
+                                        }
+                                    };
+                                    if ui
+                                        .button("Open in External Editor")
+                                        .on_hover_text(ext_tip)
+                                        .clicked()
+                                    {
+                                        open_external = true;
+                                    }
+                                    if ui
+                                        .button("Cancel")
+                                        .on_hover_text("Discard edits and close (Esc)")
+                                        .clicked()
+                                    {
+                                        cancel = true;
+                                    }
+                                });
                             });
                         });
 
                     CentralPanel::default()
                         .frame(egui::Frame::NONE)
                         .show_inside(ui, |ui| {
-                            state.show_editor(ui, editor_id, palette, editor_cfg);
+                            ui.add_enabled_ui(enabled, |ui| {
+                                state.show_editor(ui, editor_id, palette, editor_cfg);
+                            });
                         });
                 });
+            if !window_open && enabled {
+                open = false;
+            }
+        }
+
+        if (cancel || !open) && !state.confirm_discard && state.prompt_discard_if_dirty(ctx) {
+            cancel = false;
+            open = true;
+        }
+
+        if state.confirm_discard {
+            match show_amend_discard_dialog(ctx, self.id.with("amend_discard_confirm")) {
+                Some(DiscardConfirmChoice::Discard) => {
+                    // Drop `state` to discard edits and clean up any temp external file.
+                    ctx.request_repaint();
+                    return;
+                }
+                Some(DiscardConfirmChoice::KeepEditing) => {
+                    state.confirm_discard = false;
+                    state.request_focus = true;
+                    self.amend_modal = Some(state);
+                    ctx.request_repaint();
+                    return;
+                }
+                None => {
+                    self.amend_modal = Some(state);
+                    return;
+                }
+            }
         }
 
         if apply {
@@ -2390,7 +2499,34 @@ mod tests {
         assert_eq!(modal.editor.buf.rope().to_string(), "Hello\n        world");
         assert!(modal.notice.is_none());
 
-        // Escape while the editor context menu is open does not dismiss the modal.
+        // Alt+E launches the configured external editor and strips any companion Text("e").
+        let alt_e = egui::RawInput {
+            events: vec![
+                egui::Event::Key {
+                    key: Key::E,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::ALT,
+                },
+                egui::Event::Text("e".into()),
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(alt_e, |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        let modal = tab.amend_modal.as_ref().unwrap();
+        let ext_path = modal
+            .external_file
+            .as_ref()
+            .expect("Alt+E should create external temp file")
+            .path
+            .clone();
+        assert!(ext_path.exists());
+        assert_eq!(modal.editor.buf.rope().to_string(), "Hello\n        world");
+
+        // Escape while the editor context menu is open does not dismiss or prompt.
         tab.amend_modal.as_mut().unwrap().editor_context_menu_open = true;
         let esc = || egui::RawInput {
             events: vec![egui::Event::Key {
@@ -2406,9 +2542,114 @@ mod tests {
             tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
         });
         assert!(tab.amend_modal.is_some());
+        assert!(!tab.amend_modal.as_ref().unwrap().confirm_discard);
 
-        // Escape with no popup open closes the modal cleanly.
+        // Escape with dirty edits opens the discard confirmation dialog instead of closing.
         tab.amend_modal.as_mut().unwrap().editor_context_menu_open = false;
+        let _ = ctx.run(esc(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(tab.amend_modal.as_ref().unwrap().confirm_discard);
+
+        // A second Escape dismisses the confirmation dialog and returns to editing.
+        let _ = ctx.run(esc(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        let modal = tab.amend_modal.as_ref().unwrap();
+        assert!(!modal.confirm_discard);
+        assert_eq!(modal.editor.buf.rope().to_string(), "Hello\n        world");
+        // Repaint one frame so the Amend modal buttons re-enable after the dialog closes.
+        let cancel_frame = ctx.run(egui::RawInput::default(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+
+        let find_button_center = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            fn visit(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.rect.center().to_vec2())
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| visit(s, label)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|c| visit(&c.shape, label))
+        };
+        let click_button = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Clicking the Cancel button on a dirty modal also opens the discard confirmation dialog.
+        let cancel_pos = find_button_center(&cancel_frame.shapes, "Cancel")
+            .expect("Cancel button should be painted");
+        let _ = ctx.run(click_button(cancel_pos, true), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        let confirm_out = ctx.run(click_button(cancel_pos, false), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(tab.amend_modal.as_ref().unwrap().confirm_discard);
+
+        // Clicking "Discard" closes the modal and removes the external temp file.
+        let discard_pos = find_button_center(&confirm_out.shapes, "Discard")
+            .expect("Discard button should be painted");
+        let _ = ctx.run(click_button(discard_pos, true), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        let _ = ctx.run(click_button(discard_pos, false), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(tab.amend_modal.is_none());
+        assert!(!ext_path.exists());
+
+        // Escape on a clean modal whose external file was edited before the poll tick
+        // syncs the external save first and prompts before discarding.
+        tab.amend_modal = Some(AmendModalState::new(sample_commit(), "Clean\n", ThemeId::Dark));
+        tab.amend_modal
+            .as_mut()
+            .unwrap()
+            .open_in_external_editor(&ext_cfg);
+        let ext_path2 = tab
+            .amend_modal
+            .as_ref()
+            .unwrap()
+            .external_file
+            .as_ref()
+            .unwrap()
+            .path
+            .clone();
+        std::fs::write(&ext_path2, "Edited externally\n").unwrap();
+        let _ = ctx.run(esc(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(tab.amend_modal.as_ref().unwrap().confirm_discard);
+        assert_eq!(
+            tab.amend_modal
+                .as_ref()
+                .unwrap()
+                .editor
+                .buf
+                .rope()
+                .to_string(),
+            "Edited externally\n"
+        );
+        tab.amend_modal = None;
+        assert!(!ext_path2.exists());
+
+        // Escape on a clean modal closes immediately without prompting.
+        tab.amend_modal = Some(AmendModalState::new(sample_commit(), "Clean\n", ThemeId::Dark));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
         let _ = ctx.run(esc(), |ctx| {
             tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
         });
