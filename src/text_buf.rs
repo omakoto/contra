@@ -284,6 +284,7 @@ impl TextBuffer {
         self.last_edit
     }
 
+    #[cfg(test)]
     pub fn line_ending(&self) -> LineEnding {
         self.line_ending
     }
@@ -450,8 +451,9 @@ impl TextBuffer {
         cursor_after
     }
 
-    /// Replaces logical diff line range `range` with raw `replacement` text,
-    /// inserting line separators only where required to avoid fusing adjacent lines.
+    /// Replaces logical diff line range `range` with `replacement` text
+    /// (normalized to this buffer's line ending), inserting line separators
+    /// only where required to avoid fusing adjacent lines or `\r`+`\n` breaks.
     pub fn replace_line_range(
         &mut self,
         range: Range<usize>,
@@ -463,17 +465,19 @@ impl TextBuffer {
         let start = range.start.min(total);
         let end = range.end.clamp(start, total);
         let eol = self.line_ending.as_str();
+        let normalized = self.normalize_text_eols(replacement);
 
-        let mut text = String::with_capacity(replacement.len() + 4);
-        if start == total && total > 0 && !replacement.is_empty() && !rope_ends_with_eol(&self.rope) {
+        let mut text = String::with_capacity(normalized.len() + 4);
+        if start == total && total > 0 && !normalized.is_empty() && !rope_ends_with_eol(&self.rope)
+        {
             text.push_str(eol);
         }
-        text.push_str(replacement);
-        if !replacement.is_empty() && end < total && !ends_with_eol(&text) {
+        text.push_str(&normalized);
+        if !normalized.is_empty() && end < total && !ends_with_eol(&text) {
             text.push_str(eol);
         }
 
-        let start_char = if start == 0 {
+        let mut start_char = if start == 0 {
             0
         } else if start == total {
             self.rope.len_chars()
@@ -485,6 +489,24 @@ impl TextBuffer {
         } else {
             self.rope.line_to_char(end)
         };
+
+        // Prevent a standalone '\r' before `start_char` or a '\n' at `end_char`
+        // from fusing across the edit boundary into a single CRLF line break.
+        let prev_is_cr = start_char > 0 && self.rope.char(start_char - 1) == '\r';
+        let next_is_lf = end_char < self.rope.len_chars() && self.rope.char(end_char) == '\n';
+        if text.is_empty() {
+            if prev_is_cr && next_is_lf {
+                start_char -= 1;
+                text.push('\n');
+            }
+        } else {
+            if prev_is_cr && text.starts_with('\n') {
+                text.insert(0, '\r');
+            }
+            if next_is_lf && text.ends_with('\r') {
+                text.push('\n');
+            }
+        }
 
         let prev_rev = self.revision;
         self.replace_chars(
@@ -501,6 +523,19 @@ impl TextBuffer {
             }
         }
         landing
+    }
+
+    /// Returns a line-ending string suitable for inserting across `start..end`
+    /// without fusing an adjacent standalone `\r` and `\n` into a single CRLF.
+    pub fn eol_for_boundary(&self, start: usize, end: usize) -> &'static str {
+        let eol = self.line_ending.as_str();
+        let prev_is_cr = start > 0 && self.rope.char(start - 1) == '\r';
+        let next_is_lf = end < self.rope.len_chars() && self.rope.char(end) == '\n';
+        if (prev_is_cr && eol.starts_with('\n')) || (next_is_lf && eol.ends_with('\r')) {
+            "\r\n"
+        } else {
+            eol
+        }
     }
 
     /// Replaces the entire buffer with `replacement` (normalized to this buffer's
@@ -1796,5 +1831,47 @@ mod tests {
             buf.select_word_bounds_at(Pos { line: 2, col: 4 }),
             (Pos { line: 2, col: 0 }, Pos { line: 2, col: 4 })
         );
+    }
+
+    #[test]
+    fn replace_line_range_normalizes_cross_eol_and_prevents_cr_lf_fusion() {
+        // Copying LF hunk into a CRLF buffer normalizes EOLs to CRLF.
+        let mut crlf = TextBuffer::from_str_content("a\r\nb\r\nc\r\n");
+        assert_eq!(crlf.line_ending(), LineEnding::CrLf);
+        crlf.replace_line_range(1..2, "x\ny\n", Pos::default(), None);
+        assert_eq!(crlf.rope().to_string(), "a\r\nx\r\ny\r\nc\r\n");
+
+        // Copying CRLF hunk into an LF buffer normalizes EOLs to LF.
+        let mut lf = TextBuffer::from_str_content("a\nb\nc\n");
+        assert_eq!(lf.line_ending(), LineEnding::Lf);
+        lf.replace_line_range(1..2, "x\r\ny\r\n", Pos::default(), None);
+        assert_eq!(lf.rope().to_string(), "a\nx\ny\nc\n");
+
+        // Inserting a blank LF line right after a standalone '\r' in an LF-mode
+        // mixed file must not fuse into CRLF.
+        let mut mixed = TextBuffer::from_str_content("h\na\rb\nc\n");
+        assert_eq!(mixed.line_ending(), LineEnding::Lf);
+        assert_eq!(mixed.diff_line_count(), 4);
+        mixed.replace_line_range(2..2, "\n", Pos::default(), None);
+        assert_eq!(mixed.diff_line_count(), 5);
+        assert_eq!(mixed.line_text(0), "h");
+        assert_eq!(mixed.line_text(1), "a");
+        assert_eq!(mixed.line_text(2), "");
+        assert_eq!(mixed.line_text(3), "b");
+
+        // Deleting a line between a standalone '\r' and a blank '\n' line must not eat the blank line.
+        let mut mixed_del = TextBuffer::from_str_content("h\na\rdrop\n\nb\n");
+        assert_eq!(mixed_del.diff_line_count(), 5);
+        mixed_del.replace_line_range(2..3, "", Pos::default(), None);
+        assert_eq!(mixed_del.diff_line_count(), 4);
+        assert_eq!(mixed_del.line_text(1), "a");
+        assert_eq!(mixed_del.line_text(2), "");
+        assert_eq!(mixed_del.line_text(3), "b");
+
+        // eol_for_boundary avoids fusing '\r' + '\n' on Enter right after a lone '\r'.
+        let enter_mixed = TextBuffer::from_str_content("h\na\rb\nc\n");
+        assert_eq!(enter_mixed.line_ending(), LineEnding::Lf);
+        let pos_after_cr = enter_mixed.pos_to_char(Pos { line: 2, col: 0 });
+        assert_eq!(enter_mixed.eol_for_boundary(pos_after_cr, pos_after_cr), "\r\n");
     }
 }

@@ -2923,7 +2923,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         let mut payload = Vec::new();
         payload.extend_from_slice(b"10%\r50%\r100%\r\n");
         let pad_len = MAX_STREAM_CHUNK_BYTES - 1;
-        payload.extend(std::iter::repeat(b'x').take(pad_len));
+        payload.extend(std::iter::repeat_n(b'x', pad_len));
         // 4-byte UTF-8 character straddling the MAX_STREAM_CHUNK_BYTES boundary.
         payload.extend_from_slice("🚀".as_bytes());
         payload.extend_from_slice(b"tail");
@@ -3694,9 +3694,13 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
             .trim()
             .parse()
             .unwrap();
-        assert_eq!(
-            unsafe { kill(hook_pid, 0) },
-            -1,
+        let terminated = unsafe { kill(hook_pid, 0) } == -1
+            || fs::read_to_string(format!("/proc/{hook_pid}/stat"))
+                .ok()
+                .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| rest.starts_with('Z')))
+                .unwrap_or(false);
+        assert!(
+            terminated,
             "SIGTERM-ignoring hook grandchild must be terminated by SIGKILL escalation before Finished"
         );
     }

@@ -600,6 +600,7 @@ impl TabMap {
 
 struct CachedLine {
     deco_hash: u64,
+    syntax_complete: bool,
     tab_map: Option<TabMap>,
     vis_len: usize,
     segments: HashMap<usize, Arc<Galley>>,
@@ -1472,7 +1473,9 @@ impl EditorPane {
                     .wrap_layout
                     .visible_segments_for_line(row, &visible_vis, line_count);
                 self.galley_cache.get(&row).is_some_and(|entry| {
-                    entry.deco_hash == hash && segs.clone().all(|s| entry.segments.contains_key(&s))
+                    entry.syntax_complete
+                        && entry.deco_hash == hash
+                        && segs.clone().all(|s| entry.segments.contains_key(&s))
                 })
             });
         if all_cached {
@@ -1484,6 +1487,7 @@ impl EditorPane {
         } else {
             (Vec::new(), false)
         };
+        let syntax_complete = !needs_more;
         if needs_more {
             ui.ctx().request_repaint();
         }
@@ -1503,6 +1507,7 @@ impl EditorPane {
             visible_vis,
             visible_lines.start,
             &syntax_rows,
+            syntax_complete,
             decorations,
         );
     }
@@ -1517,6 +1522,7 @@ impl EditorPane {
         visible_vis: Range<usize>,
         first_row: usize,
         syntax_rows: &[SyntaxRow],
+        syntax_complete: bool,
         decorations: &[RowDecoration],
     ) {
         let wrap_width = view_opts.active_wrap_width();
@@ -1529,10 +1535,9 @@ impl EditorPane {
             let seg_range = self
                 .wrap_layout
                 .visible_segments_for_line(row, &visible_vis, line_count);
-            let existing_valid = self
-                .galley_cache
-                .get(&row)
-                .is_some_and(|entry| entry.deco_hash == deco_hash);
+            let existing_valid = self.galley_cache.get(&row).is_some_and(|entry| {
+                entry.deco_hash == deco_hash && entry.syntax_complete == syntax_complete
+            });
             let build_range = if existing_valid {
                 let cached = &self.galley_cache[&row].segments;
                 let mut min_missing = usize::MAX;
@@ -1593,6 +1598,7 @@ impl EditorPane {
                 row,
                 CachedLine {
                     deco_hash,
+                    syntax_complete,
                     tab_map,
                     vis_len,
                     segments,
@@ -2155,7 +2161,14 @@ impl EditorPane {
                 self.move_cursor(target, mods.shift, true);
             }
             Key::Enter if self.is_editable() => {
-                let eol = self.buf.line_ending().as_str();
+                let (start, end) = match self.selection() {
+                    Some((a, b)) => (self.buf.pos_to_char(a), self.buf.pos_to_char(b)),
+                    None => {
+                        let c = self.buf.pos_to_char(self.cursor);
+                        (c, c)
+                    }
+                };
+                let eol = self.buf.eol_for_boundary(start, end);
                 self.insert_text(eol, EditGroup::Discrete);
                 out.edited = true;
             }

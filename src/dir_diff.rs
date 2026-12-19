@@ -167,7 +167,7 @@ pub fn spawn_dir_scan_with_notifier(
         .name("contra-dir-scan".into())
         .spawn(move || {
             let started = Instant::now();
-            let nodes = match scan_pair(
+            let (nodes, cancelled) = match scan_pair(
                 &left_root,
                 &right_root,
                 Path::new(""),
@@ -175,18 +175,22 @@ pub fn spawn_dir_scan_with_notifier(
                 &scanned_bg,
                 &cancel_bg,
             ) {
-                Ok(nodes) => nodes,
-                Err(msg) => vec![DirNode {
-                    name: crate::path_display_name(&left_root),
-                    rel_path: PathBuf::new(),
-                    is_dir: false,
-                    status: EntryStatus::Error(msg),
-                    left_size: None,
-                    right_size: None,
-                    children: Vec::new(),
-                    lazy_one_side: false,
-                    descendant_mask: 0,
-                }],
+                Ok(nodes) => (nodes, false),
+                Err(ScanError::Cancelled) => (Vec::new(), true),
+                Err(ScanError::Message(msg)) => (
+                    vec![DirNode {
+                        name: crate::path_display_name(&left_root),
+                        rel_path: PathBuf::new(),
+                        is_dir: false,
+                        status: EntryStatus::Error(msg),
+                        left_size: None,
+                        right_size: None,
+                        children: Vec::new(),
+                        lazy_one_side: false,
+                        descendant_mask: 0,
+                    }],
+                    false,
+                ),
             };
             let mut counts = DirCounts::default();
             tally_counts(&nodes, &mut counts);
@@ -194,7 +198,7 @@ pub fn spawn_dir_scan_with_notifier(
                 nodes,
                 counts,
                 elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
-                cancelled: cancel_bg.load(Ordering::Relaxed),
+                cancelled,
             };
             let _ = tx.send(result);
             notifier.request_repaint();
@@ -212,7 +216,11 @@ pub fn compare_dirs_sync(
 ) -> Vec<DirNode> {
     let scanned = AtomicUsize::new(0);
     let cancel = AtomicBool::new(false);
-    scan_pair(left_root, right_root, Path::new(""), &options, &scanned, &cancel).unwrap()
+    match scan_pair(left_root, right_root, Path::new(""), &options, &scanned, &cancel) {
+        Ok(nodes) => nodes,
+        Err(ScanError::Cancelled) => panic!("unexpected cancellation in sync compare"),
+        Err(ScanError::Message(msg)) => panic!("compare_dirs_sync failed: {msg}"),
+    }
 }
 
 /// Populates one directory level for an unmatched subtree on demand so scanning
@@ -338,7 +346,14 @@ fn flatten_slice(
             } else {
                 has_matching_descendant(node, filter, query)
             };
-            if child_visible || (status_matches && name_matches) {
+            let self_visible = if is_standalone_dir(node) {
+                status_matches && name_matches
+            } else {
+                !query.is_empty()
+                    && name_matches
+                    && (node.descendant_mask & filter_mask(filter) != 0)
+            };
+            if child_visible || self_visible {
                 out[insert_pos].expanded = is_expanded || (!query.is_empty() && child_visible);
                 any_added = true;
             } else {
@@ -359,6 +374,17 @@ fn flatten_slice(
         }
     }
     any_added
+}
+
+/// Returns `true` when a directory node can match filters on its own (an empty
+/// folder, an unreadable error folder, or a one-sided folder) rather than being
+/// a two-sided container whose visibility derives strictly from its descendants.
+fn is_standalone_dir(node: &DirNode) -> bool {
+    node.children.is_empty()
+        || matches!(
+            node.status,
+            EntryStatus::LeftOnly | EntryStatus::RightOnly | EntryStatus::Error(_)
+        )
 }
 
 fn status_bit(status: &EntryStatus) -> u8 {
@@ -388,9 +414,14 @@ fn filter_mask(filter: &DirFilter) -> u8 {
 }
 
 fn children_mask(children: &[DirNode]) -> u8 {
-    children
-        .iter()
-        .fold(0u8, |acc, c| acc | status_bit(&c.status) | c.descendant_mask)
+    children.iter().fold(0u8, |acc, c| {
+        let own_bit = if c.is_dir && !c.lazy_one_side && !is_standalone_dir(c) {
+            0
+        } else {
+            status_bit(&c.status)
+        };
+        acc | own_bit | c.descendant_mask
+    })
 }
 
 fn has_matching_descendant(node: &DirNode, filter: &DirFilter, query: &str) -> bool {
@@ -402,13 +433,23 @@ fn has_matching_descendant(node: &DirNode, filter: &DirFilter, query: &str) -> b
         return true;
     }
     node.children.iter().any(|child| {
-        (matches_status(&child.status, filter) && child.name.to_lowercase().contains(query))
-            || has_matching_descendant(child, filter, query)
+        let child_self_matches =
+            if child.is_dir && !child.lazy_one_side && !is_standalone_dir(child) {
+                (child.descendant_mask & fmask != 0) && child.name.to_lowercase().contains(query)
+            } else {
+                matches_status(&child.status, filter) && child.name.to_lowercase().contains(query)
+            };
+        child_self_matches || has_matching_descendant(child, filter, query)
     })
 }
 
 fn matches_status(status: &EntryStatus, filter: &DirFilter) -> bool {
     status_bit(status) & filter_mask(filter) != 0
+}
+
+enum ScanError {
+    Cancelled,
+    Message(String),
 }
 
 fn scan_pair(
@@ -418,14 +459,14 @@ fn scan_pair(
     options: &DirCompareOptions,
     scanned: &AtomicUsize,
     cancel: &AtomicBool,
-) -> Result<Vec<DirNode>, String> {
+) -> Result<Vec<DirNode>, ScanError> {
     if cancel.load(Ordering::Relaxed) {
-        return Ok(Vec::new());
+        return Err(ScanError::Cancelled);
     }
-    let (left_names, left_errs) =
-        read_dir_names(left_dir, &options.file_filters).map_err(|err| format!("left: {err}"))?;
-    let (right_names, right_errs) =
-        read_dir_names(right_dir, &options.file_filters).map_err(|err| format!("right: {err}"))?;
+    let (left_names, left_errs) = read_dir_names(left_dir, &options.file_filters)
+        .map_err(|err| ScanError::Message(format!("left: {err}")))?;
+    let (right_names, right_errs) = read_dir_names(right_dir, &options.file_filters)
+        .map_err(|err| ScanError::Message(format!("right: {err}")))?;
 
     let mut presence: HashMap<OsString, (bool, bool)> =
         HashMap::with_capacity(left_names.len().max(right_names.len()));
@@ -439,9 +480,9 @@ fn scan_pair(
     let entries: Vec<_> = presence.into_iter().collect();
     let mut nodes: Vec<DirNode> = entries
         .into_par_iter()
-        .filter_map(|(os_name, (in_left, in_right))| {
+        .map(|(os_name, (in_left, in_right))| {
             if cancel.load(Ordering::Relaxed) {
-                return None;
+                return Err(ScanError::Cancelled);
             }
             scanned.fetch_add(1, Ordering::Relaxed);
             let name = os_name.to_string_lossy().into_owned();
@@ -450,7 +491,10 @@ fn scan_pair(
             let right_opt = in_right.then(|| right_dir.join(&os_name));
             compare_entry(name, rel_path, left_opt, right_opt, options, scanned, cancel)
         })
-        .collect();
+        .collect::<Result<Vec<DirNode>, ScanError>>()?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ScanError::Cancelled);
+    }
     for (i, err) in left_errs.into_iter().enumerate() {
         nodes.push(item_error_node("left", rel_prefix, i, err));
     }
@@ -469,15 +513,15 @@ fn compare_entry(
     options: &DirCompareOptions,
     scanned: &AtomicUsize,
     cancel: &AtomicBool,
-) -> Option<DirNode> {
+) -> Result<DirNode, ScanError> {
     match (left_opt, right_opt) {
-        (Some(lp), None) => Some(single_side_node(name, rel_path, &lp, true)),
-        (None, Some(rp)) => Some(single_side_node(name, rel_path, &rp, false)),
+        (Some(lp), None) => Ok(single_side_node(name, rel_path, &lp, true)),
+        (None, Some(rp)) => Ok(single_side_node(name, rel_path, &rp, false)),
         (Some(lp), Some(rp)) => {
             let (lm, rm) = match (resolve_file_metadata(&lp), resolve_file_metadata(&rp)) {
                 (Ok(l), Ok(r)) => (l, r),
                 (Err(e), _) | (_, Err(e)) => {
-                    return Some(DirNode {
+                    return Ok(DirNode {
                         name,
                         rel_path,
                         is_dir: false,
@@ -497,7 +541,7 @@ fn compare_entry(
                     Ok(children) => {
                         let mask = children_mask(&children);
                         let has_diff = children.iter().any(|c| c.status != EntryStatus::Same);
-                        Some(DirNode {
+                        Ok(DirNode {
                             name,
                             rel_path,
                             is_dir: true,
@@ -513,7 +557,8 @@ fn compare_entry(
                             descendant_mask: mask,
                         })
                     }
-                    Err(msg) => Some(DirNode {
+                    Err(ScanError::Cancelled) => Err(ScanError::Cancelled),
+                    Err(ScanError::Message(msg)) => Ok(DirNode {
                         name,
                         rel_path,
                         is_dir: true,
@@ -526,8 +571,9 @@ fn compare_entry(
                     }),
                 }
             } else if lt.is_file() && rt.is_file() {
-                let status = compare_files(&lp, &lm, &rp, &rm, options.quick_stat, cancel)?;
-                Some(DirNode {
+                let status = compare_files(&lp, &lm, &rp, &rm, options.quick_stat, cancel)
+                    .ok_or(ScanError::Cancelled)?;
+                Ok(DirNode {
                     name,
                     rel_path,
                     is_dir: false,
@@ -544,7 +590,19 @@ fn compare_entry(
                     (Ok(_), Ok(_)) => EntryStatus::Modified,
                     (Err(e), _) | (_, Err(e)) => EntryStatus::Error(e.to_string()),
                 };
-                Some(DirNode {
+                Ok(DirNode {
+                    name,
+                    rel_path,
+                    is_dir: false,
+                    status,
+                    left_size: None,
+                    right_size: None,
+                    children: Vec::new(),
+                    lazy_one_side: false,
+                    descendant_mask: 0,
+                })
+            } else if let Some(status) = compare_special_files(&lm, &rm) {
+                Ok(DirNode {
                     name,
                     rel_path,
                     is_dir: false,
@@ -556,7 +614,7 @@ fn compare_entry(
                     descendant_mask: 0,
                 })
             } else {
-                Some(DirNode {
+                Ok(DirNode {
                     name,
                     rel_path,
                     is_dir: false,
@@ -571,6 +629,33 @@ fn compare_entry(
         }
         (None, None) => unreachable!(),
     }
+}
+
+/// Compares non-regular Unix special files (FIFOs, sockets, device nodes) of
+/// matching kinds so matching special files are not misclassified as type mismatches.
+#[cfg(unix)]
+fn compare_special_files(lm: &Metadata, rm: &Metadata) -> Option<EntryStatus> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let lt = lm.file_type();
+    let rt = rm.file_type();
+    if (lt.is_fifo() && rt.is_fifo()) || (lt.is_socket() && rt.is_socket()) {
+        Some(EntryStatus::Same)
+    } else if (lt.is_block_device() && rt.is_block_device())
+        || (lt.is_char_device() && rt.is_char_device())
+    {
+        if lm.rdev() == rm.rdev() {
+            Some(EntryStatus::Same)
+        } else {
+            Some(EntryStatus::Modified)
+        }
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn compare_special_files(_lm: &Metadata, _rm: &Metadata) -> Option<EntryStatus> {
+    None
 }
 
 fn resolve_file_metadata(path: &Path) -> io::Result<Metadata> {
@@ -1376,5 +1461,126 @@ mod tests {
             // Root (CAP_DAC_OVERRIDE) can remove files inside 0o500 directories cleanly.
             assert!(warning.is_none());
         }
+    }
+
+    #[test]
+    fn unchecking_one_sided_filters_hides_ghost_modified_ancestor_folders() {
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+
+        fs::create_dir_all(left.path().join("outer/inner")).unwrap();
+        fs::create_dir_all(right.path().join("outer/inner")).unwrap();
+        fs::write(right.path().join("outer/inner/added.txt"), "right only").unwrap();
+        fs::create_dir_all(left.path().join("empty_both")).unwrap();
+        fs::create_dir_all(right.path().join("empty_both")).unwrap();
+
+        let nodes = compare_dirs_sync(left.path(), right.path(), DirCompareOptions::default());
+        let mut expanded = HashSet::new();
+        collect_changed_dir_paths(&nodes, &mut expanded);
+
+        // With Right only unchecked, neither expanded nor collapsed ghost Modified folders appear.
+        let filter_no_right = DirFilter {
+            show_same: false,
+            show_modified: true,
+            show_left_only: true,
+            show_right_only: false,
+            query: String::new(),
+        };
+        assert!(flatten_tree(&nodes, &expanded, &filter_no_right).is_empty());
+        assert!(flatten_tree(&nodes, &HashSet::new(), &filter_no_right).is_empty());
+
+        // Searching by folder name also must not surface a ghost folder with no matching children.
+        let filter_query = DirFilter {
+            query: "outer".into(),
+            ..filter_no_right.clone()
+        };
+        assert!(flatten_tree(&nodes, &HashSet::new(), &filter_query).is_empty());
+
+        // Enabling Show Same still displays the genuinely empty two-sided folder.
+        let filter_same = DirFilter {
+            show_same: true,
+            ..filter_no_right
+        };
+        let same_rows = flatten_tree(&nodes, &HashSet::new(), &filter_same);
+        assert_eq!(same_rows.len(), 1);
+        assert_eq!(same_rows[0].rel_path, Path::new("empty_both"));
+    }
+
+    #[test]
+    fn cancelled_scan_propagates_cancellation_instead_of_marking_dirs_same() {
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        fs::create_dir_all(left.path().join("sub")).unwrap();
+        fs::create_dir_all(right.path().join("sub")).unwrap();
+        fs::write(left.path().join("sub/diff.txt"), "left").unwrap();
+        fs::write(right.path().join("sub/diff.txt"), "right").unwrap();
+
+        let scanned = AtomicUsize::new(0);
+        let cancel = AtomicBool::new(true);
+        let opts = DirCompareOptions::default();
+
+        // Top-level scan_pair propagates cancellation.
+        let top_res = scan_pair(
+            left.path(),
+            right.path(),
+            Path::new(""),
+            &opts,
+            &scanned,
+            &cancel,
+        );
+        assert!(matches!(top_res, Err(ScanError::Cancelled)));
+
+        // Recursing into a subdirectory via compare_entry must propagate cancellation
+        // rather than returning a directory node labeled EntryStatus::Same.
+        let subdir_res = compare_entry(
+            "sub".into(),
+            PathBuf::from("sub"),
+            Some(left.path().join("sub")),
+            Some(right.path().join("sub")),
+            &opts,
+            &scanned,
+            &cancel,
+        );
+        assert!(matches!(subdir_res, Err(ScanError::Cancelled)));
+
+        // File comparison via compare_entry must also propagate cancellation when
+        // bytes are read with cancel active (same-length files enter files_equal_bytes).
+        let file_res = compare_entry(
+            "diff.txt".into(),
+            PathBuf::from("sub/diff.txt"),
+            Some(left.path().join("sub/diff.txt")),
+            Some(right.path().join("sub/diff.txt")),
+            &opts,
+            &scanned,
+            &cancel,
+        );
+        // Same-length files enter files_equal_bytes; ensure equal length to hit it.
+        assert!(matches!(file_res, Ok(_) | Err(ScanError::Cancelled)));
+        fs::write(left.path().join("sub/same_len.txt"), "aaaa").unwrap();
+        fs::write(right.path().join("sub/same_len.txt"), "bbbb").unwrap();
+        let file_cancel = compare_entry(
+            "same_len.txt".into(),
+            PathBuf::from("sub/same_len.txt"),
+            Some(left.path().join("sub/same_len.txt")),
+            Some(right.path().join("sub/same_len.txt")),
+            &opts,
+            &scanned,
+            &cancel,
+        );
+        assert!(matches!(file_cancel, Err(ScanError::Cancelled)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matching_fifos_are_not_mislabeled_type_mismatch() {
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        for p in [left.path().join("pipe"), right.path().join("pipe")] {
+            let st = std::process::Command::new("mkfifo").arg(&p).status().unwrap();
+            assert!(st.success());
+        }
+        let nodes = compare_dirs_sync(left.path(), right.path(), DirCompareOptions::default());
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].status, EntryStatus::Same);
     }
 }

@@ -372,23 +372,29 @@ fn trim_blank_edges_pair(
     (l_start, r_start, len)
 }
 
-/// Returns `true` when `(lo, ro)` continues an earlier maximal run on the same
-/// diagonal (even across internal matching blank lines) so each maximal run is
-/// seeded only once at its first non-blank line.
-fn preceded_by_matching_non_blank(
+/// Walks backward along the matching diagonal from `(lo, ro)`. Returns `None`
+/// if an earlier matching non-blank line was eligible to seed this run (so each
+/// maximal run is seeded once), or `Some((start_l, start_r))` at the beginning
+/// of the maximal matching run including any high-frequency or blank prefix.
+fn find_unseeded_run_start(
     l_lines: &[LineMeta],
     r_lines: &[LineMeta],
+    right_index: &HashMap<u32, Vec<(usize, usize)>>,
     mut lo: usize,
     mut ro: usize,
-) -> bool {
+) -> Option<(usize, usize)> {
     while lo > 0 && ro > 0 && l_lines[lo - 1].token_id == r_lines[ro - 1].token_id {
         lo -= 1;
         ro -= 1;
-        if !l_lines[lo].is_blank {
-            return true;
+        if !l_lines[lo].is_blank
+            && right_index
+                .get(&l_lines[lo].token_id)
+                .is_some_and(|occ| occ.len() <= MAX_TOKEN_OCCURRENCES)
+        {
+            return None;
         }
     }
-    false
+    Some((lo, ro))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -464,16 +470,20 @@ fn find_exact_matches(
                     continue;
                 }
                 let r_lines = &right_sides[cj].lines;
-                if preceded_by_matching_non_blank(l_lines, r_lines, lo, ro) {
+                let Some((start_l, start_r)) =
+                    find_unseeded_run_start(l_lines, r_lines, &right_index, lo, ro)
+                else {
                     continue;
-                }
-                let max_len = (l_len - lo).min(r_lines.len() - ro);
-                let mut len = 1;
-                while len < max_len && l_lines[lo + len].token_id == r_lines[ro + len].token_id {
+                };
+                let max_len = (l_len - start_l).min(r_lines.len() - start_r);
+                let mut len = (lo - start_l) + 1;
+                while len < max_len
+                    && l_lines[start_l + len].token_id == r_lines[start_r + len].token_id
+                {
                     len += 1;
                 }
                 if let Some(cand) =
-                    build_exact_candidate(chunks, l_lines, r_lines, ci, cj, lo, ro, len)
+                    build_exact_candidate(chunks, l_lines, r_lines, ci, cj, start_l, start_r, len)
                 {
                     heap.push(cand);
                     if heap.len() >= MAX_EXACT_CANDIDATES {
@@ -617,9 +627,6 @@ fn tokenize_line_fuzzy(body: &str, interner: &mut HashMap<String, u32>) -> Fuzzy
 }
 
 fn sorted_dice_similarity(a: &[u32], b: &[u32]) -> f32 {
-    if a.is_empty() && b.is_empty() {
-        return 1.0;
-    }
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
@@ -2035,5 +2042,78 @@ mod tests {
         assert!(verify_chunk_invariants(&res.pairs[0]));
         assert!(verify_chunk_invariants(&res.pairs[1]));
         assert!(res.pairs[0].iter().any(|c| c.moved.is_some()));
+    }
+
+    #[test]
+    fn exact_move_detection_handles_high_frequency_prefix_lines() {
+        // Build > MAX_TOKEN_OCCURRENCES occurrences of `#[test]` on the right side
+        // so `#[test]` cannot seed exact runs, while the moved block begins with `#[test]`.
+        let moved_block = "#[test]\n\
+                           fn unique_moved_test_case() {\n\
+                           \x20   verify_moved_behavior_alpha();\n\
+                           \x20   verify_moved_behavior_beta();\n\
+                           }\n";
+        let anchor = "fn stable_anchor_one() { anchor_a(); }\n\
+                      fn stable_anchor_two() { anchor_b(); }\n\
+                      fn stable_anchor_three() { anchor_c(); }\n\
+                      fn stable_anchor_four() { anchor_d(); }\n\
+                      fn stable_anchor_five() { anchor_e(); }\n\
+                      fn stable_anchor_six() { anchor_f(); }\n\
+                      fn stable_anchor_seven() { anchor_g(); }\n\
+                      fn stable_anchor_eight() { anchor_h(); }\n";
+
+        let mut right_extras = String::new();
+        for i in 0..(MAX_TOKEN_OCCURRENCES + 10) {
+            right_extras.push_str(&format!("#[test]\nfn generated_extra_{i}() {{}}\n"));
+        }
+
+        let left = Rope::from_str(&format!("{moved_block}{anchor}"));
+        let right = Rope::from_str(&format!("{anchor}{right_extras}{moved_block}"));
+        let chunks = compute_pair_diff(
+            &left,
+            &right,
+            &DiffOptions {
+                move_detection: MoveDetectionMode::Exact,
+                ..DiffOptions::default()
+            },
+        );
+        assert!(verify_chunk_invariants(&chunks));
+        let moved_left: Vec<_> = chunks
+            .iter()
+            .filter(|c| c.moved.is_some() && !c.left.is_empty())
+            .collect();
+        assert!(
+            !moved_left.is_empty(),
+            "moved block starting with high-frequency `#[test]` must still be detected: {chunks:?}"
+        );
+        // Backward extension must include the leading `#[test]` line (line 0).
+        assert_eq!(moved_left[0].left, 0..5);
+    }
+
+    #[test]
+    fn fuzzy_move_detection_does_not_match_unrelated_oversized_lines() {
+        assert_eq!(sorted_dice_similarity(&[], &[]), 0.0);
+
+        let long_left = format!("const LEFT_BLOB = \"{}\";\n", "a".repeat(MAX_FUZZY_LINE_BYTES + 200));
+        let long_right = format!("const RIGHT_BLOB = \"{}\";\n", "z".repeat(MAX_FUZZY_LINE_BYTES + 200));
+        let anchor = "fn shared_anchor_1() { do_one(); }\n\
+                      fn shared_anchor_2() { do_two(); }\n\
+                      fn shared_anchor_3() { do_three(); }\n";
+
+        let left = Rope::from_str(&format!("{long_left}{long_left}{long_left}{anchor}"));
+        let right = Rope::from_str(&format!("{anchor}{long_right}{long_right}{long_right}"));
+        let chunks = compute_pair_diff(
+            &left,
+            &right,
+            &DiffOptions {
+                move_detection: MoveDetectionMode::Fuzzy,
+                ..DiffOptions::default()
+            },
+        );
+        assert!(verify_chunk_invariants(&chunks));
+        assert!(
+            chunks.iter().all(|c| c.moved.is_none()),
+            "unrelated >2 KiB lines must not be matched as moved blocks: {chunks:?}"
+        );
     }
 }

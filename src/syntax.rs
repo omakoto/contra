@@ -347,6 +347,16 @@ impl SyntaxCache {
         visible: Range<usize>,
         default_color: Color32,
     ) -> (Vec<SyntaxRow>, bool) {
+        self.highlight_visible_with_budget(buf, visible, default_color, CATCHUP_BUDGET)
+    }
+
+    fn highlight_visible_with_budget(
+        &mut self,
+        buf: &TextBuffer,
+        visible: Range<usize>,
+        default_color: Color32,
+        budget: Duration,
+    ) -> (Vec<SyntaxRow>, bool) {
         let count = visible.end.saturating_sub(visible.start);
         if count == 0 {
             return (Vec::new(), false);
@@ -367,8 +377,7 @@ impl SyntaxCache {
 
         let target_cp = visible.start / CHECKPOINT_STRIDE;
         let mut scratch = String::new();
-        let deadline = Instant::now() + CATCHUP_BUDGET;
-        let mut advanced_checkpoints = false;
+        let deadline = Instant::now() + budget;
 
         while self.checkpoints.len() <= target_cp {
             let start_line = (self.checkpoints.len() - 1) * CHECKPOINT_STRIDE;
@@ -386,13 +395,9 @@ impl SyntaxCache {
                 );
             }
             self.checkpoints.push((parse_state, hl_state));
-            advanced_checkpoints = true;
             if Instant::now() >= deadline && self.checkpoints.len() <= target_cp {
                 return (plain_spans(buf, visible, default_color), true);
             }
-        }
-        if advanced_checkpoints {
-            self.epoch = self.epoch.wrapping_add(1);
         }
 
         let base_line = target_cp * CHECKPOINT_STRIDE;
@@ -414,6 +419,11 @@ impl SyntaxCache {
             let text = buf.line_text(line_idx);
             let raw_len = text.len();
             if raw_len == 0 {
+                // Feed the newline into the parser even on empty lines so line-terminated
+                // grammar scopes (e.g. backslash continuations) close before checkpoints.
+                if let Ok(ops) = parse_state.parse_line("\n", &assets.syntax_set) {
+                    for _ in HighlightIterator::new(&mut hl_state, &ops, "\n", &highlighter) {}
+                }
                 rows.push(Vec::new());
             } else if raw_len > MAX_HIGHLIGHT_LINE_BYTES {
                 rows.push(vec![(0..raw_len, default_color)]);
@@ -731,5 +741,146 @@ mod tests {
         // Switching back to Auto restores the detected syntax.
         cache.set_selection(SyntaxSelection::Auto);
         assert_eq!(cache.syntax_name(), "Markdown");
+    }
+
+    #[test]
+    fn highlight_visible_advances_empty_lines_and_matches_offscreen_checkpoints() {
+        let empty = CompiledFiletypeMappings::default();
+        // Place a C backslash-continued line comment immediately before an empty line right
+        // on a checkpoint boundary so both visible parsing and checkpoint storage are exercised.
+        let mut src = String::new();
+        for i in 0..(CHECKPOINT_STRIDE - 2) {
+            src.push_str(&format!("int v{i} = {i};\n"));
+        }
+        // Line CHECKPOINT_STRIDE - 2: backslash-continued comment.
+        src.push_str("// continued comment \\\n");
+        // Line CHECKPOINT_STRIDE - 1: blank line ends the continuation right at the stride boundary.
+        src.push('\n');
+        // Line CHECKPOINT_STRIDE: ordinary C code that must not inherit comment highlighting.
+        src.push_str("int after_blank = 42;\n");
+
+        let buf = TextBuffer::from_str_content(&src);
+        let default_color = Color32::from_rgb(1, 2, 3);
+
+        // Path 1: render across the blank line on-screen (populating checkpoint 1 via visible loop).
+        let mut visible_cache = SyntaxCache::new(Some(Path::new("test.c")), None, &empty, ThemeId::Dark);
+        let (rows_visible, needs_more) = visible_cache.highlight_visible(
+            &buf,
+            (CHECKPOINT_STRIDE - 3)..(CHECKPOINT_STRIDE + 1),
+            default_color,
+        );
+        assert!(!needs_more);
+        assert_eq!(rows_visible.len(), 4);
+        assert!(rows_visible[2].is_empty(), "empty line should emit no spans");
+
+        // Re-highlight from the newly stored checkpoint 1 to verify it was not poisoned.
+        let (rows_from_cp, needs_more_cp) = visible_cache.highlight_visible(
+            &buf,
+            CHECKPOINT_STRIDE..(CHECKPOINT_STRIDE + 1),
+            default_color,
+        );
+        assert!(!needs_more_cp);
+
+        // Path 2: jump straight to CHECKPOINT_STRIDE so checkpoint 1 is built via advance_line.
+        let mut offscreen_cache =
+            SyntaxCache::new(Some(Path::new("test.c")), None, &empty, ThemeId::Dark);
+        let (rows_offscreen, needs_more_off) = offscreen_cache.highlight_visible(
+            &buf,
+            CHECKPOINT_STRIDE..(CHECKPOINT_STRIDE + 1),
+            default_color,
+        );
+        assert!(!needs_more_off);
+
+        // Both paths must agree and must highlight `int` differently from the comment line.
+        assert_eq!(rows_visible[3], rows_offscreen[0]);
+        assert_eq!(rows_from_cp[0], rows_offscreen[0]);
+        assert!(
+            rows_visible[3].len() > 1,
+            "code line after blank line should be tokenized as C code, got {:?}",
+            rows_visible[3]
+        );
+        assert_ne!(
+            rows_visible[3][0].1, rows_visible[1][0].1,
+            "`int` keyword color should differ from `// comment` color"
+        );
+    }
+
+    #[test]
+    fn highlight_visible_catchup_advances_incrementally_without_invalidating_epoch() {
+        let empty = CompiledFiletypeMappings::default();
+        let line_count = CHECKPOINT_STRIDE * 3 + 10;
+        let mut src = String::new();
+        for i in 0..line_count {
+            src.push_str(&format!("let x{i} = {i};\n"));
+        }
+        let buf = TextBuffer::from_str_content(&src);
+        let default_color = Color32::from_rgb(1, 2, 3);
+        let mut cache = SyntaxCache::new(Some(Path::new("main.rs")), None, &empty, ThemeId::Dark);
+
+        // Zero budget forces partial catch-up to return needs_more = true after advancing 1 checkpoint.
+        let epoch0 = cache.epoch();
+        let target_range = (CHECKPOINT_STRIDE * 3)..(CHECKPOINT_STRIDE * 3 + 5);
+        let (plain_rows, needs_more) = cache.highlight_visible_with_budget(
+            &buf,
+            target_range.clone(),
+            default_color,
+            Duration::ZERO,
+        );
+        assert!(needs_more);
+        assert!(!cache.is_caught_up_to(target_range.start));
+        assert!(cache.is_caught_up_to(CHECKPOINT_STRIDE));
+        // Monotonic checkpoint growth does not invalidate already-highlighted rows.
+        assert_eq!(cache.epoch(), epoch0);
+        assert!(plain_rows
+            .iter()
+            .all(|r| r.len() == 1 && r[0].1 == default_color));
+
+        // Completing catch-up with a generous budget produces real syntax highlights.
+        let (real_rows, needs_more_done) = cache.highlight_visible_with_budget(
+            &buf,
+            target_range.clone(),
+            default_color,
+            Duration::from_secs(5),
+        );
+        assert!(!needs_more_done);
+        assert!(cache.is_caught_up_to(target_range.start));
+        assert_eq!(cache.epoch(), epoch0);
+        assert!(real_rows.iter().all(|r| r.len() > 1));
+    }
+
+    #[test]
+    fn invalidate_from_truncates_affected_checkpoints_and_rehighlights() {
+        let empty = CompiledFiletypeMappings::default();
+        let mut src = String::new();
+        for i in 0..(CHECKPOINT_STRIDE + 5) {
+            src.push_str(&format!("let v{i} = {i};\n"));
+        }
+        let mut buf = TextBuffer::from_str_content(&src);
+        let default_color = Color32::from_rgb(1, 2, 3);
+        let mut cache = SyntaxCache::new(Some(Path::new("main.rs")), None, &empty, ThemeId::Dark);
+
+        let target = CHECKPOINT_STRIDE..(CHECKPOINT_STRIDE + 2);
+        let (before, _) = cache.highlight_visible(&buf, target.clone(), default_color);
+        assert!(cache.is_caught_up_to(CHECKPOINT_STRIDE));
+
+        // Open an unclosed block comment before checkpoint 1 and invalidate from line 0.
+        buf.replace_chars(
+            0..0,
+            "/* ",
+            crate::text_buf::Pos { line: 0, col: 0 },
+            None,
+            crate::text_buf::EditGroup::Discrete,
+        );
+        let epoch_before = cache.epoch();
+        cache.invalidate_from(0);
+        assert_ne!(cache.epoch(), epoch_before);
+        assert!(!cache.is_caught_up_to(CHECKPOINT_STRIDE));
+
+        let (after, needs_more) = cache.highlight_visible(&buf, target, default_color);
+        assert!(!needs_more);
+        assert_ne!(
+            before[0], after[0],
+            "re-highlighted line after checkpoint 1 should now reflect block comment scope"
+        );
     }
 }

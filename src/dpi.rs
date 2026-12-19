@@ -9,18 +9,10 @@ use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
 
 /// Background GNOME Wayland text-scaling query started before `eframe::run_native()`
 /// so the `gsettings` subprocess overlaps with window and OpenGL initialization.
+#[derive(Default)]
 pub struct PrefetchedScale {
     #[cfg(all(unix, not(target_os = "macos")))]
     handle: Option<thread::JoinHandle<Option<f32>>>,
-}
-
-impl Default for PrefetchedScale {
-    fn default() -> Self {
-        Self {
-            #[cfg(all(unix, not(target_os = "macos")))]
-            handle: None,
-        }
-    }
 }
 
 /// Spawns the GNOME `text-scaling-factor` query on a background thread when the

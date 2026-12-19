@@ -1302,7 +1302,8 @@ fn strip_windows_verbatim_str(raw: &str) -> Option<String> {
             return None;
         }
         (format!(r"\\{unc_rest}"), unc_rest)
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+    } else {
+        let rest = raw.strip_prefix(r"\\?\")?;
         let bytes = rest.as_bytes();
         if bytes.len() < 3
             || !bytes[0].is_ascii_alphabetic()
@@ -1312,8 +1313,6 @@ fn strip_windows_verbatim_str(raw: &str) -> Option<String> {
             return None;
         }
         (rest.to_owned(), &rest[3..])
-    } else {
-        return None;
     };
 
     if candidate.len() >= WINDOWS_MAX_PATH {
