@@ -9,7 +9,7 @@ use crate::syntax::{selectable_syntaxes, PLAIN_TEXT_SYNTAX_NAME};
 use crate::theme::DiffColorStrength;
 
 use super::bars::{
-    font_size_options, format_font_size, wrap_toolbar_label, wrap_width_options,
+    drag_pane_split, font_size_options, format_font_size, wrap_toolbar_label, wrap_width_options,
     DIFF_FONT_SIZE_PRESETS,
 };
 use super::link_map::{chunk_visual, move_jump_icon, MiniButtonIcon, LINK_MAP_WIDTH};
@@ -25,6 +25,7 @@ struct TestAppearance {
     wrap_to_window: bool,
     wrap_width: usize,
     syntax_highlight: bool,
+    pane_splits: crate::settings::DiffPaneSplits,
     font_catalog: FontCatalogState,
 }
 
@@ -39,6 +40,7 @@ impl Default for TestAppearance {
             wrap_to_window: false,
             wrap_width: 100,
             syntax_highlight: true,
+            pane_splits: crate::settings::DiffPaneSplits::default(),
             font_catalog: FontCatalogState::default(),
         }
     }
@@ -55,6 +57,7 @@ impl TestAppearance {
             wrap_to_window: &mut self.wrap_to_window,
             wrap_width: &mut self.wrap_width,
             syntax_highlight: &mut self.syntax_highlight,
+            pane_splits: &mut self.pane_splits,
             font_catalog: &self.font_catalog,
         }
     }
@@ -3458,4 +3461,127 @@ fn diff_view_alt_e_opens_external_editor_without_inserting_text() {
     );
     assert_eq!(tab.panes[0].buf.rope().to_string(), "hello world\n");
     assert_eq!(tab.panes[1].buf.rope().to_string(), "hello world\n");
+}
+
+#[test]
+fn effective_pane_splits_enforces_min_width_and_falls_back_to_even() {
+    let close = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+    // Within bounds: kept as-is.
+    assert!(close(&effective_pane_splits(&[0.3], 2, 1000.0, 100.0), &[0.3]));
+    // Too far left/right: clamped to keep each pane >= min width.
+    assert!(close(&effective_pane_splits(&[0.01], 2, 1000.0, 100.0), &[0.1]));
+    assert!(close(&effective_pane_splits(&[0.99], 2, 1000.0, 100.0), &[0.9]));
+    // 3-way: bars squeezed together are pushed apart.
+    assert!(close(&effective_pane_splits(&[0.5, 0.5], 3, 1000.0, 100.0), &[0.5, 0.6]));
+    assert!(close(&effective_pane_splits(&[0.95, 0.99], 3, 1000.0, 100.0), &[0.8, 0.9]));
+    // Malformed request or impossible minimums: even split.
+    assert!(close(&effective_pane_splits(&[0.3], 3, 1000.0, 100.0), &[1.0 / 3.0, 2.0 / 3.0]));
+    assert!(close(&effective_pane_splits(&[f32::NAN], 2, 1000.0, 100.0), &[0.5]));
+    assert!(close(&effective_pane_splits(&[0.2], 2, 150.0, 100.0), &[0.5]));
+}
+
+#[test]
+fn drag_pane_split_clamps_between_neighbours() {
+    let mut splits = vec![0.3, 0.6];
+    drag_pane_split(&mut splits, 0, 0.0, 1000.0, 100.0);
+    assert!((splits[0] - 0.1).abs() < 1e-5);
+    drag_pane_split(&mut splits, 0, 0.9, 1000.0, 100.0);
+    assert!((splits[0] - 0.5).abs() < 1e-5);
+    drag_pane_split(&mut splits, 1, 1.0, 1000.0, 100.0);
+    assert!((splits[1] - 0.9).abs() < 1e-5);
+    drag_pane_split(&mut splits, 1, 0.7, 1000.0, 100.0);
+    assert_eq!(splits.len(), 2);
+    assert!((splits[0] - 0.5).abs() < 1e-5 && (splits[1] - 0.7).abs() < 1e-5);
+}
+
+#[test]
+fn compute_diff_layout_applies_splits() {
+    let full = Rect::from_min_size(Pos2::ZERO, vec2(1000.0 + LINK_MAP_WIDTH, 500.0));
+    let (_, _, panes, links) = compute_diff_layout(full, 2, false, &[0.25], 100.0);
+    assert!((panes[0].width() - 250.0).abs() < 1e-3);
+    assert!((panes[1].width() - 750.0).abs() < 1e-3);
+    assert!((links[0].left() - 250.0).abs() < 1e-3);
+    assert!((panes[1].right() - full.right()).abs() < 1e-3);
+}
+
+#[test]
+fn dragging_link_map_bar_resizes_panes_and_persists_on_release() {
+    let ctx = egui::Context::default();
+    let mut tab = make_two_way_tab(&ctx, "same\n", "same\n");
+    let mut prefs = FileDiffSettings::default();
+    let mut appearance = TestAppearance::default();
+    let palette = Palette::dark();
+    let ext = ExternalEditorConfig {
+        use_default_system_editor: true,
+        command: String::new(),
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+    let mut run_frame = |tab: &mut FileDiffTab, appearance: &mut TestAppearance, events: Vec<egui::Event>| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(
+                        ui,
+                        &mut prefs,
+                        &mut diff_appearance,
+                        &palette,
+                        0,
+                        EditorViewOptions::default(),
+                        &ext,
+                        true,
+                    );
+                });
+            },
+        );
+    };
+    let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+
+    run_frame(&mut tab, &mut appearance, Vec::new());
+    run_frame(&mut tab, &mut appearance, Vec::new());
+    // The link map sits in the middle of the window with an even split.
+    let start = Pos2::new(480.0, 300.0);
+    run_frame(&mut tab, &mut appearance, vec![egui::Event::PointerMoved(start), button(start, true)]);
+    for x in [470.0, 420.0, 340.0, 300.0] {
+        run_frame(&mut tab, &mut appearance, vec![egui::Event::PointerMoved(Pos2::new(x, 300.0))]);
+    }
+    assert!(tab.split_drag.is_some(), "drag should be in progress");
+    assert_eq!(appearance.pane_splits.two_way, 0.5, "settings are written only on release");
+    let end = Pos2::new(300.0, 300.0);
+    run_frame(&mut tab, &mut appearance, vec![button(end, false)]);
+    assert!(tab.split_drag.is_none());
+    let split = appearance.pane_splits.two_way;
+    assert!(split < 0.35 && split > 0.25, "unexpected split {split}");
+
+    // Dragging far past the window edge clamps to the minimum pane width.
+    let start = Pos2::new(300.0, 300.0);
+    run_frame(&mut tab, &mut appearance, vec![egui::Event::PointerMoved(start), button(start, true)]);
+    for x in [290.0, 200.0, 0.0] {
+        run_frame(&mut tab, &mut appearance, vec![egui::Event::PointerMoved(Pos2::new(x, 300.0))]);
+    }
+    run_frame(&mut tab, &mut appearance, vec![button(Pos2::new(0.0, 300.0), false)]);
+    let split = appearance.pane_splits.two_way;
+    assert!(split > 0.05 && split < 0.25, "unexpected clamped split {split}");
+
+    // Double-clicking a bar restores the default split.
+    let panel_margin = ctx.style().spacing.window_margin.leftf();
+    let full_w = screen.width() - panel_margin * 2.0;
+    let map_w = if tab.show_overview_map { super::link_map::DIFFMAP_WIDTH } else { 0.0 };
+    let avail = super::bars::pane_area_width(full_w, 2, tab.show_overview_map);
+    let bar_center = panel_margin + map_w + split * avail + LINK_MAP_WIDTH / 2.0;
+    let pos = Pos2::new(bar_center, 300.0);
+    let click = vec![egui::Event::PointerMoved(pos), button(pos, true), button(pos, false)];
+    run_frame(&mut tab, &mut appearance, click.clone());
+    run_frame(&mut tab, &mut appearance, click);
+    assert_eq!(appearance.pane_splits.two_way, 0.5);
 }

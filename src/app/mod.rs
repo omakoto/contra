@@ -130,6 +130,7 @@ struct PrefsSnapshot {
     git_vcs: GitVcsSettings,
     ui_zoom_bits: u32,
     git_log_preview_height_bits: u32,
+    diff_pane_splits_bits: [u32; 3],
 }
 
 pub(super) const BASE_WINDOW_TITLE: &str = "contra";
@@ -286,6 +287,7 @@ impl ContraApp {
             git_vcs: self.settings.git_vcs,
             ui_zoom_bits: self.settings.ui_zoom.to_bits(),
             git_log_preview_height_bits: self.settings.git_log_preview_height.to_bits(),
+            diff_pane_splits_bits: self.settings.diff_pane_splits.to_bits(),
         }
     }
 
@@ -1510,6 +1512,7 @@ impl ContraApp {
                                 wrap_to_window: &mut self.settings.wrap_to_window,
                                 wrap_width: &mut self.settings.wrap_width,
                                 syntax_highlight: &mut self.settings.syntax_highlight,
+                                pane_splits: &mut self.settings.diff_pane_splits,
                                 font_catalog: &self.font_catalog,
                             };
                             file_tab.show(

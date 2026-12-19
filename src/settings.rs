@@ -68,6 +68,7 @@ pub struct Settings {
     pub window_size: [f32; 2],
     pub ui_zoom: f32,
     pub git_log_preview_height: f32,
+    pub diff_pane_splits: DiffPaneSplits,
     pub file_diff: FileDiffSettings,
     pub dir_diff: DirDiffSettings,
     pub git_vcs: GitVcsSettings,
@@ -102,6 +103,7 @@ impl Default for Settings {
             window_size: DEFAULT_WINDOW_SIZE,
             ui_zoom: DEFAULT_UI_ZOOM,
             git_log_preview_height: DEFAULT_GIT_LOG_PREVIEW_HEIGHT,
+            diff_pane_splits: DiffPaneSplits::default(),
             file_diff: FileDiffSettings::default(),
             dir_diff: DirDiffSettings::default(),
             git_vcs: GitVcsSettings::default(),
@@ -121,6 +123,89 @@ impl Settings {
 pub struct LoadedSettings {
     pub settings: Settings,
     pub load_failed: bool,
+}
+
+/// Positions of the draggable link-map bars in the file diff view, stored as
+/// cumulative fractions (0..1) of the total width available to the editor panes.
+/// 2-way and 3-way layouts are remembered independently because a single ratio
+/// cannot describe both.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiffPaneSplits {
+    pub two_way: f32,
+    pub three_way: [f32; 2],
+}
+
+pub const DEFAULT_DIFF_PANE_SPLITS: DiffPaneSplits = DiffPaneSplits {
+    two_way: 0.5,
+    three_way: [1.0 / 3.0, 2.0 / 3.0],
+};
+
+impl Default for DiffPaneSplits {
+    fn default() -> Self {
+        DEFAULT_DIFF_PANE_SPLITS
+    }
+}
+
+impl DiffPaneSplits {
+    /// Returns the bar positions for a layout with `pane_count` panes, or an empty
+    /// slice when the count has no persisted splits.
+    pub fn get(&self, pane_count: usize) -> &[f32] {
+        match pane_count {
+            2 => std::slice::from_ref(&self.two_way),
+            3 => &self.three_way,
+            _ => &[],
+        }
+    }
+
+    pub fn set(&mut self, pane_count: usize, splits: &[f32]) {
+        match (pane_count, splits) {
+            (2, &[a]) => self.two_way = a,
+            (3, &[a, b]) => self.three_way = [a, b],
+            _ => {}
+        }
+    }
+
+    pub fn to_bits(self) -> [u32; 3] {
+        [self.two_way.to_bits(), self.three_way[0].to_bits(), self.three_way[1].to_bits()]
+    }
+
+    /// Replaces each layout's splits with the default when they are not finite,
+    /// strictly increasing, and strictly inside (0, 1).
+    pub fn sanitized(self) -> Self {
+        fn valid(splits: &[f32]) -> bool {
+            let mut prev = 0.0_f32;
+            for &s in splits {
+                if !s.is_finite() || s <= prev || s >= 1.0 {
+                    return false;
+                }
+                prev = s;
+            }
+            true
+        }
+        Self {
+            two_way: if valid(&[self.two_way]) {
+                self.two_way
+            } else {
+                DEFAULT_DIFF_PANE_SPLITS.two_way
+            },
+            three_way: if valid(&self.three_way) {
+                self.three_way
+            } else {
+                DEFAULT_DIFF_PANE_SPLITS.three_way
+            },
+        }
+    }
+
+    /// Applies only the layouts changed between `before` and `after`.
+    pub fn merge_diff(&mut self, before: Self, after: Self) {
+        if after.two_way.to_bits() != before.two_way.to_bits() {
+            self.two_way = after.two_way;
+        }
+        if after.three_way.map(f32::to_bits) != before.three_way.map(f32::to_bits) {
+            self.three_way = after.three_way;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +431,7 @@ impl Settings {
         } else {
             DEFAULT_GIT_LOG_PREVIEW_HEIGHT
         };
+        settings.diff_pane_splits = settings.diff_pane_splits.sanitized();
         Ok(settings)
     }
 
@@ -379,6 +465,7 @@ impl Settings {
             window_size,
             ui_zoom,
             git_log_preview_height,
+            diff_pane_splits,
             file_diff,
             dir_diff,
             git_vcs,
@@ -464,6 +551,8 @@ impl Settings {
         if git_log_preview_height.to_bits() != before.git_log_preview_height.to_bits() {
             self.git_log_preview_height = *git_log_preview_height;
         }
+        self.diff_pane_splits
+            .merge_diff(before.diff_pane_splits, *diff_pane_splits);
         self.file_diff.merge_diff(before.file_diff, *file_diff);
         self.dir_diff.merge_diff(before.dir_diff, *dir_diff);
         self.git_vcs.merge_diff(before.git_vcs, *git_vcs);
@@ -609,6 +698,10 @@ mod tests {
             window_size: [1600.0, 950.0],
             ui_zoom: 1.3,
             git_log_preview_height: 320.0,
+            diff_pane_splits: DiffPaneSplits {
+                two_way: 0.3,
+                three_way: [0.2, 0.7],
+            },
             file_diff: FileDiffSettings {
                 algorithm: DiffAlgorithmChoice::Myers,
                 move_detection: MoveDetectionMode::Fuzzy,
@@ -792,5 +885,20 @@ mod tests {
             .unwrap();
         let loaded = Settings::load_from_path(&new_path).unwrap();
         assert!(loaded.wrap_lines);
+    }
+
+    #[test]
+    fn diff_pane_splits_sanitize_and_merge() {
+        let bad = DiffPaneSplits { two_way: 1.5, three_way: [0.6, 0.4] }.sanitized();
+        assert_eq!(bad, DiffPaneSplits::default());
+        let nan = DiffPaneSplits { two_way: f32::NAN, three_way: [0.2, 0.7] }.sanitized();
+        assert_eq!(nan.two_way, 0.5);
+        assert_eq!(nan.three_way, [0.2, 0.7]);
+
+        let mut shared = DiffPaneSplits { two_way: 0.4, three_way: [0.1, 0.2] };
+        let before = DiffPaneSplits::default();
+        let after = DiffPaneSplits { two_way: 0.7, ..before };
+        shared.merge_diff(before, after);
+        assert_eq!(shared, DiffPaneSplits { two_way: 0.7, three_way: [0.1, 0.2] });
     }
 }

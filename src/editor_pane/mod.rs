@@ -96,6 +96,20 @@ pub fn wrap_cols_for_pane_width(
     (text_area / char_w.max(4.0)).floor().max(1.0) as usize
 }
 
+/// Inverse of [`wrap_cols_for_pane_width`]: the pane width needed to show `cols`
+/// monospace columns of text next to the gutter and scrollbar.
+pub fn pane_width_for_wrap_cols(
+    cols: usize,
+    gutter_width: f32,
+    char_w: f32,
+    scrollbar_reserve: f32,
+) -> f32 {
+    gutter_width
+        + scrollbar_reserve
+        + TEXT_LEFT_PAD
+        + WRAP_RIGHT_PAD
+        + cols as f32 * char_w.max(4.0)
+}
 
 pub fn editor_row_height(ui: &Ui, font_id: &FontId) -> f32 {
     ui.fonts(|f| (f.row_height(font_id) + ROW_PAD_Y).ceil().max(12.0))

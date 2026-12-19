@@ -472,6 +472,7 @@ fn alt_x_maximize_does_not_insert_x_into_focused_editable_pane() {
                     wrap_lines: &mut app.settings.wrap_lines,
                     wrap_to_window: &mut app.settings.wrap_to_window,
                     wrap_width: &mut app.settings.wrap_width,
+                    pane_splits: &mut app.settings.diff_pane_splits,
                     font_catalog: &app.font_catalog,
                 };
                 if let Tab::FileDiff(tab) = &mut app.tabs[0].kind {

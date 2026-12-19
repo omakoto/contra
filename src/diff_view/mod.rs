@@ -17,13 +17,14 @@ use crate::diff_engine::{
     WhitespaceMode,
 };
 use crate::editor_pane::{
-    drain_undo_redo_shortcuts, editor_row_height, gutter_width_for_lines, wrap_cols_for_pane_width,
+    drain_undo_redo_shortcuts, editor_row_height, gutter_width_for_lines, pane_width_for_wrap_cols,
+    wrap_cols_for_pane_width,
     EditorContextAction, EditorContextMenuState, EditorPane, EditorViewOptions, PaneRenderOutput,
 };
 use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledTextFilters, TextFilterRule};
 use crate::git_vcs::{format_byte_size, LfsCancelToken, LfsPointer};
-use crate::settings::FileDiffSettings;
+use crate::settings::{DiffPaneSplits, FileDiffSettings, DEFAULT_DIFF_PANE_SPLITS};
 use crate::syntax::{CompiledFiletypeMappings, FiletypeMappingRule, SyntaxSelection};
 use crate::text_buf::{DiskStamp, TextBuffer};
 use crate::theme::{ChunkVisual, Palette, ThemeId};
@@ -38,14 +39,15 @@ mod tests;
 
 pub use bars::DiffAppearance;
 use bars::{
-    compute_diff_layout, format_size_with_bytes, pane_side_name, parse_goto_line_spec,
+    compute_diff_layout, drag_pane_split, effective_pane_splits, pane_area_width,
+    format_size_with_bytes, pane_side_name, parse_goto_line_spec,
     poll_tab_shortcut, show_appearance_controls, show_pane_header, show_toolbar_combo,
     show_wrap_toolbar_combo,
 };
 use link_map::{
     chunk_y_span, clamp_offscreen_move_span, draw_bezier_ribbon, for_each_visible_chunk,
     layout_side_buttons, link_chunk_visual, move_band_tooltip, paint_move_jump_button,
-    paint_side_hunk_buttons, rasterize_diffmap, CachedDiffMap, SideButtonCursor,
+    paint_side_hunk_buttons, rasterize_diffmap, CachedDiffMap, SideButtonCursor, LINK_MAP_WIDTH,
 };
 pub(crate) use loader::{prefetch_file_load, PrefetchedFileLoad};
 use loader::{detect_buffer_lfs_info, spawn_file_loader, LfsLoadMode, LoadJob, LoadedPane, PaneLfsState};
@@ -117,6 +119,27 @@ enum TabShortcut {
     SwapPanes,
 }
 
+/// Minimum number of text columns each editor pane keeps visible when the bars
+/// between panes are dragged.
+const MIN_PANE_TEXT_COLS: usize = 8;
+
+/// In-progress drag of one of the bars between panes. The splits live here until
+/// the drag ends so settings are written once per drag rather than every frame.
+struct SplitDrag {
+    bar: usize,
+    /// Pointer x minus the bar's left edge when the drag started, so the bar does
+    /// not jump to center itself under the pointer.
+    grab_offset: f32,
+    splits: Vec<f32>,
+}
+
+/// Font-derived measurements shared by the pane-width calculations.
+struct PaneTextMetrics {
+    char_w: f32,
+    max_gutter: f32,
+    scrollbar_reserve: f32,
+}
+
 pub struct FileDiffTab {
     id: Id,
     title: String,
@@ -172,6 +195,7 @@ pub struct FileDiffTab {
     pending_jump_first: bool,
     paths_rebound: bool,
     editor_context_menu_open: bool,
+    split_drag: Option<SplitDrag>,
 }
 
 impl Drop for FileDiffTab {
@@ -367,6 +391,7 @@ impl FileDiffTab {
             pending_jump_first: false,
             paths_rebound: false,
             editor_context_menu_open: false,
+            split_drag: None,
         };
         if !tab.is_loading() {
             tab.schedule_diff(Duration::ZERO);
@@ -2055,10 +2080,17 @@ impl FileDiffTab {
         ui.separator();
 
         let full = ui.available_rect_before_wrap();
-        let (left_map_rect, right_map_rect, pane_rects, link_rects) =
-            compute_diff_layout(full, pane_count, self.show_overview_map);
-
         let font_id = FontId::monospace(*appearance.font_size);
+        let metrics = self.pane_text_metrics(ui, &font_id, view_opts.show_line_numbers);
+        let min_pane_w = pane_width_for_wrap_cols(
+            MIN_PANE_TEXT_COLS,
+            metrics.max_gutter,
+            metrics.char_w,
+            metrics.scrollbar_reserve,
+        );
+        let (left_map_rect, right_map_rect, pane_rects, link_rects) =
+            self.layout_panes(ui, full, pane_count, min_pane_w, appearance.pane_splits);
+
         let est_row_h = editor_row_height(ui, &font_id);
         let effective_view_opts = self.resolve_view_opts(
             ui,
@@ -2358,6 +2390,98 @@ impl FileDiffTab {
         }
     }
 
+    fn pane_text_metrics(&self, ui: &Ui, font_id: &FontId, show_line_numbers: bool) -> PaneTextMetrics {
+        let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
+        let scrollbar_reserve = if ui.spacing().scroll.floating {
+            0.0
+        } else {
+            ui.spacing().scroll.allocated_width()
+        };
+        let max_gutter = self
+            .panes
+            .iter()
+            .map(|p| gutter_width_for_lines(p.buf.editor_line_count(), char_w, show_line_numbers))
+            .fold(0.0_f32, f32::max);
+        PaneTextMetrics { char_w, max_gutter, scrollbar_reserve }
+    }
+
+    /// Lays out the panes and handles dragging the link-map bars between them.
+    /// Dragging resizes the two adjacent panes; double-clicking a bar restores the
+    /// default split. The result is written to `stored` only when a drag ends.
+    fn layout_panes(
+        &mut self,
+        ui: &Ui,
+        full: Rect,
+        pane_count: usize,
+        min_pane_w: f32,
+        stored: &mut DiffPaneSplits,
+    ) -> (Rect, Rect, Vec<Rect>, Vec<Rect>) {
+        let requested: Vec<f32> = match &self.split_drag {
+            Some(drag) if drag.splits.len() + 1 == pane_count => drag.splits.clone(),
+            _ => stored.get(pane_count).to_vec(),
+        };
+        let layout =
+            compute_diff_layout(full, pane_count, self.show_overview_map, &requested, min_pane_w);
+        let avail = pane_area_width(full.width(), pane_count, self.show_overview_map);
+        let can_resize = avail > 0.0 && min_pane_w * pane_count as f32 <= avail;
+        let area_left = layout.2[0].left();
+        let pointer_x = ui.ctx().pointer_interact_pos().map(|p| p.x);
+        let mut any_dragged = false;
+        let mut reset = false;
+        for (bar, link_rect) in layout.3.iter().enumerate() {
+            let resp = ui.interact(
+                *link_rect,
+                self.id.with(("pane_split", bar)),
+                Sense::click_and_drag(),
+            );
+            if !can_resize {
+                continue;
+            }
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            if resp.double_clicked() {
+                reset = true;
+            }
+            if !resp.dragged() {
+                continue;
+            }
+            any_dragged = true;
+            let Some(px) = pointer_x else { continue };
+            if resp.drag_started() || self.split_drag.as_ref().is_none_or(|d| d.bar != bar) {
+                self.split_drag = Some(SplitDrag {
+                    bar,
+                    grab_offset: px - link_rect.left(),
+                    splits: effective_pane_splits(&requested, pane_count, avail, min_pane_w),
+                });
+            }
+            if let Some(drag) = &mut self.split_drag {
+                let target =
+                    (px - drag.grab_offset - area_left - bar as f32 * LINK_MAP_WIDTH) / avail;
+                drag_pane_split(&mut drag.splits, bar, target, avail, min_pane_w);
+            }
+        }
+        if !any_dragged {
+            if let Some(drag) = self.split_drag.take() {
+                stored.set(pane_count, &drag.splits);
+            }
+        }
+        if reset {
+            self.split_drag = None;
+            stored.set(pane_count, DEFAULT_DIFF_PANE_SPLITS.get(pane_count));
+        }
+        let current: &[f32] = match &self.split_drag {
+            Some(drag) => &drag.splits,
+            None => stored.get(pane_count),
+        };
+        if current == requested.as_slice() {
+            layout
+        } else {
+            ui.ctx().request_repaint();
+            compute_diff_layout(full, pane_count, self.show_overview_map, current, min_pane_w)
+        }
+    }
+
     fn resolve_view_opts(
         &self,
         ui: &Ui,
@@ -2373,25 +2497,10 @@ impl FileDiffTab {
         // still letting the toolbar checkbox toggle the user's setting live.
         opts.syntax_highlight = base.syntax_highlight && *appearance.syntax_highlight;
         if opts.wrap_lines && *appearance.wrap_to_window {
-            let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
-            let scrollbar_reserve = if ui.spacing().scroll.floating {
-                0.0
-            } else {
-                ui.spacing().scroll.allocated_width()
-            };
             // Share the narrowest pane's column count across all panes so matching lines
             // wrap to identical visual row counts and stay aligned side-by-side.
-            let max_gutter = self
-                .panes
-                .iter()
-                .map(|p| {
-                    gutter_width_for_lines(
-                        p.buf.editor_line_count(),
-                        char_w,
-                        opts.show_line_numbers,
-                    )
-                })
-                .fold(0.0_f32, f32::max);
+            let PaneTextMetrics { char_w, max_gutter, scrollbar_reserve } =
+                self.pane_text_metrics(ui, font_id, opts.show_line_numbers);
             let min_pane_w = pane_rects
                 .iter()
                 .map(|r| r.width())

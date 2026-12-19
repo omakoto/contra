@@ -6,7 +6,7 @@ use eframe::egui::{
 use crate::editor_pane::EditorPane;
 use crate::fonts::{FontCatalogState, FontSlot};
 use crate::git_vcs::format_byte_size;
-use crate::settings::DEFAULT_UI_FONT_SIZE;
+use crate::settings::{DiffPaneSplits, DEFAULT_UI_FONT_SIZE};
 use crate::syntax::{selectable_syntaxes, SyntaxSelection, PLAIN_TEXT_SYNTAX_NAME};
 use crate::theme::{DiffColorStrength, Palette, ThemeId};
 
@@ -29,19 +29,104 @@ pub struct DiffAppearance<'a> {
     pub wrap_to_window: &'a mut bool,
     pub wrap_width: &'a mut usize,
     pub syntax_highlight: &'a mut bool,
+    /// Persisted positions of the draggable bars between panes.
+    pub pane_splits: &'a mut DiffPaneSplits,
     pub font_catalog: &'a FontCatalogState,
+}
+
+/// Width shared by all editor panes once the overview maps and link maps are subtracted.
+pub(super) fn pane_area_width(full_width: f32, pane_count: usize, show_overview_map: bool) -> f32 {
+    let map_w = if show_overview_map { DIFFMAP_WIDTH } else { 0.0 };
+    let link_count = pane_count.saturating_sub(1);
+    (full_width - map_w * 2.0 - LINK_MAP_WIDTH * link_count as f32).max(0.0)
+}
+
+fn equal_pane_splits(pane_count: usize) -> Vec<f32> {
+    (1..pane_count).map(|i| i as f32 / pane_count as f32).collect()
+}
+
+/// Resolves the requested bar positions (cumulative fractions of `avail`) into
+/// positions that keep every pane at least `min_pane_w` wide. Falls back to an
+/// even split when the request is malformed or the panes cannot all fit.
+pub(super) fn effective_pane_splits(
+    requested: &[f32],
+    pane_count: usize,
+    avail: f32,
+    min_pane_w: f32,
+) -> Vec<f32> {
+    if pane_count < 2
+        || requested.len() != pane_count - 1
+        || requested.iter().any(|s| !s.is_finite())
+        || avail <= 0.0
+        || min_pane_w * pane_count as f32 > avail
+    {
+        return equal_pane_splits(pane_count);
+    }
+    let min_frac = (min_pane_w / avail).max(0.0);
+    let mut splits = requested.to_vec();
+    // Forward pass enforces the minimum to the left of each bar, backward pass the
+    // minimum to the right; since all minimums fit, the backward pass cannot undo
+    // the forward pass's guarantees.
+    let mut prev = 0.0_f32;
+    for s in splits.iter_mut() {
+        *s = s.max(prev + min_frac);
+        prev = *s;
+    }
+    let mut next = 1.0_f32;
+    for s in splits.iter_mut().rev() {
+        *s = s.min(next - min_frac);
+        next = *s;
+    }
+    splits
+}
+
+/// Moves bar `bar` to `target` (a fraction of the pane area), clamped between its
+/// neighbours so neither adjacent pane shrinks below `min_pane_w`.
+pub(super) fn drag_pane_split(
+    splits: &mut [f32],
+    bar: usize,
+    target: f32,
+    avail: f32,
+    min_pane_w: f32,
+) {
+    if bar >= splits.len() || avail <= 0.0 || !target.is_finite() {
+        return;
+    }
+    let min_frac = min_pane_w / avail;
+    let lo = if bar == 0 { 0.0 } else { splits[bar - 1] } + min_frac;
+    let hi = splits.get(bar + 1).copied().unwrap_or(1.0) - min_frac;
+    if lo <= hi {
+        splits[bar] = target.clamp(lo, hi);
+    }
 }
 
 pub(super) fn compute_diff_layout(
     full: Rect,
     pane_count: usize,
     show_overview_map: bool,
+    splits: &[f32],
+    min_pane_w: f32,
 ) -> (Rect, Rect, Vec<Rect>, Vec<Rect>) {
     let link_count = pane_count - 1;
     let map_w = if show_overview_map { DIFFMAP_WIDTH } else { 0.0 };
-    let pane_w = ((full.width() - map_w * 2.0 - LINK_MAP_WIDTH * link_count as f32)
-        / pane_count as f32)
-        .max(120.0);
+    let avail = pane_area_width(full.width(), pane_count, show_overview_map);
+    let pane_widths: Vec<f32> = if min_pane_w * pane_count as f32 > avail {
+        // Too narrow for every pane's minimum: split evenly and let the panes overflow
+        // rather than collapsing them to nothing.
+        vec![(avail / pane_count as f32).max(min_pane_w); pane_count]
+    } else {
+        let splits = effective_pane_splits(splits, pane_count, avail, min_pane_w);
+        let mut prev = 0.0_f32;
+        splits
+            .iter()
+            .chain(std::iter::once(&1.0))
+            .map(|&s| {
+                let w = (s - prev) * avail;
+                prev = s;
+                w
+            })
+            .collect()
+    };
     let left_map = Rect::from_min_size(full.min, vec2(map_w, full.height()));
     let right_map = Rect::from_min_size(
         Pos2::new(full.max.x - map_w, full.min.y),
@@ -50,7 +135,7 @@ pub(super) fn compute_diff_layout(
     let mut pane_rects = Vec::with_capacity(pane_count);
     let mut link_rects = Vec::with_capacity(link_count);
     let mut cursor_x = left_map.max.x;
-    for i in 0..pane_count {
+    for (i, &pane_w) in pane_widths.iter().enumerate() {
         pane_rects.push(Rect::from_min_size(Pos2::new(cursor_x, full.min.y), vec2(pane_w, full.height())));
         cursor_x += pane_w;
         if i < link_count {
