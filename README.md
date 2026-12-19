@@ -2,6 +2,14 @@
 
 A fast, pure-Rust desktop visual diff and merge tool inspired by Meld, built with `eframe`/`egui` (`glow`) and a custom virtualized `ropey`-backed text editor.
 
+*Diff View*
+
+<img src="screenshots/screenshot-diff.png" alt="Diff View" width="80%">
+
+*Git Log View*
+
+<img src="screenshots/screenshot-git-log.png" alt="Git Log View" width="80%">
+
 ## Summary
 
 - **2-way file diff and merge** with side-by-side virtualized editing, curved cubic Bezier link maps, clickable copy (`→`/`←`) and delete (`×`) chunk actions (placed inline for single-line one-sided hunks), lazy token-level inline diff highlighting, cached outer diffmap overview strips, and piecewise-linear scroll locking.
