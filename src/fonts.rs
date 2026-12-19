@@ -16,8 +16,12 @@ const CUSTOM_TREE_FONT_KEY: &str = "contra_user_tree";
 const CUSTOM_UI_FONT_KEY: &str = "contra_user_ui";
 const SYSTEM_FALLBACK_FONT_KEY: &str = "contra_system_fallback";
 const TREE_FONT_FAMILY: &str = "contra_tree";
-const FC_NUL_FORMAT: &str = "%{index}\\0%{family}\\0%{style}\\0%{spacing}\\0%{file}\\0";
-const FC_MATCH_NUL_FORMAT: &str = "%{index}\\0%{file}\\0";
+const FC_FIELD_SEP: u8 = 0x1f;
+const FC_RECORD_SEP: u8 = 0x1e;
+/// Fontconfig's `FcPatternFormat` does not interpret `\0` as a NUL byte, so use
+/// ASCII Unit/Record Separators (`\x1f` / `\x1e`) that pass through verbatim.
+const FC_LIST_FORMAT: &str = "%{index}\x1f%{family}\x1f%{style}\x1f%{spacing}\x1f%{file}\x1e";
+const FC_MATCH_FORMAT: &str = "%{index}\x1f%{file}\x1e";
 /// Fontconfig `FC_MONO` spacing value (`100`; `FC_CHARCELL` is `110`).
 const FC_SPACING_MONO: u32 = 100;
 
@@ -444,15 +448,18 @@ fn probe_system_fallback_font(
 fn query_fc_match(pattern: &str) -> Option<(PathBuf, u32)> {
     let mut cmd = Command::new("fc-match");
     crate::clear_inherited_gl_fallback(&mut cmd);
-    let output = cmd.args([pattern, "-f", FC_MATCH_NUL_FORMAT]).output().ok()?;
+    let output = cmd.args(["-f", FC_MATCH_FORMAT, "--", pattern]).output().ok()?;
     if !output.status.success() {
         return None;
     }
-    parse_fc_match_nul(&output.stdout)
+    parse_fc_match_output(&output.stdout)
 }
 
-fn parse_fc_match_nul(stdout: &[u8]) -> Option<(PathBuf, u32)> {
-    let mut fields = stdout.split(|&b| b == 0);
+fn parse_fc_match_output(stdout: &[u8]) -> Option<(PathBuf, u32)> {
+    let record = stdout
+        .split(|&b| b == FC_RECORD_SEP)
+        .find(|r| !r.is_empty())?;
+    let mut fields = record.splitn(2, |&b| b == FC_FIELD_SEP);
     let idx_b = fields.next()?;
     let file_b = fields.next()?;
     let raw_index: u32 = std::str::from_utf8(idx_b).ok()?.trim().parse().ok()?;
@@ -509,27 +516,33 @@ fn query_fc_list_catalog(pattern: &str) -> Result<FontCatalog, String> {
     let mut cmd = Command::new("fc-list");
     crate::clear_inherited_gl_fallback(&mut cmd);
     let output = cmd
-        .args([pattern, "-f", FC_NUL_FORMAT])
+        .args(["-f", FC_LIST_FORMAT, "--", pattern])
         .output()
         .map_err(|err| format!("Failed to run fc-list to discover fonts: {err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("fc-list failed: {}", stderr.trim()));
     }
-    Ok(parse_fc_list_catalog_nul(&output.stdout))
+    Ok(parse_fc_list_catalog(&output.stdout))
 }
 
-fn parse_fc_list_catalog_nul(stdout: &[u8]) -> FontCatalog {
+fn parse_fc_list_catalog(stdout: &[u8]) -> FontCatalog {
     let mut best_all: BTreeMap<String, (u16, SystemFont)> = BTreeMap::new();
     let mut best_mono: BTreeMap<String, (u16, SystemFont)> = BTreeMap::new();
-    let mut fields = stdout.split(|&b| b == 0);
-    while let (Some(idx_b), Some(fam_b), Some(style_b), Some(spacing_b), Some(file_b)) = (
-        fields.next(),
-        fields.next(),
-        fields.next(),
-        fields.next(),
-        fields.next(),
-    ) {
+    for record in stdout.split(|&b| b == FC_RECORD_SEP) {
+        if record.is_empty() {
+            continue;
+        }
+        let mut fields = record.splitn(5, |&b| b == FC_FIELD_SEP);
+        let (Some(idx_b), Some(fam_b), Some(style_b), Some(spacing_b), Some(file_b)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
         let Ok(raw_index) = std::str::from_utf8(idx_b)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -686,18 +699,19 @@ mod tests {
     #[test]
     fn parse_fc_list_handles_variable_indices_localized_styles_spacing_and_collections() {
         let raw = concat!(
-            "0\0DejaVu Sans Mono\0Bold\0100\0/fonts/DejaVuSansMono-Bold.ttf\0",
-            "0\0DejaVu Sans Mono\0Standard,Regular\0100\0/fonts/DejaVu\tSansMono.ttf\0",
-            "0\0Courier 10 Pitch\0Regular\0100\0/fonts/c0419bt_.pfb\0",
-            "131072\0Inter Mono\0Regular\0100\0/fonts/InterMono-VF.ttf\0",
-            "bad\0Broken Font\0Regular\0100\0/fonts/Broken.ttc\0",
-            "2\0Noto Sans Mono CJK\0Regular\0100\0/fonts/NotoCJK.otc\0",
-            "0\0Ubuntu Sans Mono\0\0100\0/fonts/UbuntuSansMono-Italic[wght].ttf\0",
-            "0\0Ubuntu Sans Mono\0\0100\0/fonts/UbuntuSansMono[wght].ttf\0",
-            "65536\0Ubuntu Sans Mono\0Regular\0100\0/fonts/UbuntuSansMono[wght].ttf\0",
-            "0\0Proportional Sans\0Regular\0\0/fonts/Proportional.ttf\0",
+            "truncated\x1fonly_two\x1e",
+            "0\x1fDejaVu Sans Mono\x1fBold\x1f100\x1f/fonts/DejaVuSansMono-Bold.ttf\x1e",
+            "0\x1fDejaVu Sans Mono\x1fStandard,Regular\x1f100\x1f/fonts/DejaVu\tSansMono.ttf\x1e",
+            "0\x1fCourier 10 Pitch\x1fRegular\x1f100\x1f/fonts/c0419bt_.pfb\x1e",
+            "131072\x1fInter Mono\x1fRegular\x1f100\x1f/fonts/InterMono-VF.ttf\x1e",
+            "bad\x1fBroken Font\x1fRegular\x1f100\x1f/fonts/Broken.ttc\x1e",
+            "2\x1fNoto Sans Mono CJK\x1fRegular\x1f100\x1f/fonts/NotoCJK.otc\x1e",
+            "0\x1fUbuntu Sans Mono\x1f\x1f100\x1f/fonts/UbuntuSansMono-Italic[wght].ttf\x1e",
+            "0\x1fUbuntu Sans Mono\x1f\x1f100\x1f/fonts/UbuntuSansMono[wght].ttf\x1e",
+            "65536\x1fUbuntu Sans Mono\x1fRegular\x1f100\x1f/fonts/UbuntuSansMono[wght].ttf\x1e",
+            "0\x1fProportional Sans\x1fRegular\x1f\x1f/fonts/Proportional.ttf\x1e",
         );
-        let catalog = parse_fc_list_catalog_nul(raw.as_bytes());
+        let catalog = parse_fc_list_catalog(raw.as_bytes());
         assert_eq!(catalog.all.len(), 5);
         assert_eq!(catalog.monospace.len(), 4);
         assert_eq!(catalog.monospace[0].family, "DejaVu Sans Mono");
@@ -819,18 +833,59 @@ mod tests {
     }
 
     #[test]
-    fn parse_fc_match_nul_extracts_path_and_masks_named_instance_index() {
+    fn parse_fc_match_output_extracts_path_and_masks_named_instance_index() {
         assert_eq!(
-            parse_fc_match_nul(b"2\0/usr/share/fonts/NotoCJK.ttc\0"),
+            parse_fc_match_output(b"2\x1f/usr/share/fonts/NotoCJK.ttc\x1e"),
             Some((PathBuf::from("/usr/share/fonts/NotoCJK.ttc"), 2))
         );
         // Named variable-font instance bits in the upper 16 bits are masked off.
         assert_eq!(
-            parse_fc_match_nul(b"131073\0/usr/share/fonts/VarCJK.ttc\0"),
+            parse_fc_match_output(b"131073\x1f/usr/share/fonts/VarCJK.ttc\x1e"),
             Some((PathBuf::from("/usr/share/fonts/VarCJK.ttc"), 1))
         );
-        assert_eq!(parse_fc_match_nul(b"0\0\0"), None);
-        assert_eq!(parse_fc_match_nul(b"bad\0/fonts/a.ttf\0"), None);
-        assert_eq!(parse_fc_match_nul(b""), None);
+        assert_eq!(parse_fc_match_output(b"0\x1f\x1e"), None);
+        assert_eq!(parse_fc_match_output(b"0\x1e"), None);
+        assert_eq!(parse_fc_match_output(b"bad\x1f/fonts/a.ttf\x1e"), None);
+        assert_eq!(parse_fc_match_output(b""), None);
+    }
+
+    #[test]
+    fn live_fontconfig_format_parses_real_fc_match_and_fc_list() {
+        // Probe plain `fc-list` independently so a format/parser regression cannot silently pass.
+        let Ok(raw_probe) = Command::new("fc-list")
+            .args([":scalable=true:color=false", "file"])
+            .output()
+        else {
+            return;
+        };
+        if !raw_probe.status.success() {
+            return;
+        }
+        let has_supported_host_font = String::from_utf8_lossy(&raw_probe.stdout)
+            .lines()
+            .filter_map(|line| line.split(':').next())
+            .any(|p| is_supported_font_path(Path::new(p.trim())));
+        if !has_supported_host_font {
+            return;
+        }
+
+        let catalog = query_fc_list_catalog(":scalable=true:color=false")
+            .expect("fc-list with FC_LIST_FORMAT must succeed");
+        assert!(
+            !catalog.all.is_empty(),
+            "FC_LIST_FORMAT must parse installed scalable host fonts"
+        );
+        assert!(
+            catalog.all[0].path.is_file(),
+            "parsed fc-list font path must point to a real file: {:?}",
+            catalog.all[0].path
+        );
+        let (matched_path, _) = query_fc_match("sans-serif:scalable=true:color=false")
+            .expect("fc-match with FC_MATCH_FORMAT must parse a real system font path");
+        assert!(
+            matched_path.is_file(),
+            "parsed fc-match font path must point to a real file: {:?}",
+            matched_path
+        );
     }
 }
