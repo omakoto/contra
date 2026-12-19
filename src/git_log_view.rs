@@ -482,6 +482,7 @@ pub struct GitLogTab {
     elapsed_ms: f32,
     selected_row: Option<usize>,
     selected_key: Option<String>,
+    user_selected: bool,
     pending_restore_key: Option<String>,
     base_target: Option<DiffTarget>,
     error: Option<String>,
@@ -549,6 +550,7 @@ impl GitLogTab {
             elapsed_ms: 0.0,
             selected_row: None,
             selected_key: None,
+            user_selected: false,
             pending_restore_key: None,
             base_target: None,
             error: None,
@@ -600,6 +602,7 @@ impl GitLogTab {
         self.submodules.clear();
         self.commit_count = 0;
         self.selected_row = None;
+        self.user_selected = false;
         self.error = None;
         self.status_message = None;
         self.preview_loaded_key = None;
@@ -629,6 +632,7 @@ impl GitLogTab {
         self.commit_count = 0;
         self.selected_row = None;
         self.selected_key = None;
+        self.user_selected = false;
         self.pending_restore_key = None;
         self.base_target = None;
         self.error = None;
@@ -733,21 +737,22 @@ impl GitLogTab {
                     }
 
                     // Restore a pending post-refresh selection if it landed in the new headers;
-                    // otherwise keep the currently selected commit stable across header insertion.
+                    // while pending_restore_key is still unresolved (or before any user selection),
+                    // keep provisional/initial focus on row 0 (e.g., [Local changes]); otherwise
+                    // keep the user's selected commit stable across header insertion.
                     if let Some(restore_key) = self.pending_restore_key.clone() {
                         if let Some(pos) = self.rows[..new_header_count]
                             .iter()
                             .position(|r| r.stable_key() == restore_key)
                         {
                             self.pending_restore_key = None;
+                            self.user_selected = true;
                             self.set_selected_row(Some(pos));
-                        } else if let Some(idx) = self.selected_row {
-                            if idx >= old_header_count {
-                                self.set_selected_row(Some(idx - old_header_count + new_header_count));
-                            }
-                        } else if !self.rows.is_empty() {
-                            self.set_selected_row(Some(0));
+                        } else {
+                            self.set_selected_row((!self.rows.is_empty()).then_some(0));
                         }
+                    } else if !self.user_selected {
+                        self.set_selected_row((!self.rows.is_empty()).then_some(0));
                     } else if let Some(idx) = self.selected_row {
                         if idx >= old_header_count {
                             let shifted = idx - old_header_count + new_header_count;
@@ -779,6 +784,7 @@ impl GitLogTab {
                             .position(|r| r.stable_key() == restore_key)
                         {
                             self.pending_restore_key = None;
+                            self.user_selected = true;
                             self.set_selected_row(Some(start_idx + rel));
                         } else if self.selected_row.is_none() && !self.rows.is_empty() {
                             self.set_selected_row(Some(0));
@@ -865,6 +871,8 @@ impl GitLogTab {
         let Some(row) = self.rows.get(idx) else {
             return;
         };
+        self.pending_restore_key = None;
+        self.user_selected = true;
         let Some(target) = row.diff_target() else {
             self.status_message = Some(
                 "Base selection is only available on commits and [Local changes].".into(),
@@ -1055,6 +1063,7 @@ impl GitLogTab {
         let mut open_diff = None;
         if let Some(trig) = trigger {
             self.pending_restore_key = None;
+            self.user_selected = true;
             match trig {
                 RowTrigger::Select(idx) => self.set_selected_row(Some(idx)),
                 RowTrigger::Activate(idx) => {
@@ -1097,24 +1106,28 @@ impl GitLogTab {
             if ui
                 .add_enabled(
                     !is_mutating && has_commit_selected,
-                    egui::Button::new("Inject"),
+                    egui::Button::new("Inject (Ctrl+K)"),
                 )
                 .on_hover_text("Fix up selected commit with local dirty files (Ctrl+K)")
                 .clicked()
             {
                 if let Some(idx) = self.selected_row {
+                    self.pending_restore_key = None;
+                    self.user_selected = true;
                     self.start_inject_for_row(idx);
                 }
             }
             if ui
                 .add_enabled(
                     !is_mutating && has_commit_selected,
-                    egui::Button::new("Amend msg"),
+                    egui::Button::new("Amend msg (Ctrl+G)"),
                 )
                 .on_hover_text("Edit selected commit message (Ctrl+G)")
                 .clicked()
             {
                 if let Some(idx) = self.selected_row {
+                    self.pending_restore_key = None;
+                    self.user_selected = true;
                     self.start_amend_for_row(idx, palette.id);
                 }
             }
@@ -1168,7 +1181,7 @@ impl GitLogTab {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(
-                    "Enter: Open diff  |  Tab: Toggle base  |  Ctrl+K: Inject  |  Ctrl+G: Amend msg  |  Esc: Clear base  |  Ctrl+R / F5: Refresh",
+                    "Enter: Open diff  |  Tab: Toggle base  |  Esc: Clear base  |  Ctrl+R / F5: Refresh",
                 )
                 .small()
                 .color(palette.muted),
@@ -1236,6 +1249,7 @@ impl GitLogTab {
                     }
                     if self.selected_row != prev_sel {
                         self.pending_restore_key = None;
+                        self.user_selected = true;
                     }
                     self.selected_key = self
                         .selected_row
@@ -1465,11 +1479,9 @@ impl GitLogTab {
                             ui.add_enabled_ui(enabled, |ui| {
                                 ui.label(RichText::new(&state.target_subject).strong());
                                 ui.label(
-                                    RichText::new(
-                                        "Lines starting with '#' are ignored. Press Ctrl+Enter to apply.",
-                                    )
-                                    .small()
-                                    .color(palette.muted),
+                                    RichText::new("Lines starting with '#' are ignored.")
+                                        .small()
+                                        .color(palette.muted),
                                 );
                                 if let Some((msg, is_err)) = &state.notice {
                                     let color = if *is_err {
@@ -1491,7 +1503,7 @@ impl GitLogTab {
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .button("Apply")
+                                        .button("Apply (Ctrl+Enter)")
                                         .on_hover_text("Apply commit message (Ctrl+Enter)")
                                         .clicked()
                                     {
@@ -1508,14 +1520,14 @@ impl GitLogTab {
                                         }
                                     };
                                     if ui
-                                        .button("Open in External Editor")
+                                        .button("Editor (Alt+E)")
                                         .on_hover_text(ext_tip)
                                         .clicked()
                                     {
                                         open_external = true;
                                     }
                                     if ui
-                                        .button("Cancel")
+                                        .button("Cancel (ESC)")
                                         .on_hover_text("Discard edits and close (Esc)")
                                         .clicked()
                                     {
@@ -2589,8 +2601,10 @@ mod tests {
         };
 
         // Clicking the Cancel button on a dirty modal also opens the discard confirmation dialog.
-        let cancel_pos = find_button_center(&cancel_frame.shapes, "Cancel")
-            .expect("Cancel button should be painted");
+        assert!(find_button_center(&cancel_frame.shapes, "Apply (Ctrl+Enter)").is_some());
+        assert!(find_button_center(&cancel_frame.shapes, "Editor (Alt+E)").is_some());
+        let cancel_pos = find_button_center(&cancel_frame.shapes, "Cancel (ESC)")
+            .expect("Cancel (ESC) button should be painted");
         let _ = ctx.run(click_button(cancel_pos, true), |ctx| {
             tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
         });
@@ -2654,5 +2668,125 @@ mod tests {
             tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
         });
         assert!(tab.amend_modal.is_none());
+    }
+
+    #[test]
+    fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = GitLogStreamHandle::from_receiver(rx);
+        let mut tab = GitLogTab::new_with_stream(2, dir.path().to_path_buf(), None, handle);
+
+        // Commits arrive before Meta; initial selection is provisionally row 0 (first commit).
+        tx.send(GitLogEvent::CommitsBatch(vec![sample_commit()])).unwrap();
+        tab.poll_background(&ctx);
+        assert_eq!(tab.selected_row, Some(0));
+        assert!(matches!(tab.rows[0], GitLogRow::Commit(_)));
+
+        // Meta arrives with main_dirty == true -> [Local changes] becomes row 0, and
+        // because the user hasn't interacted yet, focus moves to row 0 ([Local changes]).
+        tx.send(GitLogEvent::Meta {
+            main_dirty: true,
+            parent_repo: None,
+            submodules: Vec::new(),
+        })
+        .unwrap();
+        tab.poll_background(&ctx);
+        assert_eq!(tab.selected_row, Some(0));
+        assert!(matches!(tab.rows[0], GitLogRow::LocalChanges));
+
+        // Once the user explicitly selects the commit row (row 1), a subsequent Meta
+        // update inserting another header keeps the user's commit selected (shifted to row 2).
+        tab.set_selected_row(Some(1));
+        tab.user_selected = true;
+        tx.send(GitLogEvent::Meta {
+            main_dirty: true,
+            parent_repo: Some(dir.path().to_path_buf()),
+            submodules: Vec::new(),
+        })
+        .unwrap();
+        tab.poll_background(&ctx);
+        assert_eq!(tab.selected_row, Some(2));
+        assert!(matches!(tab.rows[2], GitLogRow::Commit(_)));
+
+        // Post-refresh restore: when CommitsBatch restores pending_restore_key before
+        // Meta arrives, Meta keeps that restored commit selected instead of snapping to row 0.
+        let mut commit2 = sample_commit();
+        commit2.full_hash = "2222222222222222222222222222222222222222".into();
+        commit2.short_hash = "2222222".into();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let mut tab2 = GitLogTab::new_with_stream(
+            3,
+            dir.path().to_path_buf(),
+            None,
+            GitLogStreamHandle::from_receiver(rx2),
+        );
+        tab2.pending_restore_key = Some(GitLogRow::Commit(commit2.clone()).stable_key());
+        tx2.send(GitLogEvent::CommitsBatch(vec![sample_commit(), commit2.clone()]))
+            .unwrap();
+        tab2.poll_background(&ctx);
+        assert_eq!(tab2.selected_row, Some(1));
+        assert!(tab2.user_selected);
+        tx2.send(GitLogEvent::Meta {
+            main_dirty: true,
+            parent_repo: None,
+            submodules: Vec::new(),
+        })
+        .unwrap();
+        tab2.poll_background(&ctx);
+        assert_eq!(tab2.selected_row, Some(2));
+        assert_eq!(
+            tab2.selected_key.as_deref(),
+            Some(GitLogRow::Commit(commit2).stable_key().as_str())
+        );
+
+        // Post-amend/inject refresh where the old commit hash vanished: even when
+        // CommitsBatch arrives before Meta, fallback lands on row 0 ([Local changes]).
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        let mut tab3 = GitLogTab::new_with_stream(
+            4,
+            dir.path().to_path_buf(),
+            None,
+            GitLogStreamHandle::from_receiver(rx3),
+        );
+        tab3.pending_restore_key = Some("commit:deadbeef".into());
+        tx3.send(GitLogEvent::CommitsBatch(vec![sample_commit()]))
+            .unwrap();
+        tab3.poll_background(&ctx);
+        assert_eq!(tab3.selected_row, Some(0));
+        tx3.send(GitLogEvent::Meta {
+            main_dirty: true,
+            parent_repo: None,
+            submodules: Vec::new(),
+        })
+        .unwrap();
+        tab3.poll_background(&ctx);
+        assert_eq!(tab3.selected_row, Some(0));
+        assert!(matches!(tab3.rows[0], GitLogRow::LocalChanges));
+
+        // Pressing Tab (toggle_base_on_selected) on row 0 before Meta arrives marks
+        // user_selected so Meta keeps focus on that commit instead of snapping to row 0.
+        let (tx4, rx4) = std::sync::mpsc::channel();
+        let mut tab4 = GitLogTab::new_with_stream(
+            5,
+            dir.path().to_path_buf(),
+            None,
+            GitLogStreamHandle::from_receiver(rx4),
+        );
+        tx4.send(GitLogEvent::CommitsBatch(vec![sample_commit()]))
+            .unwrap();
+        tab4.poll_background(&ctx);
+        tab4.toggle_base_on_selected();
+        assert!(tab4.user_selected);
+        tx4.send(GitLogEvent::Meta {
+            main_dirty: true,
+            parent_repo: None,
+            submodules: Vec::new(),
+        })
+        .unwrap();
+        tab4.poll_background(&ctx);
+        assert_eq!(tab4.selected_row, Some(1));
+        assert!(matches!(tab4.rows[1], GitLogRow::Commit(_)));
     }
 }
