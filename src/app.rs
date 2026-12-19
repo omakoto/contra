@@ -26,7 +26,8 @@ use crate::git_vcs::{
     GitStatusKind,
 };
 use crate::settings::{
-    DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings, MIN_WINDOW_SIZE,
+    sanitize_ui_zoom, DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings,
+    DEFAULT_UI_ZOOM, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
 };
 use crate::settings_view::{SettingsDialog, SettingsDialogStatus};
 use crate::syntax::FiletypeMappingRule;
@@ -431,12 +432,11 @@ struct PrefsSnapshot {
     file_diff: FileDiffSettings,
     dir_diff: DirDiffSettings,
     git_vcs: GitVcsSettings,
+    ui_zoom_bits: u32,
     git_log_preview_height_bits: u32,
 }
 
 const BASE_WINDOW_TITLE: &str = "contra";
-const MIN_EFFECTIVE_ZOOM: f32 = 0.2;
-const MAX_EFFECTIVE_ZOOM: f32 = 5.0;
 const USER_ZOOM_STEP: f32 = 0.1;
 
 pub struct ContraApp {
@@ -455,7 +455,7 @@ pub struct ContraApp {
     font_state: FontState,
     font_generation: u64,
     base_scale: f32,
-    user_zoom: f32,
+    last_zoom_factor: f32,
     prefs_dirty: bool,
     window_size_dirty: bool,
     pending_close_id: Option<u64>,
@@ -648,17 +648,18 @@ impl ContraApp {
     ) -> Self {
         prefetch.notifier.attach(ctx.clone());
         let base_scale = if base_scale.is_finite() && base_scale > 0.0 {
-            base_scale.clamp(MIN_EFFECTIVE_ZOOM, MAX_EFFECTIVE_ZOOM)
+            base_scale.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
         } else {
             1.0
         };
-        // Apply the initial GNOME DPI baseline directly on Options before Frame 0 so
-        // egui-winit computes the initial screen_rect at the right scale without
+        let initial_zoom = effective_zoom(base_scale, sanitize_ui_zoom(loaded.settings.ui_zoom));
+        // Apply the initial DPI baseline and persisted UI zoom directly on Options before Frame 0
+        // so egui-winit computes the initial screen_rect at the right scale without
         // Context::begin_pass rescaling its default placeholder screen_rect.
         // Keyboard zoom is handled explicitly below so Ctrl+0 resets to `base_scale`.
         ctx.options_mut(|o| {
             o.zoom_with_keyboard = false;
-            o.zoom_factor = base_scale;
+            o.zoom_factor = initial_zoom;
         });
         loaded.settings.theme.apply_to_ctx(ctx);
         apply_ui_font_size(ctx, loaded.settings.ui_font_size);
@@ -702,7 +703,7 @@ impl ContraApp {
             font_state,
             font_generation: 0,
             base_scale,
-            user_zoom: 1.0,
+            last_zoom_factor: initial_zoom,
             prefs_dirty: false,
             window_size_dirty: false,
             pending_close_id: None,
@@ -752,6 +753,7 @@ impl ContraApp {
             file_diff: self.settings.file_diff,
             dir_diff: self.settings.dir_diff,
             git_vcs: self.settings.git_vcs,
+            ui_zoom_bits: self.settings.ui_zoom.to_bits(),
             git_log_preview_height_bits: self.settings.git_log_preview_height.to_bits(),
         }
     }
@@ -845,10 +847,18 @@ impl ContraApp {
 
     fn capture_window_size(&mut self, ctx: &egui::Context) {
         let zoom = ctx.zoom_factor();
+        // `egui-winit` computes `vp.inner_rect` before `Context::begin_pass` applies a queued
+        // `set_zoom_factor`, so on the transition frame `vp.inner_rect` still reflects the
+        // previous zoom while `ctx.zoom_factor()` is already the new one. Skip capturing on
+        // that frame to avoid recording a mis-scaled window size.
+        if zoom.to_bits() != self.last_zoom_factor.to_bits() {
+            self.last_zoom_factor = zoom;
+            return;
+        }
         let size = ctx.input(|i| {
             let vp = i.viewport();
             // Preserve the normal unmaximized size and avoid Wayland's missing inner_rect
-            // (where inner_position is unsupported) while factoring out temporary UI zoom.
+            // (where inner_position is unsupported) while factoring out UI zoom.
             if vp.minimized == Some(true)
                 || vp.maximized == Some(true)
                 || vp.fullscreen == Some(true)
@@ -1248,24 +1258,27 @@ impl ContraApp {
 
     fn handle_zoom_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::gui_zoom::kb_shortcuts;
+        let current_zoom = sanitize_ui_zoom(self.settings.ui_zoom);
         let next_user_zoom = ctx.input_mut(|i| {
             if i.consume_shortcut(&kb_shortcuts::ZOOM_RESET) {
-                Some(1.0)
+                Some(DEFAULT_UI_ZOOM)
             } else if i.consume_shortcut(&kb_shortcuts::ZOOM_IN)
                 || i.consume_shortcut(&kb_shortcuts::ZOOM_IN_SECONDARY)
             {
-                Some(step_user_zoom(self.base_scale, self.user_zoom, USER_ZOOM_STEP))
+                Some(step_user_zoom(self.base_scale, current_zoom, USER_ZOOM_STEP))
             } else if i.consume_shortcut(&kb_shortcuts::ZOOM_OUT) {
-                Some(step_user_zoom(self.base_scale, self.user_zoom, -USER_ZOOM_STEP))
+                Some(step_user_zoom(self.base_scale, current_zoom, -USER_ZOOM_STEP))
             } else {
                 None
             }
         });
         if let Some(zoom) = next_user_zoom {
-            self.user_zoom = zoom;
-            let effective =
-                (self.base_scale * self.user_zoom).clamp(MIN_EFFECTIVE_ZOOM, MAX_EFFECTIVE_ZOOM);
+            let effective = effective_zoom(self.base_scale, zoom);
             ctx.set_zoom_factor(effective);
+            if zoom.to_bits() != self.settings.ui_zoom.to_bits() {
+                self.settings.ui_zoom = zoom;
+                self.prefs_dirty = true;
+            }
         }
     }
 
@@ -2035,9 +2048,6 @@ impl ContraApp {
             self.prefs_dirty = true;
             ctx.request_repaint();
         }
-        if self.prefs_dirty && !dialog_status.defer_persist {
-            self.persist_settings();
-        }
 
         if !self.allow_close {
             if let Some(target) = launched {
@@ -2090,6 +2100,9 @@ impl ContraApp {
         self.show_unsaved_dialog(ctx);
         if !self.allow_close {
             self.handle_zoom_shortcuts(ctx);
+        }
+        if self.prefs_dirty && !dialog_status.defer_persist {
+            self.persist_settings();
         }
         self.sync_window_title(ctx);
         if self.custom_titlebar {
@@ -2551,10 +2564,25 @@ fn patterns_eq(current: &[&str], applied: &[String]) -> bool {
             .all(|(&cur, prev)| cur == prev.as_str())
 }
 
+fn user_zoom_bounds(base_scale: f32) -> (f32, f32) {
+    let min_zoom = (MIN_UI_ZOOM / base_scale).max(MIN_UI_ZOOM);
+    let max_zoom = (MAX_UI_ZOOM / base_scale).min(MAX_UI_ZOOM);
+    (min_zoom, max_zoom)
+}
+
+fn effective_zoom(base_scale: f32, user_zoom: f32) -> f32 {
+    (base_scale * user_zoom).clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+}
+
 fn step_user_zoom(base_scale: f32, current_user_zoom: f32, delta: f32) -> f32 {
-    let min_zoom = (MIN_EFFECTIVE_ZOOM / base_scale).max(MIN_EFFECTIVE_ZOOM);
-    let max_zoom = (MAX_EFFECTIVE_ZOOM / base_scale).min(MAX_EFFECTIVE_ZOOM);
-    let stepped = ((current_user_zoom + delta) * 10.0).round() / 10.0;
+    let (min_zoom, max_zoom) = user_zoom_bounds(base_scale);
+    if (delta > 0.0 && current_user_zoom >= max_zoom)
+        || (delta < 0.0 && current_user_zoom <= min_zoom)
+    {
+        return current_user_zoom;
+    }
+    let clamped_current = current_user_zoom.clamp(min_zoom, max_zoom);
+    let stepped = ((clamped_current + delta) * 10.0).round() / 10.0;
     stepped.clamp(min_zoom, max_zoom)
 }
 
@@ -2570,44 +2598,64 @@ mod tests {
         let zoomed_back = step_user_zoom(base, zoomed_in, -USER_ZOOM_STEP);
         assert!((zoomed_back - 1.0).abs() < 1e-6);
 
-        let max_zoom = MAX_EFFECTIVE_ZOOM / base;
+        let max_zoom = MAX_UI_ZOOM / base;
         let clamped_high = step_user_zoom(base, max_zoom, USER_ZOOM_STEP);
         assert!((clamped_high - max_zoom).abs() < 1e-6);
         let stepped_down = step_user_zoom(base, clamped_high, -USER_ZOOM_STEP);
         assert!(stepped_down < clamped_high);
-        assert!((base * stepped_down) < MAX_EFFECTIVE_ZOOM);
+        assert!((base * stepped_down) < MAX_UI_ZOOM);
+
+        // At base_scale=1.0, zoom caps cleanly at [MIN_UI_ZOOM, MAX_UI_ZOOM] (0.1..=4.0).
+        assert!((step_user_zoom(1.0, 0.2, -USER_ZOOM_STEP) - MIN_UI_ZOOM).abs() < 1e-6);
+        assert!((step_user_zoom(1.0, MIN_UI_ZOOM, -USER_ZOOM_STEP) - MIN_UI_ZOOM).abs() < 1e-6);
+        assert!((step_user_zoom(1.0, 3.9, USER_ZOOM_STEP) - MAX_UI_ZOOM).abs() < 1e-6);
+        assert!((step_user_zoom(1.0, MAX_UI_ZOOM, USER_ZOOM_STEP) - MAX_UI_ZOOM).abs() < 1e-6);
+
+        // Pressing zoom further into an already-saturated direction leaves an out-of-range
+        // persisted zoom untouched, while stepping inward responds immediately with no dead step.
+        assert_eq!(
+            step_user_zoom(base, MAX_UI_ZOOM, USER_ZOOM_STEP).to_bits(),
+            MAX_UI_ZOOM.to_bits()
+        );
+        assert_eq!(
+            step_user_zoom(0.5, MIN_UI_ZOOM, -USER_ZOOM_STEP).to_bits(),
+            MIN_UI_ZOOM.to_bits()
+        );
+        let stepped_from_overshoot = step_user_zoom(base, MAX_UI_ZOOM, -USER_ZOOM_STEP);
+        assert!((base * stepped_from_overshoot) < MAX_UI_ZOOM);
     }
 
     #[test]
-    fn contra_app_initializes_zoom_factor_to_base_scale() {
+    fn contra_app_initializes_zoom_factor_from_base_scale_and_persisted_zoom() {
         let ctx = egui::Context::default();
-        let loaded = LoadedSettings {
-            settings: Settings::default(),
-            load_failed: false,
-        };
-        let _app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.5);
+        let _app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.5);
         assert_eq!(ctx.zoom_factor(), 1.5);
         assert!(!ctx.options(|o| o.zoom_with_keyboard));
 
+        let ctx_saved = egui::Context::default();
+        let mut loaded_saved = test_loaded_settings();
+        loaded_saved.settings.ui_zoom = 1.2;
+        let _app_saved = ContraApp::new(&ctx_saved, LaunchTarget::Empty, loaded_saved, 1.5);
+        assert!((ctx_saved.zoom_factor() - 1.8).abs() < 1e-5);
+
+        // Effective zoom is capped at MAX_UI_ZOOM even when base_scale * ui_zoom exceeds it.
+        let ctx_capped = egui::Context::default();
+        let mut loaded_capped = test_loaded_settings();
+        loaded_capped.settings.ui_zoom = MAX_UI_ZOOM;
+        let _app_capped = ContraApp::new(&ctx_capped, LaunchTarget::Empty, loaded_capped, 1.5);
+        assert!((ctx_capped.zoom_factor() - MAX_UI_ZOOM).abs() < 1e-5);
+
         for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             let ctx = egui::Context::default();
-            let loaded = LoadedSettings {
-                settings: Settings::default(),
-                load_failed: false,
-            };
-            let _app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, invalid);
+            let _app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), invalid);
             assert_eq!(ctx.zoom_factor(), 1.0);
         }
     }
 
     #[test]
-    fn zoom_shortcuts_scale_and_reset_relative_to_base_scale() {
+    fn zoom_shortcuts_scale_reset_and_mark_persisted_zoom_dirty() {
         let ctx = egui::Context::default();
-        let loaded = LoadedSettings {
-            settings: Settings::default(),
-            load_failed: false,
-        };
-        let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.5);
+        let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.5);
 
         let send_ctrl_key = |ctx: &egui::Context, app: &mut ContraApp, key: Key| {
             let input = egui::RawInput {
@@ -2629,15 +2677,76 @@ mod tests {
 
         send_ctrl_key(&ctx, &mut app, Key::Equals);
         assert!((ctx.zoom_factor() - 1.65).abs() < 1e-5);
+        assert!((app.settings.ui_zoom - 1.1).abs() < 1e-6);
+        assert!(app.prefs_dirty);
 
+        app.prefs_dirty = false;
         send_ctrl_key(&ctx, &mut app, Key::Minus);
         assert!((ctx.zoom_factor() - 1.5).abs() < 1e-5);
+        assert!((app.settings.ui_zoom - 1.0).abs() < 1e-6);
+        assert!(app.prefs_dirty);
 
+        app.prefs_dirty = false;
         send_ctrl_key(&ctx, &mut app, Key::Minus);
         assert!((ctx.zoom_factor() - 1.35).abs() < 1e-5);
+        assert!((app.settings.ui_zoom - 0.9).abs() < 1e-6);
+        assert!(app.prefs_dirty);
 
+        app.prefs_dirty = false;
         send_ctrl_key(&ctx, &mut app, Key::Num0);
         assert!((ctx.zoom_factor() - 1.5).abs() < 1e-5);
+        assert!((app.settings.ui_zoom - DEFAULT_UI_ZOOM).abs() < 1e-6);
+        assert!(app.prefs_dirty);
+
+        // Resetting again when already at default does not re-dirty settings.
+        app.prefs_dirty = false;
+        send_ctrl_key(&ctx, &mut app, Key::Num0);
+        assert!(!app.prefs_dirty);
+    }
+
+    #[test]
+    fn capture_window_size_skips_stale_inner_rect_on_zoom_transition_frame() {
+        let ctx = egui::Context::default();
+        let mut loaded = test_loaded_settings();
+        loaded.settings.window_size = [1200.0, 800.0];
+        let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+
+        // Queue a zoom change from 1.0 -> 2.0 (takes effect in begin_pass of the next frame).
+        ctx.set_zoom_factor(2.0);
+
+        // Simulate the transition frame where egui-winit computed `vp.inner_rect` at the old
+        // zoom (1.0 -> 1200x800 points) before `begin_pass` switched `zoom_factor` to 2.0.
+        let mut stale_input = egui::RawInput::default();
+        stale_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .inner_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1200.0, 800.0),
+        ));
+        let _ = ctx.run(stale_input, |ctx| {
+            app.capture_window_size(ctx);
+        });
+        assert_eq!(app.settings.window_size, [1200.0, 800.0]);
+        assert!(!app.window_size_dirty);
+
+        // On the following steady-state frame (`inner_rect` computed at zoom 2.0 -> 700x450 pts
+        // for a 1400x900 logical window), resizing is captured accurately.
+        let mut steady_input = egui::RawInput::default();
+        steady_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .inner_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(700.0, 450.0),
+        ));
+        let _ = ctx.run(steady_input, |ctx| {
+            app.capture_window_size(ctx);
+        });
+        assert_eq!(app.settings.window_size, [1400.0, 900.0]);
+        assert!(app.window_size_dirty);
     }
 
     #[test]
