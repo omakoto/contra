@@ -35,6 +35,9 @@ pub const MAX_TAB_WIDTH: usize = 32;
 pub const DEFAULT_GIT_LOG_PREVIEW_HEIGHT: f32 = 210.0;
 pub const MIN_GIT_LOG_PREVIEW_HEIGHT: f32 = 80.0;
 pub const MAX_GIT_LOG_PREVIEW_HEIGHT: f32 = 1200.0;
+pub const DEFAULT_UI_ZOOM: f32 = 1.0;
+pub const MIN_UI_ZOOM: f32 = 0.1;
+pub const MAX_UI_ZOOM: f32 = 4.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -63,6 +66,7 @@ pub struct Settings {
     pub text_filters: Vec<TextFilterRule>,
     pub filetype_mappings: Vec<FiletypeMappingRule>,
     pub window_size: [f32; 2],
+    pub ui_zoom: f32,
     pub git_log_preview_height: f32,
     pub file_diff: FileDiffSettings,
     pub dir_diff: DirDiffSettings,
@@ -96,6 +100,7 @@ impl Default for Settings {
             text_filters: default_text_filters(),
             filetype_mappings: Vec::new(),
             window_size: DEFAULT_WINDOW_SIZE,
+            ui_zoom: DEFAULT_UI_ZOOM,
             git_log_preview_height: DEFAULT_GIT_LOG_PREVIEW_HEIGHT,
             file_diff: FileDiffSettings::default(),
             dir_diff: DirDiffSettings::default(),
@@ -333,6 +338,7 @@ impl Settings {
             sanitize_dim(settings.window_size[0], MIN_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[0]),
             sanitize_dim(settings.window_size[1], MIN_WINDOW_SIZE[1], DEFAULT_WINDOW_SIZE[1]),
         ];
+        settings.ui_zoom = sanitize_ui_zoom(settings.ui_zoom);
         settings.git_log_preview_height = if settings.git_log_preview_height.is_finite() {
             settings
                 .git_log_preview_height
@@ -371,6 +377,7 @@ impl Settings {
             text_filters,
             filetype_mappings,
             window_size,
+            ui_zoom,
             git_log_preview_height,
             file_diff,
             dir_diff,
@@ -451,6 +458,9 @@ impl Settings {
         {
             self.window_size = *window_size;
         }
+        if ui_zoom.to_bits() != before.ui_zoom.to_bits() {
+            self.ui_zoom = *ui_zoom;
+        }
         if git_log_preview_height.to_bits() != before.git_log_preview_height.to_bits() {
             self.git_log_preview_height = *git_log_preview_height;
         }
@@ -501,6 +511,14 @@ fn sanitize_dim(value: f32, min: f32, fallback: f32) -> f32 {
 
 fn sanitize_font_family(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn sanitize_ui_zoom(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+    } else {
+        DEFAULT_UI_ZOOM
+    }
 }
 
 fn sanitize_font_size(value: f32, fallback: f32) -> f32 {
@@ -589,6 +607,7 @@ mod tests {
                 syntax: "Python".into(),
             }],
             window_size: [1600.0, 950.0],
+            ui_zoom: 1.3,
             git_log_preview_height: 320.0,
             file_diff: FileDiffSettings {
                 algorithm: DiffAlgorithmChoice::Myers,
@@ -626,7 +645,7 @@ mod tests {
         let partial = dir.path().join("partial.json");
         fs::write(
             &partial,
-            r#"{"theme": "mocha_dark", "font_size": 99.0, "tree_font_family": "   ", "tree_font_size": 2.0, "ui_font_size": -1.0, "wrap_width": 0, "tab_width": 0, "window_size": [-50.0, 100.0], "file_diff": {"ignore_whitespace": true}, "dir_diff": {"skip_git_dir": true}}"#,
+            r#"{"theme": "mocha_dark", "font_size": 99.0, "tree_font_family": "   ", "tree_font_size": 2.0, "ui_font_size": -1.0, "wrap_width": 0, "tab_width": 0, "window_size": [-50.0, 100.0], "ui_zoom": 9.5, "file_diff": {"ignore_whitespace": true}, "dir_diff": {"skip_git_dir": true}}"#,
         )
         .unwrap();
         let loaded = Settings::load_from_path(&partial).unwrap();
@@ -652,6 +671,7 @@ mod tests {
         assert_eq!(loaded.text_filters, default_text_filters());
         assert!(loaded.filetype_mappings.is_empty());
         assert_eq!(loaded.window_size, [DEFAULT_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]]);
+        assert_eq!(loaded.ui_zoom, MAX_UI_ZOOM);
         assert_eq!(loaded.file_diff.move_detection, MoveDetectionMode::Off);
         assert_eq!(loaded.file_diff.ignore_whitespace, WhitespaceMode::All);
         assert!(loaded.file_diff.show_inline);
@@ -660,12 +680,18 @@ mod tests {
         let clamped = dir.path().join("clamped.json");
         fs::write(
             &clamped,
-            r#"{"wrap_width": 5, "file_diff": {"ignore_whitespace": false}}"#,
+            r#"{"wrap_width": 5, "ui_zoom": 0.02, "file_diff": {"ignore_whitespace": false}}"#,
         )
         .unwrap();
         let loaded = Settings::load_from_path(&clamped).unwrap();
         assert_eq!(loaded.wrap_width, MIN_WRAP_WIDTH);
+        assert_eq!(loaded.ui_zoom, MIN_UI_ZOOM);
         assert_eq!(loaded.file_diff.ignore_whitespace, WhitespaceMode::None);
+
+        let invalid_zoom = dir.path().join("invalid_zoom.json");
+        fs::write(&invalid_zoom, r#"{"ui_zoom": -2.0}"#).unwrap();
+        let loaded = Settings::load_from_path(&invalid_zoom).unwrap();
+        assert_eq!(loaded.ui_zoom, DEFAULT_UI_ZOOM);
     }
 
     #[test]
@@ -728,10 +754,11 @@ mod tests {
         }];
         instance_a.save_merged_to_path(&path, &initial).unwrap();
 
-        // Instance B (started from `initial`) changes wrap_lines and window_size and saves.
+        // Instance B (started from `initial`) changes wrap_lines, window_size, and ui_zoom and saves.
         let mut instance_b = initial.clone();
         instance_b.wrap_lines = true;
         instance_b.window_size = [1500.0, 900.0];
+        instance_b.ui_zoom = 1.4;
         instance_b.save_merged_to_path(&path, &initial).unwrap();
 
         let on_disk = Settings::load_from_path(&path).unwrap();
@@ -740,6 +767,7 @@ mod tests {
         assert_eq!(on_disk.filetype_mappings, instance_a.filetype_mappings);
         assert!(on_disk.wrap_lines);
         assert_eq!(on_disk.window_size, [1500.0, 900.0]);
+        assert_eq!(on_disk.ui_zoom, 1.4);
     }
 
     #[test]
