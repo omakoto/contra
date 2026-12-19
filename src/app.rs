@@ -17,12 +17,15 @@ use crate::filters::{
     active_file_filter_patterns, active_text_filter_patterns, CompiledFileFilters, FileFilterRule,
     TextFilterRule,
 };
-use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState};
+use crate::fonts::{
+    apply_ui_font_size, spawn_startup_font_load, FontCatalogState, FontSlot, FontState,
+    StartupFontLoad,
+};
 use crate::git_log::{spawn_git_log_stream, GitLogStreamHandle};
 use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
 use crate::git_vcs::{
     find_repo_root, git_blob_spec, repo_relative_path, spawn_deferred_git_diff_scan,
-    try_find_repo_root, GitDiffCliSpec, GitDiffRequest, GitEntry, GitScanResult, GitSide,
+    try_find_repo_root, GitDiffCliSpec, GitDiffRequest, GitEntry, GitScanHandle, GitSide,
     GitStatusKind,
 };
 use crate::settings::{
@@ -72,6 +75,7 @@ pub enum LaunchTarget {
 pub struct StartupPrefetch {
     notifier: crate::RepaintNotifier,
     pub(crate) dpi: crate::dpi::PrefetchedScale,
+    fonts: Option<Receiver<StartupFontLoad>>,
     work: PrefetchedTargetWork,
 }
 
@@ -90,7 +94,7 @@ enum PrefetchedTargetWork {
     GitScan {
         request: Box<GitDiffRequest>,
         pending_cli: Option<GitDiffCliSpec>,
-        rx: Receiver<GitScanResult>,
+        handle: GitScanHandle,
     },
     GitLog {
         repo_root: PathBuf,
@@ -105,6 +109,7 @@ impl StartupPrefetch {
         Self {
             notifier: crate::RepaintNotifier::new(),
             dpi: crate::dpi::PrefetchedScale::default(),
+            fonts: None,
             work: PrefetchedTargetWork::None,
         }
     }
@@ -112,6 +117,14 @@ impl StartupPrefetch {
     pub fn start(target: &LaunchTarget, settings: &Settings, may_use_wayland: bool) -> Self {
         let notifier = crate::RepaintNotifier::new();
         let dpi = crate::dpi::spawn_wayland_scale_prefetch(may_use_wayland);
+        let fonts = spawn_startup_font_load(
+            notifier.clone(),
+            [
+                settings.font_family.clone(),
+                settings.tree_font_family.clone(),
+                settings.ui_font_family.clone(),
+            ],
+        );
         let work = match target {
             LaunchTarget::Empty => PrefetchedTargetWork::None,
             LaunchTarget::Files {
@@ -174,26 +187,27 @@ impl StartupPrefetch {
             }
             #[cfg(test)]
             LaunchTarget::GitDiff(request) => {
-                let rx = spawn_git_scan_with_notifier(notifier.clone(), request.clone());
+                let handle = spawn_git_scan_with_notifier(notifier.clone(), request.clone());
                 PrefetchedTargetWork::GitScan {
                     request: Box::new(request.clone()),
                     pending_cli: None,
-                    rx,
+                    handle,
                 }
             }
             LaunchTarget::GitDiffDeferred(spec) => {
                 let request = spec.placeholder_request();
-                let rx = spawn_deferred_git_diff_scan(notifier.clone(), spec.clone());
+                let handle = spawn_deferred_git_diff_scan(notifier.clone(), spec.clone());
                 PrefetchedTargetWork::GitScan {
                     request: Box::new(request),
                     pending_cli: Some(spec.clone()),
-                    rx,
+                    handle,
                 }
             }
         };
         Self {
             notifier,
             dpi,
+            fonts,
             work,
         }
     }
@@ -430,6 +444,7 @@ impl Tab {
 
     fn has_active_mutation(&self) -> bool {
         match self {
+            Self::DirDiff(tab) => tab.is_mutating(),
             Self::GitLog(tab) => tab.is_mutating(),
             Self::GitVcs(tab) => tab.is_mutating(),
             _ => false,
@@ -438,6 +453,7 @@ impl Tab {
 
     fn notify_close_blocked_by_mutation(&mut self) {
         match self {
+            Self::DirDiff(tab) => tab.notify_close_blocked_by_mutation(),
             Self::GitLog(tab) => tab.notify_close_blocked_by_mutation(),
             Self::GitVcs(tab) => tab.notify_close_blocked_by_mutation(),
             _ => {}
@@ -445,7 +461,7 @@ impl Tab {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LauncherMode {
     TwoWayFile,
     ThreeWayFile,
@@ -524,6 +540,7 @@ pub struct ContraApp {
     settings_dialog: SettingsDialog,
     font_catalog: FontCatalogState,
     font_state: FontState,
+    startup_fonts_rx: Option<Receiver<StartupFontLoad>>,
     font_generation: u64,
     base_scale: f32,
     last_zoom_factor: f32,
@@ -734,16 +751,8 @@ impl ContraApp {
         });
         loaded.settings.theme.apply_to_ctx(ctx);
         apply_ui_font_size(ctx, loaded.settings.ui_font_size);
-        let mut settings_dialog = SettingsDialog::default();
-        let mut font_state = FontState::default();
-        for slot in FontSlot::ALL {
-            if let Some(family) = loaded.settings.font_family(slot).as_deref() {
-                if let Err(err) = font_state.load_slot(slot, Some(family), None) {
-                    eprintln!("contra: warning: {err}");
-                    settings_dialog.set_font_error(slot, Some(err));
-                }
-            }
-        }
+        let settings_dialog = SettingsDialog::default();
+        let font_state = FontState::default();
         font_state.install(ctx);
         let saved_settings = loaded.settings.clone();
         let applied_file_filter_patterns: Vec<String> =
@@ -772,6 +781,7 @@ impl ContraApp {
             settings_dialog,
             font_catalog: FontCatalogState::default(),
             font_state,
+            startup_fonts_rx: prefetch.fonts,
             font_generation: 0,
             base_scale,
             last_zoom_factor: initial_zoom,
@@ -786,6 +796,7 @@ impl ContraApp {
             last_window_title: String::new(),
             has_presented_first_frame: false,
         };
+        app.poll_startup_fonts(ctx);
         app.open_target_with_prefetch(ctx, initial, prefetch.work);
         app.last_window_title = app.active_window_title().to_owned();
         app
@@ -861,6 +872,56 @@ impl ContraApp {
                 theme_id: self.settings.theme,
             },
         )
+    }
+
+    fn poll_startup_fonts(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.startup_fonts_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(loaded) => {
+                self.startup_fonts_rx = None;
+                let mut changed = false;
+                let mut had_error = false;
+                if let Some(fallback) = loaded.fallback {
+                    self.font_state.set_fallback(Some(fallback));
+                    changed = true;
+                }
+                for (slot, entry) in FontSlot::ALL.into_iter().zip(loaded.slots) {
+                    let Some((requested_family, result)) = entry else {
+                        continue;
+                    };
+                    // Skip applying a startup face if the user already changed this slot.
+                    if self.settings.font_family(slot).as_deref() != Some(requested_family.as_str())
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(face) => {
+                            self.font_state.set_slot_face(slot, Some(face));
+                            self.settings_dialog.set_font_error(slot, None);
+                            changed = true;
+                        }
+                        Err(err) => {
+                            eprintln!("contra: warning: {err}");
+                            self.settings_dialog.set_font_error(slot, Some(err));
+                            had_error = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.font_state.install(ctx);
+                    self.font_generation = self.font_generation.wrapping_add(1);
+                }
+                if changed || had_error {
+                    ctx.request_repaint();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.startup_fonts_rx = None;
+            }
+        }
     }
 
     fn sync_font_slot(&mut self, ctx: &egui::Context, slot: FontSlot, previous: &Option<String>) {
@@ -1052,14 +1113,14 @@ impl ContraApp {
                 PrefetchedTargetWork::GitScan {
                     request,
                     pending_cli,
-                    rx,
+                    handle,
                 },
             ) => {
                 let tab = GitVcsTab::new_with_scan(
                     id,
                     *request,
                     pending_cli,
-                    rx,
+                    handle,
                     &self.settings.git_vcs,
                 );
                 self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
@@ -1112,7 +1173,7 @@ impl ContraApp {
             }
             (LaunchTarget::GitDiffDeferred(spec), _) => {
                 let request = spec.placeholder_request();
-                let rx = spawn_deferred_git_diff_scan(
+                let handle = spawn_deferred_git_diff_scan(
                     crate::RepaintNotifier::from_ctx(ctx.clone()),
                     spec.clone(),
                 );
@@ -1120,7 +1181,7 @@ impl ContraApp {
                     id,
                     request,
                     Some(spec),
-                    rx,
+                    handle,
                     &self.settings.git_vcs,
                 );
                 self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
@@ -1214,6 +1275,7 @@ impl ContraApp {
     fn poll_tab_mutations(&mut self, ctx: &egui::Context) {
         for entry in &mut self.tabs {
             match &mut entry.kind {
+                Tab::DirDiff(dir_tab) => dir_tab.poll_action(ctx),
                 Tab::GitLog(log_tab) => log_tab.poll_mutation(ctx),
                 Tab::GitVcs(vcs_tab) => vcs_tab.poll_action(ctx),
                 _ => {}
@@ -1304,7 +1366,19 @@ impl ContraApp {
             (ALT, Key::Num9, WinAction::SelectTab(8)),
             (ALT, Key::Num0, WinAction::SelectTab(9)),
         ];
-        let action = ctx.input_mut(|i| crate::consume_exact_binding(i, BINDINGS));
+        const SETTINGS_OPEN_BINDINGS: &[(Modifiers, Key, WinAction)] = &[
+            (CMD, Key::Q, WinAction::Quit),
+            (NONE, Key::F11, WinAction::ToggleFullscreen),
+            (CMD_SHIFT, Key::Slash, WinAction::OpenShortcuts),
+            (CMD_SHIFT, Key::Questionmark, WinAction::OpenShortcuts),
+            (CMD, Key::Questionmark, WinAction::OpenShortcuts),
+        ];
+        let active_bindings = if self.settings_dialog.open {
+            SETTINGS_OPEN_BINDINGS
+        } else {
+            BINDINGS
+        };
+        let action = ctx.input_mut(|i| crate::consume_exact_binding(i, active_bindings));
         match action {
             Some(WinAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Some(WinAction::NewTab) => {
@@ -1317,15 +1391,7 @@ impl ContraApp {
             }
             Some(WinAction::ToggleMaximize) => self.toggle_maximize(ctx),
             Some(WinAction::OpenShortcuts) => {
-                // Surrender background widget focus and dismiss any popup so typing
-                // cannot mutate a background editor behind Settings and Escape closes
-                // Settings on the first press.
-                ctx.memory_mut(|m| {
-                    if let Some(id) = m.focused() {
-                        m.surrender_focus(id);
-                    }
-                    m.close_popup();
-                });
+                surrender_focus_and_popups(ctx);
                 self.font_catalog.retry_if_failed(ctx);
                 self.settings_dialog.open_shortcuts();
             }
@@ -1355,21 +1421,33 @@ impl ContraApp {
     }
 
     fn handle_zoom_shortcuts(&mut self, ctx: &egui::Context) {
-        use egui::gui_zoom::kb_shortcuts;
+        #[derive(Clone, Copy)]
+        enum ZoomAction {
+            Reset,
+            In,
+            Out,
+        }
+        const CMD: Modifiers = Modifiers::COMMAND;
+        const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        // Match exact modifiers (excluding Alt) so AltGr+0 / Ctrl+Alt+0 (e.g. `}`
+        // on European layouts) never triggers UI zoom reset.
+        const ZOOM_BINDINGS: &[(Modifiers, Key, ZoomAction)] = &[
+            (CMD, Key::Num0, ZoomAction::Reset),
+            (CMD, Key::Plus, ZoomAction::In),
+            (CMD_SHIFT, Key::Plus, ZoomAction::In),
+            (CMD, Key::Equals, ZoomAction::In),
+            (CMD_SHIFT, Key::Equals, ZoomAction::In),
+            (CMD, Key::Minus, ZoomAction::Out),
+            (CMD_SHIFT, Key::Minus, ZoomAction::Out),
+        ];
         let current_zoom = sanitize_ui_zoom(self.settings.ui_zoom);
-        let next_user_zoom = ctx.input_mut(|i| {
-            if i.consume_shortcut(&kb_shortcuts::ZOOM_RESET) {
-                Some(DEFAULT_UI_ZOOM)
-            } else if i.consume_shortcut(&kb_shortcuts::ZOOM_IN)
-                || i.consume_shortcut(&kb_shortcuts::ZOOM_IN_SECONDARY)
-            {
-                Some(step_user_zoom(self.base_scale, current_zoom, USER_ZOOM_STEP))
-            } else if i.consume_shortcut(&kb_shortcuts::ZOOM_OUT) {
-                Some(step_user_zoom(self.base_scale, current_zoom, -USER_ZOOM_STEP))
-            } else {
-                None
-            }
-        });
+        let next_user_zoom = ctx
+            .input_mut(|i| crate::consume_exact_binding(i, ZOOM_BINDINGS))
+            .map(|action| match action {
+                ZoomAction::Reset => DEFAULT_UI_ZOOM,
+                ZoomAction::In => step_user_zoom(self.base_scale, current_zoom, USER_ZOOM_STEP),
+                ZoomAction::Out => step_user_zoom(self.base_scale, current_zoom, -USER_ZOOM_STEP),
+            });
         if let Some(zoom) = next_user_zoom {
             let effective = effective_zoom(self.base_scale, zoom);
             ctx.set_zoom_factor(effective);
@@ -1713,6 +1791,7 @@ impl ContraApp {
                     self.settings_dialog.open = false;
                     switched_tab = true;
                 } else {
+                    surrender_focus_and_popups(ctx);
                     self.font_catalog.retry_if_failed(ctx);
                     self.settings_dialog.open();
                 }
@@ -1941,6 +2020,7 @@ impl ContraApp {
         if settings_was_open {
             self.font_catalog.ensure_scan_started(ctx);
         }
+        self.poll_startup_fonts(ctx);
         self.font_catalog.poll();
         let tab_shortcuts_enabled = !modal_open && !settings_was_open && !self.allow_close;
         let mut dir_action = None;
@@ -2027,6 +2107,7 @@ impl ContraApp {
                                 ui,
                                 &palette,
                                 self.settings.tree_font_size,
+                                self.font_generation,
                                 &mut self.settings.git_log_preview_height,
                                 tab_shortcuts_enabled,
                             );
@@ -2229,6 +2310,15 @@ impl eframe::App for ContraApp {
     }
 }
 
+fn surrender_focus_and_popups(ctx: &egui::Context) {
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+        m.close_popup();
+    });
+}
+
 fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter: bool) -> Option<LaunchTarget> {
     let mut launch = None;
     ScrollArea::vertical()
@@ -2242,19 +2332,28 @@ fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter: bool) -> O
                 }
                 ui.heading("contra — New Comparison");
                 ui.add_space(12.0);
+                let mut mode_clicked = false;
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut state.mode, LauncherMode::TwoWayFile, "2-way File");
-                    ui.selectable_value(
-                        &mut state.mode,
-                        LauncherMode::ThreeWayFile,
-                        "3-way File",
-                    );
-                    ui.selectable_value(
-                        &mut state.mode,
-                        LauncherMode::TwoWayDir,
-                        "Directory Diff",
-                    );
-                    ui.selectable_value(&mut state.mode, LauncherMode::GitRepo, "Git Log");
+                    mode_clicked |= ui
+                        .selectable_value(&mut state.mode, LauncherMode::TwoWayFile, "2-way File")
+                        .clicked();
+                    mode_clicked |= ui
+                        .selectable_value(
+                            &mut state.mode,
+                            LauncherMode::ThreeWayFile,
+                            "3-way File",
+                        )
+                        .clicked();
+                    mode_clicked |= ui
+                        .selectable_value(
+                            &mut state.mode,
+                            LauncherMode::TwoWayDir,
+                            "Directory Diff",
+                        )
+                        .clicked();
+                    mode_clicked |= ui
+                        .selectable_value(&mut state.mode, LauncherMode::GitRepo, "Git Log")
+                        .clicked();
                 });
                 ui.add_space(12.0);
 
@@ -2280,7 +2379,7 @@ fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter: bool) -> O
 
                 ui.add_space(12.0);
                 let submit = ui.button("Compare").clicked()
-                    || (allow_enter && ui.input(|i| i.key_pressed(Key::Enter)));
+                    || (allow_enter && !mode_clicked && ui.input(|i| i.key_pressed(Key::Enter)));
                 if submit {
                     let trimmed = |s: &str| PathBuf::from(s.trim());
                     let result = match state.mode {
@@ -2812,6 +2911,31 @@ mod tests {
         app.prefs_dirty = false;
         send_ctrl_key(&ctx, &mut app, Key::Num0);
         assert!(!app.prefs_dirty);
+
+        // AltGr+0 (Ctrl+Alt+0, e.g. typing `}` on European keyboards) must not reset zoom.
+        app.settings.ui_zoom = 1.2;
+        ctx.set_zoom_factor(effective_zoom(1.5, 1.2));
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        app.prefs_dirty = false;
+        let altgr_zero = egui::RawInput {
+            events: vec![
+                egui::Event::Key {
+                    key: Key::Num0,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND.plus(Modifiers::ALT),
+                },
+                egui::Event::Text("}".into()),
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(altgr_zero, |ctx| {
+            app.handle_zoom_shortcuts(ctx);
+        });
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        assert!((app.settings.ui_zoom - 1.2).abs() < 1e-6);
+        assert!(!app.prefs_dirty);
     }
 
     #[test]
@@ -2940,9 +3064,15 @@ mod tests {
             assert!(app.settings_dialog.is_shortcuts_tab_active());
         }
 
-        // Pressing Shift+Ctrl+/ while Settings is open on another tab switches to Shortcuts.
+        // Pressing Shift+Ctrl+/ while Settings is open on another tab switches to Shortcuts,
+        // while tab-management shortcuts (Ctrl+N, Ctrl+W, Alt+1..0) are blocked behind Settings.
         app.settings_dialog = SettingsDialog::default();
         app.settings_dialog.open();
+        let tab_count_before = app.tabs.len();
+        send(&ctx, &mut app, Modifiers::COMMAND, Key::N);
+        assert_eq!(app.tabs.len(), tab_count_before);
+        send(&ctx, &mut app, Modifiers::COMMAND, Key::W);
+        assert_eq!(app.tabs.len(), tab_count_before);
         assert!(!app.settings_dialog.is_shortcuts_tab_active());
         send(&ctx, &mut app, cmd_shift, Key::Slash);
         assert!(app.settings_dialog.open);
@@ -4652,5 +4782,198 @@ mod tests {
             app.request_close_tab(ctx, 0);
         });
         assert!(app.allow_close);
+    }
+
+    #[test]
+    fn active_dir_mutation_blocks_tab_and_window_close_until_finished() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ContraApp::new(
+            &ctx,
+            LaunchTarget::Dirs {
+                left: left.path().to_path_buf(),
+                right: right.path().to_path_buf(),
+            },
+            test_loaded_settings(),
+            1.0,
+        );
+        let tx = match &mut app.tabs[0].kind {
+            Tab::DirDiff(dir_tab) => dir_tab.start_test_in_flight_action(),
+            other => panic!("expected DirDiff tab, got {:?}", other.title()),
+        };
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.request_close_tab(ctx, 0);
+        });
+        assert_eq!(app.tabs.len(), 1);
+        assert!(!app.allow_close);
+
+        let mut close_input = egui::RawInput::default();
+        close_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let close_out = ctx.run(close_input, |ctx| {
+            app.update_ui(ctx);
+        });
+        let vp_cmds = &close_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .commands;
+        assert!(vp_cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!app.allow_close);
+
+        tx.send(crate::dir_view::DirActionOutcome {
+            status_message: "Copied".into(),
+            rescan: false,
+        })
+        .unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.request_close_tab(ctx, 0);
+        });
+        assert!(app.allow_close);
+    }
+
+    #[test]
+    fn background_editor_ignores_typing_while_settings_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left.txt");
+        let right = dir.path().join("right.txt");
+        std::fs::write(&left, "hello\n").unwrap();
+        std::fs::write(&right, "world\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = ContraApp::new(
+            &ctx,
+            LaunchTarget::Files {
+                paths: vec![left, right],
+                labels: vec![],
+                output: None,
+            },
+            test_loaded_settings(),
+            1.0,
+        );
+        // Render once so the editor pane is mounted and focused, then open Settings.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.update_ui(ctx);
+        });
+        app.settings_dialog.open();
+
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Text("SHOULD_NOT_TYPE".into()));
+        let _ = ctx.run(input, |ctx| {
+            app.update_ui(ctx);
+        });
+
+        let Tab::FileDiff(file_tab) = &app.tabs[0].kind else {
+            panic!("expected FileDiff tab");
+        };
+        assert!(
+            !file_tab.has_unsaved_changes(),
+            "background editor must not receive typing while Settings dialog is open"
+        );
+    }
+
+    #[test]
+    fn poll_startup_fonts_skips_slot_changed_by_user() {
+        let ctx = egui::Context::default();
+        let mut settings = test_loaded_settings();
+        *settings.settings.font_family_mut(FontSlot::Editor) = Some("OriginalMono".into());
+        let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, settings, 1.0);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.startup_fonts_rx = Some(rx);
+        // Simulate the user changing the editor font slot before startup font I/O completes.
+        *app.settings.font_family_mut(FontSlot::Editor) = Some("UserPickedMono".into());
+        let gen_before = app.font_generation;
+
+        tx.send(crate::fonts::StartupFontLoad {
+            slots: [
+                Some((
+                    "OriginalMono".into(),
+                    Err("stale startup error should be ignored".into()),
+                )),
+                None,
+                None,
+            ],
+            fallback: None,
+        })
+        .unwrap();
+        app.poll_startup_fonts(&ctx);
+        assert!(app.startup_fonts_rx.is_none());
+        assert_eq!(app.font_generation, gen_before);
+    }
+
+    #[test]
+    fn launcher_mode_button_enter_does_not_also_submit_compare() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("a.txt");
+        let f2 = dir.path().join("b.txt");
+        std::fs::write(&f1, "a\n").unwrap();
+        std::fs::write(&f2, "b\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut state = LauncherState {
+            mode: LauncherMode::TwoWayFile,
+            path_a: f1.display().to_string(),
+            path_b: f2.display().to_string(),
+            ..LauncherState::default()
+        };
+
+        // First frame to lay out the launcher widgets.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_launcher(ui, &mut state, true);
+            });
+        });
+
+        // Press Tab twice to focus the second mode button ("3-Way File"), then press Enter.
+        let mut submitted = None;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        submitted = show_launcher(ui, &mut state, true);
+                    });
+                },
+            );
+            assert!(submitted.is_none());
+        }
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    submitted = show_launcher(ui, &mut state, true);
+                });
+            },
+        );
+        assert_eq!(state.mode, LauncherMode::ThreeWayFile);
+        assert!(
+            submitted.is_none(),
+            "pressing Enter on a launcher mode button must switch modes without also submitting Compare"
+        );
     }
 }

@@ -401,16 +401,20 @@ fn tab_advance(vis_col: usize, tab_width: usize) -> usize {
     w - (vis_col % w)
 }
 
+fn rope_line_has_tab(slice: ropey::RopeSlice<'_>) -> bool {
+    slice.chunks().any(|chunk| chunk.as_bytes().contains(&b'\t'))
+}
+
 fn line_visual_len(buf: &TextBuffer, line: usize, tab_width: usize) -> usize {
     let rope = buf.rope();
     if line >= rope.len_lines() {
         return 0;
     }
     let slice = rope.line(line);
-    let body = rope_slice_stripped(slice);
-    if !body.as_bytes().contains(&b'\t') {
-        return body.chars().count();
+    if !rope_line_has_tab(slice) {
+        return buf.line_len_chars(line);
     }
+    let body = rope_slice_stripped(slice);
     let mut vis_col = 0usize;
     for ch in body.chars() {
         if ch == '\t' {
@@ -432,11 +436,12 @@ fn line_raw_to_vis_col(
     if line >= rope.len_lines() {
         return (0, 0);
     }
-    let body = rope_slice_stripped(rope.line(line));
-    if !body.as_bytes().contains(&b'\t') {
-        let len = body.chars().count();
+    let slice = rope.line(line);
+    if !rope_line_has_tab(slice) {
+        let len = buf.line_len_chars(line);
         return (raw_col.min(len), len);
     }
+    let body = rope_slice_stripped(slice);
     let mut vis_col = 0usize;
     let mut target_vis = None;
     for (idx, ch) in body.chars().enumerate() {
@@ -457,10 +462,11 @@ fn line_vis_to_raw_col(buf: &TextBuffer, line: usize, target_vis: usize, tab_wid
     if line >= rope.len_lines() {
         return 0;
     }
-    let body = rope_slice_stripped(rope.line(line));
-    if !body.as_bytes().contains(&b'\t') {
-        return target_vis.min(body.chars().count());
+    let slice = rope.line(line);
+    if !rope_line_has_tab(slice) {
+        return target_vis.min(buf.line_len_chars(line));
     }
+    let body = rope_slice_stripped(slice);
     let mut vis_col = 0usize;
     let mut raw_col = 0usize;
     for ch in body.chars() {
@@ -646,6 +652,7 @@ pub struct EditorPane {
     galley_cache: HashMap<usize, CachedLine>,
     pending_scroll_to_cursor: bool,
     pending_paste_frames: u8,
+    ime_preedit: Option<String>,
     pub search_match: Option<(Pos, Pos)>,
 }
 
@@ -697,6 +704,7 @@ impl EditorPane {
             galley_cache: HashMap::new(),
             pending_scroll_to_cursor: false,
             pending_paste_frames: 0,
+            ime_preedit: None,
             search_match: None,
         }
     }
@@ -723,6 +731,7 @@ impl EditorPane {
         self.cursor = Pos::default();
         self.anchor = None;
         self.desired_col = None;
+        self.ime_preedit = None;
         self.search_match = None;
         self.wrap_layout.clear();
         self.wrap_layout.sync_current(&self.buf);
@@ -928,6 +937,7 @@ impl EditorPane {
         self.cursor = after;
         self.anchor = None;
         self.desired_col = None;
+        self.ime_preedit = None;
         self.search_match = None;
         self.pending_scroll_to_cursor = true;
         true
@@ -957,6 +967,7 @@ impl EditorPane {
             self.cursor = after;
             self.anchor = None;
             self.desired_col = None;
+            self.ime_preedit = None;
             self.search_match = None;
             self.pending_scroll_to_cursor = true;
             count
@@ -998,6 +1009,7 @@ impl EditorPane {
         self.cursor = self.buf.clamp_pos(cursor);
         self.anchor = anchor.map(|p| self.buf.clamp_pos(p));
         self.desired_col = None;
+        self.ime_preedit = None;
         self.search_match = None;
         self.pending_scroll_to_cursor = true;
         true
@@ -1026,6 +1038,7 @@ impl EditorPane {
         self.cursor = landing;
         self.anchor = None;
         self.desired_col = None;
+        self.ime_preedit = None;
         self.search_match = None;
         self.estimated_max_cols = self
             .buf
@@ -1052,6 +1065,7 @@ impl EditorPane {
         self.wrap_layout.sync_current(&self.buf);
         self.anchor = None;
         self.desired_col = None;
+        self.ime_preedit = None;
         self.search_match = None;
         self.pending_scroll_to_cursor = true;
         true
@@ -1070,6 +1084,7 @@ impl EditorPane {
             self.cursor = end;
             self.search_match = Some((start, end));
             self.desired_col = None;
+            self.ime_preedit = None;
             self.pending_scroll_to_cursor = true;
             true
         } else {
@@ -1093,6 +1108,7 @@ impl EditorPane {
         self.cursor = self.buf.clamp_pos(Pos { line, col });
         self.anchor = None;
         self.desired_col = None;
+        self.ime_preedit = None;
     }
 
     pub fn request_scroll_to_cursor(&mut self) {
@@ -1268,6 +1284,9 @@ impl EditorPane {
             }
 
             if ui.is_enabled() && !menu_was_open {
+                if primary_place_caret {
+                    self.ime_preedit = None;
+                }
                 self.handle_pointer(
                     ui,
                     &response,
@@ -1320,6 +1339,12 @@ impl EditorPane {
                 }
             }
 
+            let ime_active =
+                out.focused && self.is_editable() && ui.is_enabled() && keyboard_enabled && !popup_open;
+            if !ime_active {
+                self.ime_preedit = None;
+            }
+
             if out.edited {
                 self.search_match = None;
                 self.wrap_layout.sync(&self.buf, wrap_width, tab_width);
@@ -1357,7 +1382,8 @@ impl EditorPane {
 
             let painter = ui.painter_at(clip_rect);
             painter.rect_filled(clip_rect, 0.0, palette.editor_bg);
-            self.paint_visible_rows(
+            let caret_rect = self.paint_visible_rows(
+                ui,
                 &painter,
                 clip_rect,
                 cur_scroll_x,
@@ -1367,9 +1393,32 @@ impl EditorPane {
                 logical_range.start,
                 &decorations,
                 view_opts,
+                font_id,
                 palette,
                 out.focused,
             );
+            if ime_active {
+                let cursor_rect = caret_rect
+                    .unwrap_or_else(|| {
+                        Rect::from_min_size(clip_rect.left_top(), vec2(1.5, row_height))
+                    })
+                    .intersect(clip_rect);
+                let cursor_rect = if cursor_rect.is_positive() {
+                    cursor_rect
+                } else {
+                    Rect::from_min_size(clip_rect.left_top(), vec2(1.5, row_height))
+                };
+                let to_global = ui
+                    .ctx()
+                    .layer_transform_to_global(ui.layer_id())
+                    .unwrap_or_default();
+                ui.ctx().output_mut(|o| {
+                    o.ime = Some(egui::output::IMEOutput {
+                        rect: to_global * clip_rect,
+                        cursor_rect: to_global * cursor_rect,
+                    });
+                });
+            }
             (clip_rect, cur_scroll_y, logical_range)
         });
 
@@ -1555,10 +1604,10 @@ impl EditorPane {
             } else {
                 seg_range
             };
-            let raw = self.buf.line_text(row);
             let syntax_spans = syntax_rows.get(offset).map(Vec::as_slice).unwrap_or(&[]);
-            let (jobs, tab_map, vis_len) = build_line_layout_jobs(
-                &raw,
+            let (jobs, tab_map, vis_len) = build_line_layout_jobs_for_row(
+                &self.buf,
+                row,
                 syntax_spans,
                 &deco.inline_spans,
                 search_span.as_ref(),
@@ -1610,6 +1659,7 @@ impl EditorPane {
     #[allow(clippy::too_many_arguments)]
     fn paint_visible_rows(
         &self,
+        ui: &Ui,
         painter: &egui::Painter,
         clip_rect: Rect,
         scroll_x: f32,
@@ -1619,12 +1669,14 @@ impl EditorPane {
         first_logical_row: usize,
         decorations: &[RowDecoration],
         view_opts: EditorViewOptions,
+        font_id: &FontId,
         palette: &Palette,
         focused: bool,
-    ) {
+    ) -> Option<Rect> {
         let wrap_width = view_opts.active_wrap_width();
         let selection = self.selection();
         let line_count = self.buf.editor_line_count();
+        let mut caret_rect = None;
         for vis_row in visible_vis {
             let (row, seg_idx) = self.wrap_layout.visual_row_to_line(vis_row, line_count);
             if row >= line_count {
@@ -1695,15 +1747,50 @@ impl EditorPane {
                     let (cur_seg, col_in_seg) = vis_col_to_segment(cursor_vis, entry.vis_len, wrap_width);
                     if cur_seg == seg_idx {
                         let cx = text_pos.x + seg_col_to_x(galley, col_in_seg);
-                        painter.rect_filled(
-                            Rect::from_min_size(Pos2::new(cx, y + 1.0), vec2(1.5, row_height - 2.0)),
-                            0.0,
-                            palette.cursor,
-                        );
+                        let caret_x = if self.is_editable() {
+                            if let Some(preedit) = &self.ime_preedit {
+                                let preedit_galley = ui.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        preedit.clone(),
+                                        font_id.clone(),
+                                        palette.editor_text,
+                                    )
+                                });
+                                let preedit_w = preedit_galley.size().x.max(2.0);
+                                let bg_rect = Rect::from_min_size(
+                                    Pos2::new(cx, y),
+                                    vec2(preedit_w, row_height),
+                                );
+                                painter.rect_filled(bg_rect, 0.0, palette.editor_bg);
+                                painter.rect_filled(bg_rect, 0.0, palette.selection_bg);
+                                painter.galley(
+                                    Pos2::new(cx, y + ROW_PAD_Y * 0.5),
+                                    preedit_galley,
+                                    palette.editor_text,
+                                );
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(cx, y + row_height - 1.5),
+                                        Pos2::new(cx + preedit_w, y + row_height - 1.5),
+                                    ],
+                                    Stroke::new(1.0_f32, palette.cursor),
+                                );
+                                cx + preedit_w
+                            } else {
+                                cx
+                            }
+                        } else {
+                            cx
+                        };
+                        let rect =
+                            Rect::from_min_size(Pos2::new(caret_x, y + 1.0), vec2(1.5, row_height - 2.0));
+                        painter.rect_filled(rect, 0.0, palette.cursor);
+                        caret_rect = Some(rect);
                     }
                 }
             }
         }
+        caret_rect
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1882,6 +1969,7 @@ impl EditorPane {
             return false;
         }
         if let Some((a, b)) = self.selection() {
+            self.ime_preedit = None;
             ctx.copy_text(self.buf.slice_range(a, b));
             self.delete_selection();
             return true;
@@ -1893,6 +1981,7 @@ impl EditorPane {
         if !self.is_editable() {
             return false;
         }
+        self.ime_preedit = None;
         let normalized = self.buf.normalize_text_eols(text);
         self.insert_text(&normalized, EditGroup::Discrete);
         true
@@ -2021,6 +2110,7 @@ impl EditorPane {
         for event in events {
             match event {
                 Event::Text(text) if self.is_editable() => {
+                    self.ime_preedit = None;
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
                         let group = if clean.chars().count() == 1
@@ -2035,6 +2125,30 @@ impl EditorPane {
                         out.edited = true;
                     }
                 }
+                Event::Ime(egui::ImeEvent::Preedit(text)) if self.is_editable() => {
+                    if !text.is_empty() {
+                        self.pending_scroll_to_cursor = true;
+                        self.ime_preedit = Some(text);
+                    } else {
+                        self.ime_preedit = None;
+                    }
+                }
+                Event::Ime(egui::ImeEvent::Commit(text)) if self.is_editable() => {
+                    self.ime_preedit = None;
+                    let clean: String = text
+                        .chars()
+                        .filter(|&c| !c.is_control() || c == '\n' || c == '\r' || c == '\t')
+                        .collect();
+                    if !clean.is_empty() {
+                        let normalized = self.buf.normalize_text_eols(&clean);
+                        self.insert_text(&normalized, EditGroup::Discrete);
+                        out.edited = true;
+                    }
+                }
+                Event::Ime(egui::ImeEvent::Disabled) => {
+                    self.ime_preedit = None;
+                }
+                Event::Ime(egui::ImeEvent::Enabled) => {}
                 Event::Paste(text) if self.is_editable() => {
                     if self.paste_text(&text) {
                         out.edited = true;
@@ -2234,11 +2348,13 @@ impl EditorPane {
         self.anchor = anchor;
         self.wrap_layout.sync_current(&self.buf);
         self.desired_col = None;
+        self.ime_preedit = None;
         self.pending_scroll_to_cursor = true;
         true
     }
 
     fn insert_text(&mut self, text: &str, group: EditGroup) {
+        self.ime_preedit = None;
         let (start, end) = match self.selection() {
             Some((a, b)) => (self.buf.pos_to_char(a), self.buf.pos_to_char(b)),
             None => {
@@ -2264,11 +2380,13 @@ impl EditorPane {
             self.wrap_layout.sync_current(&self.buf);
             self.anchor = None;
             self.desired_col = None;
+            self.ime_preedit = None;
             self.pending_scroll_to_cursor = true;
         }
     }
 
     fn backspace(&mut self, by_word: bool) -> bool {
+        self.ime_preedit = None;
         if self.selection().is_some() {
             self.delete_selection();
             return true;
@@ -2303,6 +2421,7 @@ impl EditorPane {
     }
 
     fn delete_forward(&mut self, by_word: bool) -> bool {
+        self.ime_preedit = None;
         if self.selection().is_some() {
             self.delete_selection();
             return true;
@@ -2604,6 +2723,150 @@ fn expand_tabs(
     )
 }
 
+/// Replaces ASCII spaces with middle-dot markers in a tab-free text slice and
+/// returns the expanded text, a raw-byte-to-expanded-byte offset map, and the
+/// whitespace marker spans.
+fn expand_spaces_only(raw: &str) -> (String, Vec<usize>, Vec<Range<usize>>) {
+    let mut vis = String::with_capacity(raw.len() + 16);
+    let mut byte_map = vec![0usize; raw.len() + 1];
+    let mut ws_spans: Vec<Range<usize>> = Vec::new();
+    for (byte_idx, ch) in raw.char_indices() {
+        byte_map[byte_idx] = vis.len();
+        if ch == ' ' {
+            let b0 = vis.len();
+            vis.push('·');
+            let b1 = vis.len();
+            if let Some(last) = ws_spans.last_mut() {
+                if last.end == b0 {
+                    last.end = b1;
+                } else {
+                    ws_spans.push(b0..b1);
+                }
+            } else {
+                ws_spans.push(b0..b1);
+            }
+        } else {
+            vis.push(ch);
+        }
+        for b in 1..ch.len_utf8() {
+            byte_map[byte_idx + b] = vis.len();
+        }
+    }
+    byte_map[raw.len()] = vis.len();
+    (vis, byte_map, ws_spans)
+}
+
+/// Builds layout jobs for `seg_range` of logical line `row`. For wrapped lines
+/// without tabs, slices only the requested character window from the `Rope` so
+/// scrolling a huge single line avoids cloning or expanding the entire line.
+#[allow(clippy::too_many_arguments)]
+fn build_line_layout_jobs_for_row(
+    buf: &TextBuffer,
+    row: usize,
+    syntax_spans: &[(Range<usize>, Color32)],
+    inline_spans: &[(Range<usize>, Color32)],
+    search_span: Option<&Range<usize>>,
+    font_id: &FontId,
+    palette: &Palette,
+    wrap_width: Option<usize>,
+    tab_width: usize,
+    show_whitespace: bool,
+    seg_range: Range<usize>,
+) -> (Vec<(usize, LayoutJob)>, Option<TabMap>, usize) {
+    let rope = buf.rope();
+    if row >= rope.len_lines() {
+        return (Vec::new(), None, 0);
+    }
+    let line_slice = rope.line(row);
+    if let Some(width) = wrap_width {
+        if !rope_line_has_tab(line_slice) {
+            let vis_len = buf.line_len_chars(row);
+            let num_segs = vis_len.max(1).div_ceil(width);
+            let start_seg = seg_range.start.min(num_segs);
+            let end_seg = seg_range.end.min(num_segs);
+            if start_seg >= end_seg {
+                return (Vec::new(), None, vis_len);
+            }
+            let first_char = (start_seg * width).min(vis_len);
+            let last_char = (end_seg * width).min(vis_len);
+            let base_byte = line_slice.char_to_byte(first_char);
+            let window_raw = line_slice.slice(first_char..last_char).to_string();
+            let window_end_byte = base_byte + window_raw.len();
+
+            let (window_text, byte_map, ws_spans) =
+                if show_whitespace && window_raw.as_bytes().contains(&b' ') {
+                    let (vis, bmap, ws) = expand_spaces_only(&window_raw);
+                    (std::borrow::Cow::Owned(vis), Some(bmap), ws)
+                } else {
+                    (std::borrow::Cow::Borrowed(window_raw.as_str()), None, Vec::new())
+                };
+
+            let map_range = |r: &Range<usize>| -> Option<Range<usize>> {
+                let s = r.start.max(base_byte);
+                let e = r.end.min(window_end_byte);
+                if s >= e {
+                    return None;
+                }
+                let rel_s = floor_char_boundary(&window_raw, s - base_byte);
+                let rel_e = floor_char_boundary(&window_raw, e - base_byte).max(rel_s);
+                let mapped = match &byte_map {
+                    Some(bm) => bm[rel_s]..bm[rel_e],
+                    None => rel_s..rel_e,
+                };
+                (!mapped.is_empty()).then_some(mapped)
+            };
+
+            let mapped_syntax: Vec<(Range<usize>, Color32)> = syntax_spans
+                .iter()
+                .filter_map(|(r, c)| map_range(r).map(|mr| (mr, *c)))
+                .collect();
+            let mapped_inline: Vec<(Range<usize>, Color32)> = inline_spans
+                .iter()
+                .filter_map(|(r, c)| map_range(r).map(|mr| (mr, *c)))
+                .collect();
+            let mapped_search = search_span.and_then(map_range);
+
+            let seg_count = end_seg - start_seg;
+            let seg_byte_ranges = if seg_count == 1 {
+                vec![(0usize, 0..window_text.len())]
+            } else {
+                slice_char_segments(&window_text, width, 0..seg_count)
+            };
+            let jobs = seg_byte_ranges
+                .into_iter()
+                .map(|(rel_seg, byte_range)| {
+                    let job = build_segment_layout_job(
+                        &window_text[byte_range.clone()],
+                        byte_range.start,
+                        &mapped_syntax,
+                        &mapped_inline,
+                        mapped_search.as_ref(),
+                        &ws_spans,
+                        font_id,
+                        palette,
+                    );
+                    (start_seg + rel_seg, job)
+                })
+                .collect();
+            return (jobs, None, vis_len);
+        }
+    }
+
+    let raw = buf.line_text(row);
+    build_line_layout_jobs(
+        &raw,
+        syntax_spans,
+        inline_spans,
+        search_span,
+        font_id,
+        palette,
+        wrap_width,
+        tab_width,
+        show_whitespace,
+        seg_range,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_line_layout_jobs(
     raw: &str,
@@ -2620,9 +2883,9 @@ fn build_line_layout_jobs(
     let needs_expand = raw.contains('\t') || (show_whitespace && raw.contains(' '));
     let (text, tab_map, byte_map, ws_spans) = if needs_expand {
         let (vis, map, bmap, ws) = expand_tabs(raw, tab_width, show_whitespace);
-        (vis, Some(map), Some(bmap), ws)
+        (std::borrow::Cow::Owned(vis), Some(map), Some(bmap), ws)
     } else {
-        (raw.to_owned(), None, None, Vec::new())
+        (std::borrow::Cow::Borrowed(raw), None, None, Vec::new())
     };
     let vis_len = tab_map
         .as_ref()
@@ -3987,5 +4250,190 @@ mod tests {
             false,
         );
         assert_eq!(selected_text(&pane).as_deref(), Some("third_line"));
+    }
+
+    #[test]
+    fn ime_output_preedit_and_commit_work_for_editable_focused_pane() {
+        let ctx = egui::Context::default();
+        let mappings = CompiledFiletypeMappings::default();
+        let palette = Palette::for_theme(ThemeId::Dark);
+        let font_id = FontId::monospace(13.0);
+        let opts = EditorViewOptions::default();
+
+        let mut pane = EditorPane::new("ime".into(), None, None, false, &mappings, ThemeId::Dark);
+        pane.set_buffer(TextBuffer::from_str_content("hello "), None, &mappings);
+        pane.move_cursor_to_pos(0, 6);
+
+        let run_frame = |pane: &mut EditorPane, events: Vec<Event>, request_focus: bool| {
+            let mut edited = false;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let pane_out = pane.show(
+                            ui,
+                            Id::new("ime_test_pane"),
+                            &font_id,
+                            0,
+                            opts,
+                            &palette,
+                            ui.available_rect_before_wrap(),
+                            request_focus,
+                            true,
+                            EditorContextMenuState::default(),
+                            |_| RowDecoration::default(),
+                        );
+                        edited = pane_out.edited;
+                    });
+                },
+            );
+            (edited, out.platform_output.ime)
+        };
+
+        // Focus the pane: IME output is published immediately for editable panes.
+        let (_, ime_on_focus) = run_frame(&mut pane, vec![], true);
+        assert!(ime_on_focus.is_some(), "focused editable pane must emit IMEOutput");
+        // Stabilize focus lock filter on the next frame.
+        let (_, ime_steady) = run_frame(&mut pane, vec![], false);
+        assert!(ime_steady.is_some());
+
+        // Preedit updates transient composition without mutating the buffer.
+        let (edited_pre, ime_pre) = run_frame(
+            &mut pane,
+            vec![Event::Ime(egui::ImeEvent::Preedit("にほん".into()))],
+            false,
+        );
+        assert!(!edited_pre);
+        assert!(ime_pre.is_some());
+        assert_eq!(pane.ime_preedit.as_deref(), Some("にほん"));
+        assert_eq!(pane.buf.rope().to_string(), "hello ");
+
+        // Commit inserts composed text cleanly and clears preedit.
+        let (edited_commit, _) = run_frame(
+            &mut pane,
+            vec![Event::Ime(egui::ImeEvent::Commit("日本".into()))],
+            false,
+        );
+        assert!(edited_commit);
+        assert_eq!(pane.ime_preedit, None);
+        assert_eq!(pane.buf.rope().to_string(), "hello 日本");
+
+        // Disabled clears active preedit.
+        let _ = run_frame(
+            &mut pane,
+            vec![Event::Ime(egui::ImeEvent::Preedit("かな".into()))],
+            false,
+        );
+        assert_eq!(pane.ime_preedit.as_deref(), Some("かな"));
+        let _ = run_frame(&mut pane, vec![Event::Ime(egui::ImeEvent::Disabled)], false);
+        assert_eq!(pane.ime_preedit, None);
+
+        // Undo clears active preedit.
+        let _ = run_frame(
+            &mut pane,
+            vec![Event::Ime(egui::ImeEvent::Preedit("てすと".into()))],
+            false,
+        );
+        assert_eq!(pane.ime_preedit.as_deref(), Some("てすと"));
+        assert!(pane.undo());
+        assert_eq!(pane.ime_preedit, None);
+
+        // Pointer click inside the pane clears active preedit.
+        let _ = run_frame(
+            &mut pane,
+            vec![Event::Ime(egui::ImeEvent::Preedit("くりっく".into()))],
+            false,
+        );
+        assert_eq!(pane.ime_preedit.as_deref(), Some("くりっく"));
+        let _ = run_frame(
+            &mut pane,
+            vec![Event::PointerButton {
+                pos: Pos2::new(60.0, 10.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            false,
+        );
+        assert_eq!(pane.ime_preedit, None);
+
+        // Losing focus (blur) clears active preedit and stops emitting IMEOutput.
+        let _ = run_frame(
+            &mut pane,
+            vec![Event::Ime(egui::ImeEvent::Preedit("ぼかし".into()))],
+            false,
+        );
+        assert_eq!(pane.ime_preedit.as_deref(), Some("ぼかし"));
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        let (_, ime_blurred) = run_frame(&mut pane, vec![], false);
+        assert!(ime_blurred.is_none());
+        assert_eq!(pane.ime_preedit, None);
+
+        // Read-only panes do not advertise IMEOutput.
+        pane.read_only = true;
+        let (_, ime_ro) = run_frame(&mut pane, vec![], true);
+        assert!(ime_ro.is_none());
+    }
+
+    #[test]
+    fn wrapped_windowed_layout_matches_full_line_layout_with_and_without_whitespace() {
+        let palette = Palette::for_theme(ThemeId::Dark);
+        let font_id = FontId::monospace(13.0);
+        let line = "alpha beta 日本語テスト gamma delta 中文测试 epsilon zeta 한국어 eta theta iota\n";
+        let buf = TextBuffer::from_str_content(line);
+        let raw = buf.line_text(0);
+        // Spans intentionally cross the visible segment window (2..5 at wrap_width=12, chars 24..60).
+        let syntax_spans = vec![(0..5, Color32::RED), (20..36, Color32::GREEN), (52..65, Color32::BLUE)];
+        let inline_spans = vec![(17..32, Color32::YELLOW), (44..62, Color32::LIGHT_BLUE)];
+        let search_span = Some(28..40);
+
+        for show_ws in [false, true] {
+            let (fast_jobs, fast_tab_map, fast_vis_len) = build_line_layout_jobs_for_row(
+                &buf,
+                0,
+                &syntax_spans,
+                &inline_spans,
+                search_span.as_ref(),
+                &font_id,
+                &palette,
+                Some(12),
+                4,
+                show_ws,
+                2..5,
+            );
+            let (full_jobs, _, full_vis_len) = build_line_layout_jobs(
+                &raw,
+                &syntax_spans,
+                &inline_spans,
+                search_span.as_ref(),
+                &font_id,
+                &palette,
+                Some(12),
+                4,
+                show_ws,
+                2..5,
+            );
+            assert!(fast_tab_map.is_none());
+            assert_eq!(fast_vis_len, full_vis_len);
+            assert_eq!(fast_jobs.len(), full_jobs.len());
+            for ((fi, fj), (gi, gj)) in fast_jobs.iter().zip(full_jobs.iter()) {
+                assert_eq!(fi, gi);
+                assert_eq!(fj.text, gj.text);
+                assert_eq!(fj.sections.len(), gj.sections.len());
+                for (fs, gs) in fj.sections.iter().zip(gj.sections.iter()) {
+                    assert_eq!(fs.byte_range, gs.byte_range);
+                    assert_eq!(fs.format.color, gs.format.color);
+                    assert_eq!(fs.format.background, gs.format.background);
+                }
+            }
+        }
     }
 }

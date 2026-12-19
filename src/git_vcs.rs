@@ -863,8 +863,79 @@ impl GitTreeFilter<'_> {
     }
 }
 
+struct BuildDirNode {
+    name: String,
+    tree_path: PathBuf,
+    dirs: HashMap<OsString, BuildDirNode>,
+    files: Vec<GitTreeNode>,
+}
+
+impl BuildDirNode {
+    fn new(name: String, tree_path: PathBuf) -> Self {
+        Self {
+            name,
+            tree_path,
+            dirs: HashMap::new(),
+            files: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, components: &[OsString], entry_idx: usize, kind: &GitStatusKind) {
+        let seg = &components[0];
+        let path = self.tree_path.join(seg);
+        if components.len() == 1 {
+            self.files.push(GitTreeNode {
+                name: seg.to_string_lossy().into_owned(),
+                tree_path: path,
+                is_dir: false,
+                entry_idx: Some(entry_idx),
+                kind: kind.clone(),
+                children: Vec::new(),
+                descendant_mask: kind.status_bit(),
+            });
+            return;
+        }
+        let child = self.dirs.entry(seg.clone()).or_insert_with(|| {
+            BuildDirNode::new(seg.to_string_lossy().into_owned(), path)
+        });
+        child.insert(&components[1..], entry_idx, kind);
+    }
+
+    fn into_children(self) -> Vec<GitTreeNode> {
+        let mut nodes = Vec::with_capacity(self.dirs.len() + self.files.len());
+        for (_, dir) in self.dirs {
+            nodes.push(dir.into_tree_node());
+        }
+        nodes.extend(self.files);
+        nodes
+    }
+
+    fn into_tree_node(self) -> GitTreeNode {
+        let Self {
+            name,
+            tree_path,
+            dirs,
+            files,
+        } = self;
+        let mut children = Vec::with_capacity(dirs.len() + files.len());
+        for (_, dir) in dirs {
+            children.push(dir.into_tree_node());
+        }
+        children.extend(files);
+        GitTreeNode {
+            name,
+            tree_path,
+            is_dir: true,
+            entry_idx: None,
+            kind: GitStatusKind::Other,
+            children,
+            descendant_mask: 0,
+        }
+    }
+}
+
 pub fn build_git_tree(entries: &[GitEntry]) -> Vec<GitTreeNode> {
-    let mut roots: Vec<GitTreeNode> = Vec::new();
+    let mut root = BuildDirNode::new(String::new(), PathBuf::new());
     for (idx, entry) in entries.iter().enumerate() {
         let components: Vec<OsString> = entry
             .tree_path
@@ -877,60 +948,15 @@ pub fn build_git_tree(entries: &[GitEntry]) -> Vec<GitTreeNode> {
         if components.is_empty() {
             continue;
         }
-        insert_tree_entry(&mut roots, &components, Path::new(""), idx, &entry.kind);
+        root.insert(&components, idx, &entry.kind);
     }
+    let mut roots = root.into_children();
     finalize_git_tree(&mut roots);
     roots
 }
 
-fn insert_tree_entry(
-    nodes: &mut Vec<GitTreeNode>,
-    components: &[OsString],
-    prefix: &Path,
-    entry_idx: usize,
-    kind: &GitStatusKind,
-) {
-    let seg = &components[0];
-    let name = seg.to_string_lossy().into_owned();
-    let path = prefix.join(seg);
-    if components.len() == 1 {
-        nodes.push(GitTreeNode {
-            name,
-            tree_path: path,
-            is_dir: false,
-            entry_idx: Some(entry_idx),
-            kind: kind.clone(),
-            children: Vec::new(),
-            descendant_mask: kind.status_bit(),
-        });
-        return;
-    }
-
-    let dir_pos = nodes
-        .iter()
-        .position(|n| n.is_dir && n.tree_path == path)
-        .unwrap_or_else(|| {
-            nodes.push(GitTreeNode {
-                name,
-                tree_path: path.clone(),
-                is_dir: true,
-                entry_idx: None,
-                kind: GitStatusKind::Other,
-                children: Vec::new(),
-                descendant_mask: 0,
-            });
-            nodes.len() - 1
-        });
-    insert_tree_entry(&mut nodes[dir_pos].children, &components[1..], &path, entry_idx, kind);
-}
-
 fn finalize_git_tree(nodes: &mut [GitTreeNode]) -> (u8, Option<GitStatusKind>) {
-    nodes.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    nodes.sort_by_cached_key(|n| (!n.is_dir, n.name.to_lowercase(), n.name.clone()));
     let mut union_mask = 0u8;
     let mut best_kind: Option<GitStatusKind> = None;
     for node in nodes.iter_mut() {
@@ -1248,8 +1274,27 @@ fn chunk_paths_for_argv<'a>(paths: &'a [&'a Path]) -> Vec<&'a [&'a Path]> {
 pub struct GitScanResult {
     pub resolved_request: Option<GitDiffRequest>,
     pub entries: Result<Vec<GitEntry>, String>,
+    pub tree: Vec<GitTreeNode>,
     pub header_summary: Option<String>,
     pub elapsed_ms: f32,
+    pub cancelled: bool,
+}
+
+pub struct GitScanHandle {
+    pub rx: Receiver<GitScanResult>,
+    pub cancel: Arc<LfsCancelToken>,
+}
+
+impl GitScanHandle {
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Drop for GitScanHandle {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 #[cfg(any(test, windows))]
@@ -1462,31 +1507,42 @@ pub fn repo_relative_path(repo_root: &Path, file_path: &Path) -> Result<PathBuf,
     }
 }
 
-pub fn spawn_git_scan(ctx: egui::Context, request: GitDiffRequest) -> Receiver<GitScanResult> {
+pub fn spawn_git_scan(ctx: egui::Context, request: GitDiffRequest) -> GitScanHandle {
     spawn_git_scan_with_notifier(crate::RepaintNotifier::from_ctx(ctx), request)
 }
 
 pub fn spawn_git_scan_with_notifier(
     notifier: crate::RepaintNotifier,
     request: GitDiffRequest,
-) -> Receiver<GitScanResult> {
+) -> GitScanHandle {
     let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
+    let cancel = Arc::new(LfsCancelToken::new());
+    let worker_cancel = Arc::clone(&cancel);
+    let _ = thread::Builder::new()
         .name("contra-git-scan".into())
         .spawn(move || {
             let started = Instant::now();
-            let header_summary = resolve_header_summary(&request);
-            let entries = run_git_scan(&request);
+            let header_summary = resolve_header_summary(&request, &worker_cancel);
+            let (entries, tree, cancelled) = match run_git_scan_cancellable(&request, &worker_cancel)
+            {
+                Ok(Some(entries)) => {
+                    let tree = build_git_tree(&entries);
+                    (Ok(entries), tree, false)
+                }
+                Ok(None) => (Ok(Vec::new()), Vec::new(), true),
+                Err(err) => (Err(err), Vec::new(), worker_cancel.is_cancelled()),
+            };
             let _ = tx.send(GitScanResult {
                 resolved_request: None,
                 entries,
+                tree,
                 header_summary,
                 elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                cancelled,
             });
             notifier.request_repaint();
-        })
-        .expect("failed to spawn git scan thread");
-    rx
+        });
+    GitScanHandle { rx, cancel }
 }
 
 /// Resolves a `--git-diff` CLI specification and runs the scan on a single
@@ -1494,38 +1550,137 @@ pub fn spawn_git_scan_with_notifier(
 pub fn spawn_deferred_git_diff_scan(
     notifier: crate::RepaintNotifier,
     spec: GitDiffCliSpec,
-) -> Receiver<GitScanResult> {
+) -> GitScanHandle {
     let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
+    let cancel = Arc::new(LfsCancelToken::new());
+    let worker_cancel = Arc::clone(&cancel);
+    let _ = thread::Builder::new()
         .name("contra-git-scan".into())
         .spawn(move || {
             let started = Instant::now();
-            let result = match spec.resolve() {
-                Ok(request) => {
-                    let header_summary = resolve_header_summary(&request);
-                    let entries = run_git_scan(&request);
-                    GitScanResult {
-                        resolved_request: Some(request),
-                        entries,
-                        header_summary,
-                        elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
-                    }
-                }
-                Err(err) => GitScanResult {
+            let result = if worker_cancel.is_cancelled() {
+                GitScanResult {
                     resolved_request: None,
-                    entries: Err(err),
+                    entries: Ok(Vec::new()),
+                    tree: Vec::new(),
                     header_summary: None,
                     elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
-                },
+                    cancelled: true,
+                }
+            } else {
+                match spec.resolve() {
+                    Ok(request) => {
+                        let header_summary = resolve_header_summary(&request, &worker_cancel);
+                        let (entries, tree, cancelled) =
+                            match run_git_scan_cancellable(&request, &worker_cancel) {
+                                Ok(Some(entries)) => {
+                                    let tree = build_git_tree(&entries);
+                                    (Ok(entries), tree, false)
+                                }
+                                Ok(None) => (Ok(Vec::new()), Vec::new(), true),
+                                Err(err) => (Err(err), Vec::new(), worker_cancel.is_cancelled()),
+                            };
+                        GitScanResult {
+                            resolved_request: Some(request),
+                            entries,
+                            tree,
+                            header_summary,
+                            elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                            cancelled,
+                        }
+                    }
+                    Err(err) => GitScanResult {
+                        resolved_request: None,
+                        entries: Err(err),
+                        tree: Vec::new(),
+                        header_summary: None,
+                        elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                        cancelled: worker_cancel.is_cancelled(),
+                    },
+                }
             };
             let _ = tx.send(result);
             notifier.request_repaint();
-        })
-        .expect("failed to spawn deferred git scan thread");
-    rx
+        });
+    GitScanHandle { rx, cancel }
 }
 
-fn resolve_header_summary(request: &GitDiffRequest) -> Option<String> {
+const CANCEL_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const SUBPROCESS_STDERR_CAP: usize = 64 * 1024;
+const SUBPROCESS_STDERR_DRAIN_WAIT: Duration = Duration::from_millis(250);
+
+/// Waits for a registered child process while keeping cancellation atomic with
+/// `active_pids` cleanup so PIDs are never killed after being reaped.
+fn wait_cancellable_child(
+    cancel: &LfsCancelToken,
+    child: &mut std::process::Child,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        if cancel.is_cancelled() {
+            cancel.terminate_and_clear(child);
+            return Ok(None);
+        }
+        match cancel.try_wait_and_clear(child) {
+            Ok(Some(status)) => {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                return Ok(Some(status));
+            }
+            Ok(None) => thread::sleep(CANCEL_WAIT_POLL_INTERVAL),
+            Err(err) => {
+                cancel.terminate_and_clear(child);
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn run_cancellable_output(
+    cmd: &mut Command,
+    cancel: &LfsCancelToken,
+) -> io::Result<Option<std::process::Output>> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    configure_isolated_process_group(cmd);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    if !cancel.register_pid(child.id()) {
+        cancel.terminate_and_clear(&mut child);
+        return Ok(None);
+    }
+    let stderr_collector = child
+        .stderr
+        .take()
+        .and_then(|stderr| spawn_stderr_collector(stderr, SUBPROCESS_STDERR_CAP));
+    let mut stdout = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        if let Err(err) = pipe.read_to_end(&mut stdout) {
+            drop(pipe);
+            cancel.terminate_and_clear(&mut child);
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    }
+    let Some(status) = wait_cancellable_child(cancel, &mut child)? else {
+        return Ok(None);
+    };
+    let stderr = finish_stderr(
+        stderr_collector,
+        SUBPROCESS_STDERR_CAP,
+        SUBPROCESS_STDERR_DRAIN_WAIT,
+    );
+    Ok(Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+fn resolve_header_summary(request: &GitDiffRequest, cancel: &LfsCancelToken) -> Option<String> {
     let target_rev = match (&request.left, &request.right) {
         (_, GitSide::Tree { rev, .. }) if rev != EMPTY_TREE_SHA => Some(rev.as_str()),
         (GitSide::Tree { rev, .. }, _) if rev != EMPTY_TREE_SHA && rev != "HEAD" => {
@@ -1533,10 +1688,9 @@ fn resolve_header_summary(request: &GitDiffRequest) -> Option<String> {
         }
         _ => None,
     }?;
-    let output = git_command(&request.repo_root)
-        .args(["log", "-1", "--no-show-signature", "--format=%h %s", target_rev, "--"])
-        .output()
-        .ok()?;
+    let mut cmd = git_command(&request.repo_root);
+    cmd.args(["log", "-1", "--no-show-signature", "--format=%h %s", target_rev, "--"]);
+    let output = run_cancellable_output(&mut cmd, cancel).ok()??;
     if !output.status.success() {
         return None;
     }
@@ -1544,9 +1698,21 @@ fn resolve_header_summary(request: &GitDiffRequest) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
+#[cfg(test)]
 pub fn run_git_scan(request: &GitDiffRequest) -> Result<Vec<GitEntry>, String> {
+    let cancel = LfsCancelToken::new();
+    run_git_scan_cancellable(request, &cancel).map(|opt| opt.unwrap_or_default())
+}
+
+fn run_git_scan_cancellable(
+    request: &GitDiffRequest,
+    cancel: &LfsCancelToken,
+) -> Result<Option<Vec<GitEntry>>, String> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     match &request.mode {
-        GitDiffMode::Status => run_git_status(&request.repo_root),
+        GitDiffMode::Status => run_git_status_cancellable(&request.repo_root, cancel),
         GitDiffMode::Diff {
             work_dir,
             raw_diff_args,
@@ -1554,47 +1720,70 @@ pub fn run_git_scan(request: &GitDiffRequest) -> Result<Vec<GitEntry>, String> {
             include_untracked,
             no_rename_detection,
         } => {
-            let mut entries = run_git_diff_raw(
+            let Some(mut entries) = run_git_diff_raw(
                 &request.repo_root,
                 work_dir,
                 Path::new(""),
                 raw_diff_args,
                 *no_rename_detection,
-            )?;
-            if *include_untracked && request.right.is_worktree() {
-                append_untracked_entries(
+                cancel,
+            )?
+            else {
+                return Ok(None);
+            };
+            if *include_untracked
+                && request.right.is_worktree()
+                && !append_untracked_entries(
                     &request.repo_root,
                     work_dir,
                     Path::new(""),
                     pathspecs,
                     &mut entries,
-                )?;
+                    cancel,
+                )?
+            {
+                return Ok(None);
             }
-            Ok(entries)
+            Ok(Some(entries))
         }
         GitDiffMode::AllSubmodules {
             no_rename_detection,
-        } => run_all_submodules_scan(&request.repo_root, *no_rename_detection),
+        } => run_all_submodules_scan(&request.repo_root, *no_rename_detection, cancel),
     }
 }
 
+#[cfg(test)]
 fn run_git_status(repo_root: &Path) -> Result<Vec<GitEntry>, String> {
-    let output = git_command(repo_root)
-        .args([
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "-uall",
-            "--ignore-submodules=all",
-        ])
-        .output()
-        .map_err(|err| format!("Failed to invoke git status: {err}"))?;
+    let cancel = LfsCancelToken::new();
+    run_git_status_cancellable(repo_root, &cancel).map(|opt| opt.unwrap_or_default())
+}
+
+fn run_git_status_cancellable(
+    repo_root: &Path,
+    cancel: &LfsCancelToken,
+) -> Result<Option<Vec<GitEntry>>, String> {
+    let mut cmd = git_command(repo_root);
+    cmd.args([
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+        "--ignore-submodules=all",
+    ]);
+    let Some(output) = run_cancellable_output(&mut cmd, cancel)
+        .map_err(|err| format!("Failed to invoke git status: {err}"))?
+    else {
+        return Ok(None);
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git status failed: {}", stderr.trim()));
     }
     let mut entries = parse_porcelain_z(repo_root, &output.stdout);
-    let gitlinks = collect_gitlink_paths(repo_root, &entries);
+    let gitlinks = collect_gitlink_paths(repo_root, &entries, cancel);
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     if !gitlinks.is_empty() {
         entries.retain(|e| {
             !gitlinks.contains(&e.rel_path)
@@ -1603,12 +1792,16 @@ fn run_git_status(repo_root: &Path) -> Result<Vec<GitEntry>, String> {
                     .is_none_or(|orig| !gitlinks.contains(orig))
         });
     }
-    Ok(entries)
+    Ok(Some(entries))
 }
 
 /// Identifies `160000` gitlink (submodule) paths among tracked status entries so
 /// staged or deleted submodules are omitted consistently with `git diff --raw`.
-fn collect_gitlink_paths(repo_root: &Path, entries: &[GitEntry]) -> HashSet<PathBuf> {
+fn collect_gitlink_paths(
+    repo_root: &Path,
+    entries: &[GitEntry],
+    cancel: &LfsCancelToken,
+) -> HashSet<PathBuf> {
     let mut candidates: Vec<&Path> = Vec::new();
     for entry in entries {
         if entry.kind != GitStatusKind::Untracked {
@@ -1619,7 +1812,7 @@ fn collect_gitlink_paths(repo_root: &Path, entries: &[GitEntry]) -> HashSet<Path
         }
     }
     let mut gitlinks = HashSet::new();
-    if candidates.is_empty() {
+    if candidates.is_empty() || cancel.is_cancelled() {
         return gitlinks;
     }
 
@@ -1627,12 +1820,15 @@ fn collect_gitlink_paths(repo_root: &Path, entries: &[GitEntry]) -> HashSet<Path
     // OS argv limits and glob characters in filenames match only exact paths.
     let batches = chunk_paths_for_argv(&candidates);
     for chunk in &batches {
+        if cancel.is_cancelled() {
+            return gitlinks;
+        }
         let mut ls_files = git_literal_command(repo_root);
         ls_files.args(["ls-files", "-z", "--stage", "--"]);
         for p in *chunk {
             ls_files.arg(p);
         }
-        if let Ok(out) = ls_files.output() {
+        if let Ok(Some(out)) = run_cancellable_output(&mut ls_files, cancel) {
             if out.status.success() {
                 collect_mode_160000_records(&out.stdout, &mut gitlinks);
             }
@@ -1641,14 +1837,17 @@ fn collect_gitlink_paths(repo_root: &Path, entries: &[GitEntry]) -> HashSet<Path
 
     // Also inspect `HEAD` so a submodule staged for deletion (`D  submod`) whose
     // index entry and working directory are already gone is still detected as `160000`.
-    if has_head_commit(repo_root) {
+    if !cancel.is_cancelled() && has_head_commit(repo_root) {
         for chunk in &batches {
+            if cancel.is_cancelled() {
+                return gitlinks;
+            }
             let mut ls_tree = git_literal_command(repo_root);
             ls_tree.args(["ls-tree", "-z", "HEAD", "--"]);
             for p in *chunk {
                 ls_tree.arg(p);
             }
-            if let Ok(out) = ls_tree.output() {
+            if let Ok(Some(out)) = run_cancellable_output(&mut ls_tree, cancel) {
                 if out.status.success() {
                     collect_mode_160000_records(&out.stdout, &mut gitlinks);
                 }
@@ -1677,7 +1876,8 @@ fn run_git_diff_raw(
     tree_prefix: &Path,
     raw_diff_args: &[OsString],
     no_rename_detection: bool,
-) -> Result<Vec<GitEntry>, String> {
+    cancel: &LfsCancelToken,
+) -> Result<Option<Vec<GitEntry>>, String> {
     validate_git_diff_args(raw_diff_args)?;
 
     // Pin `diff.relative=false` and place `--no-color`, `--no-ext-diff`, and
@@ -1717,14 +1917,16 @@ fn run_git_diff_raw(
         cmd.arg(arg);
     }
 
-    let output = cmd
-        .output()
-        .map_err(|err| format!("Failed to invoke git diff: {err}"))?;
+    let Some(output) = run_cancellable_output(&mut cmd, cancel)
+        .map_err(|err| format!("Failed to invoke git diff: {err}"))?
+    else {
+        return Ok(None);
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git diff failed: {}", stderr.trim()));
     }
-    parse_diff_raw_z_checked(repo_root, tree_prefix, &output.stdout)
+    parse_diff_raw_z_checked(repo_root, tree_prefix, &output.stdout).map(Some)
 }
 
 fn append_untracked_entries(
@@ -1733,7 +1935,8 @@ fn append_untracked_entries(
     tree_prefix: &Path,
     pathspecs: &[OsString],
     entries: &mut Vec<GitEntry>,
-) -> Result<(), String> {
+    cancel: &LfsCancelToken,
+) -> Result<bool, String> {
     let existing: HashSet<PathBuf> = entries.iter().map(|e| e.rel_path.clone()).collect();
     // Without pathspecs, `git diff` scans the entire repository regardless of cwd,
     // so run `git ls-files` from `repo_root` to avoid missing untracked files outside `work_dir`.
@@ -1742,7 +1945,9 @@ fn append_untracked_entries(
     } else {
         work_dir
     };
-    let untracked = list_untracked_files(ls_dir, pathspecs)?;
+    let Some(untracked) = list_untracked_files(ls_dir, pathspecs, cancel)? else {
+        return Ok(false);
+    };
     for (rel_path, is_dir_entry) in untracked {
         if existing.contains(&rel_path) {
             continue;
@@ -1765,62 +1970,78 @@ fn append_untracked_entries(
             right_is_symlink: false,
         });
     }
-    Ok(())
+    Ok(true)
 }
 
 fn list_untracked_files(
     work_dir: &Path,
     pathspecs: &[OsString],
-) -> Result<Vec<(PathBuf, bool)>, String> {
+    cancel: &LfsCancelToken,
+) -> Result<Option<Vec<(PathBuf, bool)>>, String> {
     let mut cmd = git_command(work_dir);
     cmd.args(["ls-files", "-z", "--others", "--exclude-standard", "--full-name"]);
     if !pathspecs.is_empty() {
         cmd.arg("--");
         cmd.args(pathspecs);
     }
-    let output = cmd
-        .output()
-        .map_err(|err| format!("Failed to invoke git ls-files: {err}"))?;
+    let Some(output) = run_cancellable_output(&mut cmd, cancel)
+        .map_err(|err| format!("Failed to invoke git ls-files: {err}"))?
+    else {
+        return Ok(None);
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git ls-files failed: {}", stderr.trim()));
     }
-    Ok(output
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let is_dir_entry = part.ends_with(b"/");
-            let trimmed = part.strip_suffix(b"/").unwrap_or(part);
-            (bytes_to_path_buf(trimmed), is_dir_entry)
-        })
-        .collect())
+    Ok(Some(
+        output
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let is_dir_entry = part.ends_with(b"/");
+                let trimmed = part.strip_suffix(b"/").unwrap_or(part);
+                (bytes_to_path_buf(trimmed), is_dir_entry)
+            })
+            .collect(),
+    ))
 }
 
 fn run_all_submodules_scan(
     toplevel: &Path,
     no_rename_detection: bool,
-) -> Result<Vec<GitEntry>, String> {
+    cancel: &LfsCancelToken,
+) -> Result<Option<Vec<GitEntry>>, String> {
     let mut all_entries = Vec::new();
     let mut repos: Vec<PathBuf> = vec![PathBuf::new()];
     repos.extend(get_submodule_paths(toplevel));
 
     let head_args = [OsString::from("HEAD")];
     for sub in repos {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let sub_abs = if sub.as_os_str().is_empty() {
             toplevel.to_path_buf()
         } else {
             toplevel.join(&sub)
         };
         let mut sub_entries = if has_head_commit(&sub_abs) {
-            run_git_diff_raw(&sub_abs, &sub_abs, &sub, &head_args, no_rename_detection)?
+            let Some(entries) =
+                run_git_diff_raw(&sub_abs, &sub_abs, &sub, &head_args, no_rename_detection, cancel)?
+            else {
+                return Ok(None);
+            };
+            entries
         } else {
             Vec::new()
         };
-        append_untracked_entries(&sub_abs, &sub_abs, &sub, &[], &mut sub_entries)?;
+        if !append_untracked_entries(&sub_abs, &sub_abs, &sub, &[], &mut sub_entries, cancel)? {
+            return Ok(None);
+        }
         all_entries.extend(sub_entries);
     }
-    Ok(all_entries)
+    Ok(Some(all_entries))
 }
 
 pub(crate) fn get_submodule_paths(toplevel: &Path) -> Vec<PathBuf> {
@@ -1864,9 +2085,121 @@ pub(crate) fn has_head_commit(repo_dir: &Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+const GIT_BLOB_BINARY_PROBE_BYTES: usize = 8 * 1024;
+
+pub enum GitBlobLoad {
+    /// Complete blob bytes (no NUL byte found in the initial 8 KiB probe).
+    Bytes(Vec<u8>),
+    /// NUL byte detected in the initial 8 KiB probe; `git cat-file` was terminated
+    /// early without buffering the rest of a potentially huge binary object.
+    Binary,
+    /// Path or index stage does not exist in Git.
+    Missing,
+}
+
+/// Streams a Git blob via `git cat-file blob`, probing the first 8 KiB for NUL
+/// bytes and terminating early on binary blobs instead of buffering them in RAM.
+pub fn read_git_blob_probed(
+    repo_root: &Path,
+    spec: &OsStr,
+    cancel: &LfsCancelToken,
+) -> Result<GitBlobLoad, String> {
+    if cancel.is_cancelled() {
+        return Err("Cancelled reading Git blob.".into());
+    }
+    let mut cmd = git_command(repo_root);
+    cmd.arg("cat-file")
+        .arg("blob")
+        .arg(spec)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_isolated_process_group(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed to invoke git cat-file: {err}"))?;
+    if !cancel.register_pid(child.id()) {
+        cancel.terminate_and_clear(&mut child);
+        return Err("Cancelled reading Git blob.".into());
+    }
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        cancel.terminate_and_clear(&mut child);
+        return Err("git cat-file stdout pipe unavailable".to_owned());
+    };
+    let stderr_collector = child
+        .stderr
+        .take()
+        .and_then(|stderr| spawn_stderr_collector(stderr, SUBPROCESS_STDERR_CAP));
+
+    let mut probe = [0u8; GIT_BLOB_BINARY_PROBE_BYTES];
+    let mut probe_len = 0usize;
+    let mut hit_eof = false;
+    while probe_len < probe.len() {
+        match stdout_pipe.read(&mut probe[probe_len..]) {
+            Ok(0) => {
+                hit_eof = true;
+                break;
+            }
+            Ok(n) => {
+                probe_len += n;
+                if probe[..probe_len].contains(&0) {
+                    drop(stdout_pipe);
+                    cancel.terminate_and_clear(&mut child);
+                    return Ok(GitBlobLoad::Binary);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                drop(stdout_pipe);
+                cancel.terminate_and_clear(&mut child);
+                if cancel.is_cancelled() {
+                    return Err("Cancelled reading Git blob.".into());
+                }
+                return Err(format!("Failed to read git cat-file output: {err}"));
+            }
+        }
+    }
+
+    let mut bytes = Vec::with_capacity(probe_len);
+    bytes.extend_from_slice(&probe[..probe_len]);
+    if !hit_eof {
+        if let Err(err) = stdout_pipe.read_to_end(&mut bytes) {
+            drop(stdout_pipe);
+            cancel.terminate_and_clear(&mut child);
+            if cancel.is_cancelled() {
+                return Err("Cancelled reading Git blob.".into());
+            }
+            return Err(format!("Failed to read git cat-file output: {err}"));
+        }
+    }
+    drop(stdout_pipe);
+    let status = match wait_cancellable_child(cancel, &mut child) {
+        Ok(Some(status)) => status,
+        Ok(None) => return Err("Cancelled reading Git blob.".into()),
+        Err(err) => return Err(format!("Failed to wait for git cat-file: {err}")),
+    };
+    if status.success() {
+        return Ok(GitBlobLoad::Bytes(bytes));
+    }
+    let stderr_bytes = finish_stderr(
+        stderr_collector,
+        SUBPROCESS_STDERR_CAP,
+        SUBPROCESS_STDERR_DRAIN_WAIT,
+    );
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let trimmed = stderr.trim();
+    if is_missing_git_object(trimmed) || spec_targets_unborn_head(repo_root, spec) {
+        return Ok(GitBlobLoad::Missing);
+    }
+    Err(format!(
+        "git cat-file blob {} failed: {trimmed}",
+        spec.to_string_lossy()
+    ))
+}
+
 /// Reads the raw bytes of a Git blob specification (e.g. `HEAD:src/main.rs` or
 /// `:2:src/main.rs`), returning `Ok(None)` when Git reports the path or index
 /// stage is absent and `Err` for other failures.
+#[cfg(test)]
 pub fn read_git_blob(repo_root: &Path, spec: &OsStr) -> Result<Option<Vec<u8>>, String> {
     let output = git_command(repo_root)
         .arg("cat-file")
@@ -4474,14 +4807,15 @@ mod tests {
             false,
         )
         .unwrap();
-        let rx = spawn_deferred_git_diff_scan(crate::RepaintNotifier::new(), spec);
-        let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let handle = spawn_deferred_git_diff_scan(crate::RepaintNotifier::new(), spec);
+        let result = handle.rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let resolved = result.resolved_request.expect("resolved request");
         assert_eq!(resolved.left.label(), "HEAD^");
         assert_eq!(resolved.right.label(), "HEAD");
         let entries = result.entries.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].rel_path, PathBuf::from("a/b/hello.txt"));
+        assert!(!result.tree.is_empty());
 
         // Local flag conflicts fail synchronously in `GitDiffCliSpec::new` so the CLI
         // exits with status 2 before opening a window.
@@ -4511,10 +4845,37 @@ mod tests {
             false,
         )
         .unwrap();
-        let bad_rx = spawn_deferred_git_diff_scan(crate::RepaintNotifier::new(), bad_spec);
-        let bad_result = bad_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let bad_handle = spawn_deferred_git_diff_scan(crate::RepaintNotifier::new(), bad_spec);
+        let bad_result = bad_handle.rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(bad_result.resolved_request.is_none());
         assert!(bad_result.entries.is_err());
+    }
+
+    #[test]
+    fn read_git_blob_probed_detects_binary_early_and_preserves_text_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        std::fs::write(root.join("text.txt"), "hello world\n").unwrap();
+        let mut bin = vec![0x89, b'P', b'N', b'G', 0x00, 0x01];
+        bin.resize(256 * 1024, 0xAA);
+        std::fs::write(root.join("blob.bin"), &bin).unwrap();
+        run_git(root, &["add", "text.txt", "blob.bin"]);
+        run_git(root, &["commit", "-q", "-m", "init"]);
+
+        let cancel = LfsCancelToken::new();
+        assert!(matches!(
+            read_git_blob_probed(root, OsStr::new("HEAD:blob.bin"), &cancel).unwrap(),
+            GitBlobLoad::Binary
+        ));
+        match read_git_blob_probed(root, OsStr::new("HEAD:text.txt"), &cancel).unwrap() {
+            GitBlobLoad::Bytes(bytes) => assert_eq!(bytes, b"hello world\n"),
+            _ => panic!("expected text bytes"),
+        }
+        assert!(matches!(
+            read_git_blob_probed(root, OsStr::new("HEAD:missing.txt"), &cancel).unwrap(),
+            GitBlobLoad::Missing
+        ));
     }
 
     #[test]

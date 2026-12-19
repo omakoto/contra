@@ -11,11 +11,10 @@ use eframe::egui::{
 use crate::external_editor::ExternalEditorConfig;
 use crate::fonts::{tree_arrow_width, tree_font_metrics, TreeFontMetrics};
 use crate::git_vcs::{
-    any_matching_dir_entry, build_git_tree, collect_all_git_dir_paths,
-    collect_initial_expanded_dirs, collect_matching_dir_entries, delete_worktree_entries,
-    flatten_git_tree, revert_entries, spawn_deferred_git_diff_scan, spawn_git_scan, FlatGitRow,
-    GitDiffCliSpec, GitDiffMode, GitDiffRequest, GitEntry, GitScanResult, GitSide, GitStatusKind,
-    GitTreeFilter, GitTreeNode,
+    any_matching_dir_entry, collect_all_git_dir_paths, collect_initial_expanded_dirs,
+    collect_matching_dir_entries, delete_worktree_entries, flatten_git_tree, revert_entries,
+    spawn_deferred_git_diff_scan, spawn_git_scan, FlatGitRow, GitDiffCliSpec, GitDiffMode,
+    GitDiffRequest, GitEntry, GitScanHandle, GitSide, GitStatusKind, GitTreeFilter, GitTreeNode,
 };
 use crate::settings::GitVcsSettings;
 use crate::theme::Palette;
@@ -89,7 +88,7 @@ pub struct GitVcsTab {
     error: Option<String>,
     status_message: Option<String>,
     elapsed_ms: f32,
-    scan_rx: Option<Receiver<GitScanResult>>,
+    scan: Option<GitScanHandle>,
     action_rx: Option<(GitConfirmKind, Receiver<GitActionOutcome>)>,
     show_modified: bool,
     show_added: bool,
@@ -109,15 +108,15 @@ impl GitVcsTab {
         request: GitDiffRequest,
         prefs: &GitVcsSettings,
     ) -> Self {
-        let scan_rx = spawn_git_scan(ctx.clone(), request.clone());
-        Self::new_with_scan(id_seed, request, None, scan_rx, prefs)
+        let scan = spawn_git_scan(ctx.clone(), request.clone());
+        Self::new_with_scan(id_seed, request, None, scan, prefs)
     }
 
     pub fn new_with_scan(
         id_seed: u64,
         request: GitDiffRequest,
         pending_cli: Option<GitDiffCliSpec>,
-        scan_rx: Receiver<GitScanResult>,
+        scan: GitScanHandle,
         prefs: &GitVcsSettings,
     ) -> Self {
         let title = if pending_cli.is_some() {
@@ -141,7 +140,7 @@ impl GitVcsTab {
             error: None,
             status_message: None,
             elapsed_ms: 0.0,
-            scan_rx: Some(scan_rx),
+            scan: Some(scan),
             action_rx: None,
             show_modified: prefs.show_modified,
             show_added: prefs.show_added,
@@ -195,12 +194,19 @@ impl GitVcsTab {
         }
     }
 
+    fn cancel_in_flight_scan(&mut self) {
+        if let Some(prev) = self.scan.take() {
+            prev.cancel();
+        }
+    }
+
     fn refresh(&mut self, ctx: &egui::Context) {
         if self.action_rx.is_some() {
             return;
         }
+        self.cancel_in_flight_scan();
         self.status_message = None;
-        self.scan_rx = Some(if let Some(spec) = &self.pending_cli {
+        self.scan = Some(if let Some(spec) = &self.pending_cli {
             spawn_deferred_git_diff_scan(crate::RepaintNotifier::from_ctx(ctx.clone()), spec.clone())
         } else {
             spawn_git_scan(ctx.clone(), self.request.clone())
@@ -434,8 +440,8 @@ impl GitVcsTab {
                 ctx_clone.request_repaint();
             }) {
             Ok(_) => {
-                // Drop any stale scan in flight; a fresh rescan starts as soon as the action finishes.
-                self.scan_rx = None;
+                // Cancel any stale scan in flight; a fresh rescan starts as soon as the action finishes.
+                self.cancel_in_flight_scan();
                 self.action_rx = Some((kind, rx));
             }
             Err(err) => {
@@ -497,14 +503,16 @@ impl GitVcsTab {
                     self.action_rx = None;
                     self.status_message = Some(outcome.status_message);
                     // Always rescan so partial batch mutations stay in sync with disk.
-                    self.scan_rx = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
+                    self.cancel_in_flight_scan();
+                    self.scan = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.action_rx = None;
                     self.status_message =
                         Some("Git action thread terminated unexpectedly.".into());
-                    self.scan_rx = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
+                    self.cancel_in_flight_scan();
+                    self.scan = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
                 }
             }
         }
@@ -513,12 +521,15 @@ impl GitVcsTab {
     fn poll_scan(&mut self, ctx: &egui::Context) {
         self.poll_action(ctx);
 
-        let Some(rx) = &self.scan_rx else {
+        let Some(handle) = &self.scan else {
             return;
         };
-        match rx.try_recv() {
+        match handle.rx.try_recv() {
             Ok(result) => {
-                self.scan_rx = None;
+                self.scan = None;
+                if result.cancelled {
+                    return;
+                }
                 if let Some(resolved) = result.resolved_request {
                     self.request = resolved;
                     self.title = self.request.tab_title();
@@ -530,7 +541,7 @@ impl GitVcsTab {
                     Ok(entries) => {
                         self.error = None;
                         self.entries = entries;
-                        self.tree = build_git_tree(&self.entries);
+                        self.tree = result.tree;
                         if !self.has_completed_initial_scan {
                             self.has_completed_initial_scan = true;
                             self.expanded.clear();
@@ -552,7 +563,7 @@ impl GitVcsTab {
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
-                self.scan_rx = None;
+                self.scan = None;
                 self.error = Some("Git scan thread terminated unexpectedly.".into());
             }
         }
@@ -573,7 +584,7 @@ impl GitVcsTab {
             if let Some((kind, _)) = &self.action_rx {
                 ui.spinner();
                 ui.label(RichText::new(kind.progress_label()).color(palette.muted));
-            } else if self.scan_rx.is_some() {
+            } else if self.scan.is_some() {
                 ui.spinner();
                 ui.label(RichText::new("Running git...").color(palette.muted));
             } else if ui
@@ -660,7 +671,7 @@ impl GitVcsTab {
             out.filter_focused = filter_resp.has_focus();
             out.refilter |= filter_resp.changed();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.action_rx.is_none() && self.scan_rx.is_none() && self.error.is_none() {
+                if self.action_rx.is_none() && self.scan.is_none() && self.error.is_none() {
                     let visible_files = self.flat_rows.iter().filter(|r| !r.is_dir).count();
                     ui.label(
                         RichText::new(format!(
@@ -683,7 +694,7 @@ impl GitVcsTab {
     fn show_header(&self, ui: &mut Ui, palette: &Palette) {
         ui.horizontal_wrapped(|ui| {
             if self.pending_cli.is_some() {
-                if self.scan_rx.is_some() {
+                if self.scan.is_some() {
                     ui.label(
                         RichText::new("Resolving git diff...")
                             .small()
@@ -999,7 +1010,8 @@ impl GitVcsTab {
             && !toolbar.filter_focused
             && !self.has_modal_open();
         if keys_active && ui.input_mut(crate::escape_shortcut_pressed) {
-            if self.scan_rx.take().is_some() {
+            if let Some(handle) = self.scan.take() {
+                handle.cancel();
                 self.status_message = Some("Cancelled git scan.".into());
             } else {
                 self.status_message = None;
@@ -1025,7 +1037,7 @@ impl GitVcsTab {
             ui.colored_label(palette.status_error, err);
             return None;
         }
-        if self.action_rx.is_none() && self.scan_rx.is_none() && self.entries.is_empty() {
+        if self.action_rx.is_none() && self.scan.is_none() && self.entries.is_empty() {
             let empty_msg = match self.request.mode {
                 GitDiffMode::Status => "Working tree is clean.",
                 GitDiffMode::Diff { .. } | GitDiffMode::AllSubmodules { .. } => {
@@ -1127,6 +1139,12 @@ impl GitVcsTab {
         }
 
         self.apply_row_action(ui.ctx(), row_action, external_editor)
+    }
+}
+
+impl Drop for GitVcsTab {
+    fn drop(&mut self) {
+        self.cancel_in_flight_scan();
     }
 }
 
@@ -1302,12 +1320,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let req = GitDiffRequest::status(dir.path().to_path_buf());
         let mut tab = GitVcsTab::new(&ctx, 1, req, &GitVcsSettings::default());
-        tab.scan_rx = None;
+        tab.cancel_in_flight_scan();
         tab.entries = vec![
             make_entry(dir.path(), "src/a.rs", GitStatusKind::Modified),
             make_entry(dir.path(), "b.rs", GitStatusKind::Untracked),
         ];
-        tab.tree = build_git_tree(&tab.entries);
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
         collect_initial_expanded_dirs(&tab.tree, &mut tab.expanded);
         tab.rebuild_flat();
         // Flat rows: [0: src/, 1: src/a.rs, 2: b.rs]
@@ -1324,7 +1342,11 @@ mod tests {
         assert_eq!(tab.selected_row, Some(2));
 
         let (_tx, rx) = mpsc::channel();
-        tab.scan_rx = Some(rx);
+        let cancel_token = std::sync::Arc::new(crate::git_vcs::LfsCancelToken::new());
+        tab.scan = Some(GitScanHandle {
+            rx,
+            cancel: std::sync::Arc::clone(&cancel_token),
+        });
         let mut prefs = GitVcsSettings::default();
         let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
         let ext = ExternalEditorConfig {
@@ -1346,7 +1368,8 @@ mod tests {
                 tab.show(ui, &mut prefs, &palette, 13.0, &ext, true);
             });
         });
-        assert!(tab.scan_rx.is_none());
+        assert!(tab.scan.is_none());
+        assert!(cancel_token.is_cancelled());
         assert!(tab.status_message.is_some());
 
         let _ = ctx.run(esc_input(), |ctx| {
@@ -1364,9 +1387,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let req = GitDiffRequest::status(dir.path().to_path_buf());
         let mut tab = GitVcsTab::new(&ctx, 2, req, &GitVcsSettings::default());
-        tab.scan_rx = None;
+        tab.cancel_in_flight_scan();
         tab.entries = vec![make_entry(dir.path(), "a.rs", GitStatusKind::Modified)];
-        tab.tree = build_git_tree(&tab.entries);
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
         tab.rebuild_flat();
         tab.request_revert_row(0);
         assert!(tab.has_modal_open());

@@ -1110,19 +1110,91 @@ fn bytes_to_path(bytes: &[u8]) -> PathBuf {
     }
 }
 
+const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+const PREVIEW_TRUNCATED_SUFFIX: &str = "\x1b[m\n\n... [preview truncated at 256 KiB] ...\n";
+
+fn read_bounded_bytes(reader: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    reader.take((limit + 1) as u64).read_to_end(&mut buf)?;
+    let truncated = buf.len() > limit;
+    if truncated {
+        buf.truncate(limit);
+    }
+    Ok((buf, truncated))
+}
+
+fn format_bounded_preview_bytes(bytes: &[u8], truncated: bool) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if truncated {
+        text.push_str(PREVIEW_TRUNCATED_SUFFIX);
+    }
+    text
+}
+
+fn truncate_preview_string(mut text: String, limit: usize) -> String {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(PREVIEW_TRUNCATED_SUFFIX);
+    text
+}
+
+fn run_git_command_bounded(
+    cmd: &mut std::process::Command,
+    limit: usize,
+    allow_nonzero: bool,
+) -> Option<String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let (bytes, truncated) = match read_bounded_bytes(stdout, limit) {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+    if truncated {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    if !truncated && !allow_nonzero && !status.success() {
+        return None;
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(format_bounded_preview_bytes(&bytes, truncated))
+}
+
+fn run_git_text_bounded(repo_root: &Path, args: &[&str], limit: usize) -> Option<String> {
+    let mut cmd = git_command(repo_root);
+    cmd.args(args);
+    run_git_command_bounded(&mut cmd, limit, false)
+}
+
 pub fn load_dirty_file_diff_preview(repo_root: &Path, item: &DirtyFileItem) -> String {
     if item.is_untracked {
-        let output = git_literal_command(repo_root)
-            .args(["diff", "--color=always", "--no-index", "/dev/null"])
-            .arg(&item.path)
-            .output();
-        if let Ok(out) = output {
-            // `git diff --no-index` exits 1 when differences exist (normal for untracked files).
-            if !out.stdout.is_empty() {
-                return String::from_utf8_lossy(&out.stdout).into_owned();
-            }
+        let mut cmd = git_literal_command(repo_root);
+        cmd.args(["diff", "--color=always", "--no-index", "/dev/null"])
+            .arg(&item.path);
+        // `git diff --no-index` exits 1 when differences exist (normal for untracked files).
+        if let Some(text) = run_git_command_bounded(&mut cmd, MAX_PREVIEW_BYTES, true) {
+            return text;
         }
-        return std::fs::read_to_string(repo_root.join(&item.path))
+        return std::fs::File::open(repo_root.join(&item.path))
+            .and_then(|file| read_bounded_bytes(file, MAX_PREVIEW_BYTES))
+            .map(|(bytes, truncated)| format_bounded_preview_bytes(&bytes, truncated))
             .unwrap_or_else(|_| format!("Untracked file: {}", item.path.display()));
     }
     let mut cmd = git_literal_command(repo_root);
@@ -1131,12 +1203,50 @@ pub fn load_dirty_file_diff_preview(repo_root: &Path, item: &DirtyFileItem) -> S
         cmd.arg("HEAD");
     }
     cmd.arg("--").arg(&item.path);
-    match cmd.output() {
-        Ok(out) if out.status.success() && !out.stdout.is_empty() => {
-            String::from_utf8_lossy(&out.stdout).into_owned()
-        }
-        _ => format!("No textual diff preview for {}.", item.path.display()),
-    }
+    run_git_command_bounded(&mut cmd, MAX_PREVIEW_BYTES, false)
+        .unwrap_or_else(|| format!("No textual diff preview for {}.", item.path.display()))
+}
+
+pub struct PreparedInjectData {
+    pub commit: GitLogCommit,
+    pub files: Vec<DirtyFileItem>,
+    pub injectable: Vec<bool>,
+}
+
+/// Validates repository/remote guards and enumerates dirty files on a background
+/// thread so pressing `Ctrl+K` never blocks the GUI thread on `git status -uall`.
+pub fn spawn_prepare_inject(
+    notifier: crate::RepaintNotifier,
+    repo_root: PathBuf,
+    commit: GitLogCommit,
+) -> Receiver<Result<PreparedInjectData, String>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::Builder::new()
+        .name("contra-inject-prep".into())
+        .spawn(move || {
+            let result = (|| {
+                check_repo_ready_for_rewrite(&repo_root)?;
+                if check_commit_on_remote(&repo_root, &commit.full_hash)? {
+                    return Err("Cannot inject into commits already on remote.".into());
+                }
+                let files = list_dirty_files(&repo_root)?;
+                if files.is_empty() {
+                    return Err("Inject is only available when the worktree is dirty.".into());
+                }
+                let injectable = files
+                    .iter()
+                    .map(|item| is_dirty_item_injectable(&repo_root, item))
+                    .collect();
+                Ok(PreparedInjectData {
+                    commit,
+                    files,
+                    injectable,
+                })
+            })();
+            let _ = tx.send(result);
+            notifier.request_repaint();
+        });
+    rx
 }
 
 pub fn spawn_dirty_file_preview(
@@ -2479,16 +2589,30 @@ pub fn spawn_amend_commit_message(
 
 fn format_repo_summary_preview(header: &str, dir: &Path) -> String {
     let mut out = format!("\x1b[36m{header}\x1b[m\n");
-    if let Some(status) = run_git_text(dir, &["-c", "color.status=always", "status", "--short"]) {
-        if !status.trim().is_empty() {
-            out.push('\n');
-            out.push_str(&status);
+    if out.len() < MAX_PREVIEW_BYTES {
+        let remaining = MAX_PREVIEW_BYTES - out.len();
+        if let Some(status) = run_git_text_bounded(
+            dir,
+            &["-c", "color.status=always", "status", "--short"],
+            remaining,
+        ) {
+            if !status.trim().is_empty() {
+                out.push('\n');
+                out.push_str(&status);
+            }
         }
     }
-    if let Some(log) = run_git_text(dir, &["log", "-n", "5", "--oneline", "--color=always"]) {
-        if !log.trim().is_empty() {
-            out.push_str("\n\x1b[36mRecent commits:\x1b[m\n");
-            out.push_str(&log);
+    if out.len() < MAX_PREVIEW_BYTES {
+        let remaining = MAX_PREVIEW_BYTES - out.len();
+        if let Some(log) = run_git_text_bounded(
+            dir,
+            &["log", "-n", "5", "--oneline", "--color=always"],
+            remaining,
+        ) {
+            if !log.trim().is_empty() {
+                out.push_str("\n\x1b[36mRecent commits:\x1b[m\n");
+                out.push_str(&log);
+            }
         }
     }
     out
@@ -2496,7 +2620,7 @@ fn format_repo_summary_preview(header: &str, dir: &Path) -> String {
 
 fn load_row_preview(repo_root: &Path, row: &GitLogRow, submodules: &[SubmoduleInfo]) -> String {
     match row {
-        GitLogRow::Commit(commit) => run_git_text(
+        GitLogRow::Commit(commit) => run_git_text_bounded(
             repo_root,
             &[
                 "show",
@@ -2505,11 +2629,12 @@ fn load_row_preview(repo_root: &Path, row: &GitLogRow, submodules: &[SubmoduleIn
                 "--format=fuller",
                 &commit.full_hash,
             ],
+            MAX_PREVIEW_BYTES,
         )
         .unwrap_or_else(|| format!("Failed to load details for commit {}.", commit.short_hash)),
         GitLogRow::LocalChanges => {
             let mut out = String::new();
-            if let Some(status) = run_git_text(
+            if let Some(status) = run_git_text_bounded(
                 repo_root,
                 &[
                     "-c",
@@ -2518,13 +2643,15 @@ fn load_row_preview(repo_root: &Path, row: &GitLogRow, submodules: &[SubmoduleIn
                     "--short",
                     "--ignore-submodules",
                 ],
+                MAX_PREVIEW_BYTES,
             ) {
                 if !status.trim().is_empty() {
                     out.push_str(&status);
                 }
             }
-            if has_head_commit(repo_root) {
-                if let Some(stat) = run_git_text(
+            if has_head_commit(repo_root) && out.len() < MAX_PREVIEW_BYTES {
+                let remaining = MAX_PREVIEW_BYTES - out.len();
+                if let Some(stat) = run_git_text_bounded(
                     repo_root,
                     &[
                         "diff",
@@ -2533,6 +2660,7 @@ fn load_row_preview(repo_root: &Path, row: &GitLogRow, submodules: &[SubmoduleIn
                         "--ignore-submodules",
                         "HEAD",
                     ],
+                    remaining,
                 ) {
                     if !stat.trim().is_empty() {
                         if !out.is_empty() {
@@ -2545,12 +2673,12 @@ fn load_row_preview(repo_root: &Path, row: &GitLogRow, submodules: &[SubmoduleIn
             if out.trim().is_empty() {
                 "No local changes.".into()
             } else {
-                out
+                truncate_preview_string(out, MAX_PREVIEW_BYTES)
             }
         }
         GitLogRow::AllSubmodules => {
             let mut out = String::new();
-            if let Some(main_status) = run_git_text(
+            if let Some(main_status) = run_git_text_bounded(
                 repo_root,
                 &[
                     "-c",
@@ -2559,6 +2687,7 @@ fn load_row_preview(repo_root: &Path, row: &GitLogRow, submodules: &[SubmoduleIn
                     "--short",
                     "--ignore-submodules",
                 ],
+                MAX_PREVIEW_BYTES,
             ) {
                 if !main_status.trim().is_empty() {
                     out.push_str("\x1b[36m=== (Main Repository) ===\x1b[m\n");
@@ -2567,9 +2696,15 @@ fn load_row_preview(repo_root: &Path, row: &GitLogRow, submodules: &[SubmoduleIn
                 }
             }
             for sub in submodules.iter().filter(|s| s.dirty) {
-                if let Some(sub_status) =
-                    run_git_text(&sub.abs_path, &["-c", "color.status=always", "status", "--short"])
-                {
+                if out.len() >= MAX_PREVIEW_BYTES {
+                    break;
+                }
+                let remaining = MAX_PREVIEW_BYTES - out.len();
+                if let Some(sub_status) = run_git_text_bounded(
+                    &sub.abs_path,
+                    &["-c", "color.status=always", "status", "--short"],
+                    remaining,
+                ) {
                     if !sub_status.trim().is_empty() {
                         out.push_str(&format!("\x1b[36m=== {} ===\x1b[m\n", sub.rel_path.display()));
                         out.push_str(&sub_status);
@@ -2580,16 +2715,22 @@ fn load_row_preview(repo_root: &Path, row: &GitLogRow, submodules: &[SubmoduleIn
             if out.trim().is_empty() {
                 "No dirty changes across repository or submodules.".into()
             } else {
-                out
+                truncate_preview_string(out, MAX_PREVIEW_BYTES)
             }
         }
-        GitLogRow::ParentRepo(parent_dir) => format_repo_summary_preview(
-            &format!("Parent Repository: {}", parent_dir.display()),
-            parent_dir,
+        GitLogRow::ParentRepo(parent_dir) => truncate_preview_string(
+            format_repo_summary_preview(
+                &format!("Parent Repository: {}", parent_dir.display()),
+                parent_dir,
+            ),
+            MAX_PREVIEW_BYTES,
         ),
-        GitLogRow::DirtySubmodule(sub) => format_repo_summary_preview(
-            &format!("Submodule: {}", sub.rel_path.display()),
-            &sub.abs_path,
+        GitLogRow::DirtySubmodule(sub) => truncate_preview_string(
+            format_repo_summary_preview(
+                &format!("Submodule: {}", sub.rel_path.display()),
+                &sub.abs_path,
+            ),
+            MAX_PREVIEW_BYTES,
         ),
         GitLogRow::SubmodulesMenu => {
             if submodules.is_empty() {
@@ -2606,7 +2747,7 @@ fn load_row_preview(repo_root: &Path, row: &GitLogRow, submodules: &[SubmoduleIn
                     out.push_str(&format!("  {}\n", sub.rel_path.display()));
                 }
             }
-            out
+            truncate_preview_string(out, MAX_PREVIEW_BYTES)
         }
     }
 }
@@ -3754,5 +3895,60 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         assert_eq!(run_git(root, &["show", "HEAD:-leading.txt"]), "dash");
         assert_eq!(run_git(root, &["show", "HEAD:[bracket].txt"]), "brack");
         assert_eq!(run_git(root, &["show", "HEAD:bulk_204.txt"]), "204");
+    }
+
+    #[test]
+    fn bounded_preview_helpers_handle_truncation_and_utf8_boundaries() {
+        let (bytes, trunc) = read_bounded_bytes(std::io::Cursor::new(b"abcdef"), 6).unwrap();
+        assert_eq!(bytes, b"abcdef");
+        assert!(!trunc);
+
+        let (bytes, trunc) = read_bounded_bytes(std::io::Cursor::new(b"abcdefg"), 6).unwrap();
+        assert_eq!(bytes, b"abcdef");
+        assert!(trunc);
+
+        // Multi-byte UTF-8 boundary ("あ" is 3 bytes): truncating at 4 bytes backs up to 3.
+        let s = "あいう".to_owned();
+        let out = truncate_preview_string(s, 4);
+        assert!(out.starts_with("あ\x1b[m"));
+        assert!(out.contains("preview truncated"));
+
+        // Strings within the limit are returned unchanged.
+        assert_eq!(truncate_preview_string("short".into(), 10), "short");
+    }
+
+    #[test]
+    fn spawn_prepare_inject_precomputes_injectable_flags_off_ui_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "initial"]);
+        let head = run_git(root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("a.txt"), "v2\n").unwrap();
+        fs::write(root.join("new.txt"), "untracked\n").unwrap();
+
+        let commit = GitLogCommit {
+            full_hash: head.clone(),
+            short_hash: head[..7].to_owned(),
+            date: "2026-01-01".into(),
+            author_email: "dev@example.com".into(),
+            branches: vec![],
+            is_upstream_base: false,
+            subject: "initial".into(),
+        };
+        let rx = spawn_prepare_inject(
+            crate::RepaintNotifier::new(),
+            root.to_path_buf(),
+            commit,
+        );
+        let prepared = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("prepare_inject worker should respond")
+            .expect("prepare_inject should succeed");
+        assert_eq!(prepared.files.len(), 2);
+        assert_eq!(prepared.injectable, vec![true, true]);
     }
 }

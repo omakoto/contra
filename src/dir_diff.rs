@@ -981,7 +981,7 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<Option<String>, String> {
 
     if can_atomic_replace {
         if let Err(err) = fs::rename(&staged, dst) {
-            let _ = delete_entry(&staged);
+            cleanup_staged_temp(&staged);
             return Err(format!(
                 "Failed to replace {} with copied entry: {err}",
                 dst.display()
@@ -996,12 +996,12 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<Option<String>, String> {
     let backup = match allocate_unused_sibling_path(dst_parent, "backup") {
         Ok(path) => path,
         Err(err) => {
-            let _ = delete_entry(&staged);
+            cleanup_staged_temp(&staged);
             return Err(err);
         }
     };
     if let Err(err) = fs::rename(dst, &backup) {
-        let _ = delete_entry(&staged);
+        cleanup_staged_temp(&staged);
         return Err(format!(
             "Failed to stage replacement for {}: {err}",
             dst.display()
@@ -1009,7 +1009,7 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<Option<String>, String> {
     }
     if let Err(err) = fs::rename(&staged, dst) {
         let _ = fs::rename(&backup, dst);
-        let _ = delete_entry(&staged);
+        cleanup_staged_temp(&staged);
         return Err(format!(
             "Failed to install copied entry at {}: {err}",
             dst.display()
@@ -1115,7 +1115,7 @@ fn stage_copy_sibling(src: &Path, dst_parent: &Path, src_meta: &Metadata) -> Res
     if ft.is_dir() {
         let (candidate, ()) = retry_sibling_create(dst_parent, "copy", |p| fs::create_dir(p))?;
         if let Err(err) = copy_dir_contents(src, &candidate) {
-            let _ = delete_entry(&candidate);
+            cleanup_staged_temp(&candidate);
             return Err(err);
         }
         let _ = fs::set_permissions(&candidate, src_meta.permissions());
@@ -1125,6 +1125,38 @@ fn stage_copy_sibling(src: &Path, dst_parent: &Path, src_meta: &Metadata) -> Res
         "Cannot copy special file type at {}",
         src.display()
     ))
+}
+
+/// Removes a staged `.contra-copy-*` temp entry; if removal fails because copied
+/// subdirectories inherited read-only Unix permissions (e.g. `0o500`), restores
+/// owner write/exec bits on staged directories without following symlinks and retries.
+fn cleanup_staged_temp(path: &Path) {
+    if delete_entry(path).is_ok() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        make_staged_dirs_writable(path);
+        let _ = delete_entry(path);
+    }
+}
+
+#[cfg(unix)]
+fn make_staged_dirs_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            make_staged_dirs_writable(&entry.path());
+        }
+    }
 }
 
 fn copy_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1582,5 +1614,21 @@ mod tests {
         let nodes = compare_dirs_sync(left.path(), right.path(), DirCompareOptions::default());
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].status, EntryStatus::Same);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_staged_temp_removes_readonly_0o500_subdirectories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let staged = dir.path().join(".contra-copy-staged");
+        let ro_sub = staged.join("readonly_dir");
+        fs::create_dir_all(&ro_sub).unwrap();
+        fs::write(ro_sub.join("inner.txt"), "payload").unwrap();
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o500)).unwrap();
+
+        cleanup_staged_temp(&staged);
+        assert!(!staged.exists(), "cleanup_staged_temp must remove 0o500 subdirs");
     }
 }

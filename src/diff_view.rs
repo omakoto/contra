@@ -30,8 +30,8 @@ use crate::filters::{CompiledTextFilters, TextFilterRule};
 use crate::fonts::{FontCatalogState, FontSlot};
 use crate::git_vcs::{
     fetch_local_lfs_object, find_local_lfs_object, find_repo_root, format_byte_size,
-    parse_lfs_pointer, read_git_blob, LfsCancelToken, LfsFetchError, LfsPointer,
-    MAX_LFS_POINTER_BYTES,
+    parse_lfs_pointer, read_git_blob_probed, GitBlobLoad, LfsCancelToken, LfsFetchError,
+    LfsPointer, MAX_LFS_POINTER_BYTES,
 };
 use crate::settings::{FileDiffSettings, DEFAULT_UI_FONT_SIZE};
 use crate::syntax::{
@@ -2467,7 +2467,8 @@ impl FileDiffTab {
             }
             ui.ctx().request_repaint();
         }
-        let editor_keyboard_enabled = !popup_was_open && !ui.ctx().memory(|m| m.any_popup_open());
+        let editor_keyboard_enabled =
+            shortcuts_enabled && !popup_was_open && !ui.ctx().memory(|m| m.any_popup_open());
         let menu_state = EditorContextMenuState {
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
@@ -4858,8 +4859,8 @@ fn load_git_blob_pane(
     let mut resolved_lfs = false;
     let mut lfs_content_loaded = false;
     let mut prompt_fetch_lfs = false;
-    let outcome = match read_git_blob(&repo_root, &spec) {
-        Ok(Some(bytes)) => {
+    let outcome = match read_git_blob_probed(&repo_root, &spec, cancel) {
+        Ok(GitBlobLoad::Bytes(bytes)) => {
             if !matches!(lfs_mode, LfsLoadMode::Disabled) {
                 lfs_info = parse_lfs_pointer(&bytes).map(|pointer| PaneLfsInfo {
                     repo_root: repo_root.clone(),
@@ -4894,7 +4895,8 @@ fn load_git_blob_pane(
             }
             Ok(outcome)
         }
-        Ok(None) => Ok(LoadOutcome {
+        Ok(GitBlobLoad::Binary) => Ok(TextBuffer::binary_load_outcome()),
+        Ok(GitBlobLoad::Missing) => Ok(LoadOutcome {
             buffer: TextBuffer::new(),
             notice: Some(missing_notice),
             read_only: true,
