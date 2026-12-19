@@ -18,11 +18,12 @@ use crate::external_editor::ExternalEditorConfig;
 use crate::fonts::{tree_font_metrics, TreeFontMetrics};
 use crate::git_log::{
     build_all_submodules_diff_request, build_diff_request_for_targets, build_header_rows,
-    create_private_temp_file, get_commit_message, is_commit_on_remote, list_dirty_files,
-    spawn_amend_commit_message, spawn_dirty_file_preview, spawn_git_log_preview,
-    spawn_git_log_stream, spawn_inject_files, strip_commit_message_comments, DiffTarget,
-    DirtyFileItem, GitLogCommit, GitLogEvent, GitLogMutationEvent, GitLogMutationHandle,
-    GitLogMutationOutcome, GitLogPreviewResult, GitLogRow, GitLogStreamHandle, SubmoduleInfo,
+    check_commit_on_remote, check_repo_ready_for_rewrite, create_private_temp_file,
+    get_commit_message, is_dirty_item_injectable, list_dirty_files, spawn_amend_commit_message,
+    spawn_dirty_file_preview, spawn_git_log_preview, spawn_git_log_stream, spawn_inject_files,
+    strip_commit_message_comments, DiffTarget, DirtyFileItem, GitLogCommit, GitLogEvent,
+    GitLogMutationEvent, GitLogMutationHandle, GitLogMutationOutcome, GitLogPreviewResult,
+    GitLogRow, GitLogStreamHandle, SubmoduleInfo,
 };
 use crate::git_vcs::GitDiffRequest;
 use crate::settings::{MAX_GIT_LOG_PREVIEW_HEIGHT, MIN_GIT_LOG_PREVIEW_HEIGHT};
@@ -124,6 +125,8 @@ fn show_amend_discard_dialog(ctx: &egui::Context, id: Id) -> Option<DiscardConfi
 struct ExternalAmendFile {
     path: PathBuf,
     disk_stamp: DiskStamp,
+    last_disk_bytes: Vec<u8>,
+    last_read_error: Option<String>,
     last_poll: Instant,
 }
 
@@ -176,6 +179,12 @@ impl AmendModalState {
         }
     }
 
+    fn external_read_error(&self) -> Option<&str> {
+        self.external_file
+            .as_ref()
+            .and_then(|ext| ext.last_read_error.as_deref())
+    }
+
     /// Syncs any pending external-editor save and, when edits are dirty, opens
     /// the discard confirmation dialog and surrenders focus from the background
     /// editor. Returns `true` when the close attempt was intercepted.
@@ -205,7 +214,8 @@ impl AmendModalState {
             return ExternalSyncOutcome::Unchanged;
         }
         ext.last_poll = Instant::now();
-        if !ext.disk_stamp.differs_from_path(&ext.path) {
+        let stamp_changed = ext.disk_stamp.differs_from_path(&ext.path);
+        if !force && !stamp_changed {
             return ExternalSyncOutcome::Unchanged;
         }
         let mut file = match std::fs::File::open(&ext.path) {
@@ -217,42 +227,55 @@ impl AmendModalState {
             }
             Err(err) => {
                 ext.disk_stamp = DiskStamp::from_path(&ext.path);
-                self.notice = Some((
-                    format!("Failed to read external editor file: {err}"),
-                    true,
-                ));
+                let msg = format!("Failed to read external editor file: {err}");
+                ext.last_read_error = Some(msg.clone());
+                self.notice = Some((msg, true));
                 return ExternalSyncOutcome::ReadError;
             }
         };
         let stamped = match file.metadata() {
             Ok(meta) => DiskStamp::from_metadata(&meta),
             Err(err) => {
-                self.notice = Some((
-                    format!("Failed to read external editor file metadata: {err}"),
-                    true,
-                ));
+                let msg = format!("Failed to read external editor file metadata: {err}");
+                ext.last_read_error = Some(msg.clone());
+                self.notice = Some((msg, true));
                 return ExternalSyncOutcome::ReadError;
             }
         };
-        let mut contents = String::new();
-        match file.read_to_string(&mut contents) {
+        let mut raw_bytes = Vec::new();
+        match file.read_to_end(&mut raw_bytes) {
             Ok(_) => {
                 ext.disk_stamp = stamped;
-                if self.editor.replace_content(&contents) {
-                    self.notice = Some(("Reloaded changes from external editor.".into(), false));
-                    ExternalSyncOutcome::Reloaded
-                } else {
-                    ExternalSyncOutcome::Unchanged
+                if !stamp_changed && raw_bytes == ext.last_disk_bytes {
+                    return ExternalSyncOutcome::Unchanged;
+                }
+                ext.last_disk_bytes = raw_bytes;
+                match std::str::from_utf8(&ext.last_disk_bytes) {
+                    Ok(contents) => {
+                        ext.last_read_error = None;
+                        if self.editor.replace_content(contents) {
+                            self.notice =
+                                Some(("Reloaded changes from external editor.".into(), false));
+                            ExternalSyncOutcome::Reloaded
+                        } else {
+                            ExternalSyncOutcome::Unchanged
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Failed to read external editor file: {err}");
+                        ext.last_read_error = Some(msg.clone());
+                        self.notice = Some((msg, true));
+                        ExternalSyncOutcome::ReadError
+                    }
                 }
             }
             Err(err) => {
                 // Record the failed file's stamp so periodic polling does not re-emit
                 // the same error every 500 ms until the external file changes again.
                 ext.disk_stamp = stamped;
-                self.notice = Some((
-                    format!("Failed to read external editor file: {err}"),
-                    true,
-                ));
+                let msg = format!("Failed to read external editor file: {err}");
+                ext.last_read_error = Some(msg.clone());
+                self.notice = Some((msg, true));
                 ExternalSyncOutcome::ReadError
             }
         }
@@ -263,26 +286,41 @@ impl AmendModalState {
     /// Returns `(path, created_new)`.
     fn write_external_temp_file(&mut self, content: &str) -> Result<(PathBuf, bool), String> {
         if let Some(ext) = &mut self.external_file {
-            let is_regular = std::fs::symlink_metadata(&ext.path)
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false);
-            if is_regular {
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&ext.path)
-                {
+            let link_meta = std::fs::symlink_metadata(&ext.path).ok();
+            if let Some(lmeta) = link_meta.filter(|m| m.file_type().is_file()) {
+                match std::fs::OpenOptions::new().write(true).open(&ext.path) {
                     Ok(mut file) => {
-                        file.write_all(content.as_bytes()).map_err(|err| {
-                            format!("Failed to update external editor file: {err}")
-                        })?;
-                        if let Ok(meta) = file.metadata() {
-                            ext.disk_stamp = DiskStamp::from_metadata(&meta);
-                        } else {
-                            ext.disk_stamp = DiskStamp::from_path(&ext.path);
+                        let fd_ok = file.metadata().is_ok_and(|fmeta| {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                                fmeta.file_type().is_file()
+                                    && fmeta.dev() == lmeta.dev()
+                                    && fmeta.ino() == lmeta.ino()
+                                    && (fmeta.permissions().mode() & 0o077) == 0
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = &lmeta;
+                                fmeta.file_type().is_file()
+                            }
+                        });
+                        if fd_ok {
+                            file.set_len(0)
+                                .and_then(|()| file.write_all(content.as_bytes()))
+                                .map_err(|err| {
+                                    format!("Failed to update external editor file: {err}")
+                                })?;
+                            if let Ok(meta) = file.metadata() {
+                                ext.disk_stamp = DiskStamp::from_metadata(&meta);
+                            } else {
+                                ext.disk_stamp = DiskStamp::from_path(&ext.path);
+                            }
+                            ext.last_disk_bytes = content.as_bytes().to_vec();
+                            ext.last_read_error = None;
+                            ext.last_poll = Instant::now();
+                            return Ok((ext.path.clone(), false));
                         }
-                        ext.last_poll = Instant::now();
-                        return Ok((ext.path.clone(), false));
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     Err(err) => {
@@ -301,6 +339,8 @@ impl AmendModalState {
         self.external_file = Some(ExternalAmendFile {
             path: path.clone(),
             disk_stamp,
+            last_disk_bytes: content.as_bytes().to_vec(),
+            last_read_error: None,
             last_poll: Instant::now(),
         });
         Ok((path, true))
@@ -589,6 +629,9 @@ pub struct GitLogTab {
     submodule_picker: Option<SubmodulePickerState>,
     inject_modal: Option<InjectModalState>,
     amend_modal: Option<AmendModalState>,
+    /// Preserves an applied `AmendModalState` while its `MutationModalState` runs so
+    /// hook rejections, rebase failures, or user cancellations restore the user's draft.
+    stashed_amend_modal: Option<(u64, AmendModalState)>,
     repo_changed: bool,
 }
 
@@ -657,6 +700,7 @@ impl GitLogTab {
             submodule_picker: None,
             inject_modal: None,
             amend_modal: None,
+            stashed_amend_modal: None,
             repo_changed: false,
         }
     }
@@ -676,17 +720,25 @@ impl GitLogTab {
             || self.mutation_modal.is_some()
     }
 
-    /// Returns `true` when the Amend Commit Message editor is open with unsaved edits.
+    /// Returns `true` when the Amend Commit Message editor (or a stashed draft
+    /// awaiting failure/cancellation review) has unsaved edits.
     pub fn has_unsaved_changes(&self) -> bool {
         self.amend_modal
             .as_ref()
             .is_some_and(|modal| modal.editor.buf.is_dirty())
+            || self
+                .stashed_amend_modal
+                .as_ref()
+                .is_some_and(|(_, modal)| modal.editor.buf.is_dirty())
     }
 
     /// Forces an immediate reload check if an Amend Commit Message draft is open
     /// in an external editor, so unsaved-close checks reflect just-saved edits.
     pub fn sync_external_amend_file(&mut self) {
         if let Some(modal) = &mut self.amend_modal {
+            modal.sync_from_external_file(true);
+        }
+        if let Some((_, modal)) = &mut self.stashed_amend_modal {
             modal.sync_from_external_file(true);
         }
     }
@@ -709,10 +761,34 @@ impl GitLogTab {
         self.amend_modal = Some(modal);
     }
 
-    fn is_mutating(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn start_test_in_flight_mutation(&mut self) -> std::sync::mpsc::Sender<GitLogMutationEvent> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(crate::git_vcs::LfsCancelToken::new());
+        self.start_mutation(
+            "Rebasing...".into(),
+            "Running git rebase...".into(),
+            GitLogMutationHandle::from_parts(rx, cancel),
+        );
+        tx
+    }
+
+    pub fn is_mutating(&self) -> bool {
         self.mutation_modal
             .as_ref()
             .is_some_and(|modal| modal.status.is_in_flight())
+    }
+
+    pub fn notify_close_blocked_by_mutation(&mut self) {
+        const NOTICE: &str =
+            "[Wait for the Git operation to finish or click Cancel before closing.]\n";
+        if let Some(modal) = &mut self.mutation_modal {
+            if !modal.log.ends_with(NOTICE) {
+                modal.append_output(&format!("\n{NOTICE}"));
+            }
+        }
+        self.status_message =
+            Some("Wait for the Git operation to finish (or cancel it) before closing.".into());
     }
 
     fn start_mutation(
@@ -787,6 +863,7 @@ impl GitLogTab {
         self.submodule_picker = None;
         self.inject_modal = None;
         self.amend_modal = None;
+        self.stashed_amend_modal = None;
         self.mutation_modal = None;
         self.repo_changed = true;
         self.load_handle = Some(spawn_git_log_stream(
@@ -804,7 +881,7 @@ impl GitLogTab {
             .map(GitLogRow::stable_key);
     }
 
-    fn poll_mutation(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll_mutation(&mut self, ctx: &egui::Context) {
         enum PollOutcome {
             None,
             MorePending,
@@ -887,12 +964,14 @@ impl GitLogTab {
                 ctx.request_repaint();
             }
             PollOutcome::Succeeded(msg) => {
+                self.stashed_amend_modal = None;
                 self.mutation_modal = None;
                 self.refresh(ctx);
                 self.status_message = Some(msg);
                 ctx.request_repaint();
             }
             PollOutcome::SucceededWithWarnings(msg) => {
+                self.stashed_amend_modal = None;
                 self.refresh(ctx);
                 self.status_message = Some(msg);
                 ctx.request_repaint();
@@ -1167,10 +1246,20 @@ impl GitLogTab {
             self.status_message = Some("Select a commit to inject local changes into.".into());
             return;
         };
-        if is_commit_on_remote(&self.repo_root, &commit.full_hash) {
-            self.status_message =
-                Some("Cannot inject into commits already on remote (@{u}).".into());
+        if let Err(err) = check_repo_ready_for_rewrite(&self.repo_root) {
+            self.status_message = Some(err);
             return;
+        }
+        match check_commit_on_remote(&self.repo_root, &commit.full_hash) {
+            Ok(true) => {
+                self.status_message = Some("Cannot inject into commits already on remote.".into());
+                return;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.status_message = Some(err);
+                return;
+            }
         }
         let files = match list_dirty_files(&self.repo_root) {
             Ok(files) => files,
@@ -1184,7 +1273,8 @@ impl GitLogTab {
                 Some("Inject is only available when the worktree is dirty.".into());
             return;
         }
-        let default_checked = files.len() == 1;
+        let default_checked =
+            files.len() == 1 && is_dirty_item_injectable(&self.repo_root, &files[0]);
         let checked = vec![default_checked; files.len()];
         self.status_message = None;
         self.inject_modal = Some(InjectModalState {
@@ -1210,11 +1300,21 @@ impl GitLogTab {
             self.status_message = Some("Select a commit to amend its message.".into());
             return;
         };
-        if is_commit_on_remote(&self.repo_root, &commit.full_hash) {
-            self.status_message = Some(
-                "Cannot amend commit message of commits already on remote (@{u}).".into(),
-            );
+        if let Err(err) = check_repo_ready_for_rewrite(&self.repo_root) {
+            self.status_message = Some(err);
             return;
+        }
+        match check_commit_on_remote(&self.repo_root, &commit.full_hash) {
+            Ok(true) => {
+                self.status_message =
+                    Some("Cannot amend commit message of commits already on remote.".into());
+                return;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.status_message = Some(err);
+                return;
+            }
         }
         let msg = match get_commit_message(&self.repo_root, &commit.full_hash) {
             Ok(m) => m,
@@ -1772,6 +1872,23 @@ impl GitLogTab {
         if state.status.is_in_flight() || (!close && open) {
             self.mutation_modal = Some(state);
         } else {
+            if matches!(
+                state.status,
+                MutationStatus::Failed(_) | MutationStatus::Cancelled(_)
+            ) {
+                if let Some((gen, mut draft)) = self.stashed_amend_modal.take() {
+                    if gen == state.generation {
+                        draft.request_focus = true;
+                        draft.notice = Some((
+                            "Amend did not complete; your draft was preserved.".into(),
+                            true,
+                        ));
+                        self.amend_modal = Some(draft);
+                    }
+                }
+            } else {
+                self.stashed_amend_modal = None;
+            }
             ctx.request_repaint();
         }
     }
@@ -1930,7 +2047,14 @@ impl GitLogTab {
         }
 
         if apply {
-            if state.sync_from_external_file(true) == ExternalSyncOutcome::ReadError {
+            if state.sync_from_external_file(true) == ExternalSyncOutcome::ReadError
+                || state.external_read_error().is_some()
+            {
+                if state.notice.as_ref().is_none_or(|(_, is_err)| !*is_err) {
+                    if let Some(err) = state.external_read_error().map(str::to_owned) {
+                        state.notice = Some((err, true));
+                    }
+                }
                 state.request_focus = true;
                 self.amend_modal = Some(state);
                 ctx.request_repaint();
@@ -1954,8 +2078,8 @@ impl GitLogTab {
                     format!("Amending {}...", state.target_short),
                     rx,
                 );
+                self.stashed_amend_modal = Some((self.mutation_generation, state));
                 ctx.request_repaint();
-                // `state` drops here and removes the temporary external file if one was created.
             }
         } else if open_external {
             state.open_in_external_editor(external_editor);
@@ -2021,7 +2145,9 @@ impl GitLogTab {
             });
             kb_moved = state.selected_idx != prev;
             const SPACE: &[(Modifiers, Key, ())] = &[(Modifiers::NONE, Key::Space, ())];
-            if ctx.input_mut(|i| crate::consume_exact_binding(i, SPACE).is_some()) {
+            if ctx.input_mut(|i| crate::consume_exact_binding(i, SPACE).is_some())
+                && is_dirty_item_injectable(&self.repo_root, &state.files[state.selected_idx])
+            {
                 state.checked[state.selected_idx] = !state.checked[state.selected_idx];
             }
         }
@@ -2061,7 +2187,9 @@ impl GitLogTab {
                             .color(palette.muted),
                     );
                     if ui.small_button("Select All").clicked() {
-                        state.checked.fill(true);
+                        for (checked, item) in state.checked.iter_mut().zip(state.files.iter()) {
+                            *checked = is_dirty_item_injectable(&self.repo_root, item);
+                        }
                     }
                     if ui.small_button("Select None").clicked() {
                         state.checked.fill(false);
@@ -2074,8 +2202,23 @@ impl GitLogTab {
                     .show(ui, |ui| {
                         for (idx, item) in state.files.iter().enumerate() {
                             let is_sel = idx == state.selected_idx;
+                            let can_inject = is_dirty_item_injectable(&self.repo_root, item);
+                            if !can_inject {
+                                state.checked[idx] = false;
+                            }
                             let row_resp = ui.horizontal(|ui| {
-                                ui.checkbox(&mut state.checked[idx], "");
+                                let cb = ui.add_enabled(
+                                    can_inject,
+                                    egui::Checkbox::without_text(&mut state.checked[idx]),
+                                );
+                                if cb.changed() {
+                                    state.selected_idx = idx;
+                                }
+                                if !can_inject {
+                                    cb.on_disabled_hover_text(
+                                        "Cannot inject conflicted entries, staged changes deleted on disk, or index-only deletions where an untracked file exists on disk.",
+                                    );
+                                }
                                 let badge_color = if item.is_untracked {
                                     palette.status_added
                                 } else if item.status_xy.contains('D') {
@@ -2734,17 +2877,28 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // Invalid UTF-8 reports ReadError once and does not spam on subsequent polls.
+        // Invalid UTF-8 reports ReadError once and does not spam on subsequent polls,
+        // while preserving the latched error message for Apply until valid UTF-8 is saved.
         std::fs::write(&recreated_path, [0xff_u8, 0xfe, 0xfd]).unwrap();
         assert_eq!(
             state.sync_from_external_file(true),
             ExternalSyncOutcome::ReadError
         );
         assert!(state.notice.as_ref().is_some_and(|(_, is_err)| *is_err));
+        assert!(state.external_read_error().is_some());
+        state.clear_error_notice();
+        assert!(state.notice.is_none());
         assert_eq!(
             state.sync_from_external_file(true),
             ExternalSyncOutcome::Unchanged
         );
+        assert!(state.external_read_error().is_some());
+        std::fs::write(&recreated_path, "Recovered message\n").unwrap();
+        assert_eq!(
+            state.sync_from_external_file(true),
+            ExternalSyncOutcome::Reloaded
+        );
+        assert!(state.external_read_error().is_none());
 
         // Dropping the modal state removes the temporary file.
         drop(state);
@@ -3542,5 +3696,88 @@ mod tests {
             tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
         });
         assert!(tab.mutation_modal.is_none());
+    }
+
+    #[test]
+    fn failed_amend_restores_user_draft_when_mutation_dialog_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        let editor_cfg = AmendEditorConfig {
+            font_size: 13.0,
+            font_generation: 0,
+            view_opts: EditorViewOptions::default(),
+            wrap_to_window: true,
+        };
+        let ext_cfg = noop_external_editor();
+        let mut tab = GitLogTab::new(&ctx, 77, dir.path().to_path_buf(), None);
+        tab.load_handle = None;
+
+        tab.open_test_amend_modal(false);
+        tab.amend_modal
+            .as_mut()
+            .unwrap()
+            .editor
+            .replace_content("Carefully written multi-paragraph draft\n\nBody text\n");
+
+        // Trigger Apply via Ctrl+Enter against an uninitialized repo so `git commit --amend` fails.
+        let ctrl_enter = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(ctrl_enter, |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(tab.amend_modal.is_none());
+        assert!(tab.mutation_modal.is_some());
+        assert!(
+            tab.has_unsaved_changes(),
+            "stashed amend draft must still count as unsaved while mutation runs or awaits dismissal"
+        );
+
+        // Wait for the background amend worker to report failure.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tab.is_mutating() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                tab.poll_mutation(ctx);
+            });
+        }
+        assert!(!tab.is_mutating());
+        assert!(matches!(
+            tab.mutation_modal.as_ref().unwrap().status,
+            MutationStatus::Failed(_)
+        ));
+
+        // Dismissing the failure log with Escape restores `AmendModalState` with the user's draft intact.
+        let esc = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc, |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(tab.mutation_modal.is_none());
+        let restored = tab
+            .amend_modal
+            .as_ref()
+            .expect("closing failed mutation dialog must restore AmendModalState");
+        assert_eq!(
+            restored.editor.buf.rope().to_string(),
+            "Carefully written multi-paragraph draft\n\nBody text\n"
+        );
+        assert!(restored.notice.as_ref().is_some_and(|(_, is_err)| *is_err));
     }
 }
