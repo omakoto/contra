@@ -1312,15 +1312,21 @@ fn normalize_canonical_path(path: PathBuf) -> PathBuf {
     path
 }
 
+const GIT_PATH_OVERRIDE_ENVS: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"];
+
+fn has_git_path_override_env() -> bool {
+    GIT_PATH_OVERRIDE_ENVS
+        .iter()
+        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+}
+
 /// Fast pure-Rust repository root lookup that walks ancestors for a `.git`
 /// directory or gitfile without spawning a `git` subprocess. Returns `None`
 /// when Git path overrides (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_CEILING_DIRECTORIES`)
 /// are active, when `path` is inside `.git`, or when no `.git` marker is found.
 pub fn find_repo_root_fast(path: &Path) -> Option<PathBuf> {
-    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"] {
-        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
-            return None;
-        }
+    if has_git_path_override_env() {
+        return None;
     }
     let dir = if path.is_dir() {
         path
@@ -1344,10 +1350,7 @@ pub fn find_repo_root_fast(path: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn find_repo_root(path: &Path) -> Result<PathBuf, String> {
-    if let Some(root) = find_repo_root_fast(path) {
-        return Ok(root);
-    }
+fn find_repo_root_via_git(path: &Path) -> Result<PathBuf, String> {
     let dir = if path.is_dir() {
         path
     } else {
@@ -1369,6 +1372,28 @@ pub fn find_repo_root(path: &Path) -> Result<PathBuf, String> {
     }
     let raw = trim_trailing_newlines(&output.stdout);
     Ok(bytes_to_path_buf(raw))
+}
+
+/// Returns `Some(repo_root)` when `path` exists inside a Git working tree, or `None`
+/// otherwise. Avoids spawning `git` outside repositories unless Git path
+/// environment overrides (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_CEILING_DIRECTORIES`)
+/// are active.
+pub fn try_find_repo_root(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    if has_git_path_override_env() {
+        find_repo_root_via_git(path).ok()
+    } else {
+        find_repo_root_fast(path)
+    }
+}
+
+pub fn find_repo_root(path: &Path) -> Result<PathBuf, String> {
+    if let Some(root) = find_repo_root_fast(path) {
+        return Ok(root);
+    }
+    find_repo_root_via_git(path)
 }
 
 pub fn repo_relative_path(repo_root: &Path, file_path: &Path) -> Result<PathBuf, String> {

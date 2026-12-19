@@ -329,7 +329,7 @@ pub fn scroll_row_into_view(
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "contra", version, about = "Fast Rust visual diff and merge tool")]
+#[command(name = "contra", version, about = "Visual diff and merge tool")]
 struct Cli {
     /// Custom pane label (repeatable, matched positionally to input paths).
     #[arg(short = 'L', long = "label", value_name = "LABEL")]
@@ -342,10 +342,6 @@ struct Cli {
     /// Open a native Git diff view (remaining arguments are passed to `git diff`, optionally after `--`).
     #[arg(long = "git-diff")]
     git_diff: bool,
-
-    /// Open a Git commit log view instead of the regular repository status view.
-    #[arg(long = "git-log")]
-    git_log: bool,
 
     /// With `--git-diff`, also include untracked files when comparing against the working tree.
     #[arg(long = "include-untracked")]
@@ -363,22 +359,9 @@ struct Cli {
     #[arg(short = 'C', long = "repo", value_name = "DIR")]
     repo: Option<PathBuf>,
 
-    /// Zero paths (launcher), 1 file/folder (Git diff/status), 2 files/folders, or 3 files.
+    /// Zero paths (Git log in a repo, else launcher), 1 dir (Git log), 1 file (Git diff vs. HEAD), 2 files/folders, or 3 files.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
-}
-
-/// Checks whether raw CLI arguments contain `--git-log` before `--`.
-fn has_git_log_flag(args: &[OsString]) -> bool {
-    for arg in args.iter().skip(1) {
-        if arg == "--" {
-            break;
-        }
-        if arg == "--git-log" {
-            return true;
-        }
-    }
-    false
 }
 
 /// Checks whether raw CLI arguments invoke `--git-diff` (without an early help/version flag).
@@ -789,10 +772,6 @@ fn build_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     let target = if is_git_diff_invocation(&raw_args) {
-        if has_git_log_flag(&raw_args) {
-            eprintln!("contra: --git-log cannot be combined with --git-diff.");
-            return ExitCode::from(2);
-        }
         match parse_git_diff_cli_spec(&raw_args) {
             Ok(spec) => LaunchTarget::GitDiffDeferred(spec),
             Err(err) => {
@@ -810,16 +789,7 @@ fn main() -> ExitCode {
             eprintln!("contra: --include-untracked, --all-submodules, --no-rename-detection, and -C/--repo require --git-diff.");
             return ExitCode::from(2);
         }
-        let result = if cli.git_log {
-            if !cli.labels.is_empty() || cli.output.is_some() {
-                eprintln!("contra: -L/--label and -o/--output cannot be combined with --git-log.");
-                return ExitCode::from(2);
-            }
-            LaunchTarget::from_git_log_cli(cli.paths)
-        } else {
-            LaunchTarget::from_cli(cli.paths, cli.labels, cli.output)
-        };
-        match result {
+        match LaunchTarget::from_cli(cli.paths, cli.labels, cli.output) {
             Ok(target) => target,
             Err(err) => {
                 eprintln!("contra: {err}");
@@ -1450,5 +1420,10 @@ mod tests {
                 .any(|(k, v)| k == "LIBGL_ALWAYS_SOFTWARE" && v.is_none()),
             "contra-injected LIBGL_ALWAYS_SOFTWARE must be removed from child commands"
         );
+    }
+
+    #[test]
+    fn cli_rejects_removed_git_log_flag() {
+        assert!(Cli::try_parse_from(["contra", "--git-log"]).is_err());
     }
 }

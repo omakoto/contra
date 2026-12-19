@@ -22,7 +22,7 @@ use crate::git_log::{spawn_git_log_stream, GitLogStreamHandle};
 use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
 use crate::git_vcs::{
     find_repo_root, git_blob_spec, repo_relative_path, spawn_deferred_git_diff_scan,
-    spawn_git_scan_with_notifier, GitDiffCliSpec, GitDiffRequest, GitEntry, GitScanResult, GitSide,
+    try_find_repo_root, GitDiffCliSpec, GitDiffRequest, GitEntry, GitScanResult, GitSide,
     GitStatusKind,
 };
 use crate::settings::{
@@ -33,6 +33,9 @@ use crate::syntax::FiletypeMappingRule;
 use crate::theme::{DiffColorStrength, Palette, ThemeId};
 use crate::vcs_view::{GitOpenAction, GitVcsTab};
 use crate::normalize_path;
+
+#[cfg(test)]
+use crate::git_vcs::spawn_git_scan_with_notifier;
 
 #[derive(Clone, Debug)]
 pub enum LaunchTarget {
@@ -46,7 +49,6 @@ pub enum LaunchTarget {
         left: PathBuf,
         right: PathBuf,
     },
-    GitRepo(PathBuf),
     GitLog {
         repo_root: PathBuf,
         subdir: Option<PathBuf>,
@@ -153,15 +155,6 @@ impl StartupPrefetch {
                 );
                 PrefetchedTargetWork::DirScan { options, handle }
             }
-            LaunchTarget::GitRepo(root) => {
-                let request = GitDiffRequest::status(root.clone());
-                let rx = spawn_git_scan_with_notifier(notifier.clone(), request.clone());
-                PrefetchedTargetWork::GitScan {
-                    request,
-                    pending_cli: None,
-                    rx,
-                }
-            }
             LaunchTarget::GitLog { repo_root, subdir } => {
                 let handle =
                     spawn_git_log_stream(notifier.clone(), repo_root.clone(), subdir.clone());
@@ -204,20 +197,74 @@ impl LaunchTarget {
         labels: Vec<String>,
         output: Option<PathBuf>,
     ) -> Result<Self, String> {
+        let cwd = std::env::current_dir().ok();
+        Self::from_cli_with_cwd(paths, labels, output, cwd.as_deref())
+    }
+
+    /// Opens the Git commit log for an existing directory inside a Git repository,
+    /// scoping commits to the directory when it is a subdirectory of the repo root.
+    fn git_log_for_dir(dir: &Path) -> Result<Self, String> {
+        if dir.as_os_str().is_empty() {
+            return Err("Repository path must not be empty.".into());
+        }
+        if !dir.exists() {
+            return Err(format!("Path does not exist: {}", dir.display()));
+        }
+        if !dir.is_dir() {
+            return Err(format!(
+                "Git log requires a Git repository directory: {}",
+                dir.display()
+            ));
+        }
+        let repo_root = find_repo_root(dir)?;
+        let canon_target = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let subdir = repo_relative_path(&repo_root, &canon_target)
+            .ok()
+            .filter(|rel| !rel.as_os_str().is_empty() && rel != Path::new("."));
+        Ok(Self::GitLog { repo_root, subdir })
+    }
+
+    fn reject_file_diff_options(labels: &[String], output: Option<&PathBuf>) -> Result<(), String> {
+        if !labels.is_empty() || output.is_some() {
+            return Err("-L/--label and -o/--output require file paths.".into());
+        }
+        Ok(())
+    }
+
+    /// Resolves CLI paths into a `LaunchTarget`, using `cwd` to detect whether a
+    /// zero-argument invocation should open the Git commit log for the enclosing
+    /// repository root or fall back to the empty launcher.
+    pub fn from_cli_with_cwd(
+        paths: Vec<PathBuf>,
+        labels: Vec<String>,
+        output: Option<PathBuf>,
+        cwd: Option<&Path>,
+    ) -> Result<Self, String> {
         if paths.iter().any(|p| p.as_os_str().is_empty()) {
             return Err("File and folder paths must not be empty.".into());
         }
         match paths.len() {
-            0 => Ok(Self::Empty),
+            0 => {
+                Self::reject_file_diff_options(&labels, output.as_ref())?;
+                if let Some(repo_root) = cwd.and_then(try_find_repo_root) {
+                    Ok(Self::GitLog {
+                        repo_root,
+                        subdir: None,
+                    })
+                } else {
+                    Ok(Self::Empty)
+                }
+            }
             1 => {
                 let p = paths.into_iter().next().unwrap();
                 if !p.exists() {
                     return Err(format!("Path does not exist: {}", p.display()));
                 }
-                let repo_root = find_repo_root(&p)?;
                 if p.is_dir() {
-                    Ok(Self::GitRepo(repo_root))
+                    Self::reject_file_diff_options(&labels, output.as_ref())?;
+                    Self::git_log_for_dir(&p)
                 } else {
+                    let repo_root = find_repo_root(&p)?;
                     let rel_path = repo_relative_path(&repo_root, &p)?;
                     Ok(Self::GitFile {
                         repo_root,
@@ -257,38 +304,6 @@ impl LaunchTarget {
         }
     }
 
-    pub fn from_git_log_cli(paths: Vec<PathBuf>) -> Result<Self, String> {
-        if paths.iter().any(|p| p.as_os_str().is_empty()) {
-            return Err("Repository path must not be empty.".into());
-        }
-        let target_dir = match paths.len() {
-            0 => std::env::current_dir()
-                .map_err(|err| format!("Failed to determine cwd: {err}"))?,
-            1 => {
-                let p = paths.into_iter().next().unwrap();
-                if !p.exists() {
-                    return Err(format!("Path does not exist: {}", p.display()));
-                }
-                if !p.is_dir() {
-                    return Err(format!(
-                        "--git-log requires a Git repository directory: {}",
-                        p.display()
-                    ));
-                }
-                p
-            }
-            _ => return Err("--git-log accepts at most one directory path.".into()),
-        };
-        let repo_root = find_repo_root(&target_dir)?;
-        let canon_target = target_dir
-            .canonicalize()
-            .unwrap_or_else(|_| target_dir.clone());
-        let subdir = repo_relative_path(&repo_root, &canon_target)
-            .ok()
-            .filter(|rel| !rel.as_os_str().is_empty() && rel != Path::new("."));
-        Ok(Self::GitLog { repo_root, subdir })
-    }
-
     pub fn window_title(&self) -> String {
         let cwd = std::env::current_dir().ok();
         let home = home_dir();
@@ -303,8 +318,7 @@ impl LaunchTarget {
                 let norm = [normalize_path(left, cwd), normalize_path(right, cwd)];
                 common_parent_of_dirs(&norm)
             }
-            Self::GitRepo(root)
-            | Self::GitLog {
+            Self::GitLog {
                 repo_root: root, ..
             }
             | Self::GitFile {
@@ -1003,11 +1017,6 @@ impl ContraApp {
                     &self.settings.file_filters,
                 );
                 self.push_tab(id, Tab::DirDiff(Box::new(tab)), window_title, true);
-            }
-            (LaunchTarget::GitRepo(root), _) => {
-                let req = GitDiffRequest::status(root);
-                let tab = GitVcsTab::new(ctx, id, req, &self.settings.git_vcs);
-                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
             }
             (LaunchTarget::GitLog { repo_root, subdir }, _) => {
                 let tab = GitLogTab::new(ctx, id, repo_root, subdir);
@@ -2126,7 +2135,7 @@ fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter: bool) -> O
                         LauncherMode::TwoWayDir,
                         "Directory Diff",
                     );
-                    ui.selectable_value(&mut state.mode, LauncherMode::GitRepo, "Git Repository");
+                    ui.selectable_value(&mut state.mode, LauncherMode::GitRepo, "Git Log");
                 });
                 ui.add_space(12.0);
 
@@ -2184,12 +2193,16 @@ fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter: bool) -> O
                             }
                         }
                         LauncherMode::GitRepo => {
-                            let p = if state.path_a.trim().is_empty() {
-                                PathBuf::from(".")
+                            if state.path_a.trim().is_empty() {
+                                find_repo_root(Path::new(".")).map(|repo_root| {
+                                    LaunchTarget::GitLog {
+                                        repo_root,
+                                        subdir: None,
+                                    }
+                                })
                             } else {
-                                trimmed(&state.path_a)
-                            };
-                            LaunchTarget::from_cli(vec![p], vec![], None)
+                                LaunchTarget::git_log_for_dir(&trimmed(&state.path_a))
+                            }
                         }
                     };
                     match result {
@@ -2957,8 +2970,19 @@ mod tests {
             "contra"
         );
         assert_eq!(
-            LaunchTarget::GitRepo(PathBuf::from("/home/omakoto/src/meldrs"))
-                .window_title_with_env(Some(cwd), Some(home)),
+            LaunchTarget::GitLog {
+                repo_root: PathBuf::from("/home/omakoto/src/meldrs"),
+                subdir: None,
+            }
+            .window_title_with_env(Some(cwd), Some(home)),
+            "contra [~/src/meldrs]"
+        );
+        assert_eq!(
+            LaunchTarget::GitLog {
+                repo_root: PathBuf::from("/home/omakoto/src/meldrs"),
+                subdir: Some(PathBuf::from("src")),
+            }
+            .window_title_with_env(Some(cwd), Some(home)),
             "contra [~/src/meldrs]"
         );
         assert_eq!(
@@ -4096,7 +4120,7 @@ mod tests {
     }
 
     #[test]
-    fn from_git_log_cli_preserves_subdir_for_dot_and_relative_paths() {
+    fn from_cli_defaults_to_git_log_for_repo_cwd_and_dirs_while_preserving_file_and_multi_path_diffs() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let st = std::process::Command::new("git")
@@ -4105,30 +4129,173 @@ mod tests {
             .status()
             .unwrap();
         assert!(st.success());
-        let subdir = root.join("src").join("nested");
-        std::fs::create_dir_all(&subdir).unwrap();
-
-        let dot_path = subdir.join(".");
-        let target = LaunchTarget::from_git_log_cli(vec![dot_path]).unwrap();
-        match target {
-            LaunchTarget::GitLog {
-                subdir: Some(rel), ..
-            } => assert_eq!(rel, PathBuf::from("src/nested")),
-            other => panic!("expected GitLog with subdir src/nested, got {other:?}"),
-        }
-
-        let rel_parent = subdir.join("..").join("nested");
-        let target2 = LaunchTarget::from_git_log_cli(vec![rel_parent]).unwrap();
-        match target2 {
-            LaunchTarget::GitLog {
-                subdir: Some(rel), ..
-            } => assert_eq!(rel, PathBuf::from("src/nested")),
-            other => panic!("expected GitLog with subdir src/nested, got {other:?}"),
-        }
-
-        // Also test `repo_relative_path` directly with a `.` path from inside `subdir`
-        // (matching `contra --git-log .` without changing process cwd).
         let canon_root = root.canonicalize().unwrap();
+        let subdir = root.join("src").join("nested");
+        let other_dir = root.join("other");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let file_a = subdir.join("a.rs");
+        let file_b = subdir.join("b.rs");
+        let file_c = subdir.join("c.rs");
+        std::fs::write(&file_a, "a\n").unwrap();
+        std::fs::write(&file_b, "b\n").unwrap();
+        std::fs::write(&file_c, "c\n").unwrap();
+
+        let non_repo = tempfile::tempdir().unwrap();
+
+        // 0 args outside a git repo (and inside `.git`) falls back to the empty launcher,
+        // while `-L`/`-o` without file paths is rejected regardless of cwd.
+        assert!(matches!(
+            LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(non_repo.path())).unwrap(),
+            LaunchTarget::Empty
+        ));
+        assert!(matches!(
+            LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(&root.join(".git"))).unwrap(),
+            LaunchTarget::Empty
+        ));
+        assert!(LaunchTarget::from_cli_with_cwd(
+            vec![],
+            vec!["L".into()],
+            None,
+            Some(non_repo.path()),
+        )
+        .is_err());
+        assert!(LaunchTarget::from_cli_with_cwd(
+            vec![],
+            vec![],
+            Some(file_a.clone()),
+            Some(non_repo.path()),
+        )
+        .is_err());
+
+        // 0 args inside a git repo (including nested subdirectories) opens Git log at repo root.
+        match LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(root)).unwrap() {
+            LaunchTarget::GitLog { repo_root, subdir } => {
+                assert_eq!(repo_root, canon_root);
+                assert_eq!(subdir, None);
+            }
+            other => panic!("expected GitLog at repo root, got {other:?}"),
+        }
+        match LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(&subdir)).unwrap() {
+            LaunchTarget::GitLog { repo_root, subdir } => {
+                assert_eq!(repo_root, canon_root);
+                assert_eq!(subdir, None);
+            }
+            other => panic!("expected 0-arg GitLog to target repo root, got {other:?}"),
+        }
+        assert!(
+            LaunchTarget::from_cli_with_cwd(vec![], vec!["L".into()], None, Some(&subdir)).is_err()
+        );
+        assert!(
+            LaunchTarget::from_cli_with_cwd(vec![], vec![], Some(file_a.clone()), Some(&subdir))
+                .is_err()
+        );
+
+        // 1 directory arg opens Git log scoped to that directory (repo root -> None, subdir -> Some).
+        match LaunchTarget::from_cli_with_cwd(vec![root.to_path_buf()], vec![], None, None).unwrap()
+        {
+            LaunchTarget::GitLog { repo_root, subdir } => {
+                assert_eq!(repo_root, canon_root);
+                assert_eq!(subdir, None);
+            }
+            other => panic!("expected GitLog at repo root, got {other:?}"),
+        }
+        let dot_path = subdir.join(".");
+        match LaunchTarget::from_cli_with_cwd(vec![dot_path], vec![], None, None).unwrap() {
+            LaunchTarget::GitLog {
+                repo_root,
+                subdir: Some(rel),
+            } => {
+                assert_eq!(repo_root, canon_root);
+                assert_eq!(rel, PathBuf::from("src/nested"));
+            }
+            other => panic!("expected GitLog with subdir src/nested, got {other:?}"),
+        }
+        let rel_parent = subdir.join("..").join("nested");
+        match LaunchTarget::from_cli_with_cwd(vec![rel_parent], vec![], None, None).unwrap() {
+            LaunchTarget::GitLog {
+                repo_root,
+                subdir: Some(rel),
+            } => {
+                assert_eq!(repo_root, canon_root);
+                assert_eq!(rel, PathBuf::from("src/nested"));
+            }
+            other => panic!("expected GitLog with subdir src/nested, got {other:?}"),
+        }
+        assert!(LaunchTarget::from_cli_with_cwd(
+            vec![subdir.clone()],
+            vec!["L".into()],
+            None,
+            None,
+        )
+        .is_err());
+        assert!(LaunchTarget::from_cli_with_cwd(
+            vec![non_repo.path().to_path_buf()],
+            vec![],
+            None,
+            None,
+        )
+        .is_err());
+
+        // 1 file arg inside a git repo opens a HEAD vs. working-tree file diff.
+        match LaunchTarget::from_cli_with_cwd(
+            vec![file_a.clone()],
+            vec!["Worktree".into()],
+            None,
+            None,
+        )
+        .unwrap()
+        {
+            LaunchTarget::GitFile {
+                repo_root,
+                rel_path,
+                abs_path,
+                label,
+            } => {
+                assert_eq!(repo_root, canon_root);
+                assert_eq!(rel_path, PathBuf::from("src/nested/a.rs"));
+                assert_eq!(abs_path, file_a);
+                assert_eq!(label.as_deref(), Some("Worktree"));
+            }
+            other => panic!("expected GitFile for single file arg, got {other:?}"),
+        }
+
+        // Direct Git Log helper rejects non-directory paths.
+        assert!(LaunchTarget::git_log_for_dir(&file_a).is_err());
+
+        // 2-way and 3-way paths inside a git repo remain direct file/directory comparisons.
+        assert!(matches!(
+            LaunchTarget::from_cli_with_cwd(
+                vec![file_a.clone(), file_b.clone()],
+                vec!["a".into(), "b".into()],
+                None,
+                Some(&subdir),
+            )
+            .unwrap(),
+            LaunchTarget::Files { paths, .. } if paths.len() == 2
+        ));
+        assert!(matches!(
+            LaunchTarget::from_cli_with_cwd(
+                vec![subdir.clone(), other_dir.clone()],
+                vec![],
+                None,
+                Some(&subdir),
+            )
+            .unwrap(),
+            LaunchTarget::Dirs { .. }
+        ));
+        assert!(matches!(
+            LaunchTarget::from_cli_with_cwd(
+                vec![file_a.clone(), file_b.clone(), file_c.clone()],
+                vec!["L".into(), "B".into(), "R".into()],
+                Some(file_b.clone()),
+                Some(&subdir),
+            )
+            .unwrap(),
+            LaunchTarget::Files { paths, .. } if paths.len() == 3
+        ));
+
+        // Also verify `repo_relative_path` directly with a canonicalized subdir path.
         let canon_sub = subdir.canonicalize().unwrap();
         assert_eq!(
             repo_relative_path(&canon_root, &canon_sub).unwrap(),
