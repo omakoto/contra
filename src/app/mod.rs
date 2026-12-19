@@ -1,0 +1,1800 @@
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+
+use eframe::egui::{
+    self, Align, Button, CentralPanel, Key, Layout, Modifiers, RichText, TopBottomPanel, Window,
+};
+
+use crate::diff_view::{DiffAppearance, FileDiffTab, PaneSource, PaneSpec, PrefetchedFileLoad};
+use crate::dir_view::{DirDiffTab, DirOpenAction};
+use crate::editor_pane::EditorViewOptions;
+use crate::filters::{
+    active_file_filter_patterns, active_text_filter_patterns, FileFilterRule, TextFilterRule,
+};
+use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState, StartupFontLoad};
+use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
+use crate::git_vcs::spawn_deferred_git_diff_scan;
+use crate::settings::{
+    sanitize_ui_zoom, DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings,
+    DEFAULT_UI_ZOOM, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
+};
+use crate::settings_view::{SettingsDialog, SettingsDialogStatus};
+use crate::syntax::FiletypeMappingRule;
+use crate::theme::{DiffColorStrength, Palette, ThemeId};
+use crate::vcs_view::{GitOpenAction, GitVcsTab};
+
+mod launch;
+mod launcher;
+mod titlebar;
+
+#[cfg(test)]
+mod tests;
+
+pub use launch::{LaunchTarget, StartupPrefetch};
+use launch::{
+    build_file_pane_specs, build_git_file_pane_specs, git_entry_specs, window_title_for_dir,
+    window_title_for_files, PrefetchedTargetWork,
+};
+use launcher::{show_launcher, LauncherState};
+use titlebar::{
+    paint_titlebar_control_button, resize_cursor_icon, window_resize_direction, TitlebarControl,
+    TITLEBAR_BUTTON_WIDTH, TITLEBAR_MIN_HEIGHT, TITLEBAR_RESIZE_INSET, WINDOW_RESIZE_EDGE_MARGIN,
+};
+
+struct TabEntry {
+    id: u64,
+    kind: Tab,
+    window_title: String,
+    /// When `true`, `window_title` is pinned to a Git repository root and is not
+    /// recomputed from individual pane paths after Save As.
+    fixed_window_title: bool,
+}
+
+enum Tab {
+    Launcher(LauncherState),
+    FileDiff(Box<FileDiffTab>),
+    DirDiff(Box<DirDiffTab>),
+    GitVcs(Box<GitVcsTab>),
+    GitLog(Box<GitLogTab>),
+}
+
+impl Tab {
+    fn title(&self) -> String {
+        match self {
+            Self::Launcher(_) => "New Comparison".into(),
+            Self::FileDiff(tab) => tab.title(),
+            Self::DirDiff(tab) => tab.title().to_owned(),
+            Self::GitVcs(tab) => tab.title().to_owned(),
+            Self::GitLog(tab) => tab.title().to_owned(),
+        }
+    }
+
+    fn has_unsaved(&self) -> bool {
+        self.has_unsaved_file_edits() || self.has_unsaved_amend_draft()
+    }
+
+    fn has_unsaved_file_edits(&self) -> bool {
+        matches!(self, Self::FileDiff(tab) if tab.has_unsaved_changes())
+    }
+
+    fn has_unsaved_amend_draft(&self) -> bool {
+        matches!(self, Self::GitLog(tab) if tab.has_unsaved_changes())
+    }
+
+    fn has_active_mutation(&self) -> bool {
+        match self {
+            Self::DirDiff(tab) => tab.is_mutating(),
+            Self::GitLog(tab) => tab.is_mutating(),
+            Self::GitVcs(tab) => tab.is_mutating(),
+            _ => false,
+        }
+    }
+
+    fn notify_close_blocked_by_mutation(&mut self) {
+        match self {
+            Self::DirDiff(tab) => tab.notify_close_blocked_by_mutation(),
+            Self::GitLog(tab) => tab.notify_close_blocked_by_mutation(),
+            Self::GitVcs(tab) => tab.notify_close_blocked_by_mutation(),
+            _ => {}
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct PrefsSnapshot {
+    theme: ThemeId,
+    diff_color_strength: DiffColorStrength,
+    font_family: Option<String>,
+    font_size_bits: u32,
+    tree_font_family: Option<String>,
+    tree_font_size_bits: u32,
+    ui_font_family: Option<String>,
+    ui_font_size_bits: u32,
+    wrap_lines: bool,
+    wrap_to_window: bool,
+    wrap_width: usize,
+    show_line_numbers: bool,
+    tab_width: usize,
+    insert_spaces_for_tabs: bool,
+    highlight_current_line: bool,
+    syntax_highlight: bool,
+    show_whitespace: bool,
+    use_default_system_editor: bool,
+    external_editor_command: String,
+    file_filters: Vec<FileFilterRule>,
+    trim_blank_lines: bool,
+    text_filters: Vec<TextFilterRule>,
+    filetype_mappings: Vec<FiletypeMappingRule>,
+    file_diff: FileDiffSettings,
+    dir_diff: DirDiffSettings,
+    git_vcs: GitVcsSettings,
+    ui_zoom_bits: u32,
+    git_log_preview_height_bits: u32,
+}
+
+pub(super) const BASE_WINDOW_TITLE: &str = "contra";
+const USER_ZOOM_STEP: f32 = 0.1;
+
+pub struct ContraApp {
+    next_id: u64,
+    tabs: Vec<TabEntry>,
+    active: usize,
+    settings: Settings,
+    saved_settings: Settings,
+    applied_file_filter_patterns: Vec<String>,
+    applied_text_filter_patterns: Vec<String>,
+    applied_trim_blank_lines: bool,
+    applied_filetype_mappings: Vec<FiletypeMappingRule>,
+    settings_read_only: bool,
+    settings_dialog: SettingsDialog,
+    font_catalog: FontCatalogState,
+    font_state: FontState,
+    startup_fonts_rx: Option<Receiver<StartupFontLoad>>,
+    font_generation: u64,
+    base_scale: f32,
+    last_zoom_factor: f32,
+    prefs_dirty: bool,
+    window_size_dirty: bool,
+    pending_close_id: Option<u64>,
+    pending_quit: bool,
+    allow_close: bool,
+    is_fullscreen: bool,
+    is_maximized: bool,
+    custom_titlebar: bool,
+    last_window_title: String,
+    has_presented_first_frame: bool,
+}
+
+impl ContraApp {
+    #[cfg(test)]
+    pub fn new(
+        ctx: &egui::Context,
+        initial: LaunchTarget,
+        loaded: LoadedSettings,
+        base_scale: f32,
+    ) -> Self {
+        Self::new_with_prefetch(ctx, initial, loaded, base_scale, StartupPrefetch::empty())
+    }
+
+    pub fn new_with_prefetch(
+        ctx: &egui::Context,
+        initial: LaunchTarget,
+        loaded: LoadedSettings,
+        base_scale: f32,
+        prefetch: StartupPrefetch,
+    ) -> Self {
+        prefetch.notifier.attach(ctx.clone());
+        let base_scale = if base_scale.is_finite() && base_scale > 0.0 {
+            base_scale.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+        } else {
+            1.0
+        };
+        let initial_zoom = effective_zoom(base_scale, sanitize_ui_zoom(loaded.settings.ui_zoom));
+        // Apply the initial DPI baseline and persisted UI zoom directly on Options before Frame 0
+        // so egui-winit computes the initial screen_rect at the right scale without
+        // Context::begin_pass rescaling its default placeholder screen_rect.
+        // Keyboard zoom is handled explicitly below so Ctrl+0 resets to `base_scale`.
+        ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            o.zoom_factor = initial_zoom;
+        });
+        loaded.settings.theme.apply_to_ctx(ctx);
+        apply_ui_font_size(ctx, loaded.settings.ui_font_size);
+        let settings_dialog = SettingsDialog::default();
+        let font_state = FontState::default();
+        font_state.install(ctx);
+        let saved_settings = loaded.settings.clone();
+        let applied_file_filter_patterns: Vec<String> =
+            active_file_filter_patterns(&loaded.settings.file_filters)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        let applied_text_filter_patterns: Vec<String> =
+            active_text_filter_patterns(&loaded.settings.text_filters)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        let applied_trim_blank_lines = loaded.settings.trim_blank_lines;
+        let applied_filetype_mappings = loaded.settings.filetype_mappings.clone();
+        let mut app = Self {
+            next_id: 1,
+            tabs: Vec::new(),
+            active: 0,
+            settings: loaded.settings,
+            saved_settings,
+            applied_file_filter_patterns,
+            applied_text_filter_patterns,
+            applied_trim_blank_lines,
+            applied_filetype_mappings,
+            settings_read_only: loaded.load_failed,
+            settings_dialog,
+            font_catalog: FontCatalogState::default(),
+            font_state,
+            startup_fonts_rx: prefetch.fonts,
+            font_generation: 0,
+            base_scale,
+            last_zoom_factor: initial_zoom,
+            prefs_dirty: false,
+            window_size_dirty: false,
+            pending_close_id: None,
+            pending_quit: false,
+            allow_close: false,
+            is_fullscreen: false,
+            is_maximized: false,
+            custom_titlebar: false,
+            last_window_title: String::new(),
+            has_presented_first_frame: false,
+        };
+        app.poll_startup_fonts(ctx);
+        app.open_target_with_prefetch(ctx, initial, prefetch.work);
+        app.last_window_title = app.active_window_title().to_owned();
+        app
+    }
+
+    pub fn with_custom_titlebar(mut self, enabled: bool) -> Self {
+        self.custom_titlebar = enabled;
+        self
+    }
+
+    fn prefs_snapshot(&self) -> PrefsSnapshot {
+        PrefsSnapshot {
+            theme: self.settings.theme,
+            diff_color_strength: self.settings.diff_color_strength,
+            font_family: self.settings.font_family.clone(),
+            font_size_bits: self.settings.font_size.to_bits(),
+            tree_font_family: self.settings.tree_font_family.clone(),
+            tree_font_size_bits: self.settings.tree_font_size.to_bits(),
+            ui_font_family: self.settings.ui_font_family.clone(),
+            ui_font_size_bits: self.settings.ui_font_size.to_bits(),
+            wrap_lines: self.settings.wrap_lines,
+            wrap_to_window: self.settings.wrap_to_window,
+            wrap_width: self.settings.wrap_width,
+            show_line_numbers: self.settings.show_line_numbers,
+            tab_width: self.settings.tab_width,
+            insert_spaces_for_tabs: self.settings.insert_spaces_for_tabs,
+            highlight_current_line: self.settings.highlight_current_line,
+            syntax_highlight: self.settings.syntax_highlight,
+            show_whitespace: self.settings.show_whitespace,
+            use_default_system_editor: self.settings.use_default_system_editor,
+            external_editor_command: self.settings.external_editor_command.clone(),
+            file_filters: self.settings.file_filters.clone(),
+            trim_blank_lines: self.settings.trim_blank_lines,
+            text_filters: self.settings.text_filters.clone(),
+            filetype_mappings: self.settings.filetype_mappings.clone(),
+            file_diff: self.settings.file_diff,
+            dir_diff: self.settings.dir_diff,
+            git_vcs: self.settings.git_vcs,
+            ui_zoom_bits: self.settings.ui_zoom.to_bits(),
+            git_log_preview_height_bits: self.settings.git_log_preview_height.to_bits(),
+        }
+    }
+
+    fn new_file_diff_tab(
+        &self,
+        ctx: &egui::Context,
+        id: u64,
+        title: String,
+        specs: Vec<PaneSpec>,
+    ) -> FileDiffTab {
+        self.new_file_diff_tab_with_prefetched(ctx, id, title, specs, None)
+    }
+
+    fn new_file_diff_tab_with_prefetched(
+        &self,
+        ctx: &egui::Context,
+        id: u64,
+        title: String,
+        specs: Vec<PaneSpec>,
+        prefetched_load: Option<PrefetchedFileLoad>,
+    ) -> FileDiffTab {
+        FileDiffTab::new_with_prefetched(
+            ctx,
+            id,
+            title,
+            specs,
+            prefetched_load,
+            crate::diff_view::FileDiffConfig {
+                prefs: &self.settings.file_diff,
+                trim_blank_lines: self.settings.trim_blank_lines,
+                text_filters: self.settings.text_filters.clone(),
+                filetype_mappings: &self.settings.filetype_mappings,
+                theme_id: self.settings.theme,
+            },
+        )
+    }
+
+    fn poll_startup_fonts(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.startup_fonts_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(loaded) => {
+                self.startup_fonts_rx = None;
+                let mut changed = false;
+                let mut had_error = false;
+                if let Some(fallback) = loaded.fallback {
+                    self.font_state.set_fallback(Some(fallback));
+                    changed = true;
+                }
+                for (slot, entry) in FontSlot::ALL.into_iter().zip(loaded.slots) {
+                    let Some((requested_family, result)) = entry else {
+                        continue;
+                    };
+                    // Skip applying a startup face if the user already changed this slot.
+                    if self.settings.font_family(slot).as_deref() != Some(requested_family.as_str())
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(face) => {
+                            self.font_state.set_slot_face(slot, Some(face));
+                            self.settings_dialog.set_font_error(slot, None);
+                            changed = true;
+                        }
+                        Err(err) => {
+                            eprintln!("contra: warning: {err}");
+                            self.settings_dialog.set_font_error(slot, Some(err));
+                            had_error = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.font_state.install(ctx);
+                    self.font_generation = self.font_generation.wrapping_add(1);
+                }
+                if changed || had_error {
+                    ctx.request_repaint();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.startup_fonts_rx = None;
+            }
+        }
+    }
+
+    fn sync_font_slot(&mut self, ctx: &egui::Context, slot: FontSlot, previous: &Option<String>) {
+        let current = self.settings.font_family(slot).clone();
+        if current == *previous {
+            return;
+        }
+        match self.font_state.set_slot(
+            ctx,
+            slot,
+            current.as_deref(),
+            self.font_catalog.fonts_for(slot),
+        ) {
+            Ok(()) => {
+                // Re-installing font definitions rebuilds egui's font atlas for every family.
+                self.font_generation = self.font_generation.wrapping_add(1);
+                if slot == FontSlot::Editor {
+                    if let Some(prev_err) = self.settings_dialog.font_error(slot).map(str::to_owned)
+                    {
+                        for entry in &mut self.tabs {
+                            if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                                file_tab.clear_status_message_if(&prev_err);
+                            }
+                        }
+                    }
+                }
+                self.settings_dialog.set_font_error(slot, None);
+            }
+            Err(err) => {
+                *self.settings.font_family_mut(slot) = previous.clone();
+                if slot == FontSlot::Editor {
+                    if let Some(entry) = self.tabs.get_mut(self.active) {
+                        if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                            file_tab.set_status_message(err.clone());
+                        }
+                    }
+                }
+                self.settings_dialog.set_font_error(slot, Some(err));
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn persist_settings(&mut self) {
+        self.prefs_dirty = false;
+        if self.settings_read_only {
+            return;
+        }
+        match self.settings.save_merged(&self.saved_settings) {
+            Ok(()) => {
+                self.saved_settings = self.settings.clone();
+                self.window_size_dirty = false;
+            }
+            Err(err) => eprintln!("contra: warning: {err}"),
+        }
+    }
+
+    fn capture_window_size(&mut self, ctx: &egui::Context) {
+        let zoom = ctx.zoom_factor();
+        // `egui-winit` computes `vp.inner_rect` before `Context::begin_pass` applies a queued
+        // `set_zoom_factor`, so on the transition frame `vp.inner_rect` still reflects the
+        // previous zoom while `ctx.zoom_factor()` is already the new one. Skip capturing on
+        // that frame to avoid recording a mis-scaled window size.
+        if zoom.to_bits() != self.last_zoom_factor.to_bits() {
+            self.last_zoom_factor = zoom;
+            return;
+        }
+        let size = ctx.input(|i| {
+            let vp = i.viewport();
+            // Preserve the normal unmaximized size and avoid Wayland's missing inner_rect
+            // (where inner_position is unsupported) while factoring out UI zoom.
+            if vp.minimized == Some(true)
+                || vp.maximized == Some(true)
+                || vp.fullscreen == Some(true)
+            {
+                return None;
+            }
+            let rect = vp.inner_rect.unwrap_or_else(|| i.screen_rect());
+            Some(rect.size() * zoom)
+        });
+        if let Some(sz) = size {
+            if sz.x.is_finite()
+                && sz.y.is_finite()
+                && sz.x >= MIN_WINDOW_SIZE[0]
+                && sz.y >= MIN_WINDOW_SIZE[1]
+                && ((sz.x - self.settings.window_size[0]).abs() >= 1.0
+                    || (sz.y - self.settings.window_size[1]).abs() >= 1.0)
+            {
+                self.settings.window_size = [sz.x, sz.y];
+                self.window_size_dirty = true;
+            }
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn push_tab(&mut self, id: u64, kind: Tab, window_title: String, fixed_window_title: bool) {
+        self.tabs.push(TabEntry {
+            id,
+            kind,
+            window_title,
+            fixed_window_title,
+        });
+        self.active = self.tabs.len() - 1;
+    }
+
+    fn push_launcher_tab(&mut self) {
+        let id = self.alloc_id();
+        self.push_tab(
+            id,
+            Tab::Launcher(LauncherState::default()),
+            BASE_WINDOW_TITLE.into(),
+            true,
+        );
+    }
+
+    fn active_window_title(&self) -> &str {
+        self.tabs
+            .get(self.active)
+            .map_or(BASE_WINDOW_TITLE, |entry| entry.window_title.as_str())
+    }
+
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let title = self.active_window_title();
+        if title != self.last_window_title {
+            let owned = title.to_owned();
+            self.last_window_title = owned.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(owned));
+            ctx.request_repaint();
+        }
+    }
+
+    fn has_modal_open(&self) -> bool {
+        let tab_modal = self.tabs.get(self.active).is_some_and(|entry| match &entry.kind {
+            Tab::FileDiff(file_tab) => file_tab.has_modal_open(),
+            Tab::DirDiff(dir_tab) => dir_tab.has_modal_open(),
+            Tab::GitVcs(vcs_tab) => vcs_tab.has_modal_open(),
+            Tab::GitLog(log_tab) => log_tab.has_modal_open(),
+            Tab::Launcher(_) => false,
+        });
+        self.pending_close_id.is_some() || self.pending_quit || tab_modal
+    }
+
+    fn open_target(&mut self, ctx: &egui::Context, target: LaunchTarget) {
+        self.open_target_with_prefetch(ctx, target, PrefetchedTargetWork::None);
+    }
+
+    fn open_target_with_prefetch(
+        &mut self,
+        ctx: &egui::Context,
+        target: LaunchTarget,
+        prefetched: PrefetchedTargetWork,
+    ) {
+        let id = self.alloc_id();
+        let window_title = target.window_title();
+        match (target, prefetched) {
+            (
+                LaunchTarget::Files { .. } | LaunchTarget::GitFile { .. },
+                PrefetchedTargetWork::FileLoad {
+                    title,
+                    specs,
+                    load,
+                    fixed_window_title,
+                },
+            ) => {
+                let tab = self.new_file_diff_tab_with_prefetched(ctx, id, title, specs, load);
+                self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, fixed_window_title);
+            }
+            (
+                LaunchTarget::Dirs { left, right },
+                PrefetchedTargetWork::DirScan { options, handle },
+            ) => {
+                let tab = DirDiffTab::new_with_scan(
+                    id,
+                    left,
+                    right,
+                    &self.settings.dir_diff,
+                    options,
+                    handle,
+                );
+                self.push_tab(id, Tab::DirDiff(Box::new(tab)), window_title, true);
+            }
+            (
+                _,
+                PrefetchedTargetWork::GitScan {
+                    request,
+                    pending_cli,
+                    handle,
+                },
+            ) => {
+                let tab = GitVcsTab::new_with_scan(
+                    id,
+                    *request,
+                    pending_cli,
+                    handle,
+                    &self.settings.git_vcs,
+                );
+                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+            }
+            (
+                _,
+                PrefetchedTargetWork::GitLog {
+                    repo_root,
+                    subdir,
+                    handle,
+                },
+            ) => {
+                let tab = GitLogTab::new_with_stream(id, repo_root, subdir, handle);
+                self.push_tab(id, Tab::GitLog(Box::new(tab)), window_title, true);
+            }
+            (LaunchTarget::Empty, _) => {
+                self.push_tab(id, Tab::Launcher(LauncherState::default()), window_title, true)
+            }
+            (
+                LaunchTarget::Files {
+                    paths,
+                    labels,
+                    output,
+                },
+                _,
+            ) => {
+                let (title, specs) = build_file_pane_specs(&paths, &labels, output.as_ref());
+                let tab = self.new_file_diff_tab(ctx, id, title, specs);
+                self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, false);
+            }
+            (LaunchTarget::Dirs { left, right }, _) => {
+                let tab = DirDiffTab::new(
+                    ctx,
+                    id,
+                    left,
+                    right,
+                    &self.settings.dir_diff,
+                    &self.settings.file_filters,
+                );
+                self.push_tab(id, Tab::DirDiff(Box::new(tab)), window_title, true);
+            }
+            (LaunchTarget::GitLog { repo_root, subdir }, _) => {
+                let tab = GitLogTab::new(ctx, id, repo_root, subdir);
+                self.push_tab(id, Tab::GitLog(Box::new(tab)), window_title, true);
+            }
+            #[cfg(test)]
+            (LaunchTarget::GitDiff(request), _) => {
+                let tab = GitVcsTab::new(ctx, id, request, &self.settings.git_vcs);
+                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+            }
+            (LaunchTarget::GitDiffDeferred(spec), _) => {
+                let request = spec.placeholder_request();
+                let handle = spawn_deferred_git_diff_scan(
+                    crate::RepaintNotifier::from_ctx(ctx.clone()),
+                    spec.clone(),
+                );
+                let tab = GitVcsTab::new_with_scan(
+                    id,
+                    request,
+                    Some(spec),
+                    handle,
+                    &self.settings.git_vcs,
+                );
+                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+            }
+            (
+                LaunchTarget::GitFile {
+                    repo_root,
+                    rel_path,
+                    abs_path,
+                    left_label,
+                    right_label,
+                },
+                _,
+            ) => {
+                let (title, specs) = build_git_file_pane_specs(
+                    &repo_root,
+                    &rel_path,
+                    &abs_path,
+                    left_label.as_deref(),
+                    right_label.as_deref(),
+                );
+                let tab = self.new_file_diff_tab(ctx, id, title, specs);
+                self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, true);
+            }
+        }
+    }
+
+    fn open_dir_action(&mut self, ctx: &egui::Context, action: DirOpenAction) {
+        let id = self.alloc_id();
+        let present_paths: Vec<PathBuf> = action
+            .left
+            .iter()
+            .chain(action.right.iter())
+            .cloned()
+            .collect();
+        let window_title = window_title_for_files(&present_paths);
+        let rel = action.rel_path.display().to_string();
+        let make_spec = |opt: Option<PathBuf>, side_tag: &str| -> PaneSpec {
+            match opt {
+                Some(path) => PaneSpec {
+                    label: format!("{side_tag}: {rel}"),
+                    path: Some(path.clone()),
+                    save_path: Some(path.clone()),
+                    source: PaneSource::File(path),
+                    reload_source: None,
+                },
+                None => PaneSpec {
+                    label: format!("{side_tag}: {rel} (absent)"),
+                    path: None,
+                    save_path: None,
+                    source: PaneSource::Empty {
+                        notice: Some("File only exists on the other side.".into()),
+                        read_only: true,
+                    },
+                    reload_source: None,
+                },
+            }
+        };
+        let specs = vec![make_spec(action.left, "L"), make_spec(action.right, "R")];
+        let tab = self.new_file_diff_tab(ctx, id, rel, specs);
+        self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, false);
+    }
+
+    fn open_git_action(&mut self, ctx: &egui::Context, action: GitOpenAction) {
+        let id = self.alloc_id();
+        let GitOpenAction { left, right, entry } = action;
+        let window_title = window_title_for_dir(&entry.repo_root);
+        let title = entry.tree_path.display().to_string();
+        let specs = git_entry_specs(&left, &right, &entry);
+        let tab = self.new_file_diff_tab(ctx, id, title, specs);
+        self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, true);
+    }
+
+    fn open_git_log_diff(&mut self, ctx: &egui::Context, action: GitLogOpenDiff) {
+        let id = self.alloc_id();
+        let window_title = window_title_for_dir(&action.request.repo_root);
+        let tab = GitVcsTab::new(ctx, id, action.request, &self.settings.git_vcs);
+        self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+    }
+
+    fn sync_external_amend_files(&mut self) {
+        for entry in &mut self.tabs {
+            if let Tab::GitLog(log_tab) = &mut entry.kind {
+                log_tab.sync_external_amend_file();
+            }
+        }
+    }
+
+    /// Drains completed background Git mutation channels across all tabs (including
+    /// inactive ones) so finished operations never block tab or window close checks.
+    fn poll_tab_mutations(&mut self, ctx: &egui::Context) {
+        for entry in &mut self.tabs {
+            match &mut entry.kind {
+                Tab::DirDiff(dir_tab) => dir_tab.poll_action(ctx),
+                Tab::GitLog(log_tab) => log_tab.poll_mutation(ctx),
+                Tab::GitVcs(vcs_tab) => vcs_tab.poll_action(ctx),
+                _ => {}
+            }
+        }
+    }
+
+    fn request_close_tab(&mut self, ctx: &egui::Context, index: usize) {
+        if self.allow_close {
+            return;
+        }
+        self.poll_tab_mutations(ctx);
+        if let Some(entry) = self.tabs.get_mut(index) {
+            if entry.kind.has_active_mutation() {
+                entry.kind.notify_close_blocked_by_mutation();
+                self.active = index;
+                ctx.request_repaint();
+                return;
+            }
+            if let Tab::GitLog(log_tab) = &mut entry.kind {
+                log_tab.sync_external_amend_file();
+            }
+        }
+        let Some(entry) = self.tabs.get(index) else {
+            return;
+        };
+        if entry.kind.has_unsaved() {
+            self.pending_close_id = Some(entry.id);
+        } else {
+            self.force_close_tab(ctx, index);
+        }
+    }
+
+    fn focus_active_file_tab(&mut self) {
+        if let Some(entry) = self.tabs.get_mut(self.active) {
+            if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                file_tab.request_focus();
+            }
+        }
+    }
+
+    fn handle_window_shortcuts(&mut self, ctx: &egui::Context) {
+        #[derive(Clone, Copy)]
+        enum WinAction {
+            Quit,
+            NewTab,
+            CloseTab,
+            ToggleFullscreen,
+            ToggleMaximize,
+            OpenShortcuts,
+            StepTab(isize),
+            MoveTab(isize),
+            SelectTab(usize),
+        }
+        const NONE: Modifiers = Modifiers::NONE;
+        const CMD: Modifiers = Modifiers::COMMAND;
+        const ALT: Modifiers = Modifiers::ALT;
+        const CMD_ALT: Modifiers = Modifiers::COMMAND.plus(Modifiers::ALT);
+        const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        const CMD_ALT_SHIFT: Modifiers = Modifiers::COMMAND
+            .plus(Modifiers::ALT)
+            .plus(Modifiers::SHIFT);
+        const BINDINGS: &[(Modifiers, Key, WinAction)] = &[
+            (CMD, Key::Q, WinAction::Quit),
+            (CMD, Key::N, WinAction::NewTab),
+            (CMD, Key::W, WinAction::CloseTab),
+            (NONE, Key::F11, WinAction::ToggleFullscreen),
+            (ALT, Key::X, WinAction::ToggleMaximize),
+            (CMD_SHIFT, Key::Slash, WinAction::OpenShortcuts),
+            (CMD_SHIFT, Key::Questionmark, WinAction::OpenShortcuts),
+            (CMD, Key::Questionmark, WinAction::OpenShortcuts),
+            (CMD_ALT, Key::PageUp, WinAction::StepTab(-1)),
+            (CMD_ALT, Key::PageDown, WinAction::StepTab(1)),
+            (CMD, Key::PageUp, WinAction::StepTab(-1)),
+            (CMD, Key::PageDown, WinAction::StepTab(1)),
+            (CMD_ALT_SHIFT, Key::PageUp, WinAction::MoveTab(-1)),
+            (CMD_ALT_SHIFT, Key::PageDown, WinAction::MoveTab(1)),
+            (CMD_SHIFT, Key::PageUp, WinAction::MoveTab(-1)),
+            (CMD_SHIFT, Key::PageDown, WinAction::MoveTab(1)),
+            (ALT, Key::Num1, WinAction::SelectTab(0)),
+            (ALT, Key::Num2, WinAction::SelectTab(1)),
+            (ALT, Key::Num3, WinAction::SelectTab(2)),
+            (ALT, Key::Num4, WinAction::SelectTab(3)),
+            (ALT, Key::Num5, WinAction::SelectTab(4)),
+            (ALT, Key::Num6, WinAction::SelectTab(5)),
+            (ALT, Key::Num7, WinAction::SelectTab(6)),
+            (ALT, Key::Num8, WinAction::SelectTab(7)),
+            (ALT, Key::Num9, WinAction::SelectTab(8)),
+            (ALT, Key::Num0, WinAction::SelectTab(9)),
+        ];
+        const SETTINGS_OPEN_BINDINGS: &[(Modifiers, Key, WinAction)] = &[
+            (CMD, Key::Q, WinAction::Quit),
+            (NONE, Key::F11, WinAction::ToggleFullscreen),
+            (CMD_SHIFT, Key::Slash, WinAction::OpenShortcuts),
+            (CMD_SHIFT, Key::Questionmark, WinAction::OpenShortcuts),
+            (CMD, Key::Questionmark, WinAction::OpenShortcuts),
+        ];
+        let active_bindings = if self.settings_dialog.open {
+            SETTINGS_OPEN_BINDINGS
+        } else {
+            BINDINGS
+        };
+        let action = ctx.input_mut(|i| crate::consume_exact_binding(i, active_bindings));
+        match action {
+            Some(WinAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(WinAction::NewTab) => {
+                self.push_launcher_tab();
+            }
+            Some(WinAction::CloseTab) => self.request_close_tab(ctx, self.active),
+            Some(WinAction::ToggleFullscreen) => {
+                self.is_fullscreen = !self.is_fullscreen(ctx);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+            }
+            Some(WinAction::ToggleMaximize) => self.toggle_maximize(ctx),
+            Some(WinAction::OpenShortcuts) => {
+                surrender_focus_and_popups(ctx);
+                self.font_catalog.retry_if_failed(ctx);
+                self.settings_dialog.open_shortcuts();
+            }
+            Some(WinAction::StepTab(delta)) if !self.tabs.is_empty() => {
+                let max_idx = self.tabs.len().saturating_sub(1) as isize;
+                let next = (self.active as isize + delta).clamp(0, max_idx) as usize;
+                if next != self.active {
+                    self.active = next;
+                    self.focus_active_file_tab();
+                }
+            }
+            Some(WinAction::MoveTab(delta)) if self.tabs.len() > 1 => {
+                let max_idx = self.tabs.len().saturating_sub(1) as isize;
+                let target = (self.active as isize + delta).clamp(0, max_idx) as usize;
+                if target != self.active {
+                    self.tabs.swap(self.active, target);
+                    self.active = target;
+                    self.focus_active_file_tab();
+                }
+            }
+            Some(WinAction::SelectTab(idx)) if idx < self.tabs.len() && idx != self.active => {
+                self.active = idx;
+                self.focus_active_file_tab();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_zoom_shortcuts(&mut self, ctx: &egui::Context) {
+        #[derive(Clone, Copy)]
+        enum ZoomAction {
+            Reset,
+            In,
+            Out,
+        }
+        const CMD: Modifiers = Modifiers::COMMAND;
+        const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        // Match exact modifiers (excluding Alt) so AltGr+0 / Ctrl+Alt+0 (e.g. `}`
+        // on European layouts) never triggers UI zoom reset.
+        const ZOOM_BINDINGS: &[(Modifiers, Key, ZoomAction)] = &[
+            (CMD, Key::Num0, ZoomAction::Reset),
+            (CMD, Key::Plus, ZoomAction::In),
+            (CMD_SHIFT, Key::Plus, ZoomAction::In),
+            (CMD, Key::Equals, ZoomAction::In),
+            (CMD_SHIFT, Key::Equals, ZoomAction::In),
+            (CMD, Key::Minus, ZoomAction::Out),
+            (CMD_SHIFT, Key::Minus, ZoomAction::Out),
+        ];
+        let current_zoom = sanitize_ui_zoom(self.settings.ui_zoom);
+        let next_user_zoom = ctx
+            .input_mut(|i| crate::consume_exact_binding(i, ZOOM_BINDINGS))
+            .map(|action| match action {
+                ZoomAction::Reset => DEFAULT_UI_ZOOM,
+                ZoomAction::In => step_user_zoom(self.base_scale, current_zoom, USER_ZOOM_STEP),
+                ZoomAction::Out => step_user_zoom(self.base_scale, current_zoom, -USER_ZOOM_STEP),
+            });
+        if let Some(zoom) = next_user_zoom {
+            let effective = effective_zoom(self.base_scale, zoom);
+            ctx.set_zoom_factor(effective);
+            if zoom.to_bits() != self.settings.ui_zoom.to_bits() {
+                self.settings.ui_zoom = zoom;
+                self.prefs_dirty = true;
+            }
+        }
+    }
+
+    fn close_window(&mut self, ctx: &egui::Context) {
+        self.pending_close_id = None;
+        self.pending_quit = false;
+        self.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn force_close_tab(&mut self, ctx: &egui::Context, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            // Closing the last tab exits the application; keep the tab in place
+            // until eframe finishes shutting down so closing frames do not flash
+            // empty or reset the window title.
+            self.close_window(ctx);
+            return;
+        }
+        self.tabs.remove(index);
+        if index < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        self.focus_active_file_tab();
+    }
+
+    fn is_fullscreen(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.viewport().fullscreen)
+            .unwrap_or(self.is_fullscreen)
+    }
+
+    fn is_maximized(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.viewport().maximized)
+            .unwrap_or(self.is_maximized)
+    }
+
+    fn toggle_maximize(&mut self, ctx: &egui::Context) {
+        if self.is_fullscreen(ctx) {
+            self.is_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.is_maximized = true;
+        } else {
+            self.is_maximized = !self.is_maximized(ctx);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+    }
+
+    /// Renders an in-app titlebar when native/winit window decorations are disabled
+    /// (e.g., on WSLg Wayland to avoid Weston 9's `wl_shm_pool.resize` crash).
+    /// Returns the bounding rectangle of the window-control buttons so resize edge
+    /// detection does not steal clicks from the Close/Maximize/Minimize buttons.
+    fn show_custom_title_bar(&mut self, ctx: &egui::Context) -> Option<egui::Rect> {
+        if self.is_fullscreen(ctx) {
+            return None;
+        }
+        let is_maximized = self.is_maximized(ctx);
+        let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let title = self.active_window_title().to_owned();
+        let bar_height = (ctx.style().spacing.interact_size.y + 6.0).max(TITLEBAR_MIN_HEIGHT);
+        let top_inset = if is_maximized {
+            0.0
+        } else {
+            TITLEBAR_RESIZE_INSET
+        };
+        let right_inset = if is_maximized {
+            0.0
+        } else {
+            TITLEBAR_RESIZE_INSET
+        };
+
+        let visuals = ctx.style().visuals.clone();
+        let bar_fill = visuals.panel_fill;
+        let sep_color = visuals.widgets.noninteractive.bg_stroke.color;
+        let title_color = if is_focused {
+            visuals.strong_text_color()
+        } else {
+            visuals.weak_text_color()
+        };
+
+        let mut want_minimize = false;
+        let mut want_toggle_maximize = false;
+        let mut want_close = false;
+        let mut want_start_drag = false;
+        let mut controls_rect = None;
+
+        TopBottomPanel::top("custom_title_bar")
+            .exact_height(bar_height)
+            .frame(
+                egui::Frame::NONE
+                    .fill(bar_fill)
+                    .stroke(egui::Stroke::NONE),
+            )
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                let full_rect = ui.max_rect();
+                ui.painter().hline(
+                    full_rect.x_range(),
+                    full_rect.bottom() - 0.5,
+                    egui::Stroke::new(1.0_f32, sep_color),
+                );
+
+                let controls_w = TITLEBAR_BUTTON_WIDTH * 3.0;
+                let btn_rect = egui::Rect::from_min_max(
+                    egui::pos2(
+                        (full_rect.right() - right_inset - controls_w).max(full_rect.left()),
+                        full_rect.top() + top_inset,
+                    ),
+                    egui::pos2(full_rect.right() - right_inset, full_rect.bottom() - 1.0),
+                );
+                controls_rect = Some(btn_rect);
+
+                // Leave the outer resize margin free on unmaximized windows so dragging
+                // the top/left border starts a compositor resize instead of a window move.
+                let drag_min_x = full_rect.left()
+                    + if is_maximized {
+                        0.0
+                    } else {
+                        WINDOW_RESIZE_EDGE_MARGIN
+                    };
+                let drag_min_y = full_rect.top()
+                    + if is_maximized {
+                        0.0
+                    } else {
+                        WINDOW_RESIZE_EDGE_MARGIN
+                    };
+                let drag_rect = egui::Rect::from_min_max(
+                    egui::pos2(drag_min_x, drag_min_y),
+                    egui::pos2(btn_rect.left().max(drag_min_x), full_rect.bottom() - 1.0),
+                );
+                let drag_resp = ui.interact(
+                    drag_rect,
+                    egui::Id::new("custom_title_bar_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag_resp.double_clicked_by(egui::PointerButton::Primary) {
+                    want_toggle_maximize = true;
+                } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    want_start_drag = true;
+                }
+
+                // Paint app icon and ellipsized window title inside the left portion of the bar.
+                let title_area = egui::Rect::from_min_max(
+                    egui::pos2(full_rect.left() + 8.0, full_rect.top()),
+                    egui::pos2(
+                        (btn_rect.left() - 6.0).max(full_rect.left() + 8.0),
+                        full_rect.bottom() - 1.0,
+                    ),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(title_area), |ui| {
+                    ui.set_clip_rect(title_area.intersect(ui.clip_rect()));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let _ = crate::icon::show_app_icon(ui, 16.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(&title).color(title_color))
+                                .truncate()
+                                .selectable(false),
+                        );
+                    });
+                });
+
+                // Paint Minimize, Maximize/Restore, and Close controls on the right.
+                let btn_h = btn_rect.height().max(1.0);
+                let min_rect = egui::Rect::from_min_size(
+                    btn_rect.min,
+                    egui::vec2(TITLEBAR_BUTTON_WIDTH, btn_h),
+                );
+                let max_rect = egui::Rect::from_min_size(
+                    egui::pos2(min_rect.right(), btn_rect.top()),
+                    egui::vec2(TITLEBAR_BUTTON_WIDTH, btn_h),
+                );
+                let close_rect = egui::Rect::from_min_size(
+                    egui::pos2(max_rect.right(), btn_rect.top()),
+                    egui::vec2(TITLEBAR_BUTTON_WIDTH, btn_h),
+                );
+                if paint_titlebar_control_button(
+                    ui,
+                    min_rect,
+                    TitlebarControl::Minimize,
+                    is_focused,
+                )
+                .clicked()
+                {
+                    want_minimize = true;
+                }
+                if paint_titlebar_control_button(
+                    ui,
+                    max_rect,
+                    TitlebarControl::Maximize {
+                        maximized: is_maximized,
+                    },
+                    is_focused,
+                )
+                .clicked()
+                {
+                    want_toggle_maximize = true;
+                }
+                if paint_titlebar_control_button(
+                    ui,
+                    close_rect,
+                    TitlebarControl::Close,
+                    is_focused,
+                )
+                .clicked()
+                {
+                    want_close = true;
+                }
+            });
+
+        if !self.allow_close {
+            if want_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if want_minimize {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            } else if want_toggle_maximize {
+                self.toggle_maximize(ctx);
+            } else if want_start_drag {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
+        controls_rect
+    }
+
+    /// Handles outer-edge resize cursors, `ViewportCommand::BeginResize`, and a
+    /// subtle 1px frame outline when using the in-app borderless window chrome.
+    fn handle_window_resize_borders(
+        &self,
+        ctx: &egui::Context,
+        controls_rect: Option<egui::Rect>,
+    ) {
+        if self.is_maximized(ctx) || self.is_fullscreen(ctx) {
+            return;
+        }
+
+        let screen_rect = ctx.screen_rect();
+        let border_color = ctx.style().visuals.widgets.noninteractive.bg_stroke.color;
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("custom_window_border"),
+        ));
+        painter.rect_stroke(
+            screen_rect,
+            0.0,
+            egui::Stroke::new(1.0_f32, border_color),
+            egui::StrokeKind::Inside,
+        );
+
+        let (hover_pos, any_down, primary_pressed) = ctx.input(|i| {
+            (
+                i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()),
+                i.pointer.any_down(),
+                i.pointer.primary_pressed(),
+            )
+        });
+        // Do not hijack an in-progress drag (e.g., text selection or scrollbar drag)
+        // that started inside the window and crossed near an edge.
+        if any_down && !primary_pressed {
+            return;
+        }
+        let Some(pos) = hover_pos else {
+            return;
+        };
+        if controls_rect.is_some_and(|r| r.contains(pos)) {
+            return;
+        }
+        // Do not intercept pointer hovers/clicks over floating modals or popups
+        // whose edges touch the viewport border.
+        if ctx
+            .layer_id_at(pos)
+            .is_some_and(|id| id.order > egui::Order::Background)
+        {
+            return;
+        }
+        if let Some(dir) = window_resize_direction(screen_rect, pos) {
+            ctx.set_cursor_icon(resize_cursor_icon(dir));
+            if primary_pressed && !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
+
+    fn show_tab_bar(&mut self, ctx: &egui::Context) {
+        let mut select_idx = None;
+        let mut close_idx = None;
+        let mut add_launcher = false;
+        let mut toggle_settings = false;
+        let modal_open = self.has_modal_open();
+        TopBottomPanel::top("tab_bar").show(ctx, |ui| {
+            ui.add_enabled_ui(!modal_open, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, entry) in self.tabs.iter().enumerate() {
+                        let selected = i == self.active;
+                        if ui.selectable_label(selected, entry.kind.title()).clicked() {
+                            select_idx = Some(i);
+                        }
+                        if ui
+                            .add(Button::new("×").frame(false))
+                            .on_hover_text("Close tab (Ctrl+W)")
+                            .clicked()
+                        {
+                            close_idx = Some(i);
+                        }
+                        ui.separator();
+                    }
+                    if ui.button("+").on_hover_text("New comparison (Ctrl+N)").clicked() {
+                        add_launcher = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .selectable_label(self.settings_dialog.open, "Settings")
+                            .on_hover_text(
+                                "Open or close application settings (theme, fonts, editor, filters, shortcuts)",
+                            )
+                            .clicked()
+                        {
+                            toggle_settings = true;
+                        }
+                    });
+                });
+            });
+        });
+        if !self.allow_close {
+            let mut switched_tab = false;
+            if let Some(idx) = select_idx {
+                self.active = idx;
+                switched_tab = true;
+            }
+            if toggle_settings {
+                if self.settings_dialog.open {
+                    self.settings_dialog.open = false;
+                    switched_tab = true;
+                } else {
+                    surrender_focus_and_popups(ctx);
+                    self.font_catalog.retry_if_failed(ctx);
+                    self.settings_dialog.open();
+                }
+            }
+            if switched_tab {
+                self.focus_active_file_tab();
+            }
+            if let Some(idx) = close_idx {
+                self.request_close_tab(ctx, idx);
+            }
+            if add_launcher && !self.allow_close {
+                self.push_launcher_tab();
+            }
+        }
+    }
+
+    fn complete_pending_tab_close(&mut self, ctx: &egui::Context, index: usize) {
+        self.force_close_tab(ctx, index);
+        if self.pending_quit {
+            if self.tabs.iter().any(|t| t.kind.has_unsaved()) {
+                ctx.request_repaint();
+            } else {
+                self.close_window(ctx);
+            }
+        }
+    }
+
+    fn show_unsaved_dialog(&mut self, ctx: &egui::Context) {
+        let closing_from_modal = self.pending_close_id.is_some() || self.pending_quit;
+        if let Some(tab_id) = self.pending_close_id {
+            let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                self.pending_close_id = None;
+                return;
+            };
+            let is_amend_draft = self.tabs[idx].kind.has_unsaved_amend_draft();
+            let (prompt, save_label, discard_label) = if is_amend_draft {
+                (
+                    "This Git log tab has an unsaved Amend Commit Message draft.",
+                    None,
+                    "Discard & Close",
+                )
+            } else {
+                (
+                    "This comparison tab has unsaved edits.",
+                    Some("Save & Close"),
+                    "Discard",
+                )
+            };
+            match show_confirm_dialog(ctx, prompt, save_label, discard_label) {
+                Some(ConfirmChoice::Save) => {
+                    let saved = match &mut self.tabs[idx].kind {
+                        Tab::FileDiff(tab) => tab.save_all(),
+                        _ => true,
+                    };
+                    self.pending_close_id = None;
+                    if saved {
+                        self.complete_pending_tab_close(ctx, idx);
+                    } else {
+                        self.pending_quit = false;
+                        self.active = idx;
+                        if !self.has_modal_open() {
+                            self.focus_active_file_tab();
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                Some(ConfirmChoice::Discard) => {
+                    self.pending_close_id = None;
+                    self.complete_pending_tab_close(ctx, idx);
+                }
+                Some(ConfirmChoice::Cancel) => {
+                    self.pending_close_id = None;
+                    self.focus_active_file_tab();
+                    ctx.request_repaint();
+                }
+                None => {}
+            }
+        } else if self.pending_quit {
+            let has_file_edits = self.tabs.iter().any(|t| t.kind.has_unsaved_file_edits());
+            let has_amend_drafts = self.tabs.iter().any(|t| t.kind.has_unsaved_amend_draft());
+            if !has_file_edits && !has_amend_drafts {
+                self.close_window(ctx);
+            } else {
+                let (prompt, save_label, discard_label) = match (has_file_edits, has_amend_drafts) {
+                    (true, false) => (
+                        "One or more tabs have unsaved edits. Quit anyway?",
+                        Some("Save All & Quit"),
+                        "Discard & Quit",
+                    ),
+                    (false, true) => (
+                        "An Amend Commit Message draft has unsaved edits. Quit anyway?",
+                        None,
+                        "Discard & Quit",
+                    ),
+                    (true, true) => (
+                        "Tabs have unsaved file edits and an unsaved Amend Commit Message draft. Quit anyway?",
+                        Some("Save Files & Discard Draft"),
+                        "Discard All & Quit",
+                    ),
+                    (false, false) => unreachable!(),
+                };
+                match show_confirm_dialog(ctx, prompt, save_label, discard_label) {
+                    Some(ConfirmChoice::Save) => {
+                        let mut first_failed = None;
+                        for (idx, entry) in self.tabs.iter_mut().enumerate() {
+                            if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                                if !file_tab.save_all() && first_failed.is_none() {
+                                    first_failed = Some(idx);
+                                }
+                            }
+                        }
+                        self.pending_quit = false;
+                        if let Some(failed_idx) = first_failed {
+                            self.active = failed_idx;
+                            if !self.has_modal_open() {
+                                self.focus_active_file_tab();
+                            }
+                            ctx.request_repaint();
+                        } else {
+                            self.close_window(ctx);
+                        }
+                    }
+                    Some(ConfirmChoice::Discard) => {
+                        self.close_window(ctx);
+                    }
+                    Some(ConfirmChoice::Cancel) => {
+                        self.pending_quit = false;
+                        self.focus_active_file_tab();
+                        ctx.request_repaint();
+                    }
+                    None => {}
+                }
+            }
+        }
+        if closing_from_modal && self.allow_close {
+            // Keep Settings hidden during the final shutdown frames after it was
+            // already suppressed behind the unsaved-changes confirmation modal.
+            self.settings_dialog.open = false;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConfirmChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+fn show_confirm_dialog(
+    ctx: &egui::Context,
+    prompt: &str,
+    save_label: Option<&str>,
+    discard_label: &str,
+) -> Option<ConfirmChoice> {
+    let mut choice = None;
+    let mut open = true;
+    Window::new("Unsaved changes")
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label(prompt);
+            ui.horizontal(|ui| {
+                if let Some(label) = save_label {
+                    if ui.button(label).clicked() {
+                        choice = Some(ConfirmChoice::Save);
+                    }
+                }
+                if ui.button(discard_label).clicked() {
+                    choice = Some(ConfirmChoice::Discard);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(ConfirmChoice::Cancel);
+                }
+            });
+        });
+    if choice.is_none() && (!open || ctx.input_mut(crate::escape_shortcut_pressed)) {
+        return Some(ConfirmChoice::Cancel);
+    }
+    choice
+}
+
+impl ContraApp {
+    fn update_ui(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            self.poll_tab_mutations(ctx);
+            if let Some(idx) = self.tabs.iter().position(|t| t.kind.has_active_mutation()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.active = idx;
+                self.tabs[idx].kind.notify_close_blocked_by_mutation();
+                ctx.request_repaint();
+            } else {
+                self.sync_external_amend_files();
+                if self.tabs.iter().any(|t| t.kind.has_unsaved()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.pending_quit = true;
+                }
+            }
+        }
+
+        if !self.has_modal_open() && !self.allow_close {
+            self.handle_window_shortcuts(ctx);
+        }
+
+        let prefs_before = self.prefs_snapshot();
+        self.capture_window_size(ctx);
+
+        let titlebar_controls_rect = if self.custom_titlebar {
+            self.show_custom_title_bar(ctx)
+        } else {
+            None
+        };
+        self.show_tab_bar(ctx);
+        // Re-evaluate after the tab bar so clicking a dirty tab's close button hides
+        // the Settings dialog in the same frame the confirmation window opens.
+        let modal_open = self.has_modal_open();
+
+        let palette = Palette::for_theme(self.settings.theme)
+            .with_diff_color_strength(self.settings.diff_color_strength);
+        let settings_was_open = self.settings_dialog.open;
+        let ui_toolbar_was_open = matches!(
+            self.tabs.get(self.active).map(|e| &e.kind),
+            Some(Tab::FileDiff(file_tab)) if file_tab.is_ui_toolbar_open()
+        );
+        if settings_was_open {
+            self.font_catalog.ensure_scan_started(ctx);
+        }
+        self.poll_startup_fonts(ctx);
+        self.font_catalog.poll();
+        let tab_shortcuts_enabled = !modal_open && !settings_was_open && !self.allow_close;
+        let mut dir_action = None;
+        let mut git_action = None;
+        let mut git_log_action = None;
+        let mut launched = None;
+
+        // Defer syntect highlighting on Frame 0 so the initial top-level window
+        // presents immediately without blocking on grammar compilation.
+        let defer_syntax_on_first_frame =
+            !self.has_presented_first_frame && self.settings.syntax_highlight;
+        let editor_view_opts = EditorViewOptions {
+            wrap_lines: self.settings.wrap_lines,
+            wrap_width: self.settings.wrap_width,
+            show_line_numbers: self.settings.show_line_numbers,
+            tab_width: self.settings.tab_width,
+            insert_spaces_for_tabs: self.settings.insert_spaces_for_tabs,
+            highlight_current_line: self.settings.highlight_current_line,
+            syntax_highlight: self.settings.syntax_highlight && !defer_syntax_on_first_frame,
+            show_whitespace: self.settings.show_whitespace,
+        };
+        let external_editor = self.settings.external_editor_config();
+        let file_filters_before_tabs = self.settings.file_filters.clone();
+        CentralPanel::default().show(ctx, |ui| {
+            ui.add_enabled_ui(!modal_open, |ui| {
+                if let Some(entry) = self.tabs.get_mut(self.active) {
+                    match &mut entry.kind {
+                        Tab::Launcher(state) => {
+                            launched = show_launcher(ui, state, tab_shortcuts_enabled)
+                        }
+                        Tab::FileDiff(file_tab) => {
+                            let mut appearance = DiffAppearance {
+                                theme: &mut self.settings.theme,
+                                diff_color_strength: &mut self.settings.diff_color_strength,
+                                font_family: &mut self.settings.font_family,
+                                font_size: &mut self.settings.font_size,
+                                wrap_lines: &mut self.settings.wrap_lines,
+                                wrap_to_window: &mut self.settings.wrap_to_window,
+                                wrap_width: &mut self.settings.wrap_width,
+                                syntax_highlight: &mut self.settings.syntax_highlight,
+                                font_catalog: &self.font_catalog,
+                            };
+                            file_tab.show(
+                                ui,
+                                &mut self.settings.file_diff,
+                                &mut appearance,
+                                &palette,
+                                self.font_generation,
+                                editor_view_opts,
+                                &external_editor,
+                                tab_shortcuts_enabled,
+                            );
+                            if file_tab.take_paths_rebound() && !entry.fixed_window_title {
+                                entry.window_title = window_title_for_files(&file_tab.pane_paths());
+                            }
+                        }
+                        Tab::DirDiff(dir_tab) => {
+                            dir_action = dir_tab.show(
+                                ui,
+                                &mut self.settings.dir_diff,
+                                &mut self.settings.file_filters,
+                                &palette,
+                                self.settings.tree_font_size,
+                                &external_editor,
+                                tab_shortcuts_enabled,
+                            )
+                        }
+                        Tab::GitVcs(vcs_tab) => {
+                            let was_pending = vcs_tab.has_pending_cli();
+                            git_action = vcs_tab.show(
+                                ui,
+                                &mut self.settings.git_vcs,
+                                &palette,
+                                self.settings.tree_font_size,
+                                &external_editor,
+                                tab_shortcuts_enabled,
+                            );
+                            if was_pending && !vcs_tab.has_pending_cli() {
+                                entry.window_title = window_title_for_dir(vcs_tab.repo_root());
+                            }
+                        }
+                        Tab::GitLog(log_tab) => {
+                            git_log_action = log_tab.show(
+                                ui,
+                                &palette,
+                                self.settings.tree_font_size,
+                                self.font_generation,
+                                &mut self.settings.git_log_preview_height,
+                                tab_shortcuts_enabled,
+                            );
+                            if log_tab.take_repo_changed() {
+                                entry.window_title = window_title_for_dir(log_tab.repo_root());
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        if !self.has_presented_first_frame {
+            self.has_presented_first_frame = true;
+            if defer_syntax_on_first_frame
+                && matches!(
+                    self.tabs.get(self.active).map(|e| &e.kind),
+                    Some(Tab::FileDiff(_))
+                )
+            {
+                ctx.request_repaint();
+            }
+        }
+        let ui_toolbar_is_open = matches!(
+            self.tabs.get(self.active).map(|e| &e.kind),
+            Some(Tab::FileDiff(file_tab)) if file_tab.is_ui_toolbar_open()
+        );
+        if ui_toolbar_is_open {
+            if !ui_toolbar_was_open {
+                self.font_catalog.retry_if_failed(ctx);
+            }
+            self.font_catalog.ensure_scan_started(ctx);
+        }
+        let patterns_after_tabs = active_file_filter_patterns(&self.settings.file_filters);
+        if patterns_after_tabs != active_file_filter_patterns(&file_filters_before_tabs) {
+            self.applied_file_filter_patterns =
+                patterns_after_tabs.into_iter().map(str::to_owned).collect();
+            let filters = self.settings.file_filters.clone();
+            for (idx, entry) in self.tabs.iter_mut().enumerate() {
+                if idx != self.active {
+                    if let Tab::DirDiff(dir_tab) = &mut entry.kind {
+                        dir_tab.set_file_filters(ctx, &filters);
+                    }
+                }
+            }
+        }
+
+        let ws_before_dialog = self.settings.file_diff.ignore_whitespace;
+        let dialog_status = if !modal_open {
+            let status = self.settings_dialog.show(
+                ctx,
+                &mut self.settings,
+                &palette,
+                &self.font_catalog,
+            );
+            if settings_was_open && !self.settings_dialog.open {
+                self.focus_active_file_tab();
+            }
+            status
+        } else {
+            SettingsDialogStatus::default()
+        };
+        if self.settings.file_diff.ignore_whitespace != ws_before_dialog {
+            let mode = self.settings.file_diff.ignore_whitespace;
+            for entry in &mut self.tabs {
+                if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                    file_tab.set_whitespace_mode(mode);
+                }
+            }
+        }
+        if !dialog_status.defer_text_filters {
+            let current_text_patterns = active_text_filter_patterns(&self.settings.text_filters);
+            if self.settings.trim_blank_lines != self.applied_trim_blank_lines
+                || !patterns_eq(&current_text_patterns, &self.applied_text_filter_patterns)
+            {
+                self.applied_trim_blank_lines = self.settings.trim_blank_lines;
+                self.applied_text_filter_patterns =
+                    current_text_patterns.into_iter().map(str::to_owned).collect();
+                let trim = self.settings.trim_blank_lines;
+                let filters = self.settings.text_filters.clone();
+                for entry in &mut self.tabs {
+                    if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                        file_tab.set_text_filter_options(trim, filters.clone());
+                    }
+                }
+            }
+        }
+        if !dialog_status.defer_file_filters {
+            let current_file_patterns = active_file_filter_patterns(&self.settings.file_filters);
+            if !patterns_eq(&current_file_patterns, &self.applied_file_filter_patterns) {
+                self.applied_file_filter_patterns =
+                    current_file_patterns.into_iter().map(str::to_owned).collect();
+                let filters = self.settings.file_filters.clone();
+                for entry in &mut self.tabs {
+                    if let Tab::DirDiff(dir_tab) = &mut entry.kind {
+                        dir_tab.set_file_filters(ctx, &filters);
+                    }
+                }
+            }
+        }
+        if !dialog_status.defer_filetype_mappings
+            && self.settings.filetype_mappings != self.applied_filetype_mappings
+        {
+            self.applied_filetype_mappings = self.settings.filetype_mappings.clone();
+            let mappings = self.settings.filetype_mappings.clone();
+            for entry in &mut self.tabs {
+                if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                    file_tab.set_filetype_mappings(&mappings);
+                }
+            }
+            // Refresh open diff views immediately because set_filetype_mappings runs synchronously
+            // after CentralPanel has already rendered this frame.
+            ctx.request_repaint();
+        }
+
+        if self.settings.theme != prefs_before.theme {
+            self.settings.theme.apply_to_ctx(ctx);
+        }
+        self.sync_font_slot(ctx, FontSlot::Editor, &prefs_before.font_family);
+        self.sync_font_slot(ctx, FontSlot::Tree, &prefs_before.tree_font_family);
+        self.sync_font_slot(ctx, FontSlot::Ui, &prefs_before.ui_font_family);
+        if self.settings.ui_font_size.to_bits() != prefs_before.ui_font_size_bits {
+            apply_ui_font_size(ctx, self.settings.ui_font_size);
+        }
+        if self.prefs_snapshot() != prefs_before {
+            self.prefs_dirty = true;
+            ctx.request_repaint();
+        }
+
+        if !self.allow_close {
+            if let Some(target) = launched {
+                let replace_idx = self.active;
+                self.open_target(ctx, target);
+                if matches!(self.tabs.get(replace_idx).map(|e| &e.kind), Some(Tab::Launcher(_))) {
+                    self.tabs.remove(replace_idx);
+                    self.active = self.tabs.len() - 1;
+                }
+            }
+            if let Some(action) = dir_action {
+                self.open_dir_action(ctx, action);
+            }
+            if let Some(action) = git_action {
+                self.open_git_action(ctx, action);
+            }
+            if let Some(action) = git_log_action {
+                self.open_git_log_diff(ctx, action);
+            }
+        }
+
+        if self.pending_close_id.is_none() && !self.pending_quit {
+            if let Some(entry) = self.tabs.get_mut(self.active) {
+                match &mut entry.kind {
+                    Tab::FileDiff(file_tab) => file_tab.show_modal(ctx, &palette),
+                    Tab::DirDiff(dir_tab) => dir_tab.show_modal(ctx, &palette),
+                    Tab::GitVcs(vcs_tab) => vcs_tab.show_modal(ctx, &palette),
+                    Tab::GitLog(log_tab) => {
+                        let amend_editor_cfg = AmendEditorConfig {
+                            font_size: self.settings.font_size,
+                            font_generation: self.font_generation,
+                            view_opts: editor_view_opts,
+                            wrap_to_window: self.settings.wrap_to_window,
+                        };
+                        log_tab.show_modal(
+                            ctx,
+                            &palette,
+                            self.settings.tree_font_size,
+                            amend_editor_cfg,
+                            &external_editor,
+                        );
+                        if log_tab.take_repo_changed() {
+                            entry.window_title = window_title_for_dir(log_tab.repo_root());
+                        }
+                    }
+                    Tab::Launcher(_) => {}
+                }
+            }
+        }
+        self.show_unsaved_dialog(ctx);
+        if !self.allow_close {
+            self.handle_zoom_shortcuts(ctx);
+        }
+        if self.prefs_dirty && !dialog_status.defer_persist {
+            self.persist_settings();
+        }
+        self.sync_window_title(ctx);
+        if self.custom_titlebar {
+            self.handle_window_resize_borders(ctx, titlebar_controls_rect);
+        }
+    }
+}
+
+impl eframe::App for ContraApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.prefs_dirty || self.window_size_dirty {
+            self.persist_settings();
+        }
+    }
+}
+
+fn surrender_focus_and_popups(ctx: &egui::Context) {
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+        m.close_popup();
+    });
+}
+
+fn patterns_eq(current: &[&str], applied: &[String]) -> bool {
+    current.len() == applied.len()
+        && current
+            .iter()
+            .zip(applied)
+            .all(|(&cur, prev)| cur == prev.as_str())
+}
+
+fn user_zoom_bounds(base_scale: f32) -> (f32, f32) {
+    let min_zoom = (MIN_UI_ZOOM / base_scale).max(MIN_UI_ZOOM);
+    let max_zoom = (MAX_UI_ZOOM / base_scale).min(MAX_UI_ZOOM);
+    (min_zoom, max_zoom)
+}
+
+fn effective_zoom(base_scale: f32, user_zoom: f32) -> f32 {
+    (base_scale * user_zoom).clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+}
+
+fn step_user_zoom(base_scale: f32, current_user_zoom: f32, delta: f32) -> f32 {
+    let (min_zoom, max_zoom) = user_zoom_bounds(base_scale);
+    if (delta > 0.0 && current_user_zoom >= max_zoom)
+        || (delta < 0.0 && current_user_zoom <= min_zoom)
+    {
+        return current_user_zoom;
+    }
+    let clamped_current = current_user_zoom.clamp(min_zoom, max_zoom);
+    let stepped = ((clamped_current + delta) * 10.0).round() / 10.0;
+    stepped.clamp(min_zoom, max_zoom)
+}
+

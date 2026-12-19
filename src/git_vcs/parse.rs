@@ -1,0 +1,212 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::{bytes_to_path_buf, GitEntry, GitStatusKind};
+
+pub fn parse_porcelain_z(repo_root: &Path, raw: &[u8]) -> Vec<GitEntry> {
+    let mut entries = Vec::new();
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(record) = parts.next() {
+        if record.len() < 4 || record[2] != b' ' {
+            continue;
+        }
+        let x = record[0] as char;
+        let y = record[1] as char;
+        let raw_path = &record[3..];
+        let is_dir_entry = raw_path.ends_with(b"/");
+        let trimmed_path = raw_path.strip_suffix(b"/").unwrap_or(raw_path);
+        let rel_path = bytes_to_path_buf(trimmed_path);
+        let orig_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            parts.next().map(bytes_to_path_buf)
+        } else {
+            None
+        };
+        let kind = classify_codes(x, y);
+        // `DU` (deleted by us) and `DD` (deleted by both) are absent from HEAD.
+        let left_present = !matches!((x, y), ('?', '?') | ('A', _) | (_, 'A') | ('D', 'U') | ('D', 'D'));
+        // In porcelain v1, `UD` means deleted by them / modified by us (file still exists
+        // in the working tree), whereas `DU`, `DD`, `D `, and `*D` have no working-tree file.
+        let missing_in_worktree = matches!(
+            (x, y),
+            ('D', ' ') | ('D', 'U') | ('D', 'D') | (' ', 'D') | ('M', 'D') | ('A', 'D') | ('R', 'D') | ('C', 'D')
+        );
+        // Skip directory entries (such as submodules or untracked nested git repositories),
+        // but preserve deleted tracked files even if an untracked directory now occupies that path.
+        // `symlink_metadata` avoids following tracked symlinks that happen to target a directory.
+        if is_dir_entry
+            || (!missing_in_worktree
+                && fs::symlink_metadata(repo_root.join(&rel_path))
+                    .is_ok_and(|m| m.file_type().is_dir()))
+        {
+            continue;
+        }
+        let right_present = !missing_in_worktree;
+        entries.push(GitEntry {
+            repo_root: repo_root.to_path_buf(),
+            tree_path: rel_path.clone(),
+            rel_path,
+            orig_path,
+            status_code: format!("{x}{y}"),
+            similarity: None,
+            kind,
+            left_present,
+            right_present,
+            right_is_symlink: false,
+        });
+    }
+    entries
+}
+
+#[cfg(test)]
+pub fn parse_diff_raw_z(repo_root: &Path, tree_prefix: &Path, raw: &[u8]) -> Vec<GitEntry> {
+    parse_diff_raw_z_checked(repo_root, tree_prefix, raw).unwrap_or_default()
+}
+
+pub(super) fn parse_diff_raw_z_checked(
+    repo_root: &Path,
+    tree_prefix: &Path,
+    raw: &[u8],
+) -> Result<Vec<GitEntry>, String> {
+    let mut entries: Vec<GitEntry> = Vec::new();
+    let mut seen_by_rel: HashMap<PathBuf, usize> = HashMap::new();
+    let mut parts: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+    if parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+
+    let push_dedup = |entries: &mut Vec<GitEntry>,
+                      seen: &mut HashMap<PathBuf, usize>,
+                      entry: GitEntry| {
+        if let Some(&existing_idx) = seen.get(&entry.rel_path) {
+            // `git diff --raw` emits both `U` and `M` for unmerged files; keep the `Conflicted` record.
+            if entry.kind == GitStatusKind::Conflicted {
+                entries[existing_idx] = entry;
+            }
+            return;
+        }
+        seen.insert(entry.rel_path.clone(), entries.len());
+        entries.push(entry);
+    };
+
+    let mut i = 0usize;
+    while i < parts.len() {
+        let meta = parts[i];
+        if meta.is_empty() {
+            i += 1;
+            continue;
+        }
+        let meta_str = String::from_utf8_lossy(meta);
+        let Some(rest) = meta_str.strip_prefix(':') else {
+            return Err(format!(
+                "Unexpected git diff --raw output record: '{}'",
+                meta_str.trim()
+            ));
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.len() < 5 {
+            return Err(format!(
+                "Malformed git diff --raw header: '{}'",
+                meta_str.trim()
+            ));
+        }
+        let is_submodule = fields[0] == "160000" || fields[1] == "160000";
+        let right_is_symlink = fields[1] == "120000";
+        let status = fields[4];
+
+        let make_tree_path = |rel: &Path| {
+            if tree_prefix.as_os_str().is_empty() {
+                rel.to_path_buf()
+            } else {
+                tree_prefix.join(rel)
+            }
+        };
+
+        if status.starts_with('R') || status.starts_with('C') {
+            if i + 2 >= parts.len() {
+                return Err("Truncated rename/copy record in git diff --raw output.".into());
+            }
+            if !is_submodule {
+                let orig_path = bytes_to_path_buf(parts[i + 1]);
+                let rel_path = bytes_to_path_buf(parts[i + 2]);
+                let similarity = status[1..].parse::<u8>().ok();
+                let is_rename = status.starts_with('R');
+                let status_code = match similarity {
+                    Some(pct) => format!("{}{pct}", if is_rename { 'R' } else { 'C' }),
+                    None => status.to_owned(),
+                };
+                push_dedup(
+                    &mut entries,
+                    &mut seen_by_rel,
+                    GitEntry {
+                        repo_root: repo_root.to_path_buf(),
+                        tree_path: make_tree_path(&rel_path),
+                        rel_path,
+                        orig_path: Some(orig_path),
+                        status_code,
+                        similarity,
+                        kind: if is_rename {
+                            GitStatusKind::Renamed
+                        } else {
+                            GitStatusKind::Copied
+                        },
+                        left_present: true,
+                        right_present: true,
+                        right_is_symlink,
+                    },
+                );
+            }
+            i += 3;
+        } else {
+            if i + 1 >= parts.len() {
+                return Err("Truncated file record in git diff --raw output.".into());
+            }
+            if !is_submodule {
+                let rel_path = bytes_to_path_buf(parts[i + 1]);
+                let (kind, left_present, right_present) = if status == "D" {
+                    (GitStatusKind::Deleted, true, false)
+                } else if status == "A" {
+                    (GitStatusKind::Added, false, true)
+                } else if status == "U" {
+                    (GitStatusKind::Conflicted, true, true)
+                } else if status.starts_with('M') || status == "T" {
+                    (GitStatusKind::Modified, true, true)
+                } else {
+                    (GitStatusKind::Other, true, true)
+                };
+                push_dedup(
+                    &mut entries,
+                    &mut seen_by_rel,
+                    GitEntry {
+                        repo_root: repo_root.to_path_buf(),
+                        tree_path: make_tree_path(&rel_path),
+                        rel_path,
+                        orig_path: None,
+                        status_code: status.to_owned(),
+                        similarity: None,
+                        kind,
+                        left_present,
+                        right_present,
+                        right_is_symlink,
+                    },
+                );
+            }
+            i += 2;
+        }
+    }
+    Ok(entries)
+}
+
+fn classify_codes(x: char, y: char) -> GitStatusKind {
+    match (x, y) {
+        ('?', '?') => GitStatusKind::Untracked,
+        ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') => GitStatusKind::Conflicted,
+        ('R', _) | (_, 'R') => GitStatusKind::Renamed,
+        ('C', _) | (_, 'C') => GitStatusKind::Copied,
+        ('A', _) | (_, 'A') => GitStatusKind::Added,
+        ('D', _) | (_, 'D') => GitStatusKind::Deleted,
+        ('M', _) | (_, 'M') | ('T', _) | (_, 'T') => GitStatusKind::Modified,
+        _ => GitStatusKind::Other,
+    }
+}
+

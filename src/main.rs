@@ -18,6 +18,7 @@ mod settings_view;
 mod syntax;
 mod text_buf;
 mod theme;
+mod tree_list;
 mod vcs_view;
 
 use std::ffi::{OsStr, OsString};

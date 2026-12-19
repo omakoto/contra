@@ -274,6 +274,51 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             },
         ],
     },
+    ShortcutSection {
+        title: "Git Commit Log",
+        entries: &[
+            ShortcutEntry {
+                keys: "Up / Down / PageUp / PageDown / Home / End",
+                action: "Navigate commits and special entries",
+            },
+            ShortcutEntry {
+                keys: "Enter",
+                action: "Open commit / range diff or switch repo",
+            },
+            ShortcutEntry {
+                keys: "Tab",
+                action: "Toggle base commit for inclusive range diff",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+K",
+                action: "Inject selected dirty files into commit",
+            },
+            ShortcutEntry {
+                keys: "Space (Inject)",
+                action: "Toggle selected file in Inject dialog",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+G",
+                action: "Amend selected commit message",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Enter (Amend)",
+                action: "Apply amended commit message",
+            },
+            ShortcutEntry {
+                keys: "Alt+E (Amend)",
+                action: "Open commit message in external editor",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+R / F5",
+                action: "Refresh commit log",
+            },
+            ShortcutEntry {
+                keys: "Escape",
+                action: "Clear base commit or dismiss modal",
+            },
+        ],
+    },
 ];
 
 struct FontSlotSpec {
