@@ -280,7 +280,10 @@ impl LaunchTarget {
             _ => return Err("--git-log accepts at most one directory path.".into()),
         };
         let repo_root = find_repo_root(&target_dir)?;
-        let subdir = repo_relative_path(&repo_root, &target_dir)
+        let canon_target = target_dir
+            .canonicalize()
+            .unwrap_or_else(|_| target_dir.clone());
+        let subdir = repo_relative_path(&repo_root, &canon_target)
             .ok()
             .filter(|rel| !rel.as_os_str().is_empty() && rel != Path::new("."));
         Ok(Self::GitLog { repo_root, subdir })
@@ -344,7 +347,15 @@ impl Tab {
     }
 
     fn has_unsaved(&self) -> bool {
+        self.has_unsaved_file_edits() || self.has_unsaved_amend_draft()
+    }
+
+    fn has_unsaved_file_edits(&self) -> bool {
         matches!(self, Self::FileDiff(tab) if tab.has_unsaved_changes())
+    }
+
+    fn has_unsaved_amend_draft(&self) -> bool {
+        matches!(self, Self::GitLog(tab) if tab.has_unsaved_changes())
     }
 }
 
@@ -1092,9 +1103,22 @@ impl ContraApp {
         self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
     }
 
+    fn sync_external_amend_files(&mut self) {
+        for entry in &mut self.tabs {
+            if let Tab::GitLog(log_tab) = &mut entry.kind {
+                log_tab.sync_external_amend_file();
+            }
+        }
+    }
+
     fn request_close_tab(&mut self, ctx: &egui::Context, index: usize) {
         if self.allow_close {
             return;
+        }
+        if let Some(entry) = self.tabs.get_mut(index) {
+            if let Tab::GitLog(log_tab) = &mut entry.kind {
+                log_tab.sync_external_amend_file();
+            }
         }
         let Some(entry) = self.tabs.get(index) else {
             return;
@@ -1603,12 +1627,21 @@ impl ContraApp {
                 self.pending_close_id = None;
                 return;
             };
-            match show_confirm_dialog(
-                ctx,
-                "This comparison tab has unsaved edits.",
-                "Save & Close",
-                "Discard",
-            ) {
+            let is_amend_draft = self.tabs[idx].kind.has_unsaved_amend_draft();
+            let (prompt, save_label, discard_label) = if is_amend_draft {
+                (
+                    "This Git log tab has an unsaved Amend Commit Message draft.",
+                    None,
+                    "Discard & Close",
+                )
+            } else {
+                (
+                    "This comparison tab has unsaved edits.",
+                    Some("Save & Close"),
+                    "Discard",
+                )
+            };
+            match show_confirm_dialog(ctx, prompt, save_label, discard_label) {
                 Some(ConfirmChoice::Save) => {
                     let saved = match &mut self.tabs[idx].kind {
                         Tab::FileDiff(tab) => tab.save_all(),
@@ -1638,15 +1671,30 @@ impl ContraApp {
                 None => {}
             }
         } else if self.pending_quit {
-            if !self.tabs.iter().any(|t| t.kind.has_unsaved()) {
+            let has_file_edits = self.tabs.iter().any(|t| t.kind.has_unsaved_file_edits());
+            let has_amend_drafts = self.tabs.iter().any(|t| t.kind.has_unsaved_amend_draft());
+            if !has_file_edits && !has_amend_drafts {
                 self.close_window(ctx);
             } else {
-                match show_confirm_dialog(
-                    ctx,
-                    "One or more tabs have unsaved edits. Quit anyway?",
-                    "Save All & Quit",
-                    "Discard & Quit",
-                ) {
+                let (prompt, save_label, discard_label) = match (has_file_edits, has_amend_drafts) {
+                    (true, false) => (
+                        "One or more tabs have unsaved edits. Quit anyway?",
+                        Some("Save All & Quit"),
+                        "Discard & Quit",
+                    ),
+                    (false, true) => (
+                        "An Amend Commit Message draft has unsaved edits. Quit anyway?",
+                        None,
+                        "Discard & Quit",
+                    ),
+                    (true, true) => (
+                        "Tabs have unsaved file edits and an unsaved Amend Commit Message draft. Quit anyway?",
+                        Some("Save Files & Discard Draft"),
+                        "Discard All & Quit",
+                    ),
+                    (false, false) => unreachable!(),
+                };
+                match show_confirm_dialog(ctx, prompt, save_label, discard_label) {
                     Some(ConfirmChoice::Save) => {
                         let mut first_failed = None;
                         for (idx, entry) in self.tabs.iter_mut().enumerate() {
@@ -1697,7 +1745,7 @@ enum ConfirmChoice {
 fn show_confirm_dialog(
     ctx: &egui::Context,
     prompt: &str,
-    save_label: &str,
+    save_label: Option<&str>,
     discard_label: &str,
 ) -> Option<ConfirmChoice> {
     let mut choice = None;
@@ -1709,8 +1757,10 @@ fn show_confirm_dialog(
         .show(ctx, |ui| {
             ui.label(prompt);
             ui.horizontal(|ui| {
-                if ui.button(save_label).clicked() {
-                    choice = Some(ConfirmChoice::Save);
+                if let Some(label) = save_label {
+                    if ui.button(label).clicked() {
+                        choice = Some(ConfirmChoice::Save);
+                    }
                 }
                 if ui.button(discard_label).clicked() {
                     choice = Some(ConfirmChoice::Discard);
@@ -1728,12 +1778,12 @@ fn show_confirm_dialog(
 
 impl ContraApp {
     fn update_ui(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.allow_close
-            && self.tabs.iter().any(|t| t.kind.has_unsaved())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending_quit = true;
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            self.sync_external_amend_files();
+            if self.tabs.iter().any(|t| t.kind.has_unsaved()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.pending_quit = true;
+            }
         }
 
         if !self.has_modal_open() && !self.allow_close {
@@ -3955,5 +4005,134 @@ mod tests {
         );
         let drag_out = run_events(&mut app, vec![egui::Event::PointerMoved(drag_end)]);
         assert!(root_viewport_cmds(&drag_out).contains(&egui::ViewportCommand::StartDrag));
+    }
+
+    #[test]
+    fn git_log_amend_draft_prompts_before_closing_tab_or_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ContraApp::new(
+            &ctx,
+            LaunchTarget::GitLog {
+                repo_root: dir.path().to_path_buf(),
+                subdir: None,
+            },
+            test_loaded_settings(),
+            1.0,
+        );
+
+        let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            fn visit(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| visit(s, out)),
+                    _ => {}
+                }
+            }
+            let mut texts = Vec::new();
+            for c in shapes {
+                visit(&c.shape, &mut texts);
+            }
+            texts
+        };
+
+        // Clean Amend modal does not count as unsaved.
+        if let Tab::GitLog(log_tab) = &mut app.tabs[0].kind {
+            log_tab.open_test_amend_modal(false);
+        }
+        assert!(!app.tabs[0].kind.has_unsaved());
+
+        // Edited Amend modal counts as unsaved and intercepts window close.
+        if let Tab::GitLog(log_tab) = &mut app.tabs[0].kind {
+            log_tab.open_test_amend_modal(true);
+        }
+        assert!(app.tabs[0].kind.has_unsaved());
+
+        let mut close_input = egui::RawInput::default();
+        close_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let out = ctx.run(close_input, |ctx| app.update_ui(ctx));
+        let root_cmds = &out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .commands;
+        assert!(
+            root_cmds.contains(&egui::ViewportCommand::CancelClose),
+            "closing window with unsaved Amend draft must cancel close"
+        );
+        assert!(app.pending_quit);
+        // Second frame paints the newly opened confirmation window after egui's sizing pass.
+        let quit_out = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+        let texts = collect_texts(&quit_out.shapes);
+        assert!(
+            texts.iter().any(|t| t == "Discard & Quit"),
+            "expected Discard & Quit button, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Save All & Quit"),
+            "Amend-only quit dialog must not offer Save All & Quit"
+        );
+
+        // Cancel quit, then test closing just the GitLog tab.
+        app.pending_quit = false;
+        app.request_close_tab(&ctx, 0);
+        assert_eq!(app.pending_close_id, Some(app.tabs[0].id));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+        let tab_close_out = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+        let tab_texts = collect_texts(&tab_close_out.shapes);
+        assert!(
+            tab_texts.iter().any(|t| t == "Discard & Close"),
+            "expected Discard & Close button, got {tab_texts:?}"
+        );
+        assert!(
+            !tab_texts.iter().any(|t| t == "Save & Close"),
+            "GitLog tab close dialog must not offer Save & Close"
+        );
+    }
+
+    #[test]
+    fn from_git_log_cli_preserves_subdir_for_dot_and_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let st = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let subdir = root.join("src").join("nested");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let dot_path = subdir.join(".");
+        let target = LaunchTarget::from_git_log_cli(vec![dot_path]).unwrap();
+        match target {
+            LaunchTarget::GitLog {
+                subdir: Some(rel), ..
+            } => assert_eq!(rel, PathBuf::from("src/nested")),
+            other => panic!("expected GitLog with subdir src/nested, got {other:?}"),
+        }
+
+        let rel_parent = subdir.join("..").join("nested");
+        let target2 = LaunchTarget::from_git_log_cli(vec![rel_parent]).unwrap();
+        match target2 {
+            LaunchTarget::GitLog {
+                subdir: Some(rel), ..
+            } => assert_eq!(rel, PathBuf::from("src/nested")),
+            other => panic!("expected GitLog with subdir src/nested, got {other:?}"),
+        }
+
+        // Also test `repo_relative_path` directly with a `.` path from inside `subdir`
+        // (matching `contra --git-log .` without changing process cwd).
+        let canon_root = root.canonicalize().unwrap();
+        let canon_sub = subdir.canonicalize().unwrap();
+        assert_eq!(
+            repo_relative_path(&canon_root, &canon_sub).unwrap(),
+            PathBuf::from("src/nested")
+        );
     }
 }

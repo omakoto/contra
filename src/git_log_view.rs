@@ -21,8 +21,8 @@ use crate::git_log::{
     create_private_temp_file, get_commit_message, is_commit_on_remote, list_dirty_files,
     spawn_amend_commit_message, spawn_dirty_file_preview, spawn_git_log_preview,
     spawn_git_log_stream, spawn_inject_files, strip_commit_message_comments, DiffTarget,
-    DirtyFileItem, GitLogCommit, GitLogEvent, GitLogMutationEvent, GitLogPreviewResult,
-    GitLogRow, GitLogStreamHandle, SubmoduleInfo,
+    DirtyFileItem, GitLogCommit, GitLogEvent, GitLogMutationEvent, GitLogMutationHandle,
+    GitLogMutationOutcome, GitLogPreviewResult, GitLogRow, GitLogStreamHandle, SubmoduleInfo,
 };
 use crate::git_vcs::GitDiffRequest;
 use crate::settings::{MAX_GIT_LOG_PREVIEW_HEIGHT, MIN_GIT_LOG_PREVIEW_HEIGHT};
@@ -475,18 +475,37 @@ enum RowTrigger {
 
 enum MutationStatus {
     Running,
+    Cancelling,
+    SucceededWithWarnings(String),
+    Cancelled(String),
     Failed(String),
+}
+
+impl MutationStatus {
+    fn is_in_flight(&self) -> bool {
+        matches!(self, Self::Running | Self::Cancelling)
+    }
 }
 
 struct MutationModalState {
     generation: u64,
     title: String,
     activity_label: String,
-    rx: Option<Receiver<GitLogMutationEvent>>,
+    handle: Option<GitLogMutationHandle>,
     log: String,
     status: MutationStatus,
     scroll_to_bottom: bool,
     scroll_y: f32,
+}
+
+impl Drop for MutationModalState {
+    fn drop(&mut self) {
+        if self.status.is_in_flight() {
+            if let Some(handle) = &self.handle {
+                handle.cancel();
+            }
+        }
+    }
 }
 
 impl MutationModalState {
@@ -494,13 +513,13 @@ impl MutationModalState {
         generation: u64,
         title: String,
         activity_label: String,
-        rx: Receiver<GitLogMutationEvent>,
+        handle: GitLogMutationHandle,
     ) -> Self {
         Self {
             generation,
             title,
             activity_label,
-            rx: Some(rx),
+            handle: Some(handle),
             log: String::new(),
             status: MutationStatus::Running,
             scroll_to_bottom: true,
@@ -657,28 +676,57 @@ impl GitLogTab {
             || self.mutation_modal.is_some()
     }
 
+    /// Returns `true` when the Amend Commit Message editor is open with unsaved edits.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.amend_modal
+            .as_ref()
+            .is_some_and(|modal| modal.editor.buf.is_dirty())
+    }
+
+    /// Forces an immediate reload check if an Amend Commit Message draft is open
+    /// in an external editor, so unsaved-close checks reflect just-saved edits.
+    pub fn sync_external_amend_file(&mut self) {
+        if let Some(modal) = &mut self.amend_modal {
+            modal.sync_from_external_file(true);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_test_amend_modal(&mut self, make_dirty: bool) {
+        let commit = GitLogCommit {
+            full_hash: "1234567890abcdef1234567890abcdef12345678".into(),
+            short_hash: "1234567".into(),
+            date: "2026-12-18".into(),
+            author_email: "dev@example.com".into(),
+            branches: Vec::new(),
+            is_upstream_base: false,
+            subject: "Initial commit".into(),
+        };
+        let mut modal = AmendModalState::new(commit, "Initial commit\n", ThemeId::Dark);
+        if make_dirty {
+            modal.editor.replace_content("Edited commit message\n");
+        }
+        self.amend_modal = Some(modal);
+    }
+
     fn is_mutating(&self) -> bool {
-        matches!(
-            self.mutation_modal,
-            Some(MutationModalState {
-                status: MutationStatus::Running,
-                ..
-            })
-        )
+        self.mutation_modal
+            .as_ref()
+            .is_some_and(|modal| modal.status.is_in_flight())
     }
 
     fn start_mutation(
         &mut self,
         title: String,
         activity_label: String,
-        rx: Receiver<GitLogMutationEvent>,
+        handle: GitLogMutationHandle,
     ) {
         self.mutation_generation = self.mutation_generation.wrapping_add(1);
         self.mutation_modal = Some(MutationModalState::new(
             self.mutation_generation,
             title,
             activity_label,
-            rx,
+            handle,
         ));
     }
 
@@ -761,41 +809,60 @@ impl GitLogTab {
             None,
             MorePending,
             Succeeded(String),
-            Failed,
+            SucceededWithWarnings(String),
+            FinishedOpen,
         }
 
         let mut outcome = PollOutcome::None;
         if let Some(modal) = &mut self.mutation_modal {
-            if let Some(rx) = modal.rx.take() {
-                let mut keep_rx = false;
+            if let Some(handle) = modal.handle.take() {
+                let mut keep_handle = false;
                 let mut drained_events = 0usize;
                 let mut drained_bytes = 0usize;
                 loop {
                     if drained_events >= MAX_MUTATION_EVENTS_PER_FRAME
                         || drained_bytes >= MAX_MUTATION_BYTES_PER_FRAME
                     {
-                        keep_rx = true;
+                        keep_handle = true;
                         outcome = PollOutcome::MorePending;
                         break;
                     }
-                    match rx.try_recv() {
+                    match handle.rx.try_recv() {
                         Ok(GitLogMutationEvent::Output(chunk)) => {
                             drained_events += 1;
                             drained_bytes += chunk.len();
                             modal.append_output(&chunk);
                         }
-                        Ok(GitLogMutationEvent::Finished(Ok(msg))) => {
-                            outcome = PollOutcome::Succeeded(msg);
+                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Succeeded {
+                            summary,
+                            has_warnings: false,
+                        })) => {
+                            outcome = PollOutcome::Succeeded(summary);
                             break;
                         }
-                        Ok(GitLogMutationEvent::Finished(Err(err))) => {
+                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Succeeded {
+                            summary,
+                            has_warnings: true,
+                        })) => {
+                            modal.status = MutationStatus::SucceededWithWarnings(summary.clone());
+                            modal.scroll_to_bottom = true;
+                            outcome = PollOutcome::SucceededWithWarnings(summary);
+                            break;
+                        }
+                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Cancelled(msg))) => {
+                            modal.status = MutationStatus::Cancelled(msg);
+                            modal.scroll_to_bottom = true;
+                            outcome = PollOutcome::FinishedOpen;
+                            break;
+                        }
+                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Failed(err))) => {
                             modal.status = MutationStatus::Failed(err);
                             modal.scroll_to_bottom = true;
-                            outcome = PollOutcome::Failed;
+                            outcome = PollOutcome::FinishedOpen;
                             break;
                         }
                         Err(TryRecvError::Empty) => {
-                            keep_rx = true;
+                            keep_handle = true;
                             break;
                         }
                         Err(TryRecvError::Disconnected) => {
@@ -803,13 +870,13 @@ impl GitLogTab {
                             modal.append_output(&format!("{err}\n"));
                             modal.status = MutationStatus::Failed(err);
                             modal.scroll_to_bottom = true;
-                            outcome = PollOutcome::Failed;
+                            outcome = PollOutcome::FinishedOpen;
                             break;
                         }
                     }
                 }
-                if keep_rx {
-                    modal.rx = Some(rx);
+                if keep_handle {
+                    modal.handle = Some(handle);
                 }
             }
         }
@@ -825,7 +892,12 @@ impl GitLogTab {
                 self.status_message = Some(msg);
                 ctx.request_repaint();
             }
-            PollOutcome::Failed => {
+            PollOutcome::SucceededWithWarnings(msg) => {
+                self.refresh(ctx);
+                self.status_message = Some(msg);
+                ctx.request_repaint();
+            }
+            PollOutcome::FinishedOpen => {
                 self.refresh(ctx);
                 ctx.request_repaint();
             }
@@ -1279,9 +1351,14 @@ impl GitLogTab {
                 ui.spinner();
             }
             if let Some(modal) = &self.mutation_modal {
-                if matches!(modal.status, MutationStatus::Running) {
+                if modal.status.is_in_flight() {
+                    let label = if matches!(modal.status, MutationStatus::Cancelling) {
+                        "Cancelling..."
+                    } else {
+                        modal.activity_label.as_str()
+                    };
                     ui.label(
-                        RichText::new(&modal.activity_label)
+                        RichText::new(label)
                             .small()
                             .color(palette.status_modified),
                     );
@@ -1545,8 +1622,9 @@ impl GitLogTab {
             return;
         };
 
-        let is_running = matches!(state.status, MutationStatus::Running);
+        let is_running = state.status.is_in_flight();
         let mut close = !is_running && ctx.input_mut(crate::escape_shortcut_pressed);
+        let mut cancel_requested = false;
         let mut open = !close;
 
         if open {
@@ -1575,10 +1653,29 @@ impl GitLogTab {
                                     ui.label(RichText::new(&state.activity_label).strong());
                                 });
                             }
-                            MutationStatus::Failed(err) => {
+                            MutationStatus::Cancelling => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Cancelling git command...").strong());
+                                });
+                            }
+                            MutationStatus::SucceededWithWarnings(summary) => {
                                 ui.add(
                                     Label::new(
-                                        RichText::new(err)
+                                        RichText::new(format!(
+                                            "{summary} Completed with warnings — review output below."
+                                        ))
+                                        .strong()
+                                        .color(palette.status_error),
+                                    )
+                                    .selectable(true)
+                                    .wrap(),
+                                );
+                            }
+                            MutationStatus::Cancelled(msg) | MutationStatus::Failed(msg) => {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(msg)
                                             .strong()
                                             .color(palette.status_error),
                                     )
@@ -1596,6 +1693,22 @@ impl GitLogTab {
                     .show_inside(ui, |ui| {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
+                            if is_running {
+                                let is_cancelling =
+                                    matches!(state.status, MutationStatus::Cancelling);
+                                let cancel_label = if is_cancelling {
+                                    "Cancelling..."
+                                } else {
+                                    "Cancel"
+                                };
+                                if ui
+                                    .add_enabled(!is_cancelling, egui::Button::new(cancel_label))
+                                    .on_hover_text("Terminate the running git command")
+                                    .clicked()
+                                {
+                                    cancel_requested = true;
+                                }
+                            }
                             let close_btn = ui.add_enabled(!is_running, egui::Button::new("Close"));
                             if close_btn.clicked() {
                                 close = true;
@@ -1647,7 +1760,16 @@ impl GitLogTab {
             });
         }
 
-        if is_running || (!close && open) {
+        if cancel_requested {
+            if let Some(handle) = &state.handle {
+                handle.cancel();
+            }
+            state.status = MutationStatus::Cancelling;
+            state.append_output("\n[Cancelling...]\n");
+            ctx.request_repaint();
+        }
+
+        if state.status.is_in_flight() || (!close && open) {
             self.mutation_modal = Some(state);
         } else {
             ctx.request_repaint();
@@ -3043,13 +3165,20 @@ mod tests {
         let mut tab = GitLogTab::new(&ctx, 10, dir.path().to_path_buf(), None);
         tab.load_handle = None;
 
+        let make_test_handle = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cancel = std::sync::Arc::new(crate::git_vcs::LfsCancelToken::new());
+            let handle = GitLogMutationHandle::from_parts(rx, std::sync::Arc::clone(&cancel));
+            (tx, cancel, handle)
+        };
+
         // 1. Success path: dialog stays open while running, ignores Esc, streams output,
         // and closes automatically once all commands succeed.
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, _cancel, handle) = make_test_handle();
         tab.start_mutation(
             "Inject into 1234567".into(),
             "Injecting 1 file(s) into 1234567...".into(),
-            rx,
+            handle,
         );
         assert!(tab.is_mutating());
         assert!(tab.has_modal_open());
@@ -3080,9 +3209,12 @@ mod tests {
             "$ git add -- a.txt\nstdout line\n"
         );
 
-        tx.send(GitLogMutationEvent::Finished(Ok(
-            "Injected 1 file(s) into 1234567.".into(),
-        )))
+        tx.send(GitLogMutationEvent::Finished(
+            GitLogMutationOutcome::Succeeded {
+                summary: "Injected 1 file(s) into 1234567.".into(),
+                has_warnings: false,
+            },
+        ))
         .unwrap();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
@@ -3097,11 +3229,11 @@ mod tests {
         );
 
         // 2. Failure path: dialog stays open with full streamed log and closes on Esc.
-        let (tx_err, rx_err) = std::sync::mpsc::channel();
+        let (tx_err, _cancel_err, handle_err) = make_test_handle();
         tab.start_mutation(
             "Amend Commit Message (1234567)".into(),
             "Amending 1234567...".into(),
-            rx_err,
+            handle_err,
         );
         for i in 0..40 {
             tx_err
@@ -3109,9 +3241,9 @@ mod tests {
                 .unwrap();
         }
         tx_err
-            .send(GitLogMutationEvent::Finished(Err(
-                "git commit --amend failed (exit code 1).".into(),
-            )))
+            .send(GitLogMutationEvent::Finished(
+                GitLogMutationOutcome::Failed("git commit --amend failed (exit code 1).".into()),
+            ))
             .unwrap();
 
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -3178,10 +3310,11 @@ mod tests {
 
         // 1. Close button is disabled while running; worker disconnect marks it Failed.
         let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(crate::git_vcs::LfsCancelToken::new());
         tab.start_mutation(
             "Inject into abcdef1".into(),
             "Injecting 1 file(s) into abcdef1...".into(),
-            rx,
+            GitLogMutationHandle::from_parts(rx, cancel),
         );
         for i in 0..80 {
             tx.send(GitLogMutationEvent::Output(format!("stream line {i}\n")))
@@ -3259,7 +3392,11 @@ mod tests {
 
         // 2. Tail-preserving truncation keeps newest lines and handles multi-byte UTF-8 safely.
         let (_tx2, rx2) = std::sync::mpsc::channel();
-        let mut state = MutationModalState::new(99, "t".into(), "a".into(), rx2);
+        let handle2 = GitLogMutationHandle::from_parts(
+            rx2,
+            std::sync::Arc::new(crate::git_vcs::LfsCancelToken::new()),
+        );
+        let mut state = MutationModalState::new(99, "t".into(), "a".into(), handle2);
         let repeated = "日本語line\n".repeat(45_000);
         state.append_output(&repeated);
         state.append_output("FINAL_ERROR_LINE\n");
@@ -3267,5 +3404,143 @@ mod tests {
         assert!(state.log.starts_with(TRUNCATED_LOG_BANNER));
         assert!(state.log.ends_with("FINAL_ERROR_LINE\n"));
         assert_eq!(state.log.matches(TRUNCATED_LOG_BANNER).count(), 1);
+    }
+
+    #[test]
+    fn mutation_modal_cancel_button_and_exit_zero_warnings_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        let editor_cfg = AmendEditorConfig {
+            font_size: 13.0,
+            font_generation: 0,
+            view_opts: EditorViewOptions::default(),
+            wrap_to_window: true,
+        };
+        let ext_cfg = noop_external_editor();
+        let mut tab = GitLogTab::new(&ctx, 12, dir.path().to_path_buf(), None);
+        tab.load_handle = None;
+
+        let find_button_center = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            fn visit(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.rect.center().to_vec2())
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| visit(s, label)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|c| visit(&c.shape, label))
+        };
+        let click_button = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Clicking Cancel while running signals cancellation and transitions to Cancelling,
+        // then Cancelled unlocks Close/Esc.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(crate::git_vcs::LfsCancelToken::new());
+        tab.start_mutation(
+            "Amend Commit Message (abcdef1)".into(),
+            "Amending abcdef1...".into(),
+            GitLogMutationHandle::from_parts(rx, std::sync::Arc::clone(&cancel)),
+        );
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        let running_out = ctx.run(egui::RawInput::default(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        let cancel_pos = find_button_center(&running_out.shapes, "Cancel")
+            .expect("Cancel button should be visible while running");
+        let _ = ctx.run(click_button(cancel_pos, true), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        let _ = ctx.run(click_button(cancel_pos, false), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(cancel.is_cancelled(), "Cancel button must cancel the token");
+        assert!(matches!(
+            tab.mutation_modal.as_ref().unwrap().status,
+            MutationStatus::Cancelling
+        ));
+
+        tx.send(GitLogMutationEvent::Finished(
+            GitLogMutationOutcome::Cancelled("Amend cancelled during git rebase.".into()),
+        ))
+        .unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(!tab.is_mutating());
+        assert!(matches!(
+            tab.mutation_modal.as_ref().unwrap().status,
+            MutationStatus::Cancelled(_)
+        ));
+        let esc = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc.clone(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(tab.mutation_modal.is_none());
+
+        // 2. Exit-0 completion with warnings keeps the dialog open so the user sees them.
+        let (tx_warn, rx_warn) = std::sync::mpsc::channel();
+        let cancel_warn = std::sync::Arc::new(crate::git_vcs::LfsCancelToken::new());
+        tab.start_mutation(
+            "Inject into abcdef1".into(),
+            "Injecting 1 file(s) into abcdef1...".into(),
+            GitLogMutationHandle::from_parts(rx_warn, cancel_warn),
+        );
+        tx_warn
+            .send(GitLogMutationEvent::Output(
+                "Applying autostash resulted in conflicts.\n".into(),
+            ))
+            .unwrap();
+        tx_warn
+            .send(GitLogMutationEvent::Finished(
+                GitLogMutationOutcome::Succeeded {
+                    summary: "Injected 1 file(s) into abcdef1.".into(),
+                    has_warnings: true,
+                },
+            ))
+            .unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        let modal = tab
+            .mutation_modal
+            .as_ref()
+            .expect("exit-0 warning must keep mutation dialog open");
+        assert!(matches!(
+            modal.status,
+            MutationStatus::SucceededWithWarnings(_)
+        ));
+        assert_eq!(
+            tab.status_message.as_deref(),
+            Some("Injected 1 file(s) into abcdef1.")
+        );
+        let _ = ctx.run(esc, |ctx| {
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+        });
+        assert!(tab.mutation_modal.is_none());
     }
 }

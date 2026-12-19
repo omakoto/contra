@@ -641,6 +641,30 @@ fn has_drm_gpu_device() -> bool {
     dir_has_drm_gpu_device(Path::new("/dev/dri"), Path::new("/sys/class/drm"))
 }
 
+#[cfg(target_os = "linux")]
+static FORCED_SOFTWARE_GL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, target_os = "linux"))]
+fn apply_gl_fallback_env_cleanup(cmd: &mut std::process::Command, forced_software_gl: bool) {
+    if forced_software_gl {
+        cmd.env_remove("LIBGL_ALWAYS_SOFTWARE");
+    }
+}
+
+/// Removes `LIBGL_ALWAYS_SOFTWARE` from a child `Command` when `contra` itself
+/// injected it for GPU-less Linux startup, so external editors, git hooks, and
+/// helper tools do not inherit forced software rendering.
+pub(crate) fn clear_inherited_gl_fallback(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "linux")]
+    apply_gl_fallback_env_cleanup(
+        cmd,
+        FORCED_SOFTWARE_GL.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
 /// Mesa/GL environment overrides that opt out of automatic `LIBGL_ALWAYS_SOFTWARE=1`.
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Copy, Debug, Default)]
@@ -819,6 +843,7 @@ fn main() -> ExitCode {
             },
         ) {
             std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+            FORCED_SOFTWARE_GL.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let is_wsl = is_running_in_wsl();
         let backend = select_linux_backend(is_wsl, has_gpu);
@@ -1328,5 +1353,102 @@ mod tests {
         let live_notifier = RepaintNotifier::from_ctx(live_ctx);
         live_notifier.request_repaint();
         assert_eq!(live_repaints.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn parse_git_diff_cli_spec_rejects_local_errors_synchronously() {
+        let non_repo = tempfile::tempdir().unwrap();
+        let non_repo_args: Vec<OsString> = vec![
+            "contra".into(),
+            "-C".into(),
+            non_repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+        ];
+        assert!(
+            parse_git_diff_cli_spec(&non_repo_args).is_err(),
+            "non-git directory must fail synchronously before GUI launch"
+        );
+
+        let repo = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+        std::fs::write(repo.path().join("f.txt"), "v1\n").unwrap();
+        run_git(&["add", "f.txt"]);
+        run_git(&["commit", "-q", "-m", "c1"]);
+        std::fs::write(repo.path().join("f.txt"), "v2\n").unwrap();
+        run_git(&["add", "f.txt"]);
+        run_git(&["commit", "-q", "-m", "c2"]);
+
+        let cached_range: Vec<OsString> = vec![
+            "contra".into(),
+            "-C".into(),
+            repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "--cached".into(),
+            "HEAD^..HEAD".into(),
+        ];
+        assert!(parse_git_diff_cli_spec(&cached_range).is_err());
+
+        let all_sub_with_rev: Vec<OsString> = vec![
+            "contra".into(),
+            "-C".into(),
+            repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "--all-submodules".into(),
+            "HEAD^..HEAD".into(),
+        ];
+        assert!(parse_git_diff_cli_spec(&all_sub_with_rev).is_err());
+
+        let all_sub_with_cached: Vec<OsString> = vec![
+            "contra".into(),
+            "-C".into(),
+            repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "--all-submodules".into(),
+            "--cached".into(),
+        ];
+        assert!(parse_git_diff_cli_spec(&all_sub_with_cached).is_err());
+
+        // Valid `--cached <commit> <pathspec>` must still succeed synchronously.
+        let cached_commit_path: Vec<OsString> = vec![
+            "contra".into(),
+            "-C".into(),
+            repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "--cached".into(),
+            "HEAD".into(),
+            "f.txt".into(),
+        ];
+        assert!(parse_git_diff_cli_spec(&cached_commit_path).is_ok());
+    }
+
+    #[test]
+    fn clear_inherited_gl_fallback_removes_var_only_when_forced() {
+        let mut unaffected = Command::new("true");
+        apply_gl_fallback_env_cleanup(&mut unaffected, false);
+        assert!(
+            !unaffected
+                .get_envs()
+                .any(|(k, _)| k == "LIBGL_ALWAYS_SOFTWARE"),
+            "user-supplied LIBGL_ALWAYS_SOFTWARE must not be removed"
+        );
+
+        let mut cleaned = Command::new("true");
+        apply_gl_fallback_env_cleanup(&mut cleaned, true);
+        assert!(
+            cleaned
+                .get_envs()
+                .any(|(k, v)| k == "LIBGL_ALWAYS_SOFTWARE" && v.is_none()),
+            "contra-injected LIBGL_ALWAYS_SOFTWARE must be removed from child commands"
+        );
     }
 }
