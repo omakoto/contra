@@ -645,11 +645,16 @@ impl DirDiffTab {
         match handle.rx.try_recv() {
             Ok(result) => {
                 self.scan = None;
+                self.elapsed_ms = result.elapsed_ms;
+                self.cancelled = result.cancelled;
+                if result.cancelled {
+                    // Preserve any previously completed tree, counts, and expanded
+                    // folder state when a scan is cancelled mid-flight.
+                    return;
+                }
                 self.scan_error = None;
                 self.nodes = result.nodes;
                 self.counts = result.counts;
-                self.elapsed_ms = result.elapsed_ms;
-                self.cancelled = result.cancelled;
                 if !self.has_completed_initial_scan {
                     self.has_completed_initial_scan = true;
                     self.expanded.clear();
@@ -903,6 +908,7 @@ impl DirDiffTab {
         }
 
         let mut toggle_dir: Option<PathBuf> = None;
+        let mut open_row_idx: Option<usize> = None;
         let mut open_action: Option<DirOpenAction> = None;
         let tree_font = tree_font_metrics(ui, tree_font_size);
         let arrow_w = tree_arrow_width(ui, &tree_font.primary);
@@ -1043,7 +1049,7 @@ impl DirDiffTab {
                         if row.is_dir {
                             toggle_dir = Some(row.rel_path.clone());
                         } else {
-                            open_action = self.action_for_row(row);
+                            open_row_idx = Some(idx);
                         }
                     }
                     if resp.clicked() {
@@ -1055,12 +1061,20 @@ impl DirDiffTab {
         self.viewport_h = scroll_out.inner_rect.height().max(row_stride);
 
         if keys_active && no_mods && ui.input(|i| i.key_pressed(Key::Enter)) {
-            if let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)) {
-                if row.is_dir {
-                    toggle_dir = Some(row.rel_path.clone());
-                } else {
-                    open_action = self.action_for_row(row);
+            if let Some(idx) = self.selected_row {
+                if let Some(row) = self.flat_rows.get(idx) {
+                    if row.is_dir {
+                        toggle_dir = Some(row.rel_path.clone());
+                    } else {
+                        open_row_idx = Some(idx);
+                    }
                 }
+            }
+        }
+
+        if let Some(idx) = open_row_idx {
+            if let Some(row) = self.flat_rows.get(idx).cloned() {
+                open_action = self.action_for_row(&row);
             }
         }
 
@@ -1081,7 +1095,21 @@ impl DirDiffTab {
         open_action
     }
 
-    fn action_for_row(&self, row: &FlatDirRow) -> Option<DirOpenAction> {
+    fn action_for_row(&mut self, row: &FlatDirRow) -> Option<DirOpenAction> {
+        if row.is_dir {
+            return None;
+        }
+        if let EntryStatus::Error(err) = &row.status {
+            self.status_message = Some(format!("Cannot open '{}': {err}", row.name));
+            return None;
+        }
+        if row.status == EntryStatus::TypeMismatch {
+            self.status_message = Some(format!(
+                "Cannot open '{}': left and right entry types do not match.",
+                row.name
+            ));
+            return None;
+        }
         let left = match row.status {
             EntryStatus::RightOnly => None,
             _ => Some(self.left_root.join(&row.rel_path)),
@@ -1090,6 +1118,15 @@ impl DirDiffTab {
             EntryStatus::LeftOnly => None,
             _ => Some(self.right_root.join(&row.rel_path)),
         };
+        for path in left.iter().chain(right.iter()) {
+            if !is_openable_regular_file(path) {
+                self.status_message = Some(format!(
+                    "Cannot open '{}': only regular files can be opened in file diff.",
+                    row.name
+                ));
+                return None;
+            }
+        }
         Some(DirOpenAction {
             left,
             right,
@@ -1104,6 +1141,13 @@ impl Drop for DirDiffTab {
             handle.cancel.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// Returns `true` when `path` resolves to an existing regular file (following
+/// symlinks to regular files while rejecting FIFOs, sockets, device nodes,
+/// directories, directory symlinks, and dangling links).
+fn is_openable_regular_file(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
 fn status_color(status: &EntryStatus, palette: &Palette) -> Color32 {
@@ -1341,5 +1385,153 @@ mod tests {
         tab.filter.show_modified = false;
         tab.rebuild_flat();
         assert_eq!(tab.selected_row, None);
+    }
+
+    #[test]
+    fn poll_scan_preserves_previous_tree_and_expanded_state_on_cancel() {
+        let ctx = egui::Context::default();
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::create_dir_all(left.path().join("sub")).unwrap();
+        fs::create_dir_all(right.path().join("sub")).unwrap();
+        fs::write(left.path().join("sub/file.txt"), "left").unwrap();
+        fs::write(right.path().join("sub/file.txt"), "right").unwrap();
+
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            10,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &DirDiffSettings::default(),
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+        assert!(tab.has_completed_initial_scan);
+        assert!(tab.expanded.contains(&PathBuf::from("sub")));
+        let prev_row_count = tab.flat_rows.len();
+        assert!(prev_row_count >= 2);
+
+        // Simulate a cancelled rescan completing.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::dir_diff::DirScanResult {
+            nodes: Vec::new(),
+            counts: crate::dir_diff::DirCounts::default(),
+            elapsed_ms: 1.0,
+            cancelled: true,
+        })
+        .unwrap();
+        tab.scan = Some(crate::dir_diff::DirScanHandle {
+            rx,
+            scanned: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        tab.poll_scan(&ctx);
+
+        assert!(tab.cancelled);
+        assert_eq!(tab.flat_rows.len(), prev_row_count);
+        assert!(tab.expanded.contains(&PathBuf::from("sub")));
+    }
+
+    #[test]
+    fn action_for_row_rejects_errors_type_mismatches_and_special_files() {
+        let ctx = egui::Context::default();
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::write(left.path().join("ok.txt"), "a").unwrap();
+        fs::write(right.path().join("ok.txt"), "b").unwrap();
+
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            11,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &DirDiffSettings::default(),
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        // Regular files on both sides open normally.
+        let ok_row = FlatDirRow {
+            rel_path: PathBuf::from("ok.txt"),
+            name: "ok.txt".into(),
+            depth: 0,
+            is_dir: false,
+            expanded: false,
+            status: EntryStatus::Modified,
+            left_size: Some(1),
+            right_size: Some(1),
+        };
+        let ok_action = tab
+            .action_for_row(&ok_row)
+            .expect("regular file row should open");
+        assert_eq!(ok_action.left, Some(left.path().join("ok.txt")));
+        assert_eq!(ok_action.right, Some(right.path().join("ok.txt")));
+
+        let err_row = FlatDirRow {
+            rel_path: PathBuf::from("<left read error #1>"),
+            name: "<left read error #1>".into(),
+            depth: 0,
+            is_dir: false,
+            expanded: false,
+            status: EntryStatus::Error("permission denied".into()),
+            left_size: None,
+            right_size: None,
+        };
+        assert!(tab.action_for_row(&err_row).is_none());
+        assert!(tab.status_message.as_deref().is_some_and(|m| m.contains("Cannot open")));
+
+        // TypeMismatch rows (e.g. file vs directory) must be rejected.
+        fs::write(left.path().join("mismatch"), "file").unwrap();
+        fs::create_dir_all(right.path().join("mismatch")).unwrap();
+        let mismatch_row = FlatDirRow {
+            rel_path: PathBuf::from("mismatch"),
+            name: "mismatch".into(),
+            depth: 0,
+            is_dir: false,
+            expanded: false,
+            status: EntryStatus::TypeMismatch,
+            left_size: Some(4),
+            right_size: None,
+        };
+        tab.status_message = None;
+        assert!(tab.action_for_row(&mismatch_row).is_none());
+        assert!(tab
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("do not match")));
+
+        #[cfg(unix)]
+        {
+            let fifo_l = left.path().join("pipe");
+            let st = std::process::Command::new("mkfifo").arg(&fifo_l).status().unwrap();
+            assert!(st.success());
+            let fifo_row = FlatDirRow {
+                rel_path: PathBuf::from("pipe"),
+                name: "pipe".into(),
+                depth: 0,
+                is_dir: false,
+                expanded: false,
+                status: EntryStatus::LeftOnly,
+                left_size: None,
+                right_size: None,
+            };
+            assert!(tab.action_for_row(&fifo_row).is_none());
+
+            // Symlink to a directory must also be rejected.
+            let target_dir = left.path().join("real_dir");
+            fs::create_dir_all(&target_dir).unwrap();
+            std::os::unix::fs::symlink(&target_dir, left.path().join("dir_link")).unwrap();
+            let link_row = FlatDirRow {
+                rel_path: PathBuf::from("dir_link"),
+                name: "dir_link".into(),
+                depth: 0,
+                is_dir: false,
+                expanded: false,
+                status: EntryStatus::LeftOnly,
+                left_size: None,
+                right_size: None,
+            };
+            assert!(tab.action_for_row(&link_row).is_none());
+        }
     }
 }

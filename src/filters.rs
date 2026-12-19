@@ -1,9 +1,12 @@
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use fancy_regex::Regex;
 use serde::{Deserialize, Serialize};
 
 const MAX_BRACE_EXPANSIONS: usize = 256;
+const MAX_BRACE_DEPTH: usize = 16;
+const MAX_BRACE_STEPS: usize = MAX_BRACE_EXPANSIONS * 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileFilterRule {
@@ -156,30 +159,40 @@ enum ClassItem {
 
 pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
     let mut results = Vec::new();
-    expand_braces_inner(pattern, &mut results);
-    results
-}
+    let mut queue = VecDeque::new();
+    queue.push_back((pattern.to_owned(), 0usize));
+    let mut steps = 0usize;
 
-fn expand_braces_inner(pattern: &str, out: &mut Vec<String>) {
-    if out.len() >= MAX_BRACE_EXPANSIONS {
-        return;
-    }
-    let Some((open, close, parts)) = find_brace_group(pattern) else {
-        out.push(pattern.to_owned());
-        return;
-    };
-    let prefix = &pattern[..open];
-    let suffix = &pattern[close + 1..];
-    for part in parts {
-        if out.len() >= MAX_BRACE_EXPANSIONS {
+    while let Some((current, depth)) = queue.pop_front() {
+        if results.len() >= MAX_BRACE_EXPANSIONS {
             break;
         }
-        let mut combined = String::with_capacity(prefix.len() + part.len() + suffix.len());
-        combined.push_str(prefix);
-        combined.push_str(part);
-        combined.push_str(suffix);
-        expand_braces_inner(&combined, out);
+        if depth >= MAX_BRACE_DEPTH || steps >= MAX_BRACE_STEPS {
+            results.push(current);
+            continue;
+        }
+        let Some((open, close, parts)) = find_brace_group(&current) else {
+            results.push(current);
+            continue;
+        };
+        steps += 1;
+        let prefix = &current[..open];
+        let suffix = &current[close + 1..];
+        for (pushed, part) in parts.into_iter().enumerate() {
+            // Always allow at least the first branch so an in-progress expansion
+            // can resolve remaining brace groups, while capping total queued +
+            // completed entries at MAX_BRACE_EXPANSIONS.
+            if pushed > 0 && results.len() + queue.len() >= MAX_BRACE_EXPANSIONS {
+                break;
+            }
+            let mut combined = String::with_capacity(prefix.len() + part.len() + suffix.len());
+            combined.push_str(prefix);
+            combined.push_str(part);
+            combined.push_str(suffix);
+            queue.push_back((combined, depth + 1));
+        }
     }
+    results
 }
 
 fn find_brace_group(s: &str) -> Option<(usize, usize, Vec<&str>)> {
@@ -432,24 +445,84 @@ impl CompiledTextFilters {
     }
 
     /// Computes the remaining `(original_byte_range, text_slice)` spans of a
-    /// single stripped line after applying active text filters so inline token
-    /// diffs can ignore filtered text while highlighting original byte offsets.
+    /// single stripped line after applying active text filters.
+    #[cfg(test)]
     pub fn apply_line_with_origin<'a>(&self, line: &'a str) -> Vec<(Range<usize>, &'a str)> {
-        if line.is_empty() {
+        self.apply_chunk_with_origin(&[(line, "")], true, true)
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                let s = &line[r.clone()];
+                (r, s)
+            })
+            .collect()
+    }
+
+    /// Computes the remaining original byte ranges for each line of a chunk
+    /// after applying active text filters across the joined chunk text, so
+    /// multi-line, EOL-dependent, and file-anchored filters behave consistently
+    /// with full-buffer diffing.
+    pub fn apply_chunk_with_origin<S: AsRef<str>>(
+        &self,
+        lines: &[(S, &str)],
+        at_file_start: bool,
+        at_file_end: bool,
+    ) -> Vec<Vec<Range<usize>>> {
+        if lines.is_empty() {
             return Vec::new();
         }
         if self.regexes.is_empty() {
-            return vec![(0..line.len(), line)];
+            return lines
+                .iter()
+                .map(|(body, _)| {
+                    let body = body.as_ref();
+                    if body.is_empty() {
+                        Vec::new()
+                    } else {
+                        std::iter::once(0..body.len()).collect()
+                    }
+                })
+                .collect();
         }
-        // Track removed byte spans directly against `line` for each filter. For
-        // chained filters where an earlier removal enables a later match, we run
-        // on the compacted text and map back via a char-to-origin byte table.
-        let mut text = line.to_owned();
-        let mut origin_starts: Vec<usize> = line.char_indices().map(|(b, _)| b).collect();
-        let mut origin_ends: Vec<usize> = line
-            .char_indices()
-            .map(|(b, ch)| b + ch.len_utf8())
-            .collect();
+
+        let approx_bytes: usize = lines
+            .iter()
+            .map(|(b, e)| b.as_ref().len() + e.len())
+            .sum::<usize>()
+            + 2;
+        let mut text = String::with_capacity(approx_bytes);
+        // `Some((line_idx, start_byte, end_byte))` identifies a character belonging
+        // to `lines[line_idx]`; `None` identifies line breaks and start/end anchor
+        // sentinels that must remain in place across chained filters.
+        let mut origins: Vec<Option<(usize, usize, usize)>> = Vec::with_capacity(approx_bytes);
+
+        if !at_file_start {
+            text.push('\n');
+            origins.push(None);
+        }
+        for (line_idx, (body, eol)) in lines.iter().enumerate() {
+            for (b, ch) in body.as_ref().char_indices() {
+                text.push(ch);
+                origins.push(Some((line_idx, b, b + ch.len_utf8())));
+            }
+            for ch in eol.chars() {
+                text.push(ch);
+                origins.push(None);
+            }
+        }
+        if !at_file_end {
+            // Append a non-newline sentinel (after a line break if the chunk did not
+            // already end with one) so neither `\z` nor `\Z` matches the last chunk
+            // line and a trailing CR-only line break cannot fuse with `\n`.
+            if !text.ends_with('\n') && !text.ends_with('\r') {
+                text.push('\n');
+                origins.push(None);
+            }
+            text.push('\0');
+            origins.push(None);
+        }
 
         for re in &self.regexes {
             let spans = matched_removal_spans(re, &text);
@@ -457,9 +530,9 @@ impl CompiledTextFilters {
                 continue;
             }
             let mut next_text = String::with_capacity(text.len());
-            let mut next_starts = Vec::with_capacity(origin_starts.len());
-            let mut next_ends = Vec::with_capacity(origin_ends.len());
+            let mut next_origins = Vec::with_capacity(origins.len());
             let mut span_idx = 0usize;
+            let mut last_kept_cr_src_idx: Option<usize> = None;
             for (ci, (byte_idx, ch)) in text.char_indices().enumerate() {
                 while span_idx < spans.len() && spans[span_idx].end <= byte_idx {
                     span_idx += 1;
@@ -467,31 +540,36 @@ impl CompiledTextFilters {
                 let removed = span_idx < spans.len()
                     && byte_idx >= spans[span_idx].start
                     && byte_idx < spans[span_idx].end;
-                if !removed {
+                let origin = origins[ci];
+                if !removed || origin.is_none() {
+                    if ch == '\n' {
+                        if let Some(cr_idx) = last_kept_cr_src_idx {
+                            if cr_idx + 1 != byte_idx && next_text.ends_with('\r') {
+                                next_text.pop();
+                                next_text.push('\n');
+                            }
+                        }
+                    }
                     next_text.push(ch);
-                    next_starts.push(origin_starts[ci]);
-                    next_ends.push(origin_ends[ci]);
+                    next_origins.push(origin);
+                    last_kept_cr_src_idx = if ch == '\r' { Some(byte_idx) } else { None };
                 }
             }
             text = next_text;
-            origin_starts = next_starts;
-            origin_ends = next_ends;
-            if text.is_empty() {
-                return Vec::new();
-            }
+            origins = next_origins;
         }
 
-        // Coalesce contiguous original byte ranges back into borrowed slices of `line`.
-        let mut out: Vec<(Range<usize>, &'a str)> = Vec::new();
-        for (start, end) in origin_starts.into_iter().zip(origin_ends) {
-            if let Some((last_range, last_slice)) = out.last_mut() {
+        // Coalesce contiguous original byte ranges per line.
+        let mut out: Vec<Vec<Range<usize>>> = vec![Vec::new(); lines.len()];
+        for (line_idx, start, end) in origins.into_iter().flatten() {
+            let line_spans = &mut out[line_idx];
+            if let Some(last_range) = line_spans.last_mut() {
                 if last_range.end == start {
                     last_range.end = end;
-                    *last_slice = &line[last_range.clone()];
                     continue;
                 }
             }
-            out.push((start..end, &line[start..end]));
+            line_spans.push(start..end);
         }
         out
     }
@@ -742,5 +820,76 @@ mod tests {
         let line = "let /* note */ x = 1;";
         let kept = compiled.apply_line_with_origin(line);
         assert_eq!(kept, vec![(0..4, "let "), (14..21, " x = 1;")]);
+    }
+
+    #[test]
+    fn expand_braces_handles_deep_sequential_groups_without_stack_overflow() {
+        let deep = "{a,b}".repeat(1000);
+        let expanded = expand_braces(&deep);
+        assert!(!expanded.is_empty());
+        assert!(expanded.len() <= MAX_BRACE_EXPANSIONS);
+
+        assert_eq!(
+            expand_braces("{a,b}{1,2}"),
+            vec!["a1", "a2", "b1", "b2"]
+        );
+    }
+
+    #[test]
+    fn apply_chunk_with_origin_handles_multiline_and_file_anchors() {
+        let block_comment = CompiledTextFilters::compile(&[TextFilterRule {
+            active: true,
+            name: "C block".into(),
+            pattern: r"(?s)/\*.*?\*/".into(),
+        }]);
+        let lines = [
+            ("int x = /* start", "\n"),
+            ("  middle line", "\n"),
+            ("end */ 1;", "\n"),
+        ];
+        let kept = block_comment.apply_chunk_with_origin(&lines, true, true);
+        assert_eq!(kept, vec![vec![0..8], vec![], vec![6..9]]);
+
+        let anchored = CompiledTextFilters::compile(&[TextFilterRule {
+            active: true,
+            name: "Header only".into(),
+            pattern: r"\A#.*".into(),
+        }]);
+        let mid_chunk = [("# not file start", "\n")];
+        assert_eq!(
+            anchored.apply_chunk_with_origin(&mid_chunk, false, false),
+            vec![vec![0..16]]
+        );
+        assert_eq!(
+            anchored.apply_chunk_with_origin(&mid_chunk, true, false),
+            vec![Vec::<Range<usize>>::new()]
+        );
+
+        // `\Z` must not match a mid-file chunk, and CR-only EOLs must not fuse into CRLF.
+        let end_anchored = CompiledTextFilters::compile(&[TextFilterRule {
+            active: true,
+            name: "Footer only".into(),
+            pattern: r"footer\n?\Z".into(),
+        }]);
+        let footer_chunk = [("footer", "\n")];
+        assert_eq!(
+            end_anchored.apply_chunk_with_origin(&footer_chunk, false, false),
+            vec![vec![0..6]]
+        );
+        assert_eq!(
+            end_anchored.apply_chunk_with_origin(&footer_chunk, false, true),
+            vec![Vec::<Range<usize>>::new()]
+        );
+
+        let cr_only_filter = CompiledTextFilters::compile(&[TextFilterRule {
+            active: true,
+            name: "No CRLF".into(),
+            pattern: r"alpha\r\n".into(),
+        }]);
+        let cr_chunk = [("alpha", "\r")];
+        assert_eq!(
+            cr_only_filter.apply_chunk_with_origin(&cr_chunk, false, false),
+            vec![vec![0..5]]
+        );
     }
 }

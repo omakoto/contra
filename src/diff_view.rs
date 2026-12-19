@@ -14,12 +14,11 @@ use eframe::egui::{
     self, vec2, Align, Button, Color32, ComboBox, CursorIcon, FontId, Id, Key, Layout, Modifiers,
     Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Window,
 };
-use rayon::prelude::*;
 
 use crate::diff_engine::{
-    compute_inline_diff, count_three_way_conflicts, map_line_across_chunks, visible_chunk_indices,
-    ChunkKind, DiffAlgorithmChoice, DiffChunk, DiffOptions, DiffWorker, DiffWorkerEvent,
-    InlineDiff, MoveDetectionMode, WhitespaceMode,
+    compute_inline_diff, map_line_across_chunks, visible_chunk_indices, ChunkKind,
+    DiffAlgorithmChoice, DiffChunk, DiffOptions, DiffWorker, DiffWorkerEvent, InlineDiff,
+    MoveDetectionMode, WhitespaceMode,
 };
 use crate::editor_pane::{
     drain_undo_redo_shortcuts, editor_row_height, gutter_width_for_lines, wrap_cols_for_pane_width,
@@ -42,7 +41,10 @@ use crate::syntax::{
 use crate::text_buf::{DiskStamp, LoadOutcome, TextBuffer};
 use crate::theme::{ChunkVisual, DiffColorStrength, Palette, ThemeId};
 
-const LINK_MAP_WIDTH: f32 = 46.0;
+const LINK_MAP_WIDTH: f32 = 72.0;
+const MINI_BTN_SIZE: f32 = 15.0;
+const MINI_BTN_PAD: f32 = 2.0;
+const MINI_BTN_STRIDE: f32 = MINI_BTN_SIZE + MINI_BTN_PAD;
 const DIFFMAP_WIDTH: f32 = 12.0;
 const BEZIER_SEGMENTS: usize = 14;
 const EDIT_DIFF_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -255,6 +257,7 @@ struct CachedDiffMap {
 
 struct DiffPresentation {
     pairs: Vec<Vec<DiffChunk>>,
+    conflict_count: usize,
     inline_cache: HashMap<(usize, usize), Option<InlineDiff>>,
     nav_items: Vec<(usize, usize)>,
     active_nav: Option<usize>,
@@ -436,6 +439,15 @@ impl Drop for FileDiffTab {
     }
 }
 
+/// Settings-derived initialization parameters for a `FileDiffTab`.
+pub(crate) struct FileDiffConfig<'a> {
+    pub(crate) prefs: &'a FileDiffSettings,
+    pub(crate) trim_blank_lines: bool,
+    pub(crate) text_filters: Vec<TextFilterRule>,
+    pub(crate) filetype_mappings: &'a [FiletypeMappingRule],
+    pub(crate) theme_id: ThemeId,
+}
+
 impl FileDiffTab {
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -456,11 +468,13 @@ impl FileDiffTab {
             title,
             specs,
             None,
-            prefs,
-            trim_blank_lines,
-            text_filters,
-            filetype_mappings,
-            theme_id,
+            FileDiffConfig {
+                prefs,
+                trim_blank_lines,
+                text_filters,
+                filetype_mappings,
+                theme_id,
+            },
         )
     }
 
@@ -470,12 +484,15 @@ impl FileDiffTab {
         title: String,
         specs: Vec<PaneSpec>,
         prefetched_load: Option<PrefetchedFileLoad>,
-        prefs: &FileDiffSettings,
-        trim_blank_lines: bool,
-        text_filters: Vec<TextFilterRule>,
-        filetype_mappings: &[FiletypeMappingRule],
-        theme_id: ThemeId,
+        config: FileDiffConfig<'_>,
     ) -> Self {
+        let FileDiffConfig {
+            prefs,
+            trim_blank_lines,
+            text_filters,
+            filetype_mappings,
+            theme_id,
+        } = config;
         let pane_count = specs.len();
         let compiled_filetype_mappings = CompiledFiletypeMappings::compile(filetype_mappings);
         let mut panes = Vec::with_capacity(pane_count);
@@ -562,6 +579,7 @@ impl FileDiffTab {
             show_overview_map: true,
             view: DiffPresentation {
                 pairs: vec![Vec::new(); pane_count.saturating_sub(1)],
+                conflict_count: 0,
                 inline_cache: HashMap::new(),
                 nav_items: Vec::new(),
                 active_nav: None,
@@ -1319,6 +1337,7 @@ impl FileDiffTab {
                 self.diff_revisions = result.revisions;
                 self.diff_options_applied = result.options;
                 self.view.pairs = result.pairs;
+                self.view.conflict_count = result.three_way_conflict_count;
                 self.diff_elapsed_ms = result.elapsed_ms;
                 self.view.inline_cache.clear();
                 self.view.hovered_move = None;
@@ -1347,7 +1366,7 @@ impl FileDiffTab {
         if self.panes.len() != 3 || self.view.pairs.len() < 2 {
             return 0;
         }
-        count_three_way_conflicts(&self.view.pairs[0], &self.view.pairs[1])
+        self.view.conflict_count
     }
 
     fn step_nav(&mut self, delta: i32) {
@@ -3380,6 +3399,8 @@ impl FileDiffTab {
         );
 
         if !stale {
+            let mut left_cursor = SideButtonCursor::new();
+            let mut right_cursor = SideButtonCursor::new();
             for VisibleChunkSpan {
                 chunk_idx,
                 left_y,
@@ -3387,37 +3408,57 @@ impl FileDiffTab {
             } in visible_spans
             {
                 let chunk = &chunks[chunk_idx];
-                if !chunk.left.is_empty() {
-                    if let Some(action) = paint_side_hunk_buttons(
-                        ui,
-                        self.id,
+                if !chunk.left.is_empty() && left_y.1 >= rect.top() && left_y.0 <= rect.bottom() {
+                    let layout = layout_side_buttons(
                         rect,
-                        pair_idx,
-                        chunk_idx,
                         true,
                         left_y,
                         chunk.right.is_empty(),
                         left_ro,
                         right_ro,
-                        palette,
-                    ) {
-                        *pending_action = Some(action);
-                    }
-                    self.paint_side_move_jump(
+                        chunk.moved.is_some(),
+                        &mut left_cursor,
+                    );
+                    if let Some(action) = paint_side_hunk_buttons(
                         ui,
+                        self.id,
                         rect,
                         pair_idx,
                         chunk_idx,
                         true,
-                        left_y,
-                        left_ro,
-                        right_ro,
+                        &layout,
                         palette,
-                        jump_to_move_nav,
-                        next_hovered_move,
-                    );
+                    ) {
+                        *pending_action = Some(action);
+                    }
+                    if let Some(jump_rect) = layout.move_jump {
+                        self.paint_side_move_jump(
+                            ui,
+                            rect,
+                            pair_idx,
+                            chunk_idx,
+                            true,
+                            jump_rect,
+                            palette,
+                            jump_to_move_nav,
+                            next_hovered_move,
+                        );
+                    }
                 }
-                if !chunk.right.is_empty() {
+                if !chunk.right.is_empty()
+                    && right_y.1 >= rect.top()
+                    && right_y.0 <= rect.bottom()
+                {
+                    let layout = layout_side_buttons(
+                        rect,
+                        false,
+                        right_y,
+                        chunk.left.is_empty(),
+                        right_ro,
+                        left_ro,
+                        chunk.moved.is_some(),
+                        &mut right_cursor,
+                    );
                     if let Some(action) = paint_side_hunk_buttons(
                         ui,
                         self.id,
@@ -3425,27 +3466,24 @@ impl FileDiffTab {
                         pair_idx,
                         chunk_idx,
                         false,
-                        right_y,
-                        chunk.left.is_empty(),
-                        right_ro,
-                        left_ro,
+                        &layout,
                         palette,
                     ) {
                         *pending_action = Some(action);
                     }
-                    self.paint_side_move_jump(
-                        ui,
-                        rect,
-                        pair_idx,
-                        chunk_idx,
-                        false,
-                        right_y,
-                        right_ro,
-                        left_ro,
-                        palette,
-                        jump_to_move_nav,
-                        next_hovered_move,
-                    );
+                    if let Some(jump_rect) = layout.move_jump {
+                        self.paint_side_move_jump(
+                            ui,
+                            rect,
+                            pair_idx,
+                            chunk_idx,
+                            false,
+                            jump_rect,
+                            palette,
+                            jump_to_move_nav,
+                            next_hovered_move,
+                        );
+                    }
                 }
             }
         }
@@ -3596,9 +3634,7 @@ impl FileDiffTab {
         pair_idx: usize,
         chunk_idx: usize,
         is_left: bool,
-        edge_y: (f32, f32),
-        self_ro: bool,
-        other_ro: bool,
+        btn_rect: Rect,
         palette: &Palette,
         jump_to_move_nav: &mut Option<usize>,
         next_hovered_move: &mut Option<(usize, usize)>,
@@ -3619,9 +3655,7 @@ impl FileDiffTab {
             chunk_idx,
             m.partner_chunk,
             is_left,
-            edge_y,
-            self_ro,
-            other_ro,
+            btn_rect,
             partner_range,
             m.edited,
             palette,
@@ -3728,14 +3762,19 @@ impl FileDiffTab {
         let mut adjusted = false;
         if let Some(src) = moved_y {
             let row_h = outputs[src].row_height;
-            let bias = outputs[src].viewport_rect.height() * 0.35;
+            let src_scroll = self.panes[src].scroll_y;
+            let src_max = outputs[src].max_scroll_y;
+            let src_vh = outputs[src].viewport_rect.height();
+            let bias_frac = scroll_anchor_bias(src_scroll, src_max, src_vh);
+            let at_bottom = src_max > 0.0 && src_scroll >= src_max - 0.5;
             let src_anchor = self.panes[src]
-                .visual_row_to_fractional_line((self.panes[src].scroll_y + bias) / row_h);
+                .visual_row_to_fractional_line((src_scroll + src_vh * bias_frac) / row_h);
             let mut anchor_line = src_anchor;
             for (i, out) in outputs.iter().enumerate().skip(src + 1) {
-                anchor_line = map_line_across_chunks(&self.view.pairs[i - 1], anchor_line, true);
+                anchor_line =
+                    map_scroll_anchor(&self.view.pairs[i - 1], anchor_line, true, at_bottom);
                 let vis_row = self.panes[i].fractional_line_to_visual_row(anchor_line);
-                let target = (vis_row * out.row_height - out.viewport_rect.height() * 0.35)
+                let target = (vis_row * out.row_height - out.viewport_rect.height() * bias_frac)
                     .clamp(0.0, out.max_scroll_y);
                 if (self.panes[i].scroll_y - target).abs() > 0.5 {
                     self.panes[i].set_scroll_y(target);
@@ -3744,9 +3783,10 @@ impl FileDiffTab {
             }
             anchor_line = src_anchor;
             for (i, out) in outputs.iter().enumerate().take(src).rev() {
-                anchor_line = map_line_across_chunks(&self.view.pairs[i], anchor_line, false);
+                anchor_line =
+                    map_scroll_anchor(&self.view.pairs[i], anchor_line, false, at_bottom);
                 let vis_row = self.panes[i].fractional_line_to_visual_row(anchor_line);
-                let target = (vis_row * out.row_height - out.viewport_rect.height() * 0.35)
+                let target = (vis_row * out.row_height - out.viewport_rect.height() * bias_frac)
                     .clamp(0.0, out.max_scroll_y);
                 if (self.panes[i].scroll_y - target).abs() > 0.5 {
                     self.panes[i].set_scroll_y(target);
@@ -4096,6 +4136,126 @@ fn show_pane_header(
     }
 }
 
+/// Tracks the lowest occupied y-coordinate in each of the two link-map button
+/// columns on one side so consecutive short or moved hunks never overlap.
+#[derive(Clone, Copy, Debug)]
+struct SideButtonCursor {
+    primary_next_y: f32,
+    secondary_next_y: f32,
+}
+
+impl SideButtonCursor {
+    fn new() -> Self {
+        Self {
+            primary_next_y: f32::NEG_INFINITY,
+            secondary_next_y: f32::NEG_INFINITY,
+        }
+    }
+
+    fn place_primary(&mut self, desired_y: f32) -> f32 {
+        let y = desired_y.max(self.primary_next_y);
+        self.primary_next_y = y + MINI_BTN_STRIDE;
+        y
+    }
+
+    fn place_secondary(&mut self, desired_y: f32) -> f32 {
+        let y = desired_y.max(self.secondary_next_y);
+        self.secondary_next_y = y + MINI_BTN_STRIDE;
+        y
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SideButtonLayout {
+    copy: Option<Rect>,
+    delete: Option<Rect>,
+    move_jump: Option<Rect>,
+}
+
+/// Computes non-overlapping mini-button rectangles for one side of a diff chunk
+/// inside `map_rect`, advancing `cursor` so subsequent chunks stay clear.
+#[allow(clippy::too_many_arguments)]
+fn layout_side_buttons(
+    map_rect: Rect,
+    is_left: bool,
+    edge_y: (f32, f32),
+    other_empty: bool,
+    self_ro: bool,
+    other_ro: bool,
+    has_move_jump: bool,
+    cursor: &mut SideButtonCursor,
+) -> SideButtonLayout {
+    let btn_size = vec2(MINI_BTN_SIZE, MINI_BTN_SIZE);
+    let primary_x = if is_left {
+        map_rect.left() + MINI_BTN_PAD
+    } else {
+        map_rect.right() - MINI_BTN_SIZE - MINI_BTN_PAD
+    };
+    let secondary_x = if is_left {
+        primary_x + MINI_BTN_STRIDE
+    } else {
+        primary_x - MINI_BTN_STRIDE
+    };
+    let desired_top = edge_y.0 + 1.0;
+    let hunk_h = edge_y.1 - edge_y.0;
+
+    let copy = if !other_ro {
+        let y = cursor.place_primary(desired_top);
+        Some(Rect::from_min_size(Pos2::new(primary_x, y), btn_size))
+    } else {
+        None
+    };
+
+    let delete = if other_empty && !self_ro {
+        let (dx, dy) = if let Some(copy_rect) = copy {
+            if hunk_h >= 32.0 {
+                (primary_x, cursor.place_primary(copy_rect.top() + MINI_BTN_STRIDE))
+            } else {
+                (secondary_x, cursor.place_secondary(copy_rect.top()))
+            }
+        } else {
+            (primary_x, cursor.place_primary(desired_top))
+        };
+        Some(Rect::from_min_size(Pos2::new(dx, dy), btn_size))
+    } else {
+        None
+    };
+
+    let move_jump = if has_move_jump {
+        let existing = usize::from(copy.is_some()) + usize::from(delete.is_some());
+        let (jx, jy) = match existing {
+            0 => (primary_x, cursor.place_primary(desired_top)),
+            1 => {
+                let first_top = copy.or(delete).map_or(desired_top, |r| r.top());
+                if hunk_h >= 32.0 {
+                    (primary_x, cursor.place_primary(first_top + MINI_BTN_STRIDE))
+                } else {
+                    (secondary_x, cursor.place_secondary(first_top))
+                }
+            }
+            _ => {
+                let first_top = copy.map_or(desired_top, |r| r.top());
+                if hunk_h >= 50.0 {
+                    (primary_x, cursor.place_primary(first_top + 2.0 * MINI_BTN_STRIDE))
+                } else {
+                    // Place move-jump in the inner column so an immediately
+                    // following chunk's primary copy arrow keeps its outer lane.
+                    (secondary_x, cursor.place_secondary(first_top + MINI_BTN_STRIDE))
+                }
+            }
+        };
+        Some(Rect::from_min_size(Pos2::new(jx, jy), btn_size))
+    } else {
+        None
+    };
+
+    SideButtonLayout {
+        copy,
+        delete,
+        move_jump,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_side_hunk_buttons(
     ui: &mut Ui,
@@ -4104,28 +4264,24 @@ fn paint_side_hunk_buttons(
     pair_idx: usize,
     chunk_idx: usize,
     is_left: bool,
-    edge_y: (f32, f32),
-    other_empty: bool,
-    self_ro: bool,
-    other_ro: bool,
+    layout: &SideButtonLayout,
     palette: &Palette,
 ) -> Option<HunkAction> {
-    let btn_size = vec2(15.0, 15.0);
-    let primary_x = if is_left {
-        map_rect.left() + 2.0
-    } else {
-        map_rect.right() - btn_size.x - 2.0
-    };
-    let top_y = edge_y.0 + 1.0;
-
-    if !other_ro {
-        let rect = Rect::from_min_size(Pos2::new(primary_x, top_y), btn_size);
+    if let Some(rect) = layout.copy {
         let (tag, icon, tip) = if is_left {
             ("push_r", MiniButtonIcon::ArrowRight, "Copy chunk to right")
         } else {
             ("push_l", MiniButtonIcon::ArrowLeft, "Copy chunk to left")
         };
-        if mini_action_button(ui, map_rect, tab_id.with((tag, pair_idx, chunk_idx)), rect, icon, tip, palette) {
+        if mini_action_button(
+            ui,
+            map_rect,
+            tab_id.with((tag, pair_idx, chunk_idx)),
+            rect,
+            icon,
+            tip,
+            palette,
+        ) {
             return Some(HunkAction::Replace {
                 pair: pair_idx,
                 chunk: chunk_idx,
@@ -4133,18 +4289,7 @@ fn paint_side_hunk_buttons(
             });
         }
     }
-    if other_empty && !self_ro {
-        // Place the delete button inline next to the copy arrow for single-line hunks so every deletion stays reachable.
-        let (dx, dy) = if other_ro {
-            (primary_x, top_y)
-        } else if edge_y.1 - edge_y.0 >= 32.0 {
-            (primary_x, top_y + 17.0)
-        } else if is_left {
-            (primary_x + btn_size.x + 2.0, top_y)
-        } else {
-            (primary_x - btn_size.x - 2.0, top_y)
-        };
-        let rect = Rect::from_min_size(Pos2::new(dx, dy), btn_size);
+    if let Some(rect) = layout.delete {
         let (tag, tip) = if is_left {
             ("del_l", "Delete left chunk")
         } else {
@@ -4257,47 +4402,11 @@ fn paint_move_jump_button(
     chunk_idx: usize,
     partner_chunk: usize,
     is_left: bool,
-    edge_y: (f32, f32),
-    self_ro: bool,
-    other_ro: bool,
+    rect: Rect,
     partner_range: &Range<usize>,
     edited: bool,
     palette: &Palette,
 ) -> (bool, bool) {
-    let btn_size = vec2(15.0, 15.0);
-    let primary_x = if is_left {
-        map_rect.left() + 2.0
-    } else {
-        map_rect.right() - btn_size.x - 2.0
-    };
-    let top_y = edge_y.0 + 1.0;
-    let hunk_h = edge_y.1 - edge_y.0;
-    let existing = usize::from(!other_ro) + usize::from(!self_ro);
-    let step_x = if is_left {
-        btn_size.x + 2.0
-    } else {
-        -(btn_size.x + 2.0)
-    };
-
-    // Keep the jump button strictly clear of the copy/delete buttons on the same
-    // side and opposite-side buttons on adjacent split chunks.
-    let (jx, jy) = match existing {
-        0 => (primary_x, top_y),
-        1 => (primary_x, top_y + 17.0),
-        _ => {
-            if hunk_h >= 50.0 {
-                (primary_x, top_y + 34.0)
-            } else if hunk_h >= 32.0 {
-                (primary_x + step_x, top_y + 17.0)
-            } else {
-                // On 1-line hunks, `→`/`←` occupies `(primary_x, top_y)` and `×`
-                // sits inline beside it, so stacking directly under `primary_x`
-                // stays on our own side without overlapping either button.
-                (primary_x, top_y + 17.0)
-            }
-        }
-    };
-
     let icon = move_jump_icon(chunk_idx, partner_chunk);
     let line_desc = format_line_range_1based(partner_range);
     let edited_tag = if edited { " [edited]" } else { "" };
@@ -4307,7 +4416,6 @@ fn paint_move_jump_button(
         format!("Jump to moved source (left {line_desc}){edited_tag}")
     };
 
-    let rect = Rect::from_min_size(Pos2::new(jx, jy), btn_size);
     let hit_rect = map_rect.intersect(rect);
     if hit_rect.width() < 4.0 || hit_rect.height() < 4.0 {
         return (false, false);
@@ -4373,11 +4481,21 @@ fn for_each_visible_chunk(
     right_vis: Range<usize>,
     mut f: impl FnMut(usize),
 ) {
-    if left_vis.end < right_vis.start || right_vis.end < left_vis.start {
+    // Always yield chunk indices in strictly ascending order so per-column
+    // button cursors advance monotonically even when unlocked panes view
+    // disjoint regions with `right_vis` above `left_vis`.
+    if left_vis.end < right_vis.start {
         for idx in left_vis {
             f(idx);
         }
         for idx in right_vis {
+            f(idx);
+        }
+    } else if right_vis.end < left_vis.start {
+        for idx in right_vis {
+            f(idx);
+        }
+        for idx in left_vis {
             f(idx);
         }
     } else {
@@ -4814,33 +4932,49 @@ fn spawn_file_loader_with_notifier(
     thread::Builder::new()
         .name("contra-loader".into())
         .spawn(move || {
-            let results = jobs
-                .into_par_iter()
-                .map(|job| match job.source {
-                    PaneSource::File(path) => {
-                        load_file_pane(job.index, path, &job.lfs_mode, &worker_cancel)
-                    }
-                    PaneSource::GitBlob {
-                        repo_root,
-                        spec,
-                        syntax_hint,
-                        missing_notice,
-                        worktree_match,
-                    } => load_git_blob_pane(
-                        job.index,
-                        repo_root,
-                        spec,
-                        syntax_hint,
-                        missing_notice,
-                        worktree_match,
-                        &job.lfs_mode,
-                        &worker_cancel,
-                    ),
-                    PaneSource::Empty { .. } => {
-                        unreachable!("empty pane sources are not queued for async loading")
-                    }
+            let run_job = |job: LoadJob| match job.source {
+                PaneSource::File(path) => {
+                    load_file_pane(job.index, path, &job.lfs_mode, &worker_cancel)
+                }
+                PaneSource::GitBlob {
+                    repo_root,
+                    spec,
+                    syntax_hint,
+                    missing_notice,
+                    worktree_match,
+                } => load_git_blob_pane(
+                    job.index,
+                    repo_root,
+                    spec,
+                    syntax_hint,
+                    missing_notice,
+                    worktree_match,
+                    &job.lfs_mode,
+                    &worker_cancel,
+                ),
+                PaneSource::Empty { .. } => {
+                    unreachable!("empty pane sources are not queued for async loading")
+                }
+            };
+            // Run blocking file/Git I/O on dedicated scoped threads rather than
+            // Rayon's global CPU pool so slow or blocked reads cannot starve diffs.
+            let results: Vec<LoadedPane> = if jobs.len() <= 1 {
+                jobs.into_iter().map(run_job).collect()
+            } else {
+                thread::scope(|s| {
+                    let handles: Vec<_> = jobs
+                        .into_iter()
+                        .map(|job| {
+                            let run = &run_job;
+                            s.spawn(move || run(job))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("pane loader worker panicked"))
+                        .collect()
                 })
-                .collect();
+            };
             let _ = tx.send(results);
             notifier.request_repaint();
         })
@@ -5116,6 +5250,52 @@ fn default_focused_pane(panes: &[EditorPane]) -> usize {
     }
 }
 
+/// Computes the vertical viewport anchor fraction (`0.0` at top, `0.35` in the
+/// middle, `1.0` at bottom) so scroll-lock smoothly reaches top-of-file and
+/// bottom-of-file insertions in sibling panes.
+fn scroll_anchor_bias(scroll_y: f32, max_scroll_y: f32, viewport_h: f32) -> f32 {
+    const BASE_BIAS: f32 = 0.35;
+    if max_scroll_y <= 0.0 || viewport_h <= 0.0 {
+        return 0.0;
+    }
+    let y = scroll_y.clamp(0.0, max_scroll_y);
+    let top_zone = (viewport_h * BASE_BIAS).max(1.0);
+    let bot_zone = (viewport_h * (1.0 - BASE_BIAS)).max(1.0);
+    if max_scroll_y <= top_zone + bot_zone {
+        return (y / max_scroll_y).clamp(0.0, 1.0);
+    }
+    if y < top_zone {
+        BASE_BIAS * (y / top_zone)
+    } else if y > max_scroll_y - bot_zone {
+        let t = ((y - (max_scroll_y - bot_zone)) / bot_zone).clamp(0.0, 1.0);
+        BASE_BIAS + (1.0 - BASE_BIAS) * t
+    } else {
+        BASE_BIAS
+    }
+}
+
+/// Maps a scroll anchor line across diff chunks, ensuring that reaching the
+/// exact bottom of the shorter pane reveals any trailing zero-length EOF hunk
+/// in the longer sibling pane.
+fn map_scroll_anchor(
+    chunks: &[DiffChunk],
+    line: f32,
+    forward: bool,
+    at_bottom: bool,
+) -> f32 {
+    let mapped = map_line_across_chunks(chunks, line, forward);
+    if at_bottom {
+        if let Some(last) = chunks.last() {
+            let src = last.side(forward);
+            let dst = last.side(!forward);
+            if src.is_empty() && line >= src.start as f32 {
+                return mapped.max(dst.end as f32);
+            }
+        }
+    }
+    mapped
+}
+
 /// Resolves `(src_pane, dst_pane)` matching Meld's `filediff.py` push/pull/copy rules.
 fn action_panes_for_chunk_shortcut(
     pane_count: usize,
@@ -5123,8 +5303,16 @@ fn action_panes_for_chunk_shortcut(
     shortcut: ChunkShortcut,
 ) -> Option<(usize, usize)> {
     let (direction, reverse) = match shortcut {
-        ChunkShortcut::PushLeft if pane_count == 2 => return Some((1, 0)),
-        ChunkShortcut::PushRight if pane_count == 2 => return Some((0, 1)),
+        ChunkShortcut::PushLeft | ChunkShortcut::CopyLeftUp | ChunkShortcut::CopyLeftDown
+            if pane_count == 2 =>
+        {
+            return Some((1, 0));
+        }
+        ChunkShortcut::PushRight | ChunkShortcut::CopyRightUp | ChunkShortcut::CopyRightDown
+            if pane_count == 2 =>
+        {
+            return Some((0, 1));
+        }
         ChunkShortcut::PushLeft | ChunkShortcut::CopyLeftUp | ChunkShortcut::CopyLeftDown => (-1, false),
         ChunkShortcut::PushRight | ChunkShortcut::CopyRightUp | ChunkShortcut::CopyRightDown => (1, false),
         ChunkShortcut::PullLeft => (-1, true),
@@ -5525,12 +5713,102 @@ mod tests {
     fn action_panes_match_meld_directionality() {
         assert_eq!(action_panes_for_chunk_shortcut(2, 0, ChunkShortcut::PushLeft), Some((1, 0)));
         assert_eq!(action_panes_for_chunk_shortcut(2, 1, ChunkShortcut::PushRight), Some((0, 1)));
+        // 2-way CopyUp/CopyDown work regardless of which pane currently has focus.
+        for focused in [0, 1] {
+            assert_eq!(
+                action_panes_for_chunk_shortcut(2, focused, ChunkShortcut::CopyLeftUp),
+                Some((1, 0))
+            );
+            assert_eq!(
+                action_panes_for_chunk_shortcut(2, focused, ChunkShortcut::CopyLeftDown),
+                Some((1, 0))
+            );
+            assert_eq!(
+                action_panes_for_chunk_shortcut(2, focused, ChunkShortcut::CopyRightUp),
+                Some((0, 1))
+            );
+            assert_eq!(
+                action_panes_for_chunk_shortcut(2, focused, ChunkShortcut::CopyRightDown),
+                Some((0, 1))
+            );
+        }
         assert_eq!(action_panes_for_chunk_shortcut(2, 1, ChunkShortcut::PullLeft), Some((0, 1)));
         assert_eq!(action_panes_for_chunk_shortcut(2, 0, ChunkShortcut::PullLeft), None);
         assert_eq!(action_panes_for_chunk_shortcut(3, 1, ChunkShortcut::PushLeft), Some((1, 0)));
         assert_eq!(action_panes_for_chunk_shortcut(3, 1, ChunkShortcut::PushRight), Some((1, 2)));
+        assert_eq!(action_panes_for_chunk_shortcut(3, 1, ChunkShortcut::CopyLeftUp), Some((1, 0)));
+        assert_eq!(action_panes_for_chunk_shortcut(3, 1, ChunkShortcut::CopyRightDown), Some((1, 2)));
         assert_eq!(action_panes_for_chunk_shortcut(3, 1, ChunkShortcut::PullLeft), Some((0, 1)));
         assert_eq!(action_panes_for_chunk_shortcut(3, 1, ChunkShortcut::PullRight), Some((2, 1)));
+    }
+
+    #[test]
+    fn scroll_lock_edge_ramp_reaches_header_and_footer_insertions() {
+        let vh = 200.0;
+        let max_y = 800.0;
+        assert_eq!(scroll_anchor_bias(0.0, max_y, vh), 0.0);
+        assert!((scroll_anchor_bias(70.0, max_y, vh) - 0.35).abs() < 1e-5);
+        assert!((scroll_anchor_bias(400.0, max_y, vh) - 0.35).abs() < 1e-5);
+        assert_eq!(scroll_anchor_bias(max_y, max_y, vh), 1.0);
+
+        // Header insertion (left: 0..0, right: 0..40): top of left maps to line 0 of right.
+        let header_chunks = vec![DiffChunk {
+            left: 0..0,
+            right: 0..40,
+            kind: ChunkKind::Insert,
+            conflict: false,
+            moved: None,
+        }];
+        let top_bias = scroll_anchor_bias(0.0, max_y, vh);
+        let mapped_top = map_scroll_anchor(&header_chunks, 0.0, true, false);
+        assert_eq!(mapped_top, 0.0);
+        assert_eq!(mapped_top * 20.0 - vh * top_bias, 0.0);
+
+        // EOF insertion (left: 50..50, right: 50..90): bottom of left reaches line 90 of right.
+        let footer_chunks = vec![DiffChunk {
+            left: 50..50,
+            right: 50..90,
+            kind: ChunkKind::Insert,
+            conflict: false,
+            moved: None,
+        }];
+        let mapped_bot = map_scroll_anchor(&footer_chunks, 50.0, true, true);
+        assert_eq!(mapped_bot, 90.0);
+    }
+
+    #[test]
+    fn link_map_button_layout_prevents_horizontal_and_vertical_overlaps() {
+        let map_rect = Rect::from_min_size(Pos2::new(0.0, 0.0), vec2(LINK_MAP_WIDTH, 400.0));
+        let mut left_cursor = SideButtonCursor::new();
+        let mut right_cursor = SideButtonCursor::new();
+
+        // 1-line moved Delete followed immediately by 1-line Replace on the left,
+        // plus an adjacent 1-line Insert on the right at the same y-range.
+        let l1 = layout_side_buttons(map_rect, true, (100.0, 117.0), true, false, false, true, &mut left_cursor);
+        let l2 = layout_side_buttons(map_rect, true, (117.0, 134.0), false, false, false, false, &mut left_cursor);
+        let r1 = layout_side_buttons(map_rect, false, (100.0, 117.0), true, false, false, true, &mut right_cursor);
+        let r2 = layout_side_buttons(map_rect, false, (117.0, 134.0), false, false, false, false, &mut right_cursor);
+
+        let all_rects: Vec<Rect> = [l1, l2, r1, r2]
+            .into_iter()
+            .flat_map(|l| [l.copy, l.delete, l.move_jump])
+            .flatten()
+            .collect();
+        assert_eq!(all_rects.len(), 8);
+        for (i, a) in all_rects.iter().enumerate() {
+            assert!(a.left() >= map_rect.left() && a.right() <= map_rect.right());
+            for b in &all_rects[i + 1..] {
+                assert!(
+                    !a.intersects(*b),
+                    "link-map mini buttons must not overlap: {a:?} vs {b:?}"
+                );
+            }
+        }
+
+        // Disjoint unlocked scroll with right_vis above left_vis must iterate in ascending order.
+        let mut order = Vec::new();
+        for_each_visible_chunk(10..13, 1..4, |idx| order.push(idx));
+        assert_eq!(order, vec![1, 2, 3, 10, 11, 12]);
     }
 
     #[test]

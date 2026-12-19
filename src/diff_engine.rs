@@ -241,6 +241,7 @@ pub struct DiffResult {
     pub revisions: Vec<u64>,
     pub options: DiffOptions,
     pub pairs: Vec<Vec<DiffChunk>>,
+    pub three_way_conflict_count: usize,
     pub elapsed_ms: f32,
 }
 
@@ -372,13 +373,16 @@ pub fn compute_pair_diff(left: &Rope, right: &Rope, options: &DiffOptions) -> Ve
     let filters = CompiledTextFilters::compile(&options.text_filters);
     let fl = prepare_filtered_rope(left, &filters);
     let fr = prepare_filtered_rope(right, &filters);
-    let chunks = compute_pair_diff_prepared(
+    let mut chunks = compute_pair_diff_prepared(
         fl.as_ref(),
         diff_line_count_of_rope(left),
         fr.as_ref(),
         diff_line_count_of_rope(right),
         options,
     );
+    if options.trim_blank_lines {
+        trim_blank_line_edges(fl.as_ref(), fr.as_ref(), &mut chunks);
+    }
     detect_moves(
         fl.as_ref(),
         fr.as_ref(),
@@ -444,14 +448,24 @@ fn compute_pair_diff_prepared(
         );
         diff(algo, &input, &mut push_hunk);
     }
-    if options.trim_blank_lines {
-        trim_blank_line_edges(left, right, &mut chunks);
-    }
     chunks
 }
 
 fn is_blank_rope_line(rope: &Rope, line: usize) -> bool {
     line < rope.len_lines() && rope_slice_stripped(rope.line(line)).trim().is_empty()
+}
+
+fn chunk_has_non_blank_line(rope: &Rope, range: Range<usize>) -> bool {
+    range.into_iter().any(|line| !is_blank_rope_line(rope, line))
+}
+
+/// Drops chunks whose changed lines are exclusively blank on both sides while
+/// leaving non-blank chunks' pre-trim ranges intact for 3-way conflict detection.
+fn drop_all_blank_chunks(left: &Rope, right: &Rope, chunks: &mut Vec<DiffChunk>) {
+    chunks.retain(|chunk| {
+        chunk_has_non_blank_line(left, chunk.left.clone())
+            || chunk_has_non_blank_line(right, chunk.right.clone())
+    });
 }
 
 /// Trims blank lines from the start and end of each side of every diff chunk,
@@ -499,7 +513,7 @@ pub fn compute_diff(
         .iter()
         .map(|r| prepare_filtered_rope(r, &filters))
         .collect();
-    let pairs = if effective.len() == 3 {
+    let (pairs, three_way_conflict_count) = if effective.len() == 3 {
         let (mut left_mid, mut mid_right) = rayon::join(
             || {
                 compute_pair_diff_prepared(
@@ -520,6 +534,10 @@ pub fn compute_diff(
                 )
             },
         );
+        if options.trim_blank_lines {
+            drop_all_blank_chunks(effective[0].as_ref(), effective[1].as_ref(), &mut left_mid);
+            drop_all_blank_chunks(effective[1].as_ref(), effective[2].as_ref(), &mut mid_right);
+        }
         mark_three_way_conflicts(
             effective[0].as_ref(),
             effective[2].as_ref(),
@@ -527,7 +545,12 @@ pub fn compute_diff(
             &mut mid_right,
             options.whitespace_mode,
         );
-        if options.move_detection != MoveDetectionMode::Off {
+        let conflict_count = count_three_way_conflicts(&left_mid, &mid_right);
+        if options.trim_blank_lines {
+            trim_blank_line_edges(effective[0].as_ref(), effective[1].as_ref(), &mut left_mid);
+            trim_blank_line_edges(effective[1].as_ref(), effective[2].as_ref(), &mut mid_right);
+        }
+        let pairs = if options.move_detection != MoveDetectionMode::Off {
             let (lm, mr) = rayon::join(
                 || {
                     detect_moves(
@@ -551,17 +574,25 @@ pub fn compute_diff(
             vec![lm, mr]
         } else {
             vec![left_mid, mid_right]
-        }
+        };
+        (pairs, conflict_count)
     } else {
-        (0..effective.len().saturating_sub(1))
+        let pairs = (0..effective.len().saturating_sub(1))
             .map(|i| {
-                let raw = compute_pair_diff_prepared(
+                let mut raw = compute_pair_diff_prepared(
                     effective[i].as_ref(),
                     orig_counts[i],
                     effective[i + 1].as_ref(),
                     orig_counts[i + 1],
                     &options,
                 );
+                if options.trim_blank_lines {
+                    trim_blank_line_edges(
+                        effective[i].as_ref(),
+                        effective[i + 1].as_ref(),
+                        &mut raw,
+                    );
+                }
                 detect_moves(
                     effective[i].as_ref(),
                     effective[i + 1].as_ref(),
@@ -570,13 +601,15 @@ pub fn compute_diff(
                     options.whitespace_mode,
                 )
             })
-            .collect()
+            .collect();
+        (pairs, 0)
     };
     DiffResult {
         generation,
         revisions,
         options,
         pairs,
+        three_way_conflict_count,
         elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
     }
 }
@@ -782,15 +815,29 @@ pub fn compute_inline_diff(
     }
 
     let left_strs = collect_stripped_lines(left, left_range.clone(), MAX_INLINE_CHUNK_BYTES)?;
-    let left_bytes: usize = left_strs.iter().map(|s| s.len()).sum();
+    let left_bytes: usize = left_strs.iter().map(|(s, _)| s.len()).sum();
     let right_strs = collect_stripped_lines(
         right,
         right_range.clone(),
         MAX_INLINE_CHUNK_BYTES.saturating_sub(left_bytes),
     )?;
 
-    let left_tokens = tokenize_lines(&left_strs, whitespace_mode, text_filters);
-    let right_tokens = tokenize_lines(&right_strs, whitespace_mode, text_filters);
+    let left_total = diff_line_count_of_rope(left);
+    let right_total = diff_line_count_of_rope(right);
+    let left_tokens = tokenize_lines(
+        &left_strs,
+        left_range.start == 0,
+        left_range.end >= left_total,
+        whitespace_mode,
+        text_filters,
+    );
+    let right_tokens = tokenize_lines(
+        &right_strs,
+        right_range.start == 0,
+        right_range.end >= right_total,
+        whitespace_mode,
+        text_filters,
+    );
     let input = InternedInput::new(SliceTokens(&left_tokens), SliceTokens(&right_tokens));
 
     let mut result = InlineDiff {
@@ -804,35 +851,63 @@ pub fn compute_inline_diff(
     Some(result)
 }
 
-fn collect_stripped_lines(rope: &Rope, range: Range<usize>, budget: usize) -> Option<Vec<Cow<'_, str>>> {
+fn line_eol_str(slice: ropey::RopeSlice<'_>) -> &'static str {
+    let n = slice.len_chars();
+    if n == 0 {
+        return "";
+    }
+    let last = slice.char(n - 1);
+    if last == '\n' {
+        if n >= 2 && slice.char(n - 2) == '\r' {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    } else if last == '\r' {
+        "\r"
+    } else {
+        ""
+    }
+}
+
+fn collect_stripped_lines(
+    rope: &Rope,
+    range: Range<usize>,
+    budget: usize,
+) -> Option<Vec<(Cow<'_, str>, &'static str)>> {
     let mut out = Vec::with_capacity(range.len());
     let mut used = 0usize;
     for line_idx in range {
         if line_idx >= rope.len_lines() {
-            out.push(Cow::Borrowed(""));
+            out.push((Cow::Borrowed(""), ""));
             continue;
         }
-        let stripped = rope_slice_stripped(rope.line(line_idx));
+        let line_slice = rope.line(line_idx);
+        let stripped = rope_slice_stripped(line_slice);
         used += stripped.len();
         if used > budget {
             return None;
         }
-        out.push(stripped);
+        out.push((stripped, line_eol_str(line_slice)));
     }
     Some(out)
 }
 
 fn tokenize_lines<'a>(
-    lines: &'a [Cow<'a, str>],
+    lines: &'a [(Cow<'a, str>, &'static str)],
+    at_file_start: bool,
+    at_file_end: bool,
     whitespace_mode: WhitespaceMode,
     text_filters: &CompiledTextFilters,
 ) -> Vec<InlineToken<'a>> {
     let mut tokens = Vec::new();
     let mut line_raw: Vec<(bool, Range<usize>, &'a str)> = Vec::new();
-    for (line_offset, line) in lines.iter().enumerate() {
+    let per_line_kept = text_filters.apply_chunk_with_origin(lines, at_file_start, at_file_end);
+    for (line_offset, kept_ranges) in per_line_kept.into_iter().enumerate() {
         line_raw.clear();
-        let kept_slices = text_filters.apply_line_with_origin(line.as_ref());
-        for (orig_range, s) in kept_slices {
+        let line_body = lines[line_offset].0.as_ref();
+        for orig_range in kept_ranges {
+            let s = &line_body[orig_range.clone()];
             let mut iter = s.char_indices().peekable();
             while let Some((start, ch)) = iter.next() {
                 let mut end = start + ch.len_utf8();
@@ -1569,6 +1644,7 @@ mod tests {
             revisions: vec![1, 1],
             options: DiffOptions::default(),
             pairs: vec![Vec::new()],
+            three_way_conflict_count: 0,
             elapsed_ms: 0.1,
         }))
         .unwrap();
@@ -1615,5 +1691,73 @@ mod tests {
             }
             _ => panic!("expected respawned worker to compute generation 2 diff"),
         }
+    }
+
+    #[test]
+    fn three_way_conflict_not_hidden_by_trim_blank_lines_on_blank_base() {
+        let mid = Rope::from_str("a\n\nb\n");
+        let left = Rope::from_str("a\nLEFT();\nb\n");
+        let right = Rope::from_str("a\nRIGHT();\n\nb\n");
+        let opts = DiffOptions {
+            trim_blank_lines: true,
+            ..DiffOptions::default()
+        };
+        let res = compute_diff(1, &[left, mid, right], vec![1, 1, 1], opts);
+        assert!(
+            res.pairs[0].iter().any(|c| c.conflict),
+            "left_mid edit replacing blank base line must conflict with right insertion at the same slot: {:?}",
+            res.pairs[0]
+        );
+        assert!(
+            res.pairs[1].iter().any(|c| c.conflict),
+            "mid_right insertion at blank base line must conflict with left replacement: {:?}",
+            res.pairs[1]
+        );
+        assert_eq!(res.three_way_conflict_count, 1);
+
+        // Pure blank-only edits on one side must still not create spurious conflicts.
+        let mid2 = Rope::from_str("a\n\nb\n");
+        let left_blank_only = Rope::from_str("a\n\n\nb\n");
+        let right_edit = Rope::from_str("a\nRIGHT();\nb\n");
+        let res2 = compute_diff(
+            2,
+            &[left_blank_only, mid2, right_edit],
+            vec![1, 1, 1],
+            DiffOptions {
+                trim_blank_lines: true,
+                ..DiffOptions::default()
+            },
+        );
+        assert!(res2.pairs[0].is_empty());
+        assert_eq!(res2.three_way_conflict_count, 0);
+    }
+
+    #[test]
+    fn compute_inline_diff_respects_multiline_text_filters() {
+        let filters = CompiledTextFilters::compile(&[crate::filters::TextFilterRule {
+            active: true,
+            name: "C block comment".into(),
+            pattern: r"(?s)/\*.*?\*/".into(),
+        }]);
+        let left = Rope::from_str("int x = /* old\ncomment */ 1;\n");
+        let right = Rope::from_str("int x = /* new\ntext */ 2;\n");
+        let inline = compute_inline_diff(
+            &left,
+            0..2,
+            &right,
+            0..2,
+            WhitespaceMode::None,
+            &filters,
+        )
+        .expect("inline diff should succeed");
+        // Line 0 differs only inside the multi-line filtered block comment.
+        assert!(
+            inline.left_lines[0].is_empty() && inline.right_lines[0].is_empty(),
+            "filtered comment text on line 0 must not be highlighted: {:?}",
+            inline
+        );
+        // Line 1 should highlight only `1` vs `2`, not `comment */` vs `text */`.
+        assert_eq!(inline.left_lines[1], vec![11..12]);
+        assert_eq!(inline.right_lines[1], vec![8..9]);
     }
 }

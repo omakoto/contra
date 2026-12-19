@@ -88,7 +88,7 @@ enum PrefetchedTargetWork {
         handle: DirScanHandle,
     },
     GitScan {
-        request: GitDiffRequest,
+        request: Box<GitDiffRequest>,
         pending_cli: Option<GitDiffCliSpec>,
         rx: Receiver<GitScanResult>,
     },
@@ -176,7 +176,7 @@ impl StartupPrefetch {
             LaunchTarget::GitDiff(request) => {
                 let rx = spawn_git_scan_with_notifier(notifier.clone(), request.clone());
                 PrefetchedTargetWork::GitScan {
-                    request: request.clone(),
+                    request: Box::new(request.clone()),
                     pending_cli: None,
                     rx,
                 }
@@ -185,7 +185,7 @@ impl StartupPrefetch {
                 let request = spec.placeholder_request();
                 let rx = spawn_deferred_git_diff_scan(notifier.clone(), spec.clone());
                 PrefetchedTargetWork::GitScan {
-                    request,
+                    request: Box::new(request),
                     pending_cli: Some(spec.clone()),
                     rx,
                 }
@@ -853,11 +853,13 @@ impl ContraApp {
             title,
             specs,
             prefetched_load,
-            &self.settings.file_diff,
-            self.settings.trim_blank_lines,
-            self.settings.text_filters.clone(),
-            &self.settings.filetype_mappings,
-            self.settings.theme,
+            crate::diff_view::FileDiffConfig {
+                prefs: &self.settings.file_diff,
+                trim_blank_lines: self.settings.trim_blank_lines,
+                text_filters: self.settings.text_filters.clone(),
+                filetype_mappings: &self.settings.filetype_mappings,
+                theme_id: self.settings.theme,
+            },
         )
     }
 
@@ -1055,7 +1057,7 @@ impl ContraApp {
             ) => {
                 let tab = GitVcsTab::new_with_scan(
                     id,
-                    request,
+                    *request,
                     pending_cli,
                     rx,
                     &self.settings.git_vcs,
