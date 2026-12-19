@@ -198,15 +198,19 @@ impl TextBuffer {
         }
     }
 
+    pub fn binary_load_outcome() -> LoadOutcome {
+        LoadOutcome {
+            buffer: Self::new(),
+            notice: Some("Binary file (contains NUL bytes); display and editing disabled.".into()),
+            read_only: true,
+            disk_stamp: DiskStamp::Untracked,
+        }
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> LoadOutcome {
         let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
         if bytes[..probe_len].contains(&0) {
-            return LoadOutcome {
-                buffer: Self::new(),
-                notice: Some("Binary file (contains NUL bytes); display and editing disabled.".into()),
-                read_only: true,
-                disk_stamp: DiskStamp::Untracked,
-            };
+            return Self::binary_load_outcome();
         }
         match std::str::from_utf8(bytes) {
             Ok(text) => LoadOutcome {

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,8 +14,12 @@ use crate::settings::{DEFAULT_UI_FONT_SIZE, MIN_FONT_SIZE};
 const CUSTOM_MONO_FONT_KEY: &str = "contra_user_mono";
 const CUSTOM_TREE_FONT_KEY: &str = "contra_user_tree";
 const CUSTOM_UI_FONT_KEY: &str = "contra_user_ui";
+const SYSTEM_FALLBACK_FONT_KEY: &str = "contra_system_fallback";
 const TREE_FONT_FAMILY: &str = "contra_tree";
-const FC_NUL_FORMAT: &str = "%{index}\\0%{family}\\0%{style}\\0%{file}\\0";
+const FC_NUL_FORMAT: &str = "%{index}\\0%{family}\\0%{style}\\0%{spacing}\\0%{file}\\0";
+const FC_MATCH_NUL_FORMAT: &str = "%{index}\\0%{file}\\0";
+/// Fontconfig `FC_MONO` spacing value (`100`; `FC_CHARCELL` is `110`).
+const FC_SPACING_MONO: u32 = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemFont {
@@ -116,17 +120,54 @@ impl FontSlot {
     }
 }
 
+/// Validated font data paired with its on-disk `(path, index)` identity so
+/// multiple slots or the system fallback share a single `Arc<FontData>` buffer.
+#[derive(Clone)]
+pub struct LoadedFontFace {
+    pub path: PathBuf,
+    pub index: u32,
+    pub data: Arc<FontData>,
+}
+
+/// Asynchronous startup font resolution payload containing any configured user
+/// slot faces plus the probed non-Latin/CJK system fallback face.
+pub struct StartupFontLoad {
+    pub slots: [Option<(String, Result<LoadedFontFace, String>)>; 3],
+    pub fallback: Option<LoadedFontFace>,
+}
+
 /// Holds the currently validated user font faces for the editor, tree views, and
-/// UI chrome so changing (or failing to load) one slot leaves the others untouched
-/// without re-reading their font files from disk.
+/// UI chrome plus an optional system CJK/Unicode fallback so changing (or failing
+/// to load) one slot leaves the others untouched without re-reading font files.
 #[derive(Default)]
 pub struct FontState {
-    editor: Option<Arc<FontData>>,
-    tree: Option<Arc<FontData>>,
-    ui: Option<Arc<FontData>>,
+    editor: Option<LoadedFontFace>,
+    tree: Option<LoadedFontFace>,
+    ui: Option<LoadedFontFace>,
+    fallback: Option<LoadedFontFace>,
 }
 
 impl FontState {
+    fn find_loaded_face(&self, path: &Path, index: u32) -> Option<LoadedFontFace> {
+        [&self.editor, &self.tree, &self.ui, &self.fallback]
+            .into_iter()
+            .flatten()
+            .find(|face| face.path == path && face.index == index)
+            .cloned()
+    }
+
+    pub fn set_slot_face(&mut self, slot: FontSlot, face: Option<LoadedFontFace>) {
+        match slot {
+            FontSlot::Editor => self.editor = face,
+            FontSlot::Tree => self.tree = face,
+            FontSlot::Ui => self.ui = face,
+        }
+    }
+
+    pub fn set_fallback(&mut self, fallback: Option<LoadedFontFace>) {
+        self.fallback = fallback;
+    }
+
     /// Resolves, reads, and validates `family` for `slot` without publishing to
     /// `egui` yet; on failure, the slot retains its previous face.
     pub fn load_slot(
@@ -137,13 +178,16 @@ impl FontState {
     ) -> Result<(), String> {
         let loaded = match family {
             None => None,
-            Some(name) => Some(load_font_data(name, known_fonts)?),
+            Some(name) => {
+                let entry = resolve_font_entry(name, known_fonts)?;
+                if let Some(existing) = self.find_loaded_face(&entry.path, entry.index) {
+                    Some(existing)
+                } else {
+                    Some(read_and_validate_face(&entry.path, entry.index)?)
+                }
+            }
         };
-        match slot {
-            FontSlot::Editor => self.editor = loaded,
-            FontSlot::Tree => self.tree = loaded,
-            FontSlot::Ui => self.ui = loaded,
-        }
+        self.set_slot_face(slot, loaded);
         Ok(())
     }
 
@@ -161,21 +205,32 @@ impl FontState {
     }
 
     /// Installs the configured editor (`Monospace`), UI (`Proportional`), and
-    /// dedicated tree font families into `ctx`, always registering the tree family
-    /// with egui's bundled proportional fallback chain.
+    /// dedicated tree font families into `ctx`, sharing a single `FontData` key
+    /// across slots or fallback whenever `(path, index)` matches.
     pub fn install(&self, ctx: &egui::Context) {
         ctx.set_fonts(self.build_definitions());
     }
 
     fn build_definitions(&self) -> FontDefinitions {
         let mut defs = FontDefinitions::default();
-        if let Some(data) = &self.editor {
-            defs.font_data
-                .insert(CUSTOM_MONO_FONT_KEY.into(), Arc::clone(data));
+        let mut inserted: HashMap<(PathBuf, u32), String> = HashMap::new();
+        let mut register = |preferred_key: &str, face: &LoadedFontFace| -> String {
+            let id = (face.path.clone(), face.index);
+            if let Some(existing_key) = inserted.get(&id) {
+                return existing_key.clone();
+            }
+            let key = preferred_key.to_owned();
+            defs.font_data.insert(key.clone(), Arc::clone(&face.data));
+            inserted.insert(id, key.clone());
+            key
+        };
+
+        if let Some(face) = &self.editor {
+            let key = register(CUSTOM_MONO_FONT_KEY, face);
             defs.families
                 .entry(FontFamily::Monospace)
                 .or_default()
-                .insert(0, CUSTOM_MONO_FONT_KEY.into());
+                .insert(0, key);
         }
         // Snapshot the bundled proportional fallback chain before applying the UI face
         // so leaving the tree font on default stays independent of UI font customization.
@@ -184,18 +239,28 @@ impl FontState {
             .get(&FontFamily::Proportional)
             .cloned()
             .unwrap_or_default();
-        if let Some(data) = &self.ui {
-            defs.font_data
-                .insert(CUSTOM_UI_FONT_KEY.into(), Arc::clone(data));
+        if let Some(face) = &self.ui {
+            let key = register(CUSTOM_UI_FONT_KEY, face);
             defs.families
                 .entry(FontFamily::Proportional)
                 .or_default()
-                .insert(0, CUSTOM_UI_FONT_KEY.into());
+                .insert(0, key);
         }
-        if let Some(data) = &self.tree {
-            defs.font_data
-                .insert(CUSTOM_TREE_FONT_KEY.into(), Arc::clone(data));
-            tree_chain.insert(0, CUSTOM_TREE_FONT_KEY.into());
+        if let Some(face) = &self.tree {
+            let key = register(CUSTOM_TREE_FONT_KEY, face);
+            tree_chain.insert(0, key);
+        }
+        if let Some(face) = &self.fallback {
+            let key = register(SYSTEM_FALLBACK_FONT_KEY, face);
+            for family in [FontFamily::Monospace, FontFamily::Proportional] {
+                let chain = defs.families.entry(family).or_default();
+                if !chain.contains(&key) {
+                    chain.push(key.clone());
+                }
+            }
+            if !tree_chain.contains(&key) {
+                tree_chain.push(key);
+            }
         }
         defs.families.insert(tree_font_family(), tree_chain);
         defs
@@ -250,37 +315,161 @@ pub fn tree_arrow_width(ui: &Ui, font: &FontId) -> f32 {
         + 6.0
 }
 
-/// Enumerates installed scalable, non-color monospace and general fonts via `fc-list`
-/// on a background thread so opening the Settings dialog stays responsive.
+/// Enumerates installed scalable, non-color monospace and general fonts in a
+/// single `fc-list` call on a background thread so opening Settings stays responsive.
 pub fn spawn_font_scan(ctx: egui::Context) -> Receiver<Result<FontCatalog, String>> {
     let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
+    let spawn_res = thread::Builder::new()
         .name("contra-font-scan".into())
         .spawn(move || {
-            let result = (|| {
-                let monospace = query_fc_list(":mono:scalable=true:color=false")?;
-                let all = query_fc_list(":scalable=true:color=false")?;
-                Ok(FontCatalog { monospace, all })
-            })();
+            let result = query_fc_list_catalog(":scalable=true:color=false");
             let _ = tx.send(result);
             ctx.request_repaint();
-        })
-        .expect("failed to spawn font scan thread");
+        });
+    if let Err(err) = spawn_res {
+        let (err_tx, err_rx) = mpsc::channel();
+        let _ = err_tx.send(Err(format!("Failed to start font scan thread: {err}")));
+        return err_rx;
+    }
     rx
 }
 
-fn load_font_data(name: &str, known_fonts: Option<&[SystemFont]>) -> Result<Arc<FontData>, String> {
+/// Resolves configured startup custom slot fonts and probes a system CJK/Unicode
+/// fallback font asynchronously so window startup never blocks on `fc-list` or
+/// font file reads.
+pub fn spawn_startup_font_load(
+    notifier: crate::RepaintNotifier,
+    families: [Option<String>; 3],
+) -> Option<Receiver<StartupFontLoad>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("contra-font-init".into())
+        .spawn(move || {
+            let mut face_cache: HashMap<(PathBuf, u32), LoadedFontFace> = HashMap::new();
+            let mut resolved_cache: HashMap<String, Result<SystemFont, String>> = HashMap::new();
+            let mut slots: [Option<(String, Result<LoadedFontFace, String>)>; 3] =
+                [None, None, None];
+            for (slot_idx, family_opt) in families.into_iter().enumerate() {
+                let Some(family) = family_opt else {
+                    continue;
+                };
+                let key = family.to_lowercase();
+                let entry_res = resolved_cache
+                    .entry(key)
+                    .or_insert_with(|| resolve_single_font(&family))
+                    .clone();
+                let face_res = entry_res.and_then(|entry| {
+                    load_or_reuse_face(&entry.path, entry.index, &mut face_cache)
+                });
+                slots[slot_idx] = Some((family, face_res));
+            }
+            let fallback = probe_system_fallback_font(&mut face_cache);
+            let _ = tx.send(StartupFontLoad { slots, fallback });
+            notifier.request_repaint();
+        })
+        .ok()
+        .map(|_| rx)
+}
+
+fn load_or_reuse_face(
+    path: &Path,
+    index: u32,
+    cache: &mut HashMap<(PathBuf, u32), LoadedFontFace>,
+) -> Result<LoadedFontFace, String> {
+    let id = (path.to_path_buf(), index);
+    if let Some(existing) = cache.get(&id) {
+        return Ok(existing.clone());
+    }
+    let face = read_and_validate_face(path, index)?;
+    cache.insert(id, face.clone());
+    Ok(face)
+}
+
+fn resolve_font_entry(
+    name: &str,
+    known_fonts: Option<&[SystemFont]>,
+) -> Result<SystemFont, String> {
     let needle = name.to_lowercase();
-    let entry = known_fonts
+    known_fonts
         .and_then(|list| list.iter().find(|f| f.family.to_lowercase() == needle).cloned())
         .map(Ok)
-        .unwrap_or_else(|| resolve_single_font(name))?;
-    let bytes = fs::read(&entry.path)
-        .map_err(|err| format!("Failed to read font '{}': {err}", entry.path.display()))?;
-    validate_font_bytes(&bytes, entry.index, &entry.path)?;
+        .unwrap_or_else(|| resolve_single_font(name))
+}
+
+fn read_and_validate_face(path: &Path, index: u32) -> Result<LoadedFontFace, String> {
+    let bytes = fs::read(path)
+        .map_err(|err| format!("Failed to read font '{}': {err}", path.display()))?;
+    validate_font_bytes(&bytes, index, path)?;
     let mut data = FontData::from_owned(bytes);
-    data.index = entry.index;
-    Ok(Arc::new(data))
+    data.index = index;
+    Ok(LoadedFontFace {
+        path: path.to_path_buf(),
+        index,
+        data: Arc::new(data),
+    })
+}
+
+fn probe_system_fallback_font(
+    cache: &mut HashMap<(PathBuf, u32), LoadedFontFace>,
+) -> Option<LoadedFontFace> {
+    const PROBES: &[&str] = &[
+        "sans-serif:charset=4e2d:scalable=true:color=false",
+        ":lang=ja:scalable=true:color=false",
+        ":lang=zh-cn:scalable=true:color=false",
+        ":lang=ko:scalable=true:color=false",
+    ];
+    let mut tried = Vec::new();
+    for pattern in PROBES {
+        let Some((path, index)) = query_fc_match(pattern) else {
+            continue;
+        };
+        if !is_supported_font_path(&path) {
+            continue;
+        }
+        let id = (path.clone(), index);
+        if tried.contains(&id) {
+            continue;
+        }
+        tried.push(id.clone());
+        let Ok(face) = load_or_reuse_face(&path, index, cache) else {
+            continue;
+        };
+        if font_data_has_cjk_glyphs(&face.data) {
+            return Some(face);
+        }
+    }
+    None
+}
+
+fn query_fc_match(pattern: &str) -> Option<(PathBuf, u32)> {
+    let mut cmd = Command::new("fc-match");
+    crate::clear_inherited_gl_fallback(&mut cmd);
+    let output = cmd.args([pattern, "-f", FC_MATCH_NUL_FORMAT]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_fc_match_nul(&output.stdout)
+}
+
+fn parse_fc_match_nul(stdout: &[u8]) -> Option<(PathBuf, u32)> {
+    let mut fields = stdout.split(|&b| b == 0);
+    let idx_b = fields.next()?;
+    let file_b = fields.next()?;
+    let raw_index: u32 = std::str::from_utf8(idx_b).ok()?.trim().parse().ok()?;
+    let path = path_from_bytes(file_b);
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    Some((path, raw_index & 0xffff))
+}
+
+fn font_data_has_cjk_glyphs(data: &FontData) -> bool {
+    let Ok(font) = FontRef::try_from_slice_and_index(data.font.as_ref(), data.index) else {
+        return false;
+    };
+    ['中', 'あ', '한']
+        .into_iter()
+        .any(|ch| font.glyph_id(ch).0 != 0)
 }
 
 fn validate_font_bytes(bytes: &[u8], index: u32, path: &Path) -> Result<(), String> {
@@ -304,8 +493,9 @@ fn resolve_single_font(family: &str) -> Result<SystemFont, String> {
     // color emoji, and unsupported Type1 faces cannot shadow a valid outline face.
     let pattern = format!("{}:scalable=true:color=false", escape_fc_pattern(family));
     let needle = family.to_lowercase();
-    let matches = query_fc_list(&pattern)?;
-    matches
+    let catalog = query_fc_list_catalog(&pattern)?;
+    catalog
+        .all
         .into_iter()
         .find(|entry| entry.family.to_lowercase() == needle)
         .ok_or_else(|| {
@@ -315,7 +505,7 @@ fn resolve_single_font(family: &str) -> Result<SystemFont, String> {
         })
 }
 
-fn query_fc_list(pattern: &str) -> Result<Vec<SystemFont>, String> {
+fn query_fc_list_catalog(pattern: &str) -> Result<FontCatalog, String> {
     let mut cmd = Command::new("fc-list");
     crate::clear_inherited_gl_fallback(&mut cmd);
     let output = cmd
@@ -326,15 +516,20 @@ fn query_fc_list(pattern: &str) -> Result<Vec<SystemFont>, String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("fc-list failed: {}", stderr.trim()));
     }
-    Ok(parse_fc_list_nul(&output.stdout))
+    Ok(parse_fc_list_catalog_nul(&output.stdout))
 }
 
-fn parse_fc_list_nul(stdout: &[u8]) -> Vec<SystemFont> {
-    let mut best: BTreeMap<String, (u8, SystemFont)> = BTreeMap::new();
+fn parse_fc_list_catalog_nul(stdout: &[u8]) -> FontCatalog {
+    let mut best_all: BTreeMap<String, (u16, SystemFont)> = BTreeMap::new();
+    let mut best_mono: BTreeMap<String, (u16, SystemFont)> = BTreeMap::new();
     let mut fields = stdout.split(|&b| b == 0);
-    while let (Some(idx_b), Some(fam_b), Some(style_b), Some(file_b)) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
-    {
+    while let (Some(idx_b), Some(fam_b), Some(style_b), Some(spacing_b), Some(file_b)) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) {
         let Ok(raw_index) = std::str::from_utf8(idx_b)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -345,36 +540,41 @@ fn parse_fc_list_nul(stdout: &[u8]) -> Vec<SystemFont> {
         // FreeType stores variable-font named-instance indices in the upper 16 bits,
         // while ttf-parser expects only the collection face index in the lower 16 bits.
         let index = raw_index & 0xffff;
+        let spacing = std::str::from_utf8(spacing_b)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let is_mono = spacing >= FC_SPACING_MONO;
         let families = String::from_utf8_lossy(fam_b);
         let styles = String::from_utf8_lossy(style_b);
         let path = path_from_bytes(file_b);
         if path.as_os_str().is_empty() || !is_supported_font_path(&path) {
             continue;
         }
-        let rank = face_rank(&styles, &path);
+        let rank = face_rank(&styles, &path, raw_index);
         for raw_family in families.split(',') {
             let family = raw_family.trim();
             if family.is_empty() {
                 continue;
             }
             let key = family.to_lowercase();
-            let replace = best.get(&key).is_none_or(|(prev, _)| rank < *prev);
-            if replace {
-                best.insert(
-                    key,
-                    (
-                        rank,
-                        SystemFont {
-                            family: family.to_owned(),
-                            path: path.clone(),
-                            index,
-                        },
-                    ),
-                );
+            let font = SystemFont {
+                family: family.to_owned(),
+                path: path.clone(),
+                index,
+            };
+            if best_all.get(&key).is_none_or(|(prev, _)| rank < *prev) {
+                best_all.insert(key.clone(), (rank, font.clone()));
+            }
+            if is_mono && best_mono.get(&key).is_none_or(|(prev, _)| rank < *prev) {
+                best_mono.insert(key, (rank, font));
             }
         }
     }
-    best.into_values().map(|(_, font)| font).collect()
+    FontCatalog {
+        monospace: best_mono.into_values().map(|(_, font)| font).collect(),
+        all: best_all.into_values().map(|(_, font)| font).collect(),
+    }
 }
 
 #[cfg(unix)]
@@ -398,32 +598,59 @@ fn is_supported_font_path(path: &Path) -> bool {
     })
 }
 
-/// Lower ranks prefer upright regular faces (checking every localized style alias)
-/// and single-face TTF/OTF files over collections.
-fn face_rank(styles: &str, path: &Path) -> u8 {
+/// Lower ranks prefer upright regular base faces (checking every localized style
+/// alias and filename cues for variable fonts whose `%{style}` is empty) and
+/// single-face TTF/OTF files over collections and named variable instances.
+fn face_rank(styles: &str, path: &Path, raw_index: u32) -> u16 {
+    let stem_lower = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
     let style_score = styles
         .split(',')
-        .map(|raw| single_style_score(raw.trim()))
+        .map(|raw| single_style_score(raw.trim(), &stem_lower))
         .min()
-        .unwrap_or(4);
-    let ext_penalty = u8::from(
+        .unwrap_or(6);
+    let var_instance_penalty = if (raw_index >> 16) != 0 { 16 } else { 0 };
+    let ext_penalty = u16::from(
         path.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttc" | "otc")),
     );
-    style_score * 2 + ext_penalty
+    var_instance_penalty + u16::from(style_score) * 2 + ext_penalty
 }
 
-fn single_style_score(style: &str) -> u8 {
+fn single_style_score(style: &str, stem_lower: &str) -> u8 {
+    let stem_italic = stem_lower.contains("italic") || stem_lower.contains("oblique");
+    if style.is_empty() {
+        let mut penalty = 6u8;
+        if stem_italic {
+            penalty += 12;
+        }
+        if stem_lower.contains("bold")
+            || stem_lower.contains("black")
+            || stem_lower.contains("heavy")
+        {
+            penalty += 4;
+        }
+        if stem_lower.contains("light")
+            || stem_lower.contains("thin")
+            || stem_lower.contains("condensed")
+        {
+            penalty += 2;
+        }
+        return penalty;
+    }
     let lower = style.to_ascii_lowercase();
-    match lower.as_str() {
+    let base = match lower.as_str() {
         "regular" => 0,
         "book" | "normal" | "roman" => 1,
         "medium" => 2,
         other => {
             let mut penalty = 4u8;
             if other.contains("italic") || other.contains("oblique") {
-                penalty += 8;
+                penalty += 12;
             }
             if other.contains("bold") || other.contains("black") || other.contains("heavy") {
                 penalty += 4;
@@ -433,6 +660,11 @@ fn single_style_score(style: &str) -> u8 {
             }
             penalty
         }
+    };
+    if stem_italic && !lower.contains("italic") && !lower.contains("oblique") {
+        base + 12
+    } else {
+        base
     }
 }
 
@@ -452,23 +684,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_fc_list_handles_variable_indices_localized_styles_and_collections() {
+    fn parse_fc_list_handles_variable_indices_localized_styles_spacing_and_collections() {
         let raw = concat!(
-            "0\0DejaVu Sans Mono\0Bold\0/fonts/DejaVuSansMono-Bold.ttf\0",
-            "0\0DejaVu Sans Mono\0Standard,Regular\0/fonts/DejaVu\tSansMono.ttf\0",
-            "0\0Courier 10 Pitch\0Regular\0/fonts/c0419bt_.pfb\0",
-            "131072\0Inter Mono\0Regular\0/fonts/InterMono-VF.ttf\0",
-            "bad\0Broken Font\0Regular\0/fonts/Broken.ttc\0",
-            "2\0Noto Sans Mono CJK\0Regular\0/fonts/NotoCJK.otc\0",
+            "0\0DejaVu Sans Mono\0Bold\0100\0/fonts/DejaVuSansMono-Bold.ttf\0",
+            "0\0DejaVu Sans Mono\0Standard,Regular\0100\0/fonts/DejaVu\tSansMono.ttf\0",
+            "0\0Courier 10 Pitch\0Regular\0100\0/fonts/c0419bt_.pfb\0",
+            "131072\0Inter Mono\0Regular\0100\0/fonts/InterMono-VF.ttf\0",
+            "bad\0Broken Font\0Regular\0100\0/fonts/Broken.ttc\0",
+            "2\0Noto Sans Mono CJK\0Regular\0100\0/fonts/NotoCJK.otc\0",
+            "0\0Ubuntu Sans Mono\0\0100\0/fonts/UbuntuSansMono-Italic[wght].ttf\0",
+            "0\0Ubuntu Sans Mono\0\0100\0/fonts/UbuntuSansMono[wght].ttf\0",
+            "65536\0Ubuntu Sans Mono\0Regular\0100\0/fonts/UbuntuSansMono[wght].ttf\0",
+            "0\0Proportional Sans\0Regular\0\0/fonts/Proportional.ttf\0",
         );
-        let fonts = parse_fc_list_nul(raw.as_bytes());
-        assert_eq!(fonts.len(), 3);
-        assert_eq!(fonts[0].family, "DejaVu Sans Mono");
-        assert_eq!(fonts[0].path, PathBuf::from("/fonts/DejaVu\tSansMono.ttf"));
-        assert_eq!(fonts[1].family, "Inter Mono");
-        assert_eq!(fonts[1].index, 0);
-        assert_eq!(fonts[2].family, "Noto Sans Mono CJK");
-        assert_eq!(fonts[2].index, 2);
+        let catalog = parse_fc_list_catalog_nul(raw.as_bytes());
+        assert_eq!(catalog.all.len(), 5);
+        assert_eq!(catalog.monospace.len(), 4);
+        assert_eq!(catalog.monospace[0].family, "DejaVu Sans Mono");
+        assert_eq!(
+            catalog.monospace[0].path,
+            PathBuf::from("/fonts/DejaVu\tSansMono.ttf")
+        );
+        assert_eq!(catalog.monospace[1].family, "Inter Mono");
+        assert_eq!(catalog.monospace[1].index, 0);
+        assert_eq!(catalog.monospace[2].family, "Noto Sans Mono CJK");
+        assert_eq!(catalog.monospace[2].index, 2);
+        // Upright base variable font must beat empty-style Italic file and named instances.
+        assert_eq!(catalog.monospace[3].family, "Ubuntu Sans Mono");
+        assert_eq!(
+            catalog.monospace[3].path,
+            PathBuf::from("/fonts/UbuntuSansMono[wght].ttf")
+        );
+        assert_eq!(catalog.monospace[3].index, 0);
+        assert!(catalog.all.iter().any(|f| f.family == "Proportional Sans"));
+        assert!(!catalog.monospace.iter().any(|f| f.family == "Proportional Sans"));
     }
 
     #[test]
@@ -483,8 +732,13 @@ mod tests {
 
     #[test]
     fn default_font_state_registers_tree_family_independent_of_ui_override() {
+        let ui_face = LoadedFontFace {
+            path: PathBuf::from("/fonts/ui.ttf"),
+            index: 0,
+            data: Arc::new(FontData::from_owned(Vec::new())),
+        };
         let state = FontState {
-            ui: Some(Arc::new(FontData::from_owned(Vec::new()))),
+            ui: Some(ui_face),
             ..FontState::default()
         };
         let defs = state.build_definitions();
@@ -492,6 +746,42 @@ mod tests {
         let tree_chain = &defs.families[&tree_font_family()];
         assert_eq!(ui_chain[0], CUSTOM_UI_FONT_KEY);
         assert_eq!(tree_chain.as_slice(), &ui_chain[1..]);
+    }
+
+    #[test]
+    fn build_definitions_deduplicates_shared_font_buffers_and_appends_fallback() {
+        let shared = LoadedFontFace {
+            path: PathBuf::from("/fonts/NotoSansCJK.ttc"),
+            index: 1,
+            data: Arc::new(FontData::from_owned(vec![1, 2, 3])),
+        };
+        let fallback = LoadedFontFace {
+            path: PathBuf::from("/fonts/FallbackCJK.ttf"),
+            index: 0,
+            data: Arc::new(FontData::from_owned(vec![4, 5, 6])),
+        };
+        let state = FontState {
+            editor: Some(shared.clone()),
+            tree: Some(shared.clone()),
+            ui: Some(shared),
+            fallback: Some(fallback),
+        };
+        let defs = state.build_definitions();
+        // All three slots point to the same (path, index) -> only one custom key in font_data.
+        assert!(defs.font_data.contains_key(CUSTOM_MONO_FONT_KEY));
+        assert!(!defs.font_data.contains_key(CUSTOM_UI_FONT_KEY));
+        assert!(!defs.font_data.contains_key(CUSTOM_TREE_FONT_KEY));
+        assert!(defs.font_data.contains_key(SYSTEM_FALLBACK_FONT_KEY));
+
+        for fam in [
+            FontFamily::Monospace,
+            FontFamily::Proportional,
+            tree_font_family(),
+        ] {
+            let chain = &defs.families[&fam];
+            assert_eq!(chain.first().map(String::as_str), Some(CUSTOM_MONO_FONT_KEY));
+            assert_eq!(chain.last().map(String::as_str), Some(SYSTEM_FALLBACK_FONT_KEY));
+        }
     }
 
     #[test]
@@ -526,5 +816,21 @@ mod tests {
         state.ensure_scan_started(&ctx);
         assert!(!state.is_scanning());
         assert_eq!(state.scan_error(), Some("fc-list not found"));
+    }
+
+    #[test]
+    fn parse_fc_match_nul_extracts_path_and_masks_named_instance_index() {
+        assert_eq!(
+            parse_fc_match_nul(b"2\0/usr/share/fonts/NotoCJK.ttc\0"),
+            Some((PathBuf::from("/usr/share/fonts/NotoCJK.ttc"), 2))
+        );
+        // Named variable-font instance bits in the upper 16 bits are masked off.
+        assert_eq!(
+            parse_fc_match_nul(b"131073\0/usr/share/fonts/VarCJK.ttc\0"),
+            Some((PathBuf::from("/usr/share/fonts/VarCJK.ttc"), 1))
+        );
+        assert_eq!(parse_fc_match_nul(b"0\0\0"), None);
+        assert_eq!(parse_fc_match_nul(b"bad\0/fonts/a.ttf\0"), None);
+        assert_eq!(parse_fc_match_nul(b""), None);
     }
 }

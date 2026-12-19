@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
+use std::thread;
 
 use eframe::egui::{
     self, vec2, Align, Button, Color32, Id, Key, Layout, Modifiers, RichText, ScrollArea, Sense,
@@ -66,6 +67,11 @@ struct ToolbarOutcome {
     delete_selected: bool,
 }
 
+pub(crate) struct DirActionOutcome {
+    pub(crate) status_message: String,
+    pub(crate) rescan: bool,
+}
+
 pub struct DirDiffTab {
     id: Id,
     title: String,
@@ -85,6 +91,8 @@ pub struct DirDiffTab {
     viewport_h: f32,
     last_row_stride: Option<f32>,
     scan: Option<DirScanHandle>,
+    action_rx: Option<(&'static str, Receiver<DirActionOutcome>)>,
+    pending_rescan: bool,
     scan_error: Option<String>,
     status_message: Option<String>,
     pending_confirm: Option<DirConfirmAction>,
@@ -149,6 +157,8 @@ impl DirDiffTab {
             viewport_h: 400.0,
             last_row_stride: None,
             scan: Some(scan),
+            action_rx: None,
+            pending_rescan: false,
             scan_error: None,
             status_message: None,
             pending_confirm: None,
@@ -164,12 +174,58 @@ impl DirDiffTab {
         self.pending_confirm.is_some()
     }
 
+    pub fn is_mutating(&self) -> bool {
+        self.action_rx.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_test_in_flight_action(
+        &mut self,
+    ) -> std::sync::mpsc::Sender<DirActionOutcome> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.action_rx = Some(("Copying...", rx));
+        tx
+    }
+
+    pub fn notify_close_blocked_by_mutation(&mut self) {
+        self.status_message = Some(
+            "Wait for the running directory copy/delete operation to finish before closing.".into(),
+        );
+    }
+
+    pub fn poll_action(&mut self, ctx: &egui::Context) {
+        if let Some((_, rx)) = &self.action_rx {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.action_rx = None;
+                    self.status_message = Some(outcome.status_message);
+                    if outcome.rescan || std::mem::take(&mut self.pending_rescan) {
+                        self.restart_scan(ctx);
+                    }
+                    ctx.request_repaint();
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.action_rx = None;
+                    self.pending_rescan = false;
+                    self.status_message =
+                        Some("Directory action thread terminated unexpectedly.".into());
+                    self.restart_scan(ctx);
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
     pub fn set_file_filters(&mut self, ctx: &egui::Context, rules: &[FileFilterRule]) {
         self.options.file_filters = Arc::new(CompiledFileFilters::compile(rules));
         self.restart_scan(ctx);
     }
 
     fn swap_roots(&mut self, ctx: &egui::Context) {
+        if self.action_rx.is_some() {
+            return;
+        }
         std::mem::swap(&mut self.left_root, &mut self.right_root);
         let ln = crate::path_display_name(&self.left_root);
         let rn = crate::path_display_name(&self.right_root);
@@ -186,6 +242,9 @@ impl DirDiffTab {
     }
 
     fn request_copy(&mut self, ctx: &egui::Context, to_right: bool) {
+        if self.action_rx.is_some() {
+            return;
+        }
         let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)).cloned() else {
             return;
         };
@@ -234,22 +293,55 @@ impl DirDiffTab {
         src: &std::path::Path,
         dst: &std::path::Path,
     ) {
-        match copy_entry(src, dst) {
-            Ok(warning) => {
-                let side = if to_right { "right" } else { "left" };
-                self.status_message = Some(match warning {
-                    None => format!("Copied {} to {side}.", rel_path.display()),
-                    Some(warn) => format!("Copied {} to {side}, but {warn}", rel_path.display()),
-                });
-                self.restart_scan(ctx);
+        if self.action_rx.is_some() {
+            return;
+        }
+        let rel = rel_path.to_path_buf();
+        let src = src.to_path_buf();
+        let dst = dst.to_path_buf();
+        let ctx_clone = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        match thread::Builder::new()
+            .name("contra-dir-copy".into())
+            .spawn(move || {
+                let outcome = match copy_entry(&src, &dst) {
+                    Ok(warning) => {
+                        let side = if to_right { "right" } else { "left" };
+                        let status_message = match warning {
+                            None => format!("Copied {} to {side}.", rel.display()),
+                            Some(warn) => {
+                                format!("Copied {} to {side}, but {warn}", rel.display())
+                            }
+                        };
+                        DirActionOutcome {
+                            status_message,
+                            rescan: true,
+                        }
+                    }
+                    Err(err) => DirActionOutcome {
+                        status_message: err,
+                        rescan: false,
+                    },
+                };
+                let _ = tx.send(outcome);
+                ctx_clone.request_repaint();
+            }) {
+            Ok(_) => {
+                if let Some(prev) = self.scan.take() {
+                    prev.cancel.store(true, Ordering::Relaxed);
+                }
+                self.action_rx = Some(("Copying...", rx));
             }
             Err(err) => {
-                self.status_message = Some(err);
+                self.status_message = Some(format!("Failed to start copy thread: {err}"));
             }
         }
     }
 
     fn request_delete(&mut self) {
+        if self.action_rx.is_some() {
+            return;
+        }
         let Some(row) = self.selected_row.and_then(|i| self.flat_rows.get(i)).cloned() else {
             return;
         };
@@ -554,24 +646,52 @@ impl DirDiffTab {
         left: Option<&std::path::Path>,
         right: Option<&std::path::Path>,
     ) {
-        let mut errors = Vec::new();
-        let mut deleted = 0usize;
-        for target in [left, right].into_iter().flatten() {
-            match delete_entry(target) {
-                Ok(()) => deleted += 1,
-                Err(err) => errors.push(err),
+        if self.action_rx.is_some() {
+            return;
+        }
+        let targets: Vec<PathBuf> = [left, right]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::from)
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let rel = rel_path.to_path_buf();
+        let ctx_clone = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        match thread::Builder::new()
+            .name("contra-dir-delete".into())
+            .spawn(move || {
+                let mut errors = Vec::new();
+                let mut deleted = 0usize;
+                for target in &targets {
+                    match delete_entry(target) {
+                        Ok(()) => deleted += 1,
+                        Err(err) => errors.push(err),
+                    }
+                }
+                let status_message = if !errors.is_empty() {
+                    errors.join("; ")
+                } else {
+                    format!("Deleted {} ({deleted} side(s)).", rel.display())
+                };
+                // Always rescan so partial recursive directory deletions stay in sync with disk.
+                let _ = tx.send(DirActionOutcome {
+                    status_message,
+                    rescan: true,
+                });
+                ctx_clone.request_repaint();
+            }) {
+            Ok(_) => {
+                if let Some(prev) = self.scan.take() {
+                    prev.cancel.store(true, Ordering::Relaxed);
+                }
+                self.action_rx = Some(("Deleting...", rx));
             }
-        }
-        if !errors.is_empty() {
-            self.status_message = Some(errors.join("; "));
-        } else if deleted > 0 {
-            self.status_message = Some(format!(
-                "Deleted {} ({deleted} side(s)).",
-                rel_path.display()
-            ));
-        }
-        if deleted > 0 {
-            self.restart_scan(ctx);
+            Err(err) => {
+                self.status_message = Some(format!("Failed to start delete thread: {err}"));
+            }
         }
     }
 
@@ -618,6 +738,11 @@ impl DirDiffTab {
     }
 
     fn restart_scan(&mut self, ctx: &egui::Context) {
+        if self.action_rx.is_some() {
+            self.pending_rescan = true;
+            return;
+        }
+        self.pending_rescan = false;
         if let Some(prev) = self.scan.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
@@ -639,6 +764,7 @@ impl DirDiffTab {
     }
 
     fn poll_scan(&mut self, ctx: &egui::Context) {
+        self.poll_action(ctx);
         let Some(handle) = &self.scan else {
             return;
         };
@@ -697,15 +823,22 @@ impl DirDiffTab {
         file_filters: &mut [FileFilterRule],
     ) -> ToolbarOutcome {
         let mut out = ToolbarOutcome::default();
+        let busy = self.action_rx.is_some();
         let selected_row = self.selected_row.and_then(|i| self.flat_rows.get(i));
-        let can_copy_left = selected_row
-            .is_some_and(|r| !matches!(r.status, EntryStatus::LeftOnly | EntryStatus::Error(_)));
-        let can_copy_right = selected_row
-            .is_some_and(|r| !matches!(r.status, EntryStatus::RightOnly | EntryStatus::Error(_)));
-        let can_delete = selected_row.is_some_and(|r| !matches!(r.status, EntryStatus::Error(_)));
+        let can_copy_left = !busy
+            && selected_row
+                .is_some_and(|r| !matches!(r.status, EntryStatus::LeftOnly | EntryStatus::Error(_)));
+        let can_copy_right = !busy
+            && selected_row
+                .is_some_and(|r| !matches!(r.status, EntryStatus::RightOnly | EntryStatus::Error(_)));
+        let can_delete =
+            !busy && selected_row.is_some_and(|r| !matches!(r.status, EntryStatus::Error(_)));
 
         ui.horizontal_wrapped(|ui| {
-            if let Some(handle) = &self.scan {
+            if let Some((label, _)) = &self.action_rx {
+                ui.spinner();
+                ui.label(RichText::new(*label).color(palette.muted));
+            } else if let Some(handle) = &self.scan {
                 if ui
                     .button("Cancel")
                     .on_hover_text("Cancel the running directory scan (Escape)")
@@ -829,7 +962,7 @@ impl DirDiffTab {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.scan.is_none() {
+                if self.action_rx.is_none() && self.scan.is_none() {
                     let prefix = if self.cancelled { "Cancelled: " } else { "" };
                     let err_part = if self.counts.errors > 0 {
                         format!(", {} err", self.counts.errors)
@@ -1185,7 +1318,7 @@ mod tests {
     fn wait_for_scan(ctx: &egui::Context, tab: &mut DirDiffTab) {
         for _ in 0..80 {
             tab.poll_scan(ctx);
-            if tab.scan.is_none() {
+            if tab.action_rx.is_none() && tab.scan.is_none() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1239,11 +1372,11 @@ mod tests {
         tab.selected_row = Some(left_only_idx);
         tab.request_copy(&ctx, true);
         assert!(!tab.has_modal_open());
+        wait_for_scan(&ctx, &mut tab);
         assert_eq!(
             fs::read_to_string(right.path().join("b_left_only.txt")).unwrap(),
             "only_l"
         );
-        wait_for_scan(&ctx, &mut tab);
 
         // Copying a file over an existing directory opens CopyOverwrite with dst_is_dir = true.
         let type_idx = tab
@@ -1533,5 +1666,49 @@ mod tests {
             };
             assert!(tab.action_for_row(&link_row).is_none());
         }
+    }
+
+    #[test]
+    fn in_flight_action_blocks_mutations_and_defers_rescan_until_finished() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::write(left.path().join("only_left.txt"), "hello").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            77,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &DirDiffSettings::default(),
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+        tab.selected_row = Some(0);
+
+        let tx = tab.start_test_in_flight_action();
+        assert!(tab.is_mutating());
+
+        // Copy and delete requests are ignored while an action is already running.
+        tab.request_copy(&ctx, true);
+        tab.request_delete();
+        assert!(tab.pending_confirm.is_none());
+        assert!(!right.path().join("only_left.txt").exists());
+
+        // Rescan requests are deferred until the running action finishes.
+        tab.restart_scan(&ctx);
+        assert!(tab.pending_rescan);
+        assert!(tab.scan.is_none());
+
+        // Completing the action consumes `pending_rescan` and triggers the scan.
+        tx.send(DirActionOutcome {
+            status_message: "Done".into(),
+            rescan: false,
+        })
+        .unwrap();
+        tab.poll_action(&ctx);
+        assert!(!tab.is_mutating());
+        assert!(!tab.pending_rescan);
+        assert!(tab.scan.is_some());
     }
 }
