@@ -572,6 +572,13 @@ fn is_wsl_kernel_release(osrelease: &str) -> bool {
     lower.contains("microsoft") || lower.contains("wsl")
 }
 
+/// Parses `CONTRA_ALT_DRAG` (`1` enables native Alt+Left move and Alt+Right
+/// 3x3-grid resize).
+fn parse_alt_drag_env(raw: Option<&OsStr>) -> bool {
+    raw.and_then(OsStr::to_str)
+        .is_some_and(|value| value.trim() == "1")
+}
+
 /// Parses an explicit `CONTRA_BACKEND` override (`x11`, `wayland`, or empty).
 /// Returns `Err(())` for unrecognized non-empty values so callers can warn and fall back.
 #[cfg(any(test, target_os = "linux"))]
@@ -892,6 +899,7 @@ fn main() -> ExitCode {
     let (event_loop_builder, may_use_wayland, use_custom_titlebar) =
         (build_event_loop_hook(), false, false);
 
+    let alt_drag_enabled = parse_alt_drag_env(std::env::var_os("CONTRA_ALT_DRAG").as_deref());
     let loaded_settings = Settings::load();
     // Start background file/dir/git scans and Wayland DPI detection before
     // `eframe::run_native()` so they overlap with window and OpenGL setup.
@@ -928,7 +936,8 @@ fn main() -> ExitCode {
                     base_scale,
                     prefetch,
                 )
-                .with_custom_titlebar(use_custom_titlebar),
+                .with_custom_titlebar(use_custom_titlebar)
+                .with_alt_drag(alt_drag_enabled),
             ))
         }),
     ) {
@@ -1544,6 +1553,18 @@ mod tests {
                 .any(|(k, v)| k == "LIBGL_ALWAYS_SOFTWARE" && v.is_none()),
             "contra-injected LIBGL_ALWAYS_SOFTWARE must be removed from child commands"
         );
+    }
+
+    #[test]
+    fn parse_alt_drag_env_enables_only_for_one() {
+        assert!(!parse_alt_drag_env(None));
+        assert!(!parse_alt_drag_env(Some(OsStr::new(""))));
+        assert!(!parse_alt_drag_env(Some(OsStr::new("0"))));
+        assert!(!parse_alt_drag_env(Some(OsStr::new("false"))));
+        assert!(!parse_alt_drag_env(Some(OsStr::new("true"))));
+        assert!(!parse_alt_drag_env(Some(OsStr::new("2"))));
+        assert!(parse_alt_drag_env(Some(OsStr::new("1"))));
+        assert!(parse_alt_drag_env(Some(OsStr::new(" 1 "))));
     }
 
     #[test]

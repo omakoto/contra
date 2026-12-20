@@ -56,6 +56,64 @@ pub(super) fn window_resize_direction(
     }
 }
 
+#[derive(Clone, Copy)]
+enum GridThird {
+    Low,
+    Mid,
+    High,
+}
+
+fn classify_grid_third(rel: f64) -> GridThird {
+    if rel < 1.0 / 3.0 {
+        GridThird::Low
+    } else if rel > 2.0 / 3.0 {
+        GridThird::High
+    } else {
+        GridThird::Mid
+    }
+}
+
+pub(super) fn alt_drag_resize_direction(
+    rect: egui::Rect,
+    pos: egui::Pos2,
+) -> egui::viewport::ResizeDirection {
+    use egui::viewport::ResizeDirection;
+
+    let width = rect.width() as f64;
+    let height = rect.height() as f64;
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || !pos.x.is_finite()
+        || !pos.y.is_finite()
+    {
+        return ResizeDirection::SouthEast;
+    }
+
+    let rel_x = (pos.x as f64 - rect.left() as f64) / width;
+    let rel_y = (pos.y as f64 - rect.top() as f64) / height;
+
+    match (classify_grid_third(rel_y), classify_grid_third(rel_x)) {
+        (GridThird::Low, GridThird::Low) => ResizeDirection::NorthWest,
+        (GridThird::Low, GridThird::Mid) => ResizeDirection::North,
+        (GridThird::Low, GridThird::High) => ResizeDirection::NorthEast,
+        (GridThird::Mid, GridThird::Low) => ResizeDirection::West,
+        (GridThird::Mid, GridThird::High) => ResizeDirection::East,
+        (GridThird::High, GridThird::Low) => ResizeDirection::SouthWest,
+        (GridThird::High, GridThird::Mid) => ResizeDirection::South,
+        (GridThird::High, GridThird::High) => ResizeDirection::SouthEast,
+        // Center cell falls back to the nearest corner so Alt+Right-drag works
+        // everywhere inside the window without requiring precise edge targeting.
+        (GridThird::Mid, GridThird::Mid) => match (rel_x < 0.5, rel_y < 0.5) {
+            (true, true) => ResizeDirection::NorthWest,
+            (false, true) => ResizeDirection::NorthEast,
+            (true, false) => ResizeDirection::SouthWest,
+            (false, false) => ResizeDirection::SouthEast,
+        },
+    }
+}
+
 pub(super) fn resize_cursor_icon(dir: egui::viewport::ResizeDirection) -> egui::CursorIcon {
     use egui::viewport::ResizeDirection;
 

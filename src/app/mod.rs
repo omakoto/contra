@@ -37,8 +37,9 @@ use launch::{
 };
 use launcher::{show_launcher, LauncherState};
 use titlebar::{
-    paint_titlebar_control_button, resize_cursor_icon, window_resize_direction, TitlebarControl,
-    TITLEBAR_BUTTON_WIDTH, TITLEBAR_MIN_HEIGHT, TITLEBAR_RESIZE_INSET, WINDOW_RESIZE_EDGE_MARGIN,
+    alt_drag_resize_direction, paint_titlebar_control_button, resize_cursor_icon,
+    window_resize_direction, TitlebarControl, TITLEBAR_BUTTON_WIDTH, TITLEBAR_MIN_HEIGHT,
+    TITLEBAR_RESIZE_INSET, WINDOW_RESIZE_EDGE_MARGIN,
 };
 
 struct TabEntry {
@@ -162,6 +163,7 @@ pub struct ContraApp {
     is_fullscreen: bool,
     is_maximized: bool,
     custom_titlebar: bool,
+    alt_drag: AltDragState,
     last_window_title: String,
     has_presented_first_frame: bool,
 }
@@ -243,6 +245,7 @@ impl ContraApp {
             is_fullscreen: false,
             is_maximized: false,
             custom_titlebar: false,
+            alt_drag: AltDragState::default(),
             last_window_title: String::new(),
             has_presented_first_frame: false,
         };
@@ -254,6 +257,11 @@ impl ContraApp {
 
     pub fn with_custom_titlebar(mut self, enabled: bool) -> Self {
         self.custom_titlebar = enabled;
+        self
+    }
+
+    pub fn with_alt_drag(mut self, enabled: bool) -> Self {
+        self.alt_drag.enabled = enabled;
         self
     }
 
@@ -1133,6 +1141,58 @@ impl ContraApp {
         controls_rect
     }
 
+    /// Intercepts `Alt + Primary` (window move) and `Alt + Secondary` (3x3-grid
+    /// window resize) before `egui`'s `PointerState::begin_pass` runs so widgets
+    /// never see the click/context-menu and `PointerState` cannot stay stuck with
+    /// a held button if the Wayland compositor grabs the pointer without sending
+    /// a matching release event.
+    pub(super) fn preprocess_raw_input(
+        &mut self,
+        ctx: &egui::Context,
+        raw_input: &mut egui::RawInput,
+    ) {
+        if !self.alt_drag.enabled
+            || self.allow_close
+            || raw_input.viewport_id != egui::ViewportId::ROOT
+        {
+            return;
+        }
+        let is_fullscreen = raw_input
+            .viewport()
+            .fullscreen
+            .or_else(|| ctx.input(|i| i.viewport().fullscreen))
+            .unwrap_or(self.is_fullscreen);
+        let is_maximized = raw_input
+            .viewport()
+            .maximized
+            .or_else(|| ctx.input(|i| i.viewport().maximized))
+            .unwrap_or(self.is_maximized);
+        let buttons_down = ctx.input(|i| PointerButtonsDown::from_pointer(&i.pointer));
+        self.alt_drag
+            .filter_events(&mut raw_input.events, buttons_down, is_fullscreen, is_maximized);
+    }
+
+    fn dispatch_pending_alt_drag(&mut self, ctx: &egui::Context) {
+        let Some(request) = self.alt_drag.pending.take() else {
+            return;
+        };
+        if self.allow_close || self.is_fullscreen(ctx) {
+            return;
+        }
+        match request {
+            AltDragRequest::Move => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            AltDragRequest::Resize(pos) => {
+                if !self.is_maximized(ctx) {
+                    let dir = alt_drag_resize_direction(ctx.screen_rect(), pos);
+                    ctx.set_cursor_icon(resize_cursor_icon(dir));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                }
+            }
+        }
+    }
+
     /// Handles outer-edge resize cursors, `ViewportCommand::BeginResize`, and a
     /// subtle 1px frame outline when using the in-app borderless window chrome.
     fn handle_window_resize_borders(
@@ -1747,10 +1807,15 @@ impl ContraApp {
         if self.custom_titlebar {
             self.handle_window_resize_borders(ctx, titlebar_controls_rect);
         }
+        self.dispatch_pending_alt_drag(ctx);
     }
 }
 
 impl eframe::App for ContraApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.preprocess_raw_input(ctx, raw_input);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_ui(ctx);
     }
@@ -1759,6 +1824,186 @@ impl eframe::App for ContraApp {
         if self.prefs_dirty || self.window_size_dirty {
             self.persist_settings();
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AltDragButton {
+    Primary,
+    Secondary,
+}
+
+impl AltDragButton {
+    fn from_pointer(button: egui::PointerButton) -> Option<Self> {
+        match button {
+            egui::PointerButton::Primary => Some(Self::Primary),
+            egui::PointerButton::Secondary => Some(Self::Secondary),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AltDragRequest {
+    Move,
+    Resize(egui::Pos2),
+}
+
+#[derive(Default)]
+struct AltDragState {
+    enabled: bool,
+    pending: Option<AltDragRequest>,
+    /// Tracks Primary/Secondary presses swallowed by Alt+drag so a matching
+    /// release event (if delivered before the compositor grab) is also stripped.
+    suppressed_primary: bool,
+    suppressed_secondary: bool,
+}
+
+struct AltDragEventContext {
+    non_alt_buttons_down: PointerButtonsDown,
+    is_fullscreen: bool,
+    is_maximized: bool,
+    pending_request: Option<(AltDragButton, AltDragRequest)>,
+}
+
+impl AltDragState {
+    fn suppressed_slot_mut(&mut self, button: AltDragButton) -> &mut bool {
+        match button {
+            AltDragButton::Primary => &mut self.suppressed_primary,
+            AltDragButton::Secondary => &mut self.suppressed_secondary,
+        }
+    }
+
+    fn clear_suppressed(&mut self) {
+        self.suppressed_primary = false;
+        self.suppressed_secondary = false;
+    }
+
+    fn filter_events(
+        &mut self,
+        events: &mut Vec<egui::Event>,
+        non_alt_buttons_down: PointerButtonsDown,
+        is_fullscreen: bool,
+        is_maximized: bool,
+    ) {
+        self.pending = None;
+        let mut frame = AltDragEventContext {
+            non_alt_buttons_down,
+            is_fullscreen,
+            is_maximized,
+            pending_request: None,
+        };
+
+        events.retain(|event| match *event {
+            egui::Event::PointerGone => {
+                self.clear_suppressed();
+                frame.pending_request = None;
+                true
+            }
+            egui::Event::WindowFocused(false) => {
+                frame.pending_request = None;
+                true
+            }
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            } => self.handle_pointer_button(pos, button, pressed, modifiers, &mut frame),
+            _ => true,
+        });
+
+        self.pending = frame.pending_request.map(|(_, request)| request);
+    }
+
+    fn handle_pointer_button(
+        &mut self,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        pressed: bool,
+        modifiers: Modifiers,
+        frame: &mut AltDragEventContext,
+    ) -> bool {
+        let Some(alt_button) = AltDragButton::from_pointer(button) else {
+            frame.non_alt_buttons_down.set(button, pressed);
+            return true;
+        };
+
+        if !pressed {
+            let suppressed = self.suppressed_slot_mut(alt_button);
+            if *suppressed {
+                *suppressed = false;
+                if frame.pending_request.is_some_and(|(b, _)| b == alt_button) {
+                    frame.pending_request = None;
+                }
+                return false;
+            }
+            frame.non_alt_buttons_down.set(button, false);
+            return true;
+        }
+
+        // Do not hijack an in-progress non-Alt pointer drag.
+        if !frame.is_fullscreen
+            && !frame.non_alt_buttons_down.any()
+            && modifiers.matches_exact(Modifiers::ALT)
+        {
+            *self.suppressed_slot_mut(alt_button) = true;
+            match alt_button {
+                AltDragButton::Primary => {
+                    frame.pending_request = Some((alt_button, AltDragRequest::Move));
+                }
+                AltDragButton::Secondary => {
+                    if !frame.is_maximized {
+                        frame.pending_request = Some((alt_button, AltDragRequest::Resize(pos)));
+                    }
+                }
+            }
+            return false;
+        }
+
+        // A normal press clears any stale suppression left by a compositor grab
+        // that did not deliver a pointer release or leave event.
+        *self.suppressed_slot_mut(alt_button) = false;
+        if frame.pending_request.is_some_and(|(b, _)| b == alt_button) {
+            frame.pending_request = None;
+        }
+        frame.non_alt_buttons_down.set(button, true);
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PointerButtonsDown([bool; 5]);
+
+impl PointerButtonsDown {
+    const ALL: [egui::PointerButton; 5] = [
+        egui::PointerButton::Primary,
+        egui::PointerButton::Secondary,
+        egui::PointerButton::Middle,
+        egui::PointerButton::Extra1,
+        egui::PointerButton::Extra2,
+    ];
+
+    fn from_pointer(pointer: &egui::PointerState) -> Self {
+        Self(Self::ALL.map(|button| pointer.button_down(button)))
+    }
+
+    fn index(button: egui::PointerButton) -> usize {
+        match button {
+            egui::PointerButton::Primary => 0,
+            egui::PointerButton::Secondary => 1,
+            egui::PointerButton::Middle => 2,
+            egui::PointerButton::Extra1 => 3,
+            egui::PointerButton::Extra2 => 4,
+        }
+    }
+
+    fn set(&mut self, button: egui::PointerButton, down: bool) {
+        self.0[Self::index(button)] = down;
+    }
+
+    fn any(self) -> bool {
+        self.0.into_iter().any(|down| down)
     }
 }
 

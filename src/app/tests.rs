@@ -2186,3 +2186,548 @@ fn launcher_mode_button_enter_does_not_also_submit_compare() {
         "pressing Enter on a launcher mode button must switch modes without also submitting Compare"
     );
 }
+
+#[test]
+fn alt_drag_resize_direction_maps_3x3_grid_boundaries_and_center_quadrants() {
+    use egui::viewport::ResizeDirection;
+
+    let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(900.0, 600.0));
+    let at = |fx: f32, fy: f32| {
+        alt_drag_resize_direction(
+            rect,
+            egui::pos2(
+                rect.left() + rect.width() * fx,
+                rect.top() + rect.height() * fy,
+            ),
+        )
+    };
+
+    // Outer 8 cells of the 3x3 grid.
+    assert_eq!(at(0.1, 0.1), ResizeDirection::NorthWest);
+    assert_eq!(at(0.5, 0.1), ResizeDirection::North);
+    assert_eq!(at(0.9, 0.1), ResizeDirection::NorthEast);
+    assert_eq!(at(0.1, 0.5), ResizeDirection::West);
+    assert_eq!(at(0.9, 0.5), ResizeDirection::East);
+    assert_eq!(at(0.1, 0.9), ResizeDirection::SouthWest);
+    assert_eq!(at(0.5, 0.9), ResizeDirection::South);
+    assert_eq!(at(0.9, 0.9), ResizeDirection::SouthEast);
+
+    // Exact 1/3 and 2/3 boundaries belong to the middle band (matching xaltdrag).
+    assert_eq!(
+        alt_drag_resize_direction(rect, egui::pos2(400.0, 100.0)),
+        ResizeDirection::North
+    );
+    assert_eq!(
+        alt_drag_resize_direction(rect, egui::pos2(700.0, 100.0)),
+        ResizeDirection::North
+    );
+    assert_eq!(
+        alt_drag_resize_direction(rect, egui::pos2(150.0, 250.0)),
+        ResizeDirection::West
+    );
+    assert_eq!(
+        alt_drag_resize_direction(rect, egui::pos2(150.0, 450.0)),
+        ResizeDirection::West
+    );
+
+    // Center cell maps to nearest corner, including midline ties.
+    assert_eq!(at(0.4, 0.4), ResizeDirection::NorthWest);
+    assert_eq!(at(0.6, 0.4), ResizeDirection::NorthEast);
+    assert_eq!(at(0.4, 0.6), ResizeDirection::SouthWest);
+    assert_eq!(at(0.6, 0.6), ResizeDirection::SouthEast);
+    assert_eq!(at(0.5, 0.4), ResizeDirection::NorthEast);
+    assert_eq!(at(0.4, 0.5), ResizeDirection::SouthWest);
+    assert_eq!(at(0.5, 0.5), ResizeDirection::SouthEast);
+
+    // Out-of-rect coordinates clamp naturally to outer edges/corners.
+    assert_eq!(at(-0.2, -0.2), ResizeDirection::NorthWest);
+    assert_eq!(at(1.2, 1.2), ResizeDirection::SouthEast);
+
+    // Degenerate rect or non-finite coordinates fall back to SouthEast.
+    assert_eq!(
+        alt_drag_resize_direction(egui::Rect::ZERO, egui::pos2(0.0, 0.0)),
+        ResizeDirection::SouthEast
+    );
+    assert_eq!(
+        alt_drag_resize_direction(rect, egui::pos2(f32::NAN, 100.0)),
+        ResizeDirection::SouthEast
+    );
+}
+
+struct AltDragHarness {
+    ctx: egui::Context,
+    app: ContraApp,
+    screen: egui::Rect,
+    sim_time: f64,
+}
+
+impl AltDragHarness {
+    fn new(alt_drag: bool, custom_titlebar: bool) -> Self {
+        let ctx = egui::Context::default();
+        let app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0)
+            .with_alt_drag(alt_drag)
+            .with_custom_titlebar(custom_titlebar);
+        let mut harness = Self {
+            ctx,
+            app,
+            screen: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 600.0)),
+            sim_time: 0.0,
+        };
+        let _ = harness.run_events(vec![]);
+        harness
+    }
+
+    fn run_raw(&mut self, mut raw: egui::RawInput) -> egui::FullOutput {
+        self.sim_time += 0.02;
+        raw.time = Some(self.sim_time);
+        raw.screen_rect.get_or_insert(self.screen);
+        self.app.preprocess_raw_input(&self.ctx, &mut raw);
+        self.ctx.run(raw, |ctx| self.app.update_ui(ctx))
+    }
+
+    fn run_events(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.run_raw(egui::RawInput {
+            events,
+            ..Default::default()
+        })
+    }
+
+    fn run_events_with_viewport(
+        &mut self,
+        events: Vec<egui::Event>,
+        fullscreen: Option<bool>,
+        maximized: Option<bool>,
+    ) -> egui::FullOutput {
+        let mut raw = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+        vp.fullscreen = fullscreen;
+        vp.maximized = maximized;
+        self.run_raw(raw)
+    }
+
+    fn root_cmds(out: &egui::FullOutput) -> Vec<egui::ViewportCommand> {
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn pointer_btn(
+    pos: egui::Pos2,
+    button: egui::PointerButton,
+    pressed: bool,
+    modifiers: Modifiers,
+) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers,
+    }
+}
+
+#[test]
+fn alt_drag_disabled_by_default_and_ignores_non_root_viewports() {
+    let mut disabled = AltDragHarness::new(false, false);
+    let out = disabled.run_events(vec![pointer_btn(
+        egui::pos2(450.0, 300.0),
+        egui::PointerButton::Primary,
+        true,
+        Modifiers::ALT,
+    )]);
+    assert!(!AltDragHarness::root_cmds(&out).contains(&egui::ViewportCommand::StartDrag));
+    assert!(disabled.ctx.input(|i| i.pointer.primary_down()));
+
+    let mut enabled = AltDragHarness::new(true, false);
+    let mut child_raw = egui::RawInput {
+        viewport_id: egui::ViewportId::from_hash_of("child_viewport"),
+        events: vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::ALT,
+        )],
+        ..Default::default()
+    };
+    enabled
+        .app
+        .preprocess_raw_input(&enabled.ctx, &mut child_raw);
+    assert_eq!(
+        child_raw.events.len(),
+        1,
+        "non-root viewport events must not be stripped by root Alt+drag"
+    );
+}
+
+#[test]
+fn alt_drag_moves_resizes_suppresses_clicks_and_handles_release_variants() {
+    use egui::viewport::ResizeDirection;
+
+    let mut h = AltDragHarness::new(true, false);
+    let settings_btn_pos = egui::pos2(870.0, 12.0);
+    let move_out = h.run_events(vec![
+        egui::Event::PointerMoved(settings_btn_pos),
+        pointer_btn(
+            settings_btn_pos,
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::ALT,
+        ),
+    ]);
+    assert!(AltDragHarness::root_cmds(&move_out).contains(&egui::ViewportCommand::StartDrag));
+    assert!(!h
+        .ctx
+        .input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()));
+    // Releasing mouse button after releasing Alt (Modifiers::NONE) must still be stripped.
+    let _ = h.run_events(vec![pointer_btn(
+        settings_btn_pos,
+        egui::PointerButton::Primary,
+        false,
+        Modifiers::NONE,
+    )]);
+    assert!(!h.ctx.input(|i| i.pointer.primary_released()));
+    assert!(
+        !h.app.settings_dialog.open,
+        "Alt+Left over the Settings button must not activate the button"
+    );
+
+    // Alt+Right emits BeginResize matching the 3x3 grid cell and sets resize cursor.
+    let resize_out = h.run_events(vec![pointer_btn(
+        egui::pos2(100.0, 50.0),
+        egui::PointerButton::Secondary,
+        true,
+        Modifiers::ALT,
+    )]);
+    assert!(AltDragHarness::root_cmds(&resize_out)
+        .contains(&egui::ViewportCommand::BeginResize(ResizeDirection::NorthWest)));
+    assert_eq!(
+        resize_out.platform_output.cursor_icon,
+        egui::CursorIcon::ResizeNwSe
+    );
+    assert!(!h
+        .ctx
+        .input(|i| i.pointer.secondary_down() || i.pointer.secondary_pressed()));
+    let _ = h.run_events(vec![egui::Event::PointerGone]);
+    assert!(!h.ctx.input(|i| i.pointer.any_down()));
+
+    // Open in-app modal still allows moving/resizing the top-level window.
+    h.app.settings_dialog.open();
+    let _ = h.run_events(vec![]);
+    let modal_resize = h.run_events(vec![pointer_btn(
+        egui::pos2(800.0, 500.0),
+        egui::PointerButton::Secondary,
+        true,
+        Modifiers::ALT,
+    )]);
+    assert!(AltDragHarness::root_cmds(&modal_resize)
+        .contains(&egui::ViewportCommand::BeginResize(ResizeDirection::SouthEast)));
+    let _ = h.run_events(vec![egui::Event::PointerGone]);
+    h.app.settings_dialog.open = false;
+
+    // Even if neither release nor PointerGone arrives after Alt+Left, a subsequent
+    // normal press+release clears stale suppression and delivers cleanly.
+    let _ = h.run_events(vec![pointer_btn(
+        egui::pos2(450.0, 300.0),
+        egui::PointerButton::Primary,
+        true,
+        Modifiers::ALT,
+    )]);
+    let _ = h.run_events(vec![pointer_btn(
+        egui::pos2(450.0, 300.0),
+        egui::PointerButton::Primary,
+        true,
+        Modifiers::NONE,
+    )]);
+    assert!(h.ctx.input(|i| i.pointer.primary_down()));
+    let _ = h.run_events(vec![pointer_btn(
+        egui::pos2(450.0, 300.0),
+        egui::PointerButton::Primary,
+        false,
+        Modifiers::NONE,
+    )]);
+    assert!(h.ctx.input(|i| i.pointer.primary_released()));
+    assert!(!h.ctx.input(|i| i.pointer.any_down()));
+}
+
+#[test]
+fn alt_drag_respects_modifiers_active_drags_and_intra_frame_cancellations() {
+    let mut h = AltDragHarness::new(true, false);
+
+    // Extra modifiers (Ctrl+Alt and Shift+Alt) are not hijacked.
+    let ctrl_alt = h.run_events(vec![pointer_btn(
+        egui::pos2(450.0, 300.0),
+        egui::PointerButton::Primary,
+        true,
+        Modifiers::ALT.plus(Modifiers::COMMAND),
+    )]);
+    assert!(!AltDragHarness::root_cmds(&ctrl_alt).contains(&egui::ViewportCommand::StartDrag));
+    assert!(h.ctx.input(|i| i.pointer.primary_down()));
+
+    // In-progress non-Alt drag prevents Alt+Right from hijacking.
+    let mid_drag = h.run_events(vec![pointer_btn(
+        egui::pos2(800.0, 500.0),
+        egui::PointerButton::Secondary,
+        true,
+        Modifiers::ALT,
+    )]);
+    assert!(!AltDragHarness::root_cmds(&mid_drag)
+        .iter()
+        .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+    let _ = h.run_events(vec![
+        pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        ),
+        pointer_btn(
+            egui::pos2(800.0, 500.0),
+            egui::PointerButton::Secondary,
+            false,
+            Modifiers::NONE,
+        ),
+    ]);
+
+    let shift_alt = h.run_events(vec![pointer_btn(
+        egui::pos2(800.0, 500.0),
+        egui::PointerButton::Secondary,
+        true,
+        Modifiers::ALT.plus(Modifiers::SHIFT),
+    )]);
+    assert!(!AltDragHarness::root_cmds(&shift_alt)
+        .iter()
+        .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+    let _ = h.run_events(vec![pointer_btn(
+        egui::pos2(800.0, 500.0),
+        egui::PointerButton::Secondary,
+        false,
+        Modifiers::NONE,
+    )]);
+
+    // Intra-frame Middle press before Alt+Primary blocks hijacking.
+    let middle_then_alt = h.run_events(vec![
+        pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Middle,
+            true,
+            Modifiers::NONE,
+        ),
+        pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::ALT,
+        ),
+    ]);
+    assert!(!AltDragHarness::root_cmds(&middle_then_alt)
+        .contains(&egui::ViewportCommand::StartDrag));
+    let _ = h.run_events(vec![
+        pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Middle,
+            false,
+            Modifiers::NONE,
+        ),
+        pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        ),
+    ]);
+
+    // Same-frame press+release suppresses both events without emitting a stale drag.
+    let quick_click = h.run_events(vec![
+        pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::ALT,
+        ),
+        pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        ),
+    ]);
+    assert!(!AltDragHarness::root_cmds(&quick_click).contains(&egui::ViewportCommand::StartDrag));
+    assert!(!h
+        .ctx
+        .input(|i| i.pointer.primary_pressed() || i.pointer.primary_released()));
+
+    // Same-frame PointerGone or WindowFocused(false) cancels pending drag.
+    let gone_after = h.run_events(vec![
+        pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::ALT,
+        ),
+        egui::Event::PointerGone,
+    ]);
+    assert!(!AltDragHarness::root_cmds(&gone_after).contains(&egui::ViewportCommand::StartDrag));
+
+    let blur_after = h.run_events(vec![
+        pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::ALT,
+        ),
+        egui::Event::WindowFocused(false),
+    ]);
+    assert!(!AltDragHarness::root_cmds(&blur_after).contains(&egui::ViewportCommand::StartDrag));
+    // Trailing release after focus loss must still be stripped.
+    let _ = h.run_events(vec![pointer_btn(
+        egui::pos2(450.0, 300.0),
+        egui::PointerButton::Primary,
+        false,
+        Modifiers::NONE,
+    )]);
+    assert!(!h.ctx.input(|i| i.pointer.primary_released()));
+
+    // Pressing Alt+Secondary while Alt+Primary is suppressed must keep Primary suppressed.
+    let _ = h.run_events(vec![pointer_btn(
+        egui::pos2(450.0, 300.0),
+        egui::PointerButton::Primary,
+        true,
+        Modifiers::ALT,
+    )]);
+    let _ = h.run_events(vec![pointer_btn(
+        egui::pos2(800.0, 500.0),
+        egui::PointerButton::Secondary,
+        true,
+        Modifiers::ALT,
+    )]);
+    let _ = h.run_events(vec![
+        pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        ),
+        pointer_btn(
+            egui::pos2(800.0, 500.0),
+            egui::PointerButton::Secondary,
+            false,
+            Modifiers::NONE,
+        ),
+    ]);
+    assert!(!h
+        .ctx
+        .input(|i| i.pointer.primary_released() || i.pointer.secondary_released()));
+}
+
+#[test]
+fn alt_drag_respects_viewport_maximized_fullscreen_and_custom_titlebar() {
+    // Compositor-reported maximized state allows Alt+Left move, blocks Alt+Right resize
+    // while still suppressing the right-click.
+    let mut h = AltDragHarness::new(true, false);
+    let max_move = h.run_events_with_viewport(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::ALT,
+        )],
+        Some(false),
+        Some(true),
+    );
+    assert!(AltDragHarness::root_cmds(&max_move).contains(&egui::ViewportCommand::StartDrag));
+    let _ = h.run_events_with_viewport(vec![egui::Event::PointerGone], Some(false), Some(true));
+
+    let max_resize = h.run_events_with_viewport(
+        vec![pointer_btn(
+            egui::pos2(800.0, 500.0),
+            egui::PointerButton::Secondary,
+            true,
+            Modifiers::ALT,
+        )],
+        Some(false),
+        Some(true),
+    );
+    assert!(!AltDragHarness::root_cmds(&max_resize)
+        .iter()
+        .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+    assert!(
+        !h.ctx
+            .input(|i| i.pointer.secondary_down() || i.pointer.secondary_pressed()),
+        "Alt+Right on a maximized window must not leak a context-menu click"
+    );
+    let _ = h.run_events_with_viewport(vec![egui::Event::PointerGone], Some(false), Some(true));
+
+    // Compositor-reported fullscreen state blocks both Alt+Left move and Alt+Right resize.
+    let fs_move = h.run_events_with_viewport(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::ALT,
+        )],
+        Some(true),
+        Some(false),
+    );
+    assert!(!AltDragHarness::root_cmds(&fs_move).contains(&egui::ViewportCommand::StartDrag));
+    let _ = h.run_events_with_viewport(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )],
+        Some(true),
+        Some(false),
+    );
+    let fs_resize = h.run_events_with_viewport(
+        vec![pointer_btn(
+            egui::pos2(800.0, 500.0),
+            egui::PointerButton::Secondary,
+            true,
+            Modifiers::ALT,
+        )],
+        Some(true),
+        Some(false),
+    );
+    assert!(!AltDragHarness::root_cmds(&fs_resize)
+        .iter()
+        .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+    let _ = h.run_events_with_viewport(
+        vec![pointer_btn(
+            egui::pos2(800.0, 500.0),
+            egui::PointerButton::Secondary,
+            false,
+            Modifiers::NONE,
+        )],
+        Some(true),
+        Some(false),
+    );
+
+    // With custom_titlebar enabled, Alt+Left over the outer resize border or the Close
+    // button emits only StartDrag (no border BeginResize and no Close).
+    let mut tb = AltDragHarness::new(true, true);
+    let edge_pos = egui::pos2(2.0, 300.0);
+    let edge_out = tb.run_events(vec![
+        egui::Event::PointerMoved(edge_pos),
+        pointer_btn(edge_pos, egui::PointerButton::Primary, true, Modifiers::ALT),
+    ]);
+    let edge_cmds = AltDragHarness::root_cmds(&edge_out);
+    assert!(edge_cmds.contains(&egui::ViewportCommand::StartDrag));
+    assert!(!edge_cmds
+        .iter()
+        .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+    let _ = tb.run_events(vec![egui::Event::PointerGone]);
+
+    let close_pos = egui::pos2(900.0 - TITLEBAR_RESIZE_INSET - TITLEBAR_BUTTON_WIDTH * 0.5, 14.0);
+    let close_out = tb.run_events(vec![
+        egui::Event::PointerMoved(close_pos),
+        pointer_btn(close_pos, egui::PointerButton::Primary, true, Modifiers::ALT),
+    ]);
+    let close_cmds = AltDragHarness::root_cmds(&close_out);
+    assert!(close_cmds.contains(&egui::ViewportCommand::StartDrag));
+    assert!(!close_cmds.contains(&egui::ViewportCommand::Close));
+}

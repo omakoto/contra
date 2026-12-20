@@ -192,6 +192,7 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 ## Platform & Backend Overrides
 
 - On Linux, set `CONTRA_BACKEND=x11` or `CONTRA_BACKEND=wayland` to override the automatic backend choice (WSL defaults to X11 unless overridden).
+- Set `CONTRA_ALT_DRAG=1` to enable AltSnap-style native `Alt+Left-drag` window move and `Alt+Right-drag` 3×3-grid window resize (useful on native Wayland / WSLg sessions where external X11 Alt-drag helpers cannot intercept Wayland clients).
 - On borderless Wayland/WSLg sessions, `contra` renders a custom integrated titlebar with drag/resize edges and window controls.
 - When no `/dev/dri` hardware GPU node is present (or on WSL without GPU passthrough), `contra` automatically sets `LIBGL_ALWAYS_SOFTWARE=1` so OpenGL initialization succeeds cleanly.
 
