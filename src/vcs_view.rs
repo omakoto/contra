@@ -5,7 +5,7 @@ use std::thread;
 
 use eframe::egui::{
     self, vec2, Align, Button, Color32, Id, Key, Layout, Modifiers, RichText, ScrollArea, Sense,
-    TextEdit, Ui, Window,
+    Ui, Window,
 };
 
 use crate::external_editor::ExternalEditorConfig;
@@ -540,7 +540,12 @@ impl GitVcsTab {
         }
     }
 
-    fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) -> ToolbarOutcome {
+    fn show_toolbar(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        focus_filter: bool,
+    ) -> ToolbarOutcome {
         let mut out = ToolbarOutcome::default();
         let can_revert = self
             .list
@@ -634,15 +639,16 @@ impl GitVcsTab {
                 self.expanded.clear();
                 out.refilter = true;
             }
-            let filter_resp = ui
-                .add(
-                    TextEdit::singleline(&mut self.query)
-                        .desired_width(160.0)
-                        .hint_text("Filter path..."),
-                )
-                .on_hover_text("Filter displayed files by path (case-insensitive substring)");
-            out.filter_focused = filter_resp.has_focus();
-            out.refilter |= filter_resp.changed();
+            let filter_input = crate::tree_list::show_filter_text_edit(
+                ui,
+                self.id.with("filter_input"),
+                &mut self.query,
+                "Filter path...",
+                "Filter displayed files by path (case-insensitive substring, Ctrl+F)",
+                focus_filter,
+            );
+            out.filter_focused = filter_input.focused;
+            out.refilter |= filter_input.changed;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.action_rx.is_none() && self.scan.is_none() && self.error.is_none() {
                     let visible_files = self.flat_rows.iter().filter(|r| !r.is_dir).count();
@@ -972,7 +978,9 @@ impl GitVcsTab {
     ) -> Option<GitOpenAction> {
         self.poll_scan(ui.ctx());
         let prefs_before = self.prefs();
-        let toolbar = self.show_toolbar(ui, palette);
+        let focus_filter =
+            shortcuts_enabled && !self.has_modal_open() && crate::find_shortcut_pressed(ui);
+        let toolbar = self.show_toolbar(ui, palette, focus_filter);
         prefs.merge_diff(prefs_before, self.prefs());
 
         self.show_header(ui, palette);
@@ -1380,5 +1388,85 @@ mod tests {
         });
         assert!(!tab.has_modal_open());
         assert!(tab.status_message.is_none());
+    }
+
+    #[test]
+    fn ctrl_f_focuses_and_selects_filter_input_unless_disabled() {
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let req = GitDiffRequest::status(dir.path().to_path_buf());
+        let mut tab = GitVcsTab::new(&ctx, 3, req, &GitVcsSettings::default());
+        tab.cancel_in_flight_scan();
+        tab.entries = vec![
+            make_entry(dir.path(), "alpha.rs", GitStatusKind::Modified),
+            make_entry(dir.path(), "beta.rs", GitStatusKind::Modified),
+        ];
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
+        tab.rebuild_flat();
+
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let mut prefs = GitVcsSettings::default();
+        let filter_id = tab.id.with("filter_input");
+
+        let ctrl_f_input = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+
+        // Ignored when shortcuts are disabled.
+        let _ = ctx.run(ctrl_f_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &palette, 13.0, &ext, false);
+            });
+        });
+        assert!(!ctx.memory(|m| m.has_focus(filter_id)));
+
+        // Focuses the filter box when shortcuts are enabled.
+        let _ = ctx.run(ctrl_f_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &palette, 13.0, &ext, true);
+            });
+        });
+        assert!(ctx.memory(|m| m.has_focus(filter_id)));
+
+        // Typing filters the tree immediately.
+        let type_text = |s: &str| egui::RawInput {
+            events: vec![egui::Event::Text(s.to_owned())],
+            ..Default::default()
+        };
+        let _ = ctx.run(type_text("alpha"), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &palette, 13.0, &ext, true);
+            });
+        });
+        assert_eq!(tab.query, "alpha");
+        assert_eq!(tab.flat_rows.len(), 1);
+        assert_eq!(tab.flat_rows[0].name, "alpha.rs");
+
+        // Pressing Ctrl+F again selects existing text so typing replaces it.
+        let _ = ctx.run(ctrl_f_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &palette, 13.0, &ext, true);
+            });
+        });
+        let _ = ctx.run(type_text("beta"), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &palette, 13.0, &ext, true);
+            });
+        });
+        assert_eq!(tab.query, "beta");
+        assert_eq!(tab.flat_rows.len(), 1);
+        assert_eq!(tab.flat_rows[0].name, "beta.rs");
     }
 }

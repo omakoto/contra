@@ -248,6 +248,13 @@ pub fn refresh_shortcut_pressed(ui: &egui::Ui) -> bool {
     ui.is_enabled() && ui.input_mut(|i| consume_exact_binding(i, BINDINGS).is_some())
 }
 
+/// Returns `true` and consumes the event when the Find / Filter shortcut (`Ctrl+F`) is pressed.
+pub fn find_shortcut_pressed(ui: &egui::Ui) -> bool {
+    const BINDINGS: &[(egui::Modifiers, egui::Key, ())] =
+        &[(egui::Modifiers::COMMAND, egui::Key::F, ())];
+    ui.is_enabled() && ui.input_mut(|i| consume_exact_binding(i, BINDINGS).is_some())
+}
+
 /// Keeps the top visible row anchored when a virtualized list's row stride changes.
 pub fn rescale_list_scroll(
     scroll_y: &mut f32,

@@ -1,6 +1,50 @@
 use std::path::PathBuf;
 
-use eframe::egui::Ui;
+use eframe::egui::{self, Ui};
+
+/// Result of rendering a tree view's toolbar filter text box.
+pub struct FilterInputOutcome {
+    pub changed: bool,
+    pub focused: bool,
+}
+
+/// Renders the toolbar filter text input for a tree view, focusing and selecting
+/// its contents when `focus_requested` is true (e.g. via `Ctrl+F`).
+pub fn show_filter_text_edit(
+    ui: &mut Ui,
+    id: egui::Id,
+    query: &mut String,
+    hint: &str,
+    hover: &str,
+    focus_requested: bool,
+) -> FilterInputOutcome {
+    let mut output = egui::TextEdit::singleline(query)
+        .id(id)
+        .desired_width(160.0)
+        .hint_text(hint)
+        .show(ui);
+    let resp = output.response.on_hover_text(hover);
+    if focus_requested {
+        resp.request_focus();
+        if !query.is_empty() {
+            let len = query.chars().count();
+            output
+                .state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(len),
+                )));
+            output.state.store(ui.ctx(), resp.id);
+        }
+    }
+    FilterInputOutcome {
+        changed: resp.changed(),
+        // Treat the frame that blurs the input (e.g. Escape/Enter) as still
+        // filter-owned so the same keypress does not also trigger tree actions.
+        focused: resp.has_focus() || resp.lost_focus() || focus_requested,
+    }
+}
 
 /// Stable selection key distinguishing files from directories that share the same
 /// tree-relative path (e.g. a symlink or type-changed entry in a Git diff).

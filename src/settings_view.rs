@@ -249,6 +249,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Jump to next changed entry",
             },
             ShortcutEntry {
+                keys: "Ctrl+F",
+                action: "Focus filter text box",
+            },
+            ShortcutEntry {
                 keys: "Ctrl+R / F5",
                 action: "Rescan directories / refresh Git status",
             },

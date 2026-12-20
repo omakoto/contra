@@ -8,7 +8,7 @@ use std::thread;
 
 use eframe::egui::{
     self, vec2, Align, Button, Color32, Id, Key, Layout, Modifiers, RichText, ScrollArea, Sense,
-    TextEdit, Ui, Window,
+    Ui, Window,
 };
 
 use crate::dir_diff::{
@@ -805,6 +805,7 @@ impl DirDiffTab {
         ui: &mut Ui,
         palette: &Palette,
         file_filters: &mut [FileFilterRule],
+        focus_filter: bool,
     ) -> ToolbarOutcome {
         let mut out = ToolbarOutcome::default();
         let busy = self.action_rx.is_some();
@@ -933,15 +934,16 @@ impl DirDiffTab {
                 self.expanded.clear();
                 out.refilter = true;
             }
-            let filter_resp = ui
-                .add(
-                    TextEdit::singleline(&mut self.filter.query)
-                        .desired_width(160.0)
-                        .hint_text("Filter name..."),
-                )
-                .on_hover_text("Filter displayed entries by name (case-insensitive substring)");
-            out.filter_focused = filter_resp.has_focus();
-            if filter_resp.changed() {
+            let filter_input = crate::tree_list::show_filter_text_edit(
+                ui,
+                self.id.with("filter_input"),
+                &mut self.filter.query,
+                "Filter name...",
+                "Filter displayed entries by name (case-insensitive substring, Ctrl+F)",
+                focus_filter,
+            );
+            out.filter_focused = filter_input.focused;
+            if filter_input.changed {
                 out.refilter = true;
             }
 
@@ -995,7 +997,9 @@ impl DirDiffTab {
     ) -> Option<DirOpenAction> {
         self.poll_scan(ui.ctx());
         let prefs_before = self.prefs();
-        let toolbar = self.show_toolbar(ui, palette, file_filters);
+        let focus_filter =
+            shortcuts_enabled && !self.has_modal_open() && crate::find_shortcut_pressed(ui);
+        let toolbar = self.show_toolbar(ui, palette, file_filters, focus_filter);
         prefs.merge_diff(prefs_before, self.prefs());
         if let Some(err) = &self.scan_error {
             ui.colored_label(palette.status_error, err);
@@ -1687,5 +1691,89 @@ mod tests {
         assert!(!tab.is_mutating());
         assert!(!tab.pending_rescan);
         assert!(tab.scan.is_some());
+    }
+
+    #[test]
+    fn ctrl_f_focuses_and_selects_filter_input_unless_disabled() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::write(left.path().join("alpha.txt"), "a").unwrap();
+        fs::write(left.path().join("beta.txt"), "b").unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            88,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &DirDiffSettings::default(),
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let mut prefs = DirDiffSettings::default();
+        let mut file_filters = Vec::new();
+        let filter_id = tab.id.with("filter_input");
+
+        let ctrl_f_input = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+
+        // Ignored when shortcuts are disabled.
+        let _ = ctx.run(ctrl_f_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &mut file_filters, &palette, 13.0, &ext, false);
+            });
+        });
+        assert!(!ctx.memory(|m| m.has_focus(filter_id)));
+
+        // Focuses the filter box when shortcuts are enabled.
+        let _ = ctx.run(ctrl_f_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &mut file_filters, &palette, 13.0, &ext, true);
+            });
+        });
+        assert!(ctx.memory(|m| m.has_focus(filter_id)));
+
+        // Typing filters the tree immediately.
+        let type_text = |s: &str| egui::RawInput {
+            events: vec![egui::Event::Text(s.to_owned())],
+            ..Default::default()
+        };
+        let _ = ctx.run(type_text("alpha"), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &mut file_filters, &palette, 13.0, &ext, true);
+            });
+        });
+        assert_eq!(tab.filter.query, "alpha");
+        assert_eq!(tab.flat_rows.len(), 1);
+        assert_eq!(tab.flat_rows[0].name, "alpha.txt");
+
+        // Pressing Ctrl+F again selects existing text so typing replaces it.
+        let _ = ctx.run(ctrl_f_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &mut file_filters, &palette, 13.0, &ext, true);
+            });
+        });
+        let _ = ctx.run(type_text("beta"), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &mut file_filters, &palette, 13.0, &ext, true);
+            });
+        });
+        assert_eq!(tab.filter.query, "beta");
+        assert_eq!(tab.flat_rows.len(), 1);
+        assert_eq!(tab.flat_rows[0].name, "beta.txt");
     }
 }
