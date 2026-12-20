@@ -1135,6 +1135,7 @@ impl ContraApp {
             } else if want_toggle_maximize {
                 self.toggle_maximize(ctx);
             } else if want_start_drag {
+                self.alt_drag.on_compositor_drag_started();
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
         }
@@ -1167,9 +1168,20 @@ impl ContraApp {
             .maximized
             .or_else(|| ctx.input(|i| i.viewport().maximized))
             .unwrap_or(self.is_maximized);
-        let buttons_down = ctx.input(|i| PointerButtonsDown::from_pointer(&i.pointer));
-        self.alt_drag
-            .filter_events(&mut raw_input.events, buttons_down, is_fullscreen, is_maximized);
+        let backend_focused = raw_input.viewport().focused.unwrap_or(raw_input.focused);
+        let cancel_egui_drag = self.alt_drag.filter_events(
+            &mut raw_input.events,
+            AltDragFrameInput {
+                modifiers: raw_input.modifiers,
+                backend_focused,
+                time: raw_input.time,
+                is_fullscreen,
+                is_maximized,
+            },
+        );
+        if cancel_egui_drag {
+            ctx.stop_dragging();
+        }
     }
 
     fn dispatch_pending_alt_drag(&mut self, ctx: &egui::Context) {
@@ -1196,7 +1208,7 @@ impl ContraApp {
     /// Handles outer-edge resize cursors, `ViewportCommand::BeginResize`, and a
     /// subtle 1px frame outline when using the in-app borderless window chrome.
     fn handle_window_resize_borders(
-        &self,
+        &mut self,
         ctx: &egui::Context,
         controls_rect: Option<egui::Rect>,
     ) {
@@ -1246,6 +1258,7 @@ impl ContraApp {
         if let Some(dir) = window_resize_direction(screen_rect, pos) {
             ctx.set_cursor_icon(resize_cursor_icon(dir));
             if primary_pressed && !self.allow_close {
+                self.alt_drag.on_compositor_drag_started();
                 ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
             }
         }
@@ -1827,6 +1840,10 @@ impl eframe::App for ContraApp {
     }
 }
 
+/// Maximum time between an unfocused pointer press and the subsequent
+/// `WindowFocused(true)` event to promote the press into an Alt+drag.
+const UNFOCUSED_ALT_DRAG_WINDOW_SECS: f64 = 0.5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AltDragButton {
     Primary,
@@ -1841,6 +1858,13 @@ impl AltDragButton {
             _ => None,
         }
     }
+
+    fn to_pointer(self) -> egui::PointerButton {
+        match self {
+            Self::Primary => egui::PointerButton::Primary,
+            Self::Secondary => egui::PointerButton::Secondary,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1849,7 +1873,21 @@ enum AltDragRequest {
     Resize(egui::Pos2),
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug)]
+struct UnfocusedPress {
+    button: AltDragButton,
+    pos: egui::Pos2,
+    time: Option<f64>,
+}
+
+struct AltDragFrameInput {
+    modifiers: Modifiers,
+    backend_focused: bool,
+    time: Option<f64>,
+    is_fullscreen: bool,
+    is_maximized: bool,
+}
+
 struct AltDragState {
     enabled: bool,
     pending: Option<AltDragRequest>,
@@ -1857,13 +1895,45 @@ struct AltDragState {
     /// release event (if delivered before the compositor grab) is also stripped.
     suppressed_primary: bool,
     suppressed_secondary: bool,
+    /// Tracks non-Alt pointer buttons currently held inside the root viewport.
+    /// Maintained independently of `egui::PointerState` because `PointerState`
+    /// keeps buttons marked down across `PointerGone` and focus loss (e.g.,
+    /// after compositor grabs started by custom-titlebar or border-edge drags).
+    non_alt_buttons_down: PointerButtonsDown,
+    /// Last known focus state of the root window across frames.
+    window_focused: bool,
+    /// Records a Primary/Secondary press received while unfocused so it can be
+    /// promoted to an Alt+drag if focus and `Modifiers::ALT` arrive on a
+    /// subsequent frame (Wayland and X11 deliver `MouseInput` before
+    /// `Focused(true)` and `ModifiersChanged` on unfocused windows).
+    unfocused_press: Option<UnfocusedPress>,
+}
+
+impl Default for AltDragState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pending: None,
+            suppressed_primary: false,
+            suppressed_secondary: false,
+            non_alt_buttons_down: PointerButtonsDown::default(),
+            window_focused: true,
+            unfocused_press: None,
+        }
+    }
 }
 
 struct AltDragEventContext {
-    non_alt_buttons_down: PointerButtonsDown,
+    frame_modifiers: Modifiers,
+    currently_focused: bool,
+    final_focused: bool,
+    focus_gained_with_alt: bool,
+    gained_focus_this_frame: bool,
+    time: Option<f64>,
     is_fullscreen: bool,
     is_maximized: bool,
     pending_request: Option<(AltDragButton, AltDragRequest)>,
+    promoted_unfocused_press: Option<(AltDragButton, egui::Pos2)>,
 }
 
 impl AltDragState {
@@ -1879,29 +1949,107 @@ impl AltDragState {
         self.suppressed_secondary = false;
     }
 
-    fn filter_events(
+    /// Clears tracked non-Alt pointer buttons and any pending unfocused press
+    /// after handing a pointer grab to the compositor (e.g., custom-titlebar
+    /// move or border-edge resize), since Wayland compositors commonly omit the
+    /// matching button-release event and we must not emit a duplicate drag on
+    /// top of an active compositor resize/move.
+    fn on_compositor_drag_started(&mut self) {
+        self.non_alt_buttons_down.clear();
+        self.unfocused_press = None;
+    }
+
+    fn start_alt_drag_request(
         &mut self,
-        events: &mut Vec<egui::Event>,
-        non_alt_buttons_down: PointerButtonsDown,
-        is_fullscreen: bool,
-        is_maximized: bool,
+        alt_button: AltDragButton,
+        pos: egui::Pos2,
+        frame: &mut AltDragEventContext,
     ) {
+        self.non_alt_buttons_down.set(alt_button.to_pointer(), false);
+        *self.suppressed_slot_mut(alt_button) = true;
+        match alt_button {
+            AltDragButton::Primary => {
+                frame.pending_request = Some((alt_button, AltDragRequest::Move));
+            }
+            AltDragButton::Secondary => {
+                if !frame.is_maximized {
+                    frame.pending_request = Some((alt_button, AltDragRequest::Resize(pos)));
+                }
+            }
+        }
+    }
+
+    fn filter_events(&mut self, events: &mut Vec<egui::Event>, input: AltDragFrameInput) -> bool {
         self.pending = None;
+
+        let mut saw_focus_event = false;
+        let mut saw_real_focus_gain = false;
+        let mut sim_focused = self.window_focused;
+        for event in events.iter() {
+            if let egui::Event::WindowFocused(focused) = *event {
+                saw_focus_event = true;
+                if !sim_focused && focused {
+                    saw_real_focus_gain = true;
+                }
+                sim_focused = focused;
+            }
+        }
+        let final_focused = if saw_focus_event {
+            sim_focused
+        } else {
+            input.backend_focused
+        };
+        let initial_focused = if saw_focus_event {
+            self.window_focused
+        } else {
+            input.backend_focused
+        };
+
+        if let Some(press) = self.unfocused_press {
+            let expired = match (press.time, input.time) {
+                (Some(start), Some(now)) => {
+                    !(0.0..=UNFOCUSED_ALT_DRAG_WINDOW_SECS).contains(&(now - start))
+                }
+                _ => false,
+            };
+            if expired || input.is_fullscreen || (!saw_focus_event && final_focused) {
+                self.unfocused_press = None;
+            }
+        }
+
         let mut frame = AltDragEventContext {
-            non_alt_buttons_down,
-            is_fullscreen,
-            is_maximized,
+            frame_modifiers: input.modifiers,
+            currently_focused: initial_focused,
+            final_focused,
+            focus_gained_with_alt: saw_real_focus_gain
+                && final_focused
+                && input.modifiers.matches_exact(Modifiers::ALT),
+            gained_focus_this_frame: false,
+            time: input.time,
+            is_fullscreen: input.is_fullscreen,
+            is_maximized: input.is_maximized,
             pending_request: None,
+            promoted_unfocused_press: None,
         };
 
         events.retain(|event| match *event {
             egui::Event::PointerGone => {
                 self.clear_suppressed();
+                self.non_alt_buttons_down.clear();
+                self.unfocused_press = None;
                 frame.pending_request = None;
                 true
             }
             egui::Event::WindowFocused(false) => {
+                frame.currently_focused = false;
+                frame.gained_focus_this_frame = false;
+                self.non_alt_buttons_down.clear();
+                self.unfocused_press = None;
                 frame.pending_request = None;
+                true
+            }
+            egui::Event::WindowFocused(true) => {
+                self.handle_focus_gained(&mut frame);
                 true
             }
             egui::Event::PointerButton {
@@ -1913,7 +2061,60 @@ impl AltDragState {
             _ => true,
         });
 
+        self.window_focused = final_focused;
         self.pending = frame.pending_request.map(|(_, request)| request);
+
+        if let Some((button, press_pos)) = frame.promoted_unfocused_press {
+            // The initial unfocused press passed through to `egui` on an earlier
+            // frame; synthesize an off-screen release so `egui::PointerState::down`,
+            // `potential_click_id`, and `potential_drag_id` clear cleanly without
+            // triggering `clicked()` / `clicked_elsewhere()` on any widget.
+            let restore_pos = events
+                .iter()
+                .rev()
+                .find_map(|event| match *event {
+                    egui::Event::PointerMoved(pos) => Some(Some(pos)),
+                    egui::Event::PointerGone => Some(None),
+                    _ => None,
+                })
+                .unwrap_or(Some(press_pos));
+            let cancel_pos = egui::pos2(press_pos.x - 1.0e6, press_pos.y - 1.0e6);
+            events.push(egui::Event::PointerMoved(cancel_pos));
+            events.push(egui::Event::PointerButton {
+                pos: cancel_pos,
+                button: button.to_pointer(),
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            });
+            match restore_pos {
+                Some(pos) => events.push(egui::Event::PointerMoved(pos)),
+                None => events.push(egui::Event::PointerGone),
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn handle_focus_gained(&mut self, frame: &mut AltDragEventContext) {
+        let was_unfocused = !frame.currently_focused;
+        frame.currently_focused = true;
+        if was_unfocused {
+            frame.gained_focus_this_frame = true;
+        }
+        let Some(press) = self.unfocused_press.take() else {
+            return;
+        };
+        if frame.final_focused
+            && !frame.is_fullscreen
+            && frame.frame_modifiers.matches_exact(Modifiers::ALT)
+            && !self
+                .non_alt_buttons_down
+                .any_other_than(press.button.to_pointer())
+        {
+            self.start_alt_drag_request(press.button, press.pos, frame);
+            frame.promoted_unfocused_press = Some((press.button, press.pos));
+        }
     }
 
     fn handle_pointer_button(
@@ -1925,11 +2126,20 @@ impl AltDragState {
         frame: &mut AltDragEventContext,
     ) -> bool {
         let Some(alt_button) = AltDragButton::from_pointer(button) else {
-            frame.non_alt_buttons_down.set(button, pressed);
+            self.non_alt_buttons_down.set(button, pressed);
+            if pressed {
+                self.unfocused_press = None;
+            }
             return true;
         };
 
         if !pressed {
+            if self
+                .unfocused_press
+                .is_some_and(|press| press.button == alt_button)
+            {
+                self.unfocused_press = None;
+            }
             let suppressed = self.suppressed_slot_mut(alt_button);
             if *suppressed {
                 *suppressed = false;
@@ -1938,26 +2148,29 @@ impl AltDragState {
                 }
                 return false;
             }
-            frame.non_alt_buttons_down.set(button, false);
+            self.non_alt_buttons_down.set(button, false);
             return true;
         }
 
-        // Do not hijack an in-progress non-Alt pointer drag.
+        // On unfocused windows, `egui-winit` stamps `Modifiers::NONE` onto the
+        // `PointerButton` event because `ModifiersChanged(ALT)` arrives with or
+        // after `WindowFocused(true)`. Only recover `Modifiers::ALT` from
+        // `RawInput::modifiers` when this press happened while unfocused or
+        // immediately after an unfocused->focused transition in the same frame.
+        let can_recover_alt_from_focus = frame.focus_gained_with_alt
+            && (!frame.currently_focused || frame.gained_focus_this_frame);
+        let alt_only = modifiers.matches_exact(Modifiers::ALT)
+            || (can_recover_alt_from_focus && modifiers.is_none());
+
+        // Do not hijack an in-progress non-Alt drag held by another button.
+        // Ignore a stale down bit on `button` itself because receiving a fresh
+        // press proves its prior release was missed.
         if !frame.is_fullscreen
-            && !frame.non_alt_buttons_down.any()
-            && modifiers.matches_exact(Modifiers::ALT)
+            && !self.non_alt_buttons_down.any_other_than(button)
+            && alt_only
         {
-            *self.suppressed_slot_mut(alt_button) = true;
-            match alt_button {
-                AltDragButton::Primary => {
-                    frame.pending_request = Some((alt_button, AltDragRequest::Move));
-                }
-                AltDragButton::Secondary => {
-                    if !frame.is_maximized {
-                        frame.pending_request = Some((alt_button, AltDragRequest::Resize(pos)));
-                    }
-                }
-            }
+            self.unfocused_press = None;
+            self.start_alt_drag_request(alt_button, pos, frame);
             return false;
         }
 
@@ -1967,27 +2180,29 @@ impl AltDragState {
         if frame.pending_request.is_some_and(|(b, _)| b == alt_button) {
             frame.pending_request = None;
         }
-        frame.non_alt_buttons_down.set(button, true);
+        if !frame.currently_focused
+            && !frame.final_focused
+            && !frame.is_fullscreen
+            && modifiers.is_none()
+            && !self.non_alt_buttons_down.any_other_than(button)
+        {
+            self.unfocused_press = Some(UnfocusedPress {
+                button: alt_button,
+                pos,
+                time: frame.time,
+            });
+        } else {
+            self.unfocused_press = None;
+        }
+        self.non_alt_buttons_down.set(button, true);
         true
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct PointerButtonsDown([bool; 5]);
 
 impl PointerButtonsDown {
-    const ALL: [egui::PointerButton; 5] = [
-        egui::PointerButton::Primary,
-        egui::PointerButton::Secondary,
-        egui::PointerButton::Middle,
-        egui::PointerButton::Extra1,
-        egui::PointerButton::Extra2,
-    ];
-
-    fn from_pointer(pointer: &egui::PointerState) -> Self {
-        Self(Self::ALL.map(|button| pointer.button_down(button)))
-    }
-
     fn index(button: egui::PointerButton) -> usize {
         match button {
             egui::PointerButton::Primary => 0,
@@ -2002,8 +2217,16 @@ impl PointerButtonsDown {
         self.0[Self::index(button)] = down;
     }
 
-    fn any(self) -> bool {
-        self.0.into_iter().any(|down| down)
+    fn clear(&mut self) {
+        self.0 = [false; 5];
+    }
+
+    fn any_other_than(self, button: egui::PointerButton) -> bool {
+        let skip = Self::index(button);
+        self.0
+            .into_iter()
+            .enumerate()
+            .any(|(idx, down)| idx != skip && down)
     }
 }
 

@@ -2308,6 +2308,25 @@ impl AltDragHarness {
         self.run_raw(raw)
     }
 
+    fn run_events_with_focus(
+        &mut self,
+        events: Vec<egui::Event>,
+        focused: bool,
+        modifiers: Modifiers,
+    ) -> egui::FullOutput {
+        let mut raw = egui::RawInput {
+            events,
+            focused,
+            modifiers,
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(focused);
+        self.run_raw(raw)
+    }
+
     fn root_cmds(out: &egui::FullOutput) -> Vec<egui::ViewportCommand> {
         out.viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -2730,4 +2749,676 @@ fn alt_drag_respects_viewport_maximized_fullscreen_and_custom_titlebar() {
     let close_cmds = AltDragHarness::root_cmds(&close_out);
     assert!(close_cmds.contains(&egui::ViewportCommand::StartDrag));
     assert!(!close_cmds.contains(&egui::ViewportCommand::Close));
+}
+
+#[test]
+fn alt_drag_recovers_from_stuck_egui_pointer_state_after_grabs_or_focus_loss() {
+    use egui::viewport::ResizeDirection;
+
+    // 1. After a custom-titlebar drag grabs the pointer and sends PointerGone without
+    // Primary release, egui's PointerState keeps primary_down() == true, yet Alt+Right
+    // and Alt+Left must still work on the very first attempt.
+    let mut tb = AltDragHarness::new(true, true);
+    let titlebar_pos = egui::pos2(300.0, 14.0);
+    let _ = tb.run_events(vec![egui::Event::PointerMoved(titlebar_pos)]);
+    let _ = tb.run_events(vec![pointer_btn(
+        titlebar_pos,
+        egui::PointerButton::Primary,
+        true,
+        Modifiers::NONE,
+    )]);
+    let titlebar_drag = tb.run_events(vec![egui::Event::PointerMoved(egui::pos2(320.0, 14.0))]);
+    assert!(AltDragHarness::root_cmds(&titlebar_drag).contains(&egui::ViewportCommand::StartDrag));
+    let _ = tb.run_events(vec![egui::Event::PointerGone]);
+    assert!(
+        tb.ctx.input(|i| i.pointer.primary_down()),
+        "precondition: egui PointerState stays stuck with primary_down after PointerGone"
+    );
+
+    let resize_out = tb.run_events(vec![
+        egui::Event::PointerMoved(egui::pos2(800.0, 500.0)),
+        pointer_btn(
+            egui::pos2(800.0, 500.0),
+            egui::PointerButton::Secondary,
+            true,
+            Modifiers::ALT,
+        ),
+    ]);
+    assert!(AltDragHarness::root_cmds(&resize_out)
+        .contains(&egui::ViewportCommand::BeginResize(ResizeDirection::SouthEast)));
+    let _ = tb.run_events(vec![egui::Event::PointerGone]);
+
+    // 2. After a border-edge BeginResize where the compositor delivers neither release
+    // nor PointerGone, Alt+Right must still succeed immediately.
+    let edge_pos = egui::pos2(2.0, 300.0);
+    let _ = tb.run_events(vec![egui::Event::PointerMoved(edge_pos)]);
+    let border_resize = tb.run_events(vec![pointer_btn(
+        edge_pos,
+        egui::PointerButton::Primary,
+        true,
+        Modifiers::NONE,
+    )]);
+    assert!(AltDragHarness::root_cmds(&border_resize)
+        .contains(&egui::ViewportCommand::BeginResize(ResizeDirection::West)));
+    let alt_resize_after_border = tb.run_events(vec![pointer_btn(
+        egui::pos2(100.0, 50.0),
+        egui::PointerButton::Secondary,
+        true,
+        Modifiers::ALT,
+    )]);
+    assert!(AltDragHarness::root_cmds(&alt_resize_after_border)
+        .contains(&egui::ViewportCommand::BeginResize(ResizeDirection::NorthWest)));
+    let _ = tb.run_events(vec![egui::Event::PointerGone]);
+
+    // 3. After a normal press interrupted by focus loss (no release delivered),
+    // Alt+Right and Alt+Left must work immediately once refocused.
+    let mut h = AltDragHarness::new(true, false);
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::NONE,
+        )],
+        true,
+        Modifiers::NONE,
+    );
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(true)],
+        true,
+        Modifiers::ALT,
+    );
+    let resize_after_blur = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(800.0, 500.0),
+            egui::PointerButton::Secondary,
+            true,
+            Modifiers::ALT,
+        )],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(AltDragHarness::root_cmds(&resize_after_blur)
+        .contains(&egui::ViewportCommand::BeginResize(ResizeDirection::SouthEast)));
+    let _ = h.run_events_with_focus(vec![egui::Event::PointerGone], true, Modifiers::NONE);
+
+    // 4. Even if a prior Primary release was dropped without PointerGone or blur, a
+    // fresh Alt+Primary press must not be blocked by the stale Primary down bit.
+    let _ = h.run_events(vec![pointer_btn(
+        egui::pos2(450.0, 300.0),
+        egui::PointerButton::Primary,
+        true,
+        Modifiers::NONE,
+    )]);
+    let move_after_dropped_release = h.run_events(vec![pointer_btn(
+        egui::pos2(450.0, 300.0),
+        egui::PointerButton::Primary,
+        true,
+        Modifiers::ALT,
+    )]);
+    assert!(AltDragHarness::root_cmds(&move_after_dropped_release)
+        .contains(&egui::ViewportCommand::StartDrag));
+}
+
+#[test]
+fn alt_drag_starts_from_unfocused_window_same_frame() {
+    use egui::viewport::ResizeDirection;
+
+    let mut h = AltDragHarness::new(true, false);
+    let settings_btn_pos = egui::pos2(870.0, 12.0);
+
+    // Case A: unfocused Alt+Left delivers PointerButton(NONE) before
+    // WindowFocused(true) with RawInput::modifiers == ALT.
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let same_frame_move = h.run_events_with_focus(
+        vec![
+            egui::Event::PointerMoved(settings_btn_pos),
+            pointer_btn(
+                settings_btn_pos,
+                egui::PointerButton::Primary,
+                true,
+                Modifiers::NONE,
+            ),
+            egui::Event::WindowFocused(true),
+        ],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(AltDragHarness::root_cmds(&same_frame_move).contains(&egui::ViewportCommand::StartDrag));
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            settings_btn_pos,
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )],
+        true,
+        Modifiers::NONE,
+    );
+    assert!(
+        !h.app.settings_dialog.open,
+        "unfocused same-frame Alt+Left over Settings must not click the button"
+    );
+
+    // Case B: WindowFocused(true) arrives just before PointerButton(NONE)
+    // while ModifiersChanged(ALT) updates RawInput::modifiers later in the same frame.
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let same_frame_resize = h.run_events_with_focus(
+        vec![
+            egui::Event::WindowFocused(true),
+            pointer_btn(
+                egui::pos2(100.0, 50.0),
+                egui::PointerButton::Secondary,
+                true,
+                Modifiers::NONE,
+            ),
+        ],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(AltDragHarness::root_cmds(&same_frame_resize)
+        .contains(&egui::ViewportCommand::BeginResize(ResizeDirection::NorthWest)));
+    let _ = h.run_events_with_focus(vec![egui::Event::PointerGone], true, Modifiers::NONE);
+
+    // Negative cases: Ctrl+Alt while unfocused, already-focused press with late Alt,
+    // duplicate WindowFocused(true) while already focused, and focused press followed
+    // by blur+refocus in the same frame must not hijack.
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let ctrl_alt_unfocused = h.run_events_with_focus(
+        vec![
+            pointer_btn(
+                egui::pos2(450.0, 300.0),
+                egui::PointerButton::Primary,
+                true,
+                Modifiers::NONE,
+            ),
+            egui::Event::WindowFocused(true),
+        ],
+        true,
+        Modifiers::ALT.plus(Modifiers::COMMAND),
+    );
+    assert!(!AltDragHarness::root_cmds(&ctrl_alt_unfocused)
+        .contains(&egui::ViewportCommand::StartDrag));
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )],
+        true,
+        Modifiers::NONE,
+    );
+
+    let focused_late_alt = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::NONE,
+        )],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(!AltDragHarness::root_cmds(&focused_late_alt)
+        .contains(&egui::ViewportCommand::StartDrag));
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )],
+        true,
+        Modifiers::NONE,
+    );
+
+    let duplicate_focus_event = h.run_events_with_focus(
+        vec![
+            pointer_btn(
+                egui::pos2(450.0, 300.0),
+                egui::PointerButton::Primary,
+                true,
+                Modifiers::NONE,
+            ),
+            egui::Event::WindowFocused(true),
+        ],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(!AltDragHarness::root_cmds(&duplicate_focus_event)
+        .contains(&egui::ViewportCommand::StartDrag));
+    assert!(h.ctx.input(|i| i.pointer.primary_down()));
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )],
+        true,
+        Modifiers::NONE,
+    );
+
+    let focused_press_then_bounce = h.run_events_with_focus(
+        vec![
+            pointer_btn(
+                egui::pos2(450.0, 300.0),
+                egui::PointerButton::Primary,
+                true,
+                Modifiers::NONE,
+            ),
+            egui::Event::WindowFocused(false),
+            egui::Event::WindowFocused(true),
+        ],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(!AltDragHarness::root_cmds(&focused_press_then_bounce)
+        .contains(&egui::ViewportCommand::StartDrag));
+    assert!(h.ctx.input(|i| i.pointer.primary_down()));
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )],
+        true,
+        Modifiers::NONE,
+    );
+    assert!(
+        h.ctx.input(|i| i.pointer.primary_released()),
+        "focused non-Alt press before blur+refocus must not leave primary release suppressed"
+    );
+}
+
+#[test]
+fn alt_drag_promotes_two_frame_unfocused_press_and_clears_egui_state() {
+    use egui::viewport::ResizeDirection;
+
+    // 1. Two-frame Alt+Left over Settings button suppresses click and leaves
+    // egui::PointerState unstuck.
+    let mut h = AltDragHarness::new(true, false);
+    let settings_btn_pos = egui::pos2(870.0, 12.0);
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let frame1 = h.run_events_with_focus(
+        vec![
+            egui::Event::PointerMoved(settings_btn_pos),
+            pointer_btn(
+                settings_btn_pos,
+                egui::PointerButton::Primary,
+                true,
+                Modifiers::NONE,
+            ),
+        ],
+        false,
+        Modifiers::NONE,
+    );
+    assert!(!AltDragHarness::root_cmds(&frame1).contains(&egui::ViewportCommand::StartDrag));
+    let frame2 = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(true)],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(AltDragHarness::root_cmds(&frame2).contains(&egui::ViewportCommand::StartDrag));
+    assert!(!h.ctx.input(|i| i.pointer.any_down()));
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            settings_btn_pos,
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )],
+        true,
+        Modifiers::NONE,
+    );
+    assert!(!h.app.settings_dialog.open);
+    assert!(!h.ctx.input(|i| i.pointer.any_down()));
+
+    // 2. Two-frame Alt+Right resize clears secondary_down and suppresses trailing release.
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(800.0, 500.0),
+            egui::PointerButton::Secondary,
+            true,
+            Modifiers::NONE,
+        )],
+        false,
+        Modifiers::NONE,
+    );
+    let frame2_resize = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(true)],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(AltDragHarness::root_cmds(&frame2_resize)
+        .contains(&egui::ViewportCommand::BeginResize(ResizeDirection::SouthEast)));
+    assert!(!h.ctx.input(|i| i.pointer.secondary_down()));
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(800.0, 500.0),
+            egui::PointerButton::Secondary,
+            false,
+            Modifiers::NONE,
+        )],
+        true,
+        Modifiers::NONE,
+    );
+    assert!(!h.ctx.input(|i| i.pointer.secondary_released()));
+
+    // 3. Two-frame Alt+Right on a maximized window blocks BeginResize without leaving
+    // egui::PointerState stuck with secondary_down().
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let mut max_f1 = egui::RawInput {
+        events: vec![pointer_btn(
+            egui::pos2(800.0, 500.0),
+            egui::PointerButton::Secondary,
+            true,
+            Modifiers::NONE,
+        )],
+        focused: false,
+        ..Default::default()
+    };
+    {
+        let vp = max_f1.viewports.entry(egui::ViewportId::ROOT).or_default();
+        vp.focused = Some(false);
+        vp.maximized = Some(true);
+    }
+    let _ = h.run_raw(max_f1);
+    let mut max_f2 = egui::RawInput {
+        events: vec![egui::Event::WindowFocused(true)],
+        focused: true,
+        modifiers: Modifiers::ALT,
+        ..Default::default()
+    };
+    {
+        let vp = max_f2.viewports.entry(egui::ViewportId::ROOT).or_default();
+        vp.focused = Some(true);
+        vp.maximized = Some(true);
+    }
+    let max_f2_out = h.run_raw(max_f2);
+    assert!(!AltDragHarness::root_cmds(&max_f2_out)
+        .iter()
+        .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))));
+    assert!(!h.ctx.input(|i| i.pointer.secondary_down()));
+
+    // 4. Two-frame Alt+Left over a draggable custom-titlebar region cancels the egui
+    // drag, while an unfocused press on a resize border that already started BeginResize
+    // does not emit a duplicate StartDrag on focus gain.
+    let mut tb = AltDragHarness::new(true, true);
+    let titlebar_pos = egui::pos2(300.0, 14.0);
+    let _ = tb.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let _ = tb.run_events_with_focus(
+        vec![
+            egui::Event::PointerMoved(titlebar_pos),
+            pointer_btn(
+                titlebar_pos,
+                egui::PointerButton::Primary,
+                true,
+                Modifiers::NONE,
+            ),
+        ],
+        false,
+        Modifiers::NONE,
+    );
+    let tb_focus = tb.run_events_with_focus(
+        vec![
+            egui::Event::WindowFocused(true),
+            egui::Event::PointerMoved(egui::pos2(325.0, 14.0)),
+        ],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(AltDragHarness::root_cmds(&tb_focus).contains(&egui::ViewportCommand::StartDrag));
+    assert!(tb.ctx.dragged_id().is_none());
+    assert!(!tb.ctx.input(|i| i.pointer.any_down()));
+    let _ = tb.run_events_with_focus(vec![egui::Event::PointerGone], true, Modifiers::NONE);
+
+    let edge_pos = egui::pos2(2.0, 300.0);
+    let _ = tb.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let border_unfocused = tb.run_events_with_focus(
+        vec![
+            egui::Event::PointerMoved(edge_pos),
+            pointer_btn(
+                edge_pos,
+                egui::PointerButton::Primary,
+                true,
+                Modifiers::NONE,
+            ),
+        ],
+        false,
+        Modifiers::NONE,
+    );
+    assert!(AltDragHarness::root_cmds(&border_unfocused)
+        .contains(&egui::ViewportCommand::BeginResize(ResizeDirection::West)));
+    let border_focus_next = tb.run_events_with_focus(
+        vec![egui::Event::WindowFocused(true)],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(
+        !AltDragHarness::root_cmds(&border_focus_next)
+            .contains(&egui::ViewportCommand::StartDrag),
+        "border BeginResize already grabbed the drag; focus gain must not emit StartDrag"
+    );
+}
+
+#[test]
+fn alt_drag_two_frame_unfocused_press_cancellations_and_expiration() {
+    let mut h = AltDragHarness::new(true, false);
+
+    // Normal click-to-focus (no Alt) does not emit StartDrag.
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::NONE,
+        )],
+        false,
+        Modifiers::NONE,
+    );
+    let normal_focus = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(true)],
+        true,
+        Modifiers::NONE,
+    );
+    assert!(!AltDragHarness::root_cmds(&normal_focus).contains(&egui::ViewportCommand::StartDrag));
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )],
+        true,
+        Modifiers::NONE,
+    );
+
+    // Release before WindowFocused(true), release after WindowFocused(true) in the same
+    // frame, PointerGone, extra button press, and timeout expiration all cancel promotion.
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::NONE,
+        )],
+        false,
+        Modifiers::NONE,
+    );
+    let released_before_focus = h.run_events_with_focus(
+        vec![
+            pointer_btn(
+                egui::pos2(450.0, 300.0),
+                egui::PointerButton::Primary,
+                false,
+                Modifiers::NONE,
+            ),
+            egui::Event::WindowFocused(true),
+        ],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(!AltDragHarness::root_cmds(&released_before_focus)
+        .contains(&egui::ViewportCommand::StartDrag));
+
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::NONE,
+        )],
+        false,
+        Modifiers::NONE,
+    );
+    let released_with_focus = h.run_events_with_focus(
+        vec![
+            egui::Event::WindowFocused(true),
+            pointer_btn(
+                egui::pos2(450.0, 300.0),
+                egui::PointerButton::Primary,
+                false,
+                Modifiers::ALT,
+            ),
+        ],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(!AltDragHarness::root_cmds(&released_with_focus)
+        .contains(&egui::ViewportCommand::StartDrag));
+    assert!(!h.ctx.input(|i| i.pointer.primary_down()));
+
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::NONE,
+        )],
+        false,
+        Modifiers::NONE,
+    );
+    let gone_before_focus = h.run_events_with_focus(
+        vec![egui::Event::PointerGone, egui::Event::WindowFocused(true)],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(!AltDragHarness::root_cmds(&gone_before_focus)
+        .contains(&egui::ViewportCommand::StartDrag));
+
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::NONE,
+        )],
+        false,
+        Modifiers::NONE,
+    );
+    let middle_before_focus = h.run_events_with_focus(
+        vec![
+            pointer_btn(
+                egui::pos2(450.0, 300.0),
+                egui::PointerButton::Middle,
+                true,
+                Modifiers::NONE,
+            ),
+            egui::Event::WindowFocused(true),
+        ],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(!AltDragHarness::root_cmds(&middle_before_focus)
+        .contains(&egui::ViewportCommand::StartDrag));
+    let _ = h.run_events_with_focus(vec![egui::Event::PointerGone], true, Modifiers::NONE);
+
+    let _ = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        Modifiers::NONE,
+    );
+    let _ = h.run_events_with_focus(
+        vec![pointer_btn(
+            egui::pos2(450.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+            Modifiers::NONE,
+        )],
+        false,
+        Modifiers::NONE,
+    );
+    h.sim_time += 1.0;
+    let expired_focus = h.run_events_with_focus(
+        vec![egui::Event::WindowFocused(true)],
+        true,
+        Modifiers::ALT,
+    );
+    assert!(!AltDragHarness::root_cmds(&expired_focus).contains(&egui::ViewportCommand::StartDrag));
 }
