@@ -162,7 +162,7 @@ struct SyntaxAssets {
 fn assets() -> &'static SyntaxAssets {
     static ASSETS: OnceLock<SyntaxAssets> = OnceLock::new();
     ASSETS.get_or_init(|| SyntaxAssets {
-        syntax_set: SyntaxSet::load_defaults_newlines(),
+        syntax_set: two_face::syntax::extra_newlines(),
         theme_set: ThemeSet::load_defaults(),
     })
 }
@@ -881,6 +881,35 @@ mod tests {
         assert_ne!(
             before[0], after[0],
             "re-highlighted line after checkpoint 1 should now reflect block comment scope"
+        );
+    }
+
+    #[test]
+    fn extra_two_face_syntaxes_detect_and_highlight_typescript_and_common_modern_languages() {
+        let empty = CompiledFiletypeMappings::default();
+
+        let ts_cache = SyntaxCache::new(Some(Path::new("app.ts")), None, &empty, ThemeId::Dark);
+        assert_eq!(ts_cache.syntax_name(), "TypeScript");
+
+        let tsx_cache =
+            SyntaxCache::new(Some(Path::new("component.tsx")), None, &empty, ThemeId::Dark);
+        assert_eq!(tsx_cache.syntax_name(), "TypeScriptReact");
+
+        let toml_cache =
+            SyntaxCache::new(Some(Path::new("Cargo.toml")), None, &empty, ThemeId::Dark);
+        assert_eq!(toml_cache.syntax_name(), "TOML");
+
+        let kt_cache = SyntaxCache::new(Some(Path::new("Main.kt")), None, &empty, ThemeId::Dark);
+        assert_eq!(kt_cache.syntax_name(), "Kotlin");
+
+        let buf = TextBuffer::from_str_content("export const answer: number = 42;\n");
+        let default_color = Color32::from_rgb(1, 2, 3);
+        let mut cache = ts_cache;
+        let (rows, needs_more) = cache.highlight_visible(&buf, 0..1, default_color);
+        assert!(!needs_more);
+        assert!(
+            rows[0].len() > 1,
+            "expected TypeScript line to produce multiple syntax-highlighted spans"
         );
     }
 }

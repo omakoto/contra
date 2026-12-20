@@ -41,7 +41,7 @@ const ABOUT_CREDITS: &[(&str, &str)] = &[
     ("eframe / egui", "Immediate-mode Rust desktop GUI"),
     ("ropey", "UTF-8 text rope buffer"),
     ("imara-diff", "Histogram and Myers line diff engine"),
-    ("syntect", "Sublime Text grammar syntax highlighting"),
+    ("syntect / two-face", "Sublime Text grammar syntax highlighting & extended syntax bundle"),
     ("rayon", "Parallel directory comparison"),
     ("clap / rfd / serde", "CLI parsing, native file dialogs, and settings"),
 ];

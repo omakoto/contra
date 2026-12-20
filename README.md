@@ -164,7 +164,7 @@ Matches Meld's default accelerators for implemented actions:
 
 ## Syntax Highlighting
 
-No external syntax files are required. `syntect` is compiled with `default-fancy`, embedding Sublime Text's default grammar set and built-in syntax themes paired with each pre-made `contra` theme directly in the binary.
+No external syntax files are required. `syntect` (with pure-Rust `regex-fancy`) and `two-face` (`syntect-fancy`) embed `bat`'s extended Sublime Text grammar set (including TypeScript/TSX, TOML, Kotlin, Protobuf, Dockerfile, and more) alongside `syntect`'s built-in syntax themes paired with each pre-made `contra` theme directly in the binary.
 
 ## Project Layout
 
@@ -200,7 +200,7 @@ No external syntax files are required. `syntect` is compiled with `default-fancy
 
 - **Basic hand-rolled editing / accessibility**: Uses a custom `egui` monospace editor rather than a native toolkit text widget. Platform IME composition (`Preedit`/`Commit`) and CJK system fallback fonts are supported, but word-boundary soft wrap, multi-cursor, grapheme-cluster cursor stepping, and OS screen-reader (`accesskit`) integration are not implemented.
 - **2-way directory comparison only**: 3-way folder comparison and mixed `<file> <dir>` arguments are not supported.
-- **Syntax coverage**: Uses `syntect`'s built-in default grammars, which omit several newer languages (such as TOML, TypeScript, Kotlin, and Protobuf), though custom filename-to-syntax mappings can be configured in `Settings -> Supported filetypes` or overridden per pane. Supporting additional built-in grammars would mean adopting `two-face` or loading `.sublime-syntax` files.
+- **Syntax coverage**: Uses `two-face`'s bundled `bat` grammar set (covering TypeScript/TSX, TOML, Kotlin, Protobuf, and many other languages out of the box), and custom filename-to-syntax mappings can be configured in `Settings -> Supported filetypes` or overridden per pane. Loading arbitrary external `.sublime-syntax` files at runtime is not implemented.
 - **Huge single lines**: Syntax highlighting (4 KiB) and inline diffs (16 KiB) are capped, and wrapped mode slices only visible segments for tab-free lines, but unwrapped multi-megabyte single lines (e.g., minified assets) are still shaped without horizontal truncation, and double-click word selection materializes the line into `Vec<char>`.
 - **Directory scaling edges**: Copy and delete run on background threads, but clicking to expand a very large single-sided directory still loads its direct children synchronously on the UI thread.
 - **Git integration edges**:
