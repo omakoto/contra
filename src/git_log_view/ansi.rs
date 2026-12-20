@@ -8,7 +8,7 @@ use crate::fonts::TreeFontMetrics;
 use crate::git_log::GitLogRow;
 use crate::theme::{Palette, ThemeId};
 
-use super::RowTrigger;
+use super::{CommitEditActionState, RowTrigger};
 
 type PreviewGalleyKey = (u64, u64, ThemeId, u32, u32, u32, u32);
 pub(super) type PreviewGalleyCache = Option<(PreviewGalleyKey, Arc<Galley>)>;
@@ -302,6 +302,7 @@ pub(super) fn paint_log_row(
     row: &GitLogRow,
     is_selected: bool,
     is_base: bool,
+    edit_state: Option<CommitEditActionState>,
     palette: &Palette,
     metrics: &TreeFontMetrics,
 ) -> Option<RowTrigger> {
@@ -342,7 +343,7 @@ pub(super) fn paint_log_row(
         None
     };
 
-    if matches!(row, GitLogRow::Commit(_)) {
+    if let Some(edit_state) = edit_state {
         resp.context_menu(|ui| {
             if ui.button("Open Diff (Enter)").clicked() {
                 trig = Some(RowTrigger::Activate(idx));
@@ -353,11 +354,25 @@ pub(super) fn paint_log_row(
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Inject Local Changes... (Ctrl+K)").clicked() {
+            let mut inject_resp = ui.add_enabled(
+                edit_state.can_inject,
+                egui::Button::new("Inject Local Changes... (Ctrl+K)"),
+            );
+            if let Some(tip) = edit_state.inject_disabled_tip {
+                inject_resp = inject_resp.on_disabled_hover_text(tip);
+            }
+            if inject_resp.clicked() {
                 trig = Some(RowTrigger::Inject(idx));
                 ui.close_menu();
             }
-            if ui.button("Amend Commit Message... (Ctrl+G)").clicked() {
+            let mut amend_resp = ui.add_enabled(
+                edit_state.can_amend,
+                egui::Button::new("Amend Commit Message... (Ctrl+G)"),
+            );
+            if let Some(tip) = edit_state.amend_disabled_tip {
+                amend_resp = amend_resp.on_disabled_hover_text(tip);
+            }
+            if amend_resp.clicked() {
                 trig = Some(RowTrigger::AmendMessage(idx));
                 ui.close_menu();
             }

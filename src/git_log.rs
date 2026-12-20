@@ -102,9 +102,69 @@ pub struct GitLogData {
     pub commit_count: usize,
 }
 
+/// Explains why a commit in the Git log cannot be modified via Inject or Amend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitEditBlockReason {
+    /// Remote reachability and history editability are still being resolved.
+    Loading,
+    /// Commit is already reachable from `@{u}`, `@{push}`, or a remote-tracking ref.
+    OnRemote,
+    /// Rewriting this commit requires rebasing across one or more merge commits.
+    MergeInRebaseRange,
+    /// Remote reachability could not be verified, so edits stay disabled.
+    Unknown,
+}
+
+/// Snapshot of which commits reachable from `HEAD` can be safely rewritten locally.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitEditability {
+    /// Still computing in the background metadata worker.
+    Loading,
+    /// No remote/upstream refs exist and no merge commits are reachable from `HEAD`.
+    AllEditable,
+    /// Every commit in `editable` can be edited; all others are blocked for `other_reason`.
+    Partitioned {
+        editable: HashSet<String>,
+        other_reason: CommitEditBlockReason,
+    },
+    /// Both a local merge commit and remote refs exist: commits in `editable` are editable,
+    /// remaining commits in `unpushed` are blocked by merges, and all others are on remote.
+    Mixed {
+        editable: HashSet<String>,
+        unpushed: HashSet<String>,
+    },
+    /// Editability check failed; fail closed so edit buttons remain disabled.
+    Unknown,
+}
+
+impl CommitEditability {
+    /// Returns `None` when `full_hash` can be modified locally, or the reason it is blocked.
+    pub fn block_reason(&self, full_hash: &str) -> Option<CommitEditBlockReason> {
+        match self {
+            Self::Loading => Some(CommitEditBlockReason::Loading),
+            Self::AllEditable => None,
+            Self::Partitioned {
+                editable,
+                other_reason,
+            } => (!editable.contains(full_hash)).then_some(*other_reason),
+            Self::Mixed { editable, unpushed } => {
+                if editable.contains(full_hash) {
+                    None
+                } else if unpushed.contains(full_hash) {
+                    Some(CommitEditBlockReason::MergeInRebaseRange)
+                } else {
+                    Some(CommitEditBlockReason::OnRemote)
+                }
+            }
+            Self::Unknown => Some(CommitEditBlockReason::Unknown),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum GitLogEvent {
     UpstreamBases(HashSet<String>),
+    Editability(CommitEditability),
     Meta {
         main_dirty: bool,
         parent_repo: Option<PathBuf>,
@@ -237,11 +297,12 @@ pub fn spawn_git_log_stream(
             return;
         }
 
-        // Run metadata checks (upstream merge-base, parent repo, submodules, dirty check)
-        // in parallel with streaming `git log` so neither blocks the other.
+        // Run metadata checks (upstream merge-base, editability, parent repo, submodules,
+        // dirty check) in parallel with streaming `git log` so neither blocks the other.
         let meta_tx = tx.clone();
         let meta_notifier = notifier.clone();
         let meta_root = repo_root.clone();
+        let meta_subdir = subdir.clone();
         let meta_cancel = Arc::clone(&cancel_worker);
         let meta_handle = thread::spawn(move || {
             if has_head && !meta_cancel.load(Ordering::Relaxed) {
@@ -249,6 +310,18 @@ pub fn spawn_git_log_stream(
                 if !bases.is_empty() && !meta_cancel.load(Ordering::Relaxed) {
                     let _ = meta_tx.send(GitLogEvent::UpstreamBases(bases));
                     meta_notifier.request_repaint();
+                }
+                if !meta_cancel.load(Ordering::Relaxed) {
+                    let editability = compute_commit_editability(
+                        &meta_root,
+                        meta_subdir.as_deref(),
+                        DEFAULT_MAX_COMMITS,
+                        &meta_cancel,
+                    );
+                    if !meta_cancel.load(Ordering::Relaxed) {
+                        let _ = meta_tx.send(GitLogEvent::Editability(editability));
+                        meta_notifier.request_repaint();
+                    }
                 }
             }
             if meta_cancel.load(Ordering::Relaxed) {
@@ -912,6 +985,272 @@ pub fn is_commit_on_remote(repo_root: &Path, commit_hash: &str) -> bool {
     check_commit_on_remote(repo_root, commit_hash).unwrap_or(true)
 }
 
+fn has_any_remote_ref(repo_root: &Path) -> Result<bool, String> {
+    let output = git_command(repo_root)
+        .args([
+            "for-each-ref",
+            "--count=1",
+            "--format=%(objectname)",
+            "refs/remotes",
+        ])
+        .output()
+        .map_err(|err| format!("Failed to inspect remote refs: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Failed to inspect remote refs: {}", stderr.trim()));
+    }
+    Ok(!output.stdout.iter().all(|b| b.is_ascii_whitespace()))
+}
+
+fn append_remote_stop_args(
+    cmd: &mut Command,
+    has_remote_refs: bool,
+    has_upstream: bool,
+    has_push: bool,
+) {
+    cmd.arg("--not");
+    if has_remote_refs {
+        cmd.arg("--remotes");
+    }
+    if has_upstream {
+        cmd.arg("@{u}");
+    }
+    if has_push {
+        cmd.arg("@{push}");
+    }
+}
+
+fn for_each_rev_list_line(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+    mut on_line: impl FnMut(&str) -> std::ops::ControlFlow<()>,
+) -> Result<bool, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled.".into());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed to invoke git rev-list: {err}"))?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Failed to capture git rev-list stdout.".into());
+    };
+    let mut reader = BufReader::with_capacity(32 * 1024, stdout);
+    let mut line = String::new();
+    let mut stopped_early = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Cancelled.".into());
+        }
+        line.clear();
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed reading git rev-list output: {err}"));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if matches!(on_line(&line), std::ops::ControlFlow::Break(())) {
+            stopped_early = true;
+            break;
+        }
+    }
+    if stopped_early {
+        let _ = child.kill();
+        let _ = child.wait();
+    } else {
+        let status = child
+            .wait()
+            .map_err(|err| format!("Failed waiting for git rev-list: {err}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled.".into());
+        }
+        if !status.success() {
+            return Err(format!("git rev-list failed with status {status}"));
+        }
+    }
+    Ok(stopped_early)
+}
+
+fn collect_rev_list_hashes(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+) -> Result<HashSet<String>, String> {
+    let mut hashes = HashSet::new();
+    for_each_rev_list_line(cmd, cancel, |line| {
+        let hash = line.trim();
+        if !hash.is_empty() {
+            hashes.insert(hash.to_owned());
+        }
+        std::ops::ControlFlow::Continue(())
+    })?;
+    Ok(hashes)
+}
+
+fn non_trivial_subdir(subdir: Option<&Path>) -> Option<&Path> {
+    subdir.filter(|sub| !sub.as_os_str().is_empty() && *sub != Path::new("."))
+}
+
+fn compute_local_only_editability(
+    repo_root: &Path,
+    subdir: Option<&Path>,
+    max_commits: usize,
+    cancel: &AtomicBool,
+) -> Result<CommitEditability, String> {
+    // Any merge reachable from HEAD must lie on or behind the first merge on HEAD's
+    // first-parent chain, so checking `--first-parent --merges --max-count=1` suffices.
+    let mut merge_cmd = git_command(repo_root);
+    merge_cmd.args(["rev-list", "--first-parent", "--merges", "--max-count=1", "HEAD", "--"]);
+    let merges = collect_rev_list_hashes(&mut merge_cmd, cancel)?;
+    let Some(first_merge) = merges.into_iter().next() else {
+        return Ok(CommitEditability::AllEditable);
+    };
+    let head_hash = run_git_text(repo_root, &["rev-parse", "--verify", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Failed to resolve HEAD.".to_owned())?;
+    let editable = if first_merge == head_hash {
+        // Amending/injecting HEAD uses `git commit --amend`, which supports merge HEADs.
+        HashSet::from([head_hash])
+    } else {
+        let range = format!("{first_merge}..HEAD");
+        let mut linear_cmd = git_command(repo_root);
+        linear_cmd.args(["rev-list", "--first-parent"]);
+        if non_trivial_subdir(subdir).is_none() {
+            linear_cmd.args(["-n", &max_commits.to_string()]);
+        }
+        linear_cmd.args([&range, "--"]);
+        collect_rev_list_hashes(&mut linear_cmd, cancel)?
+    };
+    Ok(CommitEditability::Partitioned {
+        editable,
+        other_reason: CommitEditBlockReason::MergeInRebaseRange,
+    })
+}
+
+fn compute_remote_aware_editability(
+    repo_root: &Path,
+    subdir: Option<&Path>,
+    max_commits: usize,
+    has_remote_refs: bool,
+    has_upstream: bool,
+    has_push: bool,
+    cancel: &AtomicBool,
+) -> Result<CommitEditability, String> {
+    let subdir_filter = non_trivial_subdir(subdir);
+    let mut cmd = git_command(repo_root);
+    cmd.args(["rev-list", "--first-parent", "--parents"]);
+    if subdir_filter.is_none() {
+        cmd.args(["-n", &max_commits.to_string()]);
+    }
+    cmd.arg("HEAD");
+    append_remote_stop_args(&mut cmd, has_remote_refs, has_upstream, has_push);
+    cmd.arg("--");
+
+    let mut editable = HashSet::new();
+    let mut seen = 0usize;
+    let hit_merge = for_each_rev_list_line(&mut cmd, cancel, |line| {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            return std::ops::ControlFlow::Continue(());
+        };
+        let parent_count = parts.count();
+        if seen == 0 {
+            // HEAD is editable via `git commit --amend` even when HEAD itself is a merge,
+            // but no ancestor of a merge HEAD can be rebased without crossing that merge.
+            editable.insert(hash.to_owned());
+            if parent_count >= 2 {
+                return std::ops::ControlFlow::Break(());
+            }
+        } else {
+            if parent_count >= 2 {
+                return std::ops::ControlFlow::Break(());
+            }
+            editable.insert(hash.to_owned());
+        }
+        seen += 1;
+        std::ops::ControlFlow::Continue(())
+    })?;
+
+    if !hit_merge {
+        // Without any local merge commit on the first-parent chain, the unpushed subgraph
+        // is strictly linear, so every commit outside `editable` is already on remote.
+        return Ok(CommitEditability::Partitioned {
+            editable,
+            other_reason: CommitEditBlockReason::OnRemote,
+        });
+    }
+
+    // Distinguish merge-blocked local commits from commits already pushed to remote.
+    let probe_limit = max_commits.saturating_add(1);
+    let mut unpushed_cmd = git_command(repo_root);
+    unpushed_cmd.args(["rev-list", "-n", &probe_limit.to_string(), "HEAD"]);
+    append_remote_stop_args(&mut unpushed_cmd, has_remote_refs, has_upstream, has_push);
+    unpushed_cmd.arg("--");
+    let mut unpushed = collect_rev_list_hashes(&mut unpushed_cmd, cancel)?;
+    if unpushed.len() > max_commits {
+        if let Some(sub) = subdir_filter {
+            let mut sub_cmd = git_literal_command(repo_root);
+            sub_cmd.args(["rev-list", "-n", &max_commits.to_string(), "HEAD"]);
+            append_remote_stop_args(&mut sub_cmd, has_remote_refs, has_upstream, has_push);
+            sub_cmd.arg("--").arg(sub);
+            unpushed = collect_rev_list_hashes(&mut sub_cmd, cancel)?;
+        }
+    }
+    Ok(CommitEditability::Mixed { editable, unpushed })
+}
+
+fn try_compute_commit_editability(
+    repo_root: &Path,
+    subdir: Option<&Path>,
+    max_commits: usize,
+    cancel: &AtomicBool,
+) -> Result<CommitEditability, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled.".into());
+    }
+    let has_upstream = rev_exists(repo_root, "@{u}");
+    let has_push = rev_exists(repo_root, "@{push}");
+    let has_remote_refs = has_any_remote_ref(repo_root)?;
+    if !has_upstream && !has_push && !has_remote_refs {
+        compute_local_only_editability(repo_root, subdir, max_commits, cancel)
+    } else {
+        compute_remote_aware_editability(
+            repo_root,
+            subdir,
+            max_commits,
+            has_remote_refs,
+            has_upstream,
+            has_push,
+            cancel,
+        )
+    }
+}
+
+/// Computes which commits reachable from `HEAD` can be modified locally (not pushed
+/// to `@{u}`, `@{push}`, or any `refs/remotes/*`, and with no merge commits in their
+/// rebase range). Fails closed (`CommitEditability::Unknown`) on cancellation or git errors.
+pub fn compute_commit_editability(
+    repo_root: &Path,
+    subdir: Option<&Path>,
+    max_commits: usize,
+    cancel: &AtomicBool,
+) -> CommitEditability {
+    let result = try_compute_commit_editability(repo_root, subdir, max_commits, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return CommitEditability::Unknown;
+    }
+    result.unwrap_or(CommitEditability::Unknown)
+}
+
 pub fn is_unmerged_porcelain_status(status_xy: &str) -> bool {
     matches!(
         status_xy,
@@ -1207,6 +1546,7 @@ pub fn load_dirty_file_diff_preview(repo_root: &Path, item: &DirtyFileItem) -> S
         .unwrap_or_else(|| format!("No textual diff preview for {}.", item.path.display()))
 }
 
+#[derive(Debug)]
 pub struct PreparedInjectData {
     pub commit: GitLogCommit,
     pub files: Vec<DirtyFileItem>,
@@ -1229,6 +1569,11 @@ pub fn spawn_prepare_inject(
                 if check_commit_on_remote(&repo_root, &commit.full_hash)? {
                     return Err("Cannot inject into commits already on remote.".into());
                 }
+                check_commit_rebase_range_clean(
+                    &repo_root,
+                    &commit.full_hash,
+                    "Cannot inject into this commit because the rebase range contains merge commits.",
+                )?;
                 let files = list_dirty_files(&repo_root)?;
                 if files.is_empty() {
                     return Err("Inject is only available when the worktree is dirty.".into());
@@ -2058,19 +2403,11 @@ struct InjectTargetPlan {
     has_parent: bool,
 }
 
-fn preflight_inject_target(
+fn check_commit_rewrite_position(
     repo_root: &Path,
     target_hash: &str,
-    items: &[DirtyFileItem],
+    merge_err_msg: &str,
 ) -> Result<InjectTargetPlan, String> {
-    if items.is_empty() {
-        return Err("Select at least one file to inject.".into());
-    }
-    check_repo_ready_for_rewrite(repo_root)?;
-    validate_inject_items(repo_root, items)?;
-    if check_commit_on_remote(repo_root, target_hash)? {
-        return Err("Cannot inject into commits already on remote.".into());
-    }
     let head_hash = run_git_text(repo_root, &["rev-parse", "--verify", "HEAD"])
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
@@ -2086,10 +2423,7 @@ fn preflight_inject_target(
         }
         let hp = commit_has_parent(repo_root, target_hash);
         if has_merges_in_rebase_range(repo_root, target_hash, hp)? {
-            return Err(
-                "Cannot inject into this commit because the rebase range contains merge commits."
-                    .into(),
-            );
+            return Err(merge_err_msg.to_owned());
         }
         hp
     };
@@ -2098,6 +2432,36 @@ fn preflight_inject_target(
         is_head,
         has_parent,
     })
+}
+
+/// Verifies that `target_hash` is `HEAD` or an ancestor of `HEAD` with no merge commits
+/// in its rebase range (`target^..HEAD`, or `HEAD` for a root commit).
+pub fn check_commit_rebase_range_clean(
+    repo_root: &Path,
+    target_hash: &str,
+    merge_err_msg: &str,
+) -> Result<(), String> {
+    check_commit_rewrite_position(repo_root, target_hash, merge_err_msg).map(|_| ())
+}
+
+fn preflight_inject_target(
+    repo_root: &Path,
+    target_hash: &str,
+    items: &[DirtyFileItem],
+) -> Result<InjectTargetPlan, String> {
+    if items.is_empty() {
+        return Err("Select at least one file to inject.".into());
+    }
+    check_repo_ready_for_rewrite(repo_root)?;
+    validate_inject_items(repo_root, items)?;
+    if check_commit_on_remote(repo_root, target_hash)? {
+        return Err("Cannot inject into commits already on remote.".into());
+    }
+    check_commit_rewrite_position(
+        repo_root,
+        target_hash,
+        "Cannot inject into this commit because the rebase range contains merge commits.",
+    )
 }
 
 fn inject_into_head_via_amend(
@@ -2461,32 +2825,19 @@ pub fn amend_commit_message_streaming(
         return GitLogMutationOutcome::Failed(msg.into());
     }
 
-    let head_hash = run_git_text(repo_root, &["rev-parse", "--verify", "HEAD"])
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default();
-
-    let is_head = head_hash == target_hash;
-    let has_parent = if is_head {
-        false
-    } else {
-        if !is_ancestor(repo_root, target_hash, "HEAD") {
-            let msg =
-                "Target commit is no longer an ancestor of HEAD. Refresh the Git log and try again.";
-            sink.emit_line(msg);
-            return GitLogMutationOutcome::Failed(msg.into());
-        }
-        let hp = commit_has_parent(repo_root, target_hash);
-        match has_merges_in_rebase_range(repo_root, target_hash, hp) {
-            Ok(true) => {
-                let msg = "Cannot amend this commit message because the rebase range contains merge commits.";
-                sink.emit_line(msg);
-                return GitLogMutationOutcome::Failed(msg.into());
-            }
-            Ok(false) => hp,
-            Err(err) => {
-                sink.emit_line(&err);
-                return GitLogMutationOutcome::Failed(err);
-            }
+    let InjectTargetPlan {
+        is_head,
+        has_parent,
+        ..
+    } = match check_commit_rewrite_position(
+        repo_root,
+        target_hash,
+        "Cannot amend this commit message because the rebase range contains merge commits.",
+    ) {
+        Ok(plan) => plan,
+        Err(err) => {
+            sink.emit_line(&err);
+            return GitLogMutationOutcome::Failed(err);
         }
     };
 
@@ -2886,7 +3237,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
                     break;
                 }
                 GitLogEvent::Error(err) => panic!("unexpected stream error: {err}"),
-                GitLogEvent::UpstreamBases(_) => {}
+                GitLogEvent::UpstreamBases(_) | GitLogEvent::Editability(_) => {}
             }
         }
         assert!(saw_dirty);
@@ -3950,5 +4301,290 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
             .expect("prepare_inject should succeed");
         assert_eq!(prepared.files.len(), 2);
         assert_eq!(prepared.injectable, vec![true, true]);
+    }
+
+    #[test]
+    fn compute_commit_editability_distinguishes_local_pushed_and_merge_blocked_commits() {
+        let cancel = AtomicBool::new(false);
+
+        // 1. Non-repo fails closed (`Unknown`).
+        let non_repo = tempfile::tempdir().unwrap();
+        assert_eq!(
+            compute_commit_editability(non_repo.path(), None, DEFAULT_MAX_COMMITS, &cancel),
+            CommitEditability::Unknown
+        );
+
+        // 2. Pure local linear repo -> `AllEditable`.
+        let local_dir = tempfile::tempdir().unwrap();
+        let local = local_dir.path();
+        run_git(local, &["init", "-q", "-b", "main"]);
+        fs::write(local.join("a.txt"), "1\n").unwrap();
+        run_git(local, &["add", "a.txt"]);
+        run_git(local, &["commit", "-q", "-m", "c1"]);
+        let c1 = run_git(local, &["rev-parse", "HEAD"]);
+        fs::write(local.join("a.txt"), "2\n").unwrap();
+        run_git(local, &["add", "a.txt"]);
+        run_git(local, &["commit", "-q", "-m", "c2"]);
+        let c2 = run_git(local, &["rev-parse", "HEAD"]);
+
+        let ed_local = compute_commit_editability(local, None, DEFAULT_MAX_COMMITS, &cancel);
+        assert_eq!(ed_local, CommitEditability::AllEditable);
+        assert_eq!(ed_local.block_reason(&c1), None);
+        assert_eq!(ed_local.block_reason(&c2), None);
+
+        // 3. Pure local repo with merge HEAD -> HEAD editable, ancestors merge-blocked.
+        run_git(local, &["checkout", "-q", "-b", "side", &c1]);
+        fs::write(local.join("side.txt"), "s\n").unwrap();
+        run_git(local, &["add", "side.txt"]);
+        run_git(local, &["commit", "-q", "-m", "side commit"]);
+        let side = run_git(local, &["rev-parse", "HEAD"]);
+        run_git(local, &["checkout", "-q", "main"]);
+        run_git(local, &["merge", "-q", "--no-ff", "side", "-m", "merge side"]);
+        let merge_head = run_git(local, &["rev-parse", "HEAD"]);
+
+        let ed_merge_head = compute_commit_editability(local, None, DEFAULT_MAX_COMMITS, &cancel);
+        assert_eq!(ed_merge_head.block_reason(&merge_head), None);
+        assert_eq!(
+            ed_merge_head.block_reason(&c2),
+            Some(CommitEditBlockReason::MergeInRebaseRange)
+        );
+        assert_eq!(
+            ed_merge_head.block_reason(&side),
+            Some(CommitEditBlockReason::MergeInRebaseRange)
+        );
+        assert_eq!(
+            ed_merge_head.block_reason(&c1),
+            Some(CommitEditBlockReason::MergeInRebaseRange)
+        );
+
+        // 4. Pure local repo with commit above merge -> top editable, merge and below blocked.
+        fs::write(local.join("after.txt"), "after\n").unwrap();
+        run_git(local, &["add", "after.txt"]);
+        run_git(local, &["commit", "-q", "-m", "after merge"]);
+        let after_merge = run_git(local, &["rev-parse", "HEAD"]);
+
+        let ed_after = compute_commit_editability(local, None, DEFAULT_MAX_COMMITS, &cancel);
+        assert_eq!(ed_after.block_reason(&after_merge), None);
+        assert_eq!(
+            ed_after.block_reason(&merge_head),
+            Some(CommitEditBlockReason::MergeInRebaseRange)
+        );
+        assert_eq!(
+            ed_after.block_reason(&c2),
+            Some(CommitEditBlockReason::MergeInRebaseRange)
+        );
+
+        // `spawn_prepare_inject` also rejects merge-blocked commits up front.
+        fs::write(local.join("after.txt"), "dirty\n").unwrap();
+        let merge_commit = GitLogCommit {
+            full_hash: merge_head.clone(),
+            short_hash: merge_head[..7].to_owned(),
+            date: "2026-01-01".into(),
+            author_email: "dev@example.com".into(),
+            branches: vec![],
+            is_upstream_base: false,
+            subject: "merge side".into(),
+        };
+        let prep_err = spawn_prepare_inject(
+            crate::RepaintNotifier::new(),
+            local.to_path_buf(),
+            merge_commit,
+        )
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap_err();
+        assert!(prep_err.contains("merge commits"), "got: {prep_err}");
+
+        // 5. Repo with remote: pushed commits are `OnRemote`, local linear commits editable.
+        let bare_dir = tempfile::tempdir().unwrap();
+        run_git(bare_dir.path(), &["init", "-q", "--bare"]);
+        let work_dir = tempfile::tempdir().unwrap();
+        let work = work_dir.path();
+        run_git(work, &["init", "-q", "-b", "main"]);
+        run_git(
+            work,
+            &["remote", "add", "origin", bare_dir.path().to_str().unwrap()],
+        );
+        fs::write(work.join("f.txt"), "p1\n").unwrap();
+        run_git(work, &["add", "f.txt"]);
+        run_git(work, &["commit", "-q", "-m", "pushed 1"]);
+        let p1 = run_git(work, &["rev-parse", "HEAD"]);
+        run_git(work, &["push", "-q", "-u", "origin", "main"]);
+
+        // When HEAD itself is pushed, nothing is editable.
+        let ed_all_pushed = compute_commit_editability(work, None, DEFAULT_MAX_COMMITS, &cancel);
+        assert_eq!(
+            ed_all_pushed.block_reason(&p1),
+            Some(CommitEditBlockReason::OnRemote)
+        );
+
+        // Adding local linear commits makes only those commits editable.
+        fs::write(work.join("f.txt"), "l1\n").unwrap();
+        run_git(work, &["add", "f.txt"]);
+        run_git(work, &["commit", "-q", "-m", "local 1"]);
+        let l1 = run_git(work, &["rev-parse", "HEAD"]);
+        fs::write(work.join("f.txt"), "l2\n").unwrap();
+        run_git(work, &["add", "f.txt"]);
+        run_git(work, &["commit", "-q", "-m", "local 2"]);
+        let l2 = run_git(work, &["rev-parse", "HEAD"]);
+
+        let ed_remote_linear =
+            compute_commit_editability(work, None, DEFAULT_MAX_COMMITS, &cancel);
+        assert_eq!(ed_remote_linear.block_reason(&l2), None);
+        assert_eq!(ed_remote_linear.block_reason(&l1), None);
+        assert_eq!(
+            ed_remote_linear.block_reason(&p1),
+            Some(CommitEditBlockReason::OnRemote)
+        );
+
+        // Streaming loader emits `GitLogEvent::Editability` matching the direct calculation.
+        let handle = spawn_git_log_stream(crate::RepaintNotifier::new(), work.to_path_buf(), None);
+        let mut streamed_ed = None;
+        while let Ok(ev) = handle.rx.recv() {
+            match ev {
+                GitLogEvent::Editability(ed) => streamed_ed = Some(ed),
+                GitLogEvent::Done { .. } => break,
+                GitLogEvent::Error(err) => panic!("unexpected stream error: {err}"),
+                _ => {}
+            }
+        }
+        assert_eq!(streamed_ed, Some(ed_remote_linear));
+
+        // 6. Repo with remote AND a local merge distinguishes `OnRemote` vs `MergeInRebaseRange`.
+        run_git(work, &["checkout", "-q", "-b", "feat", &p1]);
+        fs::write(work.join("feat.txt"), "feat\n").unwrap();
+        run_git(work, &["add", "feat.txt"]);
+        run_git(work, &["commit", "-q", "-m", "feat commit"]);
+        let feat = run_git(work, &["rev-parse", "HEAD"]);
+        run_git(work, &["checkout", "-q", "main"]);
+        run_git(work, &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"]);
+        let local_merge = run_git(work, &["rev-parse", "HEAD"]);
+        fs::write(work.join("top.txt"), "top\n").unwrap();
+        run_git(work, &["add", "top.txt"]);
+        run_git(work, &["commit", "-q", "-m", "top commit"]);
+        let top = run_git(work, &["rev-parse", "HEAD"]);
+
+        let ed_mixed = compute_commit_editability(work, None, DEFAULT_MAX_COMMITS, &cancel);
+        assert_eq!(ed_mixed.block_reason(&top), None);
+        assert_eq!(
+            ed_mixed.block_reason(&local_merge),
+            Some(CommitEditBlockReason::MergeInRebaseRange)
+        );
+        assert_eq!(
+            ed_mixed.block_reason(&l2),
+            Some(CommitEditBlockReason::MergeInRebaseRange)
+        );
+        assert_eq!(
+            ed_mixed.block_reason(&feat),
+            Some(CommitEditBlockReason::MergeInRebaseRange)
+        );
+        assert_eq!(
+            ed_mixed.block_reason(&p1),
+            Some(CommitEditBlockReason::OnRemote)
+        );
+
+        // 7. Local-only upstream (`@{u}` pointing to a local branch with no `refs/remotes/*`).
+        let track_dir = tempfile::tempdir().unwrap();
+        let track = track_dir.path();
+        run_git(track, &["init", "-q", "-b", "base"]);
+        fs::write(track.join("b.txt"), "base\n").unwrap();
+        run_git(track, &["add", "b.txt"]);
+        run_git(track, &["commit", "-q", "-m", "base commit"]);
+        let base_hash = run_git(track, &["rev-parse", "HEAD"]);
+        run_git(track, &["checkout", "-q", "-b", "topic", "--track", "base"]);
+        fs::write(track.join("b.txt"), "topic\n").unwrap();
+        run_git(track, &["add", "b.txt"]);
+        run_git(track, &["commit", "-q", "-m", "topic commit"]);
+        let topic_hash = run_git(track, &["rev-parse", "HEAD"]);
+
+        let ed_track = compute_commit_editability(track, None, DEFAULT_MAX_COMMITS, &cancel);
+        assert_eq!(ed_track.block_reason(&topic_hash), None);
+        assert_eq!(
+            ed_track.block_reason(&base_hash),
+            Some(CommitEditBlockReason::OnRemote)
+        );
+
+        // 8. Pushed merge commit below local linear commits: local commits above the pushed
+        // merge remain editable while the pushed merge and its ancestors are `OnRemote`.
+        run_git(work, &["push", "-q", "origin", "main"]);
+        fs::write(work.join("after-push.txt"), "1\n").unwrap();
+        run_git(work, &["add", "after-push.txt"]);
+        run_git(work, &["commit", "-q", "-m", "local above pushed merge"]);
+        let above_pushed_merge = run_git(work, &["rev-parse", "HEAD"]);
+        let ed_above_pushed_merge =
+            compute_commit_editability(work, None, DEFAULT_MAX_COMMITS, &cancel);
+        assert_eq!(ed_above_pushed_merge.block_reason(&above_pushed_merge), None);
+        assert_eq!(
+            ed_above_pushed_merge.block_reason(&top),
+            Some(CommitEditBlockReason::OnRemote)
+        );
+        assert_eq!(
+            ed_above_pushed_merge.block_reason(&local_merge),
+            Some(CommitEditBlockReason::OnRemote)
+        );
+
+        // 9. Detached HEAD protects pushed commits while allowing new detached commits.
+        run_git(work, &["checkout", "-q", "--detach", "origin/main"]);
+        let detached_pushed = run_git(work, &["rev-parse", "HEAD"]);
+        let ed_detached_pushed =
+            compute_commit_editability(work, None, DEFAULT_MAX_COMMITS, &cancel);
+        assert_eq!(
+            ed_detached_pushed.block_reason(&detached_pushed),
+            Some(CommitEditBlockReason::OnRemote)
+        );
+        fs::write(work.join("detached.txt"), "d\n").unwrap();
+        run_git(work, &["add", "detached.txt"]);
+        run_git(work, &["commit", "-q", "-m", "detached local"]);
+        let detached_local = run_git(work, &["rev-parse", "HEAD"]);
+        let ed_detached_local =
+            compute_commit_editability(work, None, DEFAULT_MAX_COMMITS, &cancel);
+        assert_eq!(ed_detached_local.block_reason(&detached_local), None);
+        assert_eq!(
+            ed_detached_local.block_reason(&detached_pushed),
+            Some(CommitEditBlockReason::OnRemote)
+        );
+
+        // 10. Subdir fallback when unpushed commits exceed `max_commits` and a local merge exists.
+        run_git(work, &["checkout", "-q", "main"]);
+        fs::create_dir_all(work.join("sub")).unwrap();
+        fs::write(work.join("sub/a.txt"), "sub1\n").unwrap();
+        run_git(work, &["add", "sub/a.txt"]);
+        run_git(work, &["commit", "-q", "-m", "sub commit"]);
+        let sub_commit = run_git(work, &["rev-parse", "HEAD"]);
+        run_git(work, &["checkout", "-q", "-b", "sub-side", &top]);
+        fs::write(work.join("other.txt"), "other\n").unwrap();
+        run_git(work, &["add", "other.txt"]);
+        run_git(work, &["commit", "-q", "-m", "side other"]);
+        run_git(work, &["checkout", "-q", "main"]);
+        run_git(work, &["merge", "-q", "--no-ff", "sub-side", "-m", "merge sub-side"]);
+        let merge_over_sub = run_git(work, &["rev-parse", "HEAD"]);
+        fs::write(work.join("other2.txt"), "other2\n").unwrap();
+        run_git(work, &["add", "other2.txt"]);
+        run_git(work, &["commit", "-q", "-m", "other above merge"]);
+        let other_above = run_git(work, &["rev-parse", "HEAD"]);
+        // With `max_commits = 2`, total unpushed commits (>2) exceed the cap, triggering the
+        // `subdir` rev-list fallback so `sub_commit` is still identified as merge-blocked.
+        let ed_subdir =
+            compute_commit_editability(work, Some(Path::new("sub")), 2, &cancel);
+        assert_eq!(ed_subdir.block_reason(&other_above), None);
+        assert_eq!(
+            ed_subdir.block_reason(&sub_commit),
+            Some(CommitEditBlockReason::MergeInRebaseRange)
+        );
+        assert_eq!(
+            ed_subdir.block_reason(&merge_over_sub),
+            Some(CommitEditBlockReason::OnRemote)
+        );
+        assert_eq!(
+            ed_subdir.block_reason(&top),
+            Some(CommitEditBlockReason::OnRemote)
+        );
+
+        // 11. Cancellation always fails closed (`Unknown`).
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            compute_commit_editability(work, None, DEFAULT_MAX_COMMITS, &cancelled),
+            CommitEditability::Unknown
+        );
     }
 }

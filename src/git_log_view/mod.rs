@@ -11,10 +11,11 @@ use eframe::egui::{
 use crate::fonts::{tree_font_metrics, TreeFontMetrics};
 use crate::git_log::{
     build_all_submodules_diff_request, build_diff_request_for_targets, build_header_rows,
-    check_commit_on_remote, check_repo_ready_for_rewrite, get_commit_message,
-    spawn_git_log_preview, spawn_git_log_stream, spawn_prepare_inject, DiffTarget, GitLogCommit,
-    GitLogEvent, GitLogMutationEvent, GitLogMutationHandle, GitLogMutationOutcome,
-    GitLogPreviewResult, GitLogRow, GitLogStreamHandle, PreparedInjectData, SubmoduleInfo,
+    check_commit_on_remote, check_commit_rebase_range_clean, check_repo_ready_for_rewrite,
+    get_commit_message, spawn_git_log_preview, spawn_git_log_stream, spawn_prepare_inject,
+    CommitEditBlockReason, CommitEditability, DiffTarget, GitLogCommit, GitLogEvent,
+    GitLogMutationEvent, GitLogMutationHandle, GitLogMutationOutcome, GitLogPreviewResult,
+    GitLogRow, GitLogStreamHandle, PreparedInjectData, SubmoduleInfo,
 };
 use crate::git_vcs::GitDiffRequest;
 use crate::settings::{MAX_GIT_LOG_PREVIEW_HEIGHT, MIN_GIT_LOG_PREVIEW_HEIGHT};
@@ -49,6 +50,14 @@ enum RowTrigger {
     AmendMessage(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CommitEditActionState {
+    pub(super) can_inject: bool,
+    pub(super) inject_disabled_tip: Option<&'static str>,
+    pub(super) can_amend: bool,
+    pub(super) amend_disabled_tip: Option<&'static str>,
+}
+
 
 pub struct GitLogTab {
     id: Id,
@@ -58,6 +67,7 @@ pub struct GitLogTab {
     rows: Vec<GitLogRow>,
     header_count: usize,
     upstream_bases: HashSet<String>,
+    commit_editability: CommitEditability,
     submodules: Vec<SubmoduleInfo>,
     commit_count: usize,
     elapsed_ms: f32,
@@ -131,6 +141,7 @@ impl GitLogTab {
             rows: Vec::new(),
             header_count: 0,
             upstream_bases: HashSet::new(),
+            commit_editability: CommitEditability::Loading,
             submodules: Vec::new(),
             commit_count: 0,
             elapsed_ms: 0.0,
@@ -275,6 +286,7 @@ impl GitLogTab {
         self.rows.clear();
         self.header_count = 0;
         self.upstream_bases.clear();
+        self.commit_editability = CommitEditability::Loading;
         self.submodules.clear();
         self.commit_count = 0;
         self.selected_row = None;
@@ -306,6 +318,7 @@ impl GitLogTab {
         self.rows.clear();
         self.header_count = 0;
         self.upstream_bases.clear();
+        self.commit_editability = CommitEditability::Loading;
         self.submodules.clear();
         self.commit_count = 0;
         self.selected_row = None;
@@ -476,6 +489,9 @@ impl GitLogTab {
                         }
                     }
                 }
+                GitLogEvent::Editability(editability) => {
+                    self.commit_editability = editability;
+                }
                 GitLogEvent::Meta {
                     main_dirty,
                     parent_repo,
@@ -579,6 +595,9 @@ impl GitLogTab {
 
         if finished {
             self.load_handle = None;
+            if self.commit_editability == CommitEditability::Loading {
+                self.commit_editability = CommitEditability::Unknown;
+            }
         }
 
         if let Some(rx) = &self.preview_rx {
@@ -762,6 +781,76 @@ impl GitLogTab {
             })
     }
 
+    pub(super) fn commit_edit_action_state(
+        &self,
+        commit: Option<&GitLogCommit>,
+    ) -> CommitEditActionState {
+        if self.is_mutating() {
+            return CommitEditActionState {
+                can_inject: false,
+                inject_disabled_tip: Some("A Git operation is already in progress"),
+                can_amend: false,
+                amend_disabled_tip: Some("A Git operation is already in progress"),
+            };
+        }
+        let Some(commit) = commit else {
+            return CommitEditActionState {
+                can_inject: false,
+                inject_disabled_tip: Some(
+                    "Select a local commit to inject uncommitted changes into",
+                ),
+                can_amend: false,
+                amend_disabled_tip: Some("Select a local commit to edit its commit message"),
+            };
+        };
+        match self.commit_editability.block_reason(&commit.full_hash) {
+            None => {
+                let is_preparing_inject = self.inject_prep_rx.is_some();
+                CommitEditActionState {
+                    can_inject: !is_preparing_inject,
+                    inject_disabled_tip: is_preparing_inject
+                        .then_some("Checking uncommitted changes..."),
+                    can_amend: true,
+                    amend_disabled_tip: None,
+                }
+            }
+            Some(CommitEditBlockReason::OnRemote) => CommitEditActionState {
+                can_inject: false,
+                inject_disabled_tip: Some("Cannot inject into commits already pushed to remote"),
+                can_amend: false,
+                amend_disabled_tip: Some(
+                    "Cannot amend commit message of commits already pushed to remote",
+                ),
+            },
+            Some(CommitEditBlockReason::MergeInRebaseRange) => CommitEditActionState {
+                can_inject: false,
+                inject_disabled_tip: Some(
+                    "Cannot inject into this commit because the rebase range contains merge commits",
+                ),
+                can_amend: false,
+                amend_disabled_tip: Some(
+                    "Cannot amend this commit message because the rebase range contains merge commits",
+                ),
+            },
+            Some(CommitEditBlockReason::Loading) => CommitEditActionState {
+                can_inject: false,
+                inject_disabled_tip: Some("Checking whether this commit can be edited..."),
+                can_amend: false,
+                amend_disabled_tip: Some("Checking whether this commit can be edited..."),
+            },
+            Some(CommitEditBlockReason::Unknown) => CommitEditActionState {
+                can_inject: false,
+                inject_disabled_tip: Some(
+                    "Could not verify whether this commit is pushed to remote",
+                ),
+                can_amend: false,
+                amend_disabled_tip: Some(
+                    "Could not verify whether this commit is pushed to remote",
+                ),
+            },
+        }
+    }
+
     fn start_inject_for_row(&mut self, ctx: &egui::Context, idx: usize) {
         if self.mutation_modal.is_some() || self.inject_prep_rx.is_some() {
             return;
@@ -801,6 +890,14 @@ impl GitLogTab {
                 self.status_message = Some(err);
                 return;
             }
+        }
+        if let Err(err) = check_commit_rebase_range_clean(
+            &self.repo_root,
+            &commit.full_hash,
+            "Cannot amend this commit message because the rebase range contains merge commits.",
+        ) {
+            self.status_message = Some(err);
+            return;
         }
         let msg = match get_commit_message(&self.repo_root, &commit.full_hash) {
             Ok(m) => m,
@@ -900,7 +997,7 @@ impl GitLogTab {
             let is_loading = self.load_handle.is_some();
             let is_mutating = self.is_mutating();
             let is_preparing_inject = self.inject_prep_rx.is_some();
-            let has_commit_selected = self.selected_commit().is_some();
+            let edit_state = self.commit_edit_action_state(self.selected_commit());
             if ui
                 .add_enabled(!is_mutating, egui::Button::new("Refresh"))
                 .on_hover_text("Reload git log (Ctrl+R / F5)")
@@ -908,28 +1005,26 @@ impl GitLogTab {
             {
                 self.refresh(ui.ctx());
             }
-            if ui
-                .add_enabled(
-                    !is_mutating && !is_preparing_inject && has_commit_selected,
-                    egui::Button::new("Inject (Ctrl+K)"),
-                )
-                .on_hover_text("Fix up selected commit with local dirty files (Ctrl+K)")
-                .clicked()
-            {
+            let mut inject_resp = ui
+                .add_enabled(edit_state.can_inject, egui::Button::new("Inject (Ctrl+K)"))
+                .on_hover_text("Fix up selected commit with local dirty files (Ctrl+K)");
+            if let Some(tip) = edit_state.inject_disabled_tip {
+                inject_resp = inject_resp.on_disabled_hover_text(tip);
+            }
+            if inject_resp.clicked() {
                 if let Some(idx) = self.selected_row {
                     self.pending_restore_key = None;
                     self.user_selected = true;
                     self.start_inject_for_row(ui.ctx(), idx);
                 }
             }
-            if ui
-                .add_enabled(
-                    !is_mutating && has_commit_selected,
-                    egui::Button::new("Amend msg (Ctrl+G)"),
-                )
-                .on_hover_text("Edit selected commit message (Ctrl+G)")
-                .clicked()
-            {
+            let mut amend_resp = ui
+                .add_enabled(edit_state.can_amend, egui::Button::new("Amend msg (Ctrl+G)"))
+                .on_hover_text("Edit selected commit message (Ctrl+G)");
+            if let Some(tip) = edit_state.amend_disabled_tip {
+                amend_resp = amend_resp.on_disabled_hover_text(tip);
+            }
+            if amend_resp.clicked() {
                 if let Some(idx) = self.selected_row {
                     self.pending_restore_key = None;
                     self.user_selected = true;
@@ -1133,9 +1228,22 @@ impl GitLogTab {
                         let is_selected = self.selected_row == Some(idx);
                         let is_base = self.base_target.is_some()
                             && row.diff_target().as_ref() == self.base_target.as_ref();
-                        if let Some(row_trig) =
-                            paint_log_row(ui, idx, row, is_selected, is_base, palette, metrics)
-                        {
+                        let edit_state = match row {
+                            GitLogRow::Commit(commit) => {
+                                Some(self.commit_edit_action_state(Some(commit)))
+                            }
+                            _ => None,
+                        };
+                        if let Some(row_trig) = paint_log_row(
+                            ui,
+                            idx,
+                            row,
+                            is_selected,
+                            is_base,
+                            edit_state,
+                            palette,
+                            metrics,
+                        ) {
                             trigger = Some(row_trig);
                         }
                     }

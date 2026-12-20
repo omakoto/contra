@@ -1088,3 +1088,280 @@ fn preview_selection_debounce_and_font_generation_cache_invalidation() {
         });
     });
 }
+
+#[test]
+fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() {
+    let bare_dir = tempfile::tempdir().unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    run_git(bare_dir.path(), &["init", "-q", "--bare"]);
+    run_git(work_dir.path(), &["init", "-q", "-b", "main"]);
+    run_git(
+        work_dir.path(),
+        &["remote", "add", "origin", bare_dir.path().to_str().unwrap()],
+    );
+    std::fs::write(work_dir.path().join("file.txt"), "pushed\n").unwrap();
+    run_git(work_dir.path(), &["add", "file.txt"]);
+    run_git(work_dir.path(), &["commit", "-q", "-m", "pushed commit"]);
+    let pushed_hash = run_git(work_dir.path(), &["rev-parse", "HEAD"]);
+    run_git(work_dir.path(), &["push", "-q", "-u", "origin", "main"]);
+
+    std::fs::write(work_dir.path().join("file.txt"), "local\n").unwrap();
+    run_git(work_dir.path(), &["add", "file.txt"]);
+    run_git(work_dir.path(), &["commit", "-q", "-m", "local commit"]);
+    let local_hash = run_git(work_dir.path(), &["rev-parse", "HEAD"]);
+
+    let make_commit = |hash: &str, subject: &str| GitLogCommit {
+        full_hash: hash.to_owned(),
+        short_hash: hash[..7].to_owned(),
+        date: "2026-12-20 09:00:00".into(),
+        author_email: "tester@example.com".into(),
+        branches: Vec::new(),
+        is_upstream_base: false,
+        subject: subject.to_owned(),
+    };
+    let local_commit = make_commit(&local_hash, "local commit");
+    let pushed_commit = make_commit(&pushed_hash, "pushed commit");
+
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut tab = GitLogTab::new_with_stream(
+        99,
+        work_dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx),
+    );
+    tx.send(GitLogEvent::CommitsBatch(vec![
+        local_commit.clone(),
+        pushed_commit.clone(),
+    ]))
+    .unwrap();
+    tab.poll_background(&ctx);
+
+    // While editability is still loading, both buttons stay disabled.
+    let loading_state = tab.commit_edit_action_state(Some(&local_commit));
+    assert!(!loading_state.can_inject);
+    assert!(!loading_state.can_amend);
+
+    // Once editability arrives, local commit is enabled and pushed commit is disabled.
+    tx.send(GitLogEvent::Editability(CommitEditability::Partitioned {
+        editable: HashSet::from([local_hash.clone()]),
+        other_reason: CommitEditBlockReason::OnRemote,
+    }))
+    .unwrap();
+    tx.send(GitLogEvent::Done { elapsed_ms: 1.0 }).unwrap();
+    tab.poll_background(&ctx);
+
+    let local_state = tab.commit_edit_action_state(Some(&local_commit));
+    assert!(local_state.can_inject);
+    assert!(local_state.can_amend);
+
+    let pushed_state = tab.commit_edit_action_state(Some(&pushed_commit));
+    assert!(!pushed_state.can_inject);
+    assert!(!pushed_state.can_amend);
+    assert!(pushed_state
+        .inject_disabled_tip
+        .is_some_and(|t| t.contains("remote")));
+    assert!(pushed_state
+        .amend_disabled_tip
+        .is_some_and(|t| t.contains("remote")));
+
+    let no_commit_state = tab.commit_edit_action_state(None);
+    assert!(!no_commit_state.can_inject);
+    assert!(!no_commit_state.can_amend);
+
+    // Merge-blocked commits also disable both buttons with a merge-specific tooltip.
+    tab.commit_editability = CommitEditability::Mixed {
+        editable: HashSet::from([local_hash.clone()]),
+        unpushed: HashSet::from([local_hash.clone(), pushed_hash.clone()]),
+    };
+    let merge_state = tab.commit_edit_action_state(Some(&pushed_commit));
+    assert!(!merge_state.can_inject);
+    assert!(!merge_state.can_amend);
+    assert!(merge_state
+        .inject_disabled_tip
+        .is_some_and(|t| t.contains("merge")));
+    assert!(merge_state
+        .amend_disabled_tip
+        .is_some_and(|t| t.contains("merge")));
+
+    // Restore remote-pushed editability and verify rendered toolbar button & context menu clicks.
+    tab.commit_editability = CommitEditability::Partitioned {
+        editable: HashSet::from([local_hash.clone()]),
+        other_reason: CommitEditBlockReason::OnRemote,
+    };
+
+    let find_text = |shapes: &[egui::epaint::ClippedShape], predicate: &dyn Fn(&str) -> bool| {
+        fn visit(
+            shape: &egui::epaint::Shape,
+            predicate: &dyn Fn(&str) -> bool,
+        ) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(t) if predicate(t.galley.text()) => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| visit(s, predicate)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|c| visit(&c.shape, predicate))
+    };
+    let mut preview_h = 200.0;
+    let pump = |tab: &mut GitLogTab, preview_h: &mut f32, input: egui::RawInput| {
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &palette, 13.0, 0, preview_h, true);
+            });
+        })
+    };
+    let click = |tab: &mut GitLogTab,
+                 preview_h: &mut f32,
+                 pos: egui::Pos2,
+                 button: egui::PointerButton| {
+        for pressed in [true, false] {
+            let input = egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = pump(tab, preview_h, input);
+        }
+    };
+
+    // Select the pushed commit (row 1): clicking disabled toolbar buttons does nothing.
+    tab.set_selected_row(Some(1));
+    let out = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let inject_pos = find_text(&out.shapes, &|t| t == "Inject (Ctrl+K)")
+        .expect("Inject toolbar button should be rendered");
+    let amend_pos = find_text(&out.shapes, &|t| t == "Amend msg (Ctrl+G)")
+        .expect("Amend msg toolbar button should be rendered");
+
+    for pos in [inject_pos, amend_pos] {
+        click(&mut tab, &mut preview_h, pos, egui::PointerButton::Primary);
+    }
+    assert!(
+        tab.inject_prep_rx.is_none(),
+        "disabled Inject button must not trigger inject prep on pushed commit"
+    );
+    assert!(
+        tab.amend_modal.is_none(),
+        "disabled Amend msg button must not open amend modal on pushed commit"
+    );
+    assert!(
+        tab.status_message.is_none(),
+        "disabled toolbar buttons must not fire click handler"
+    );
+
+    // Right-click the pushed commit row: its context menu edit items are also disabled.
+    let pushed_row_pos = find_text(&out.shapes, &|t| t.contains(&pushed_commit.short_hash))
+        .expect("pushed commit row should be rendered");
+    click(
+        &mut tab,
+        &mut preview_h,
+        pushed_row_pos,
+        egui::PointerButton::Secondary,
+    );
+    let ctx_menu_out = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let menu_amend_pos = find_text(
+        &ctx_menu_out.shapes,
+        &|t| t == "Amend Commit Message... (Ctrl+G)",
+    )
+    .expect("context menu Amend item should be rendered");
+    let menu_inject_pos = find_text(
+        &ctx_menu_out.shapes,
+        &|t| t == "Inject Local Changes... (Ctrl+K)",
+    )
+    .expect("context menu Inject item should be rendered");
+    for pos in [menu_inject_pos, menu_amend_pos] {
+        click(&mut tab, &mut preview_h, pos, egui::PointerButton::Primary);
+    }
+    assert!(
+        tab.inject_prep_rx.is_none(),
+        "disabled context menu Inject item must not trigger inject prep on pushed commit"
+    );
+    assert!(
+        tab.amend_modal.is_none(),
+        "disabled context menu Amend item must not open amend modal on pushed commit"
+    );
+
+    // Dismiss the context menu and select the local commit (row 0): clicking enabled
+    // Amend msg button opens amend modal.
+    let esc = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = pump(&mut tab, &mut preview_h, esc);
+    tab.set_selected_row(Some(0));
+    let out_local = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let amend_pos_local = find_text(&out_local.shapes, &|t| t == "Amend msg (Ctrl+G)")
+        .expect("Amend msg toolbar button should be rendered");
+    click(
+        &mut tab,
+        &mut preview_h,
+        amend_pos_local,
+        egui::PointerButton::Primary,
+    );
+    assert!(
+        tab.amend_modal.is_some(),
+        "enabled Amend msg button should open amend modal on local commit"
+    );
+
+    // `refresh()` resets editability to `Loading`, and stream `Done` without `Editability`
+    // fails closed to `Unknown`.
+    tab.amend_modal = None;
+    tab.refresh(&ctx);
+    assert_eq!(tab.commit_editability, CommitEditability::Loading);
+    let (tx_done, rx_done) = std::sync::mpsc::channel();
+    tab.load_handle = Some(GitLogStreamHandle::from_receiver(rx_done));
+    tx_done.send(GitLogEvent::Done { elapsed_ms: 0.5 }).unwrap();
+    tab.poll_background(&ctx);
+    assert_eq!(tab.commit_editability, CommitEditability::Unknown);
+
+    // `start_amend_for_row` (Ctrl+G) rejects a merge-blocked commit before opening the modal.
+    run_git(work_dir.path(), &["checkout", "-q", "-b", "side", &pushed_hash]);
+    std::fs::write(work_dir.path().join("side.txt"), "s\n").unwrap();
+    run_git(work_dir.path(), &["add", "side.txt"]);
+    run_git(work_dir.path(), &["commit", "-q", "-m", "side"]);
+    run_git(work_dir.path(), &["checkout", "-q", "main"]);
+    run_git(work_dir.path(), &["merge", "-q", "--no-ff", "side", "-m", "merge"]);
+    tab.rows = vec![GitLogRow::Commit(local_commit)];
+    tab.start_amend_for_row(0, ThemeId::Dark);
+    assert!(tab.amend_modal.is_none());
+    assert!(tab
+        .status_message
+        .as_deref()
+        .is_some_and(|m| m.contains("merge commits")));
+}
