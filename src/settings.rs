@@ -225,7 +225,9 @@ impl Default for FileDiffSettings {
         let diff = DiffOptions::default();
         Self {
             algorithm: diff.algorithm,
-            move_detection: diff.move_detection,
+            // Fuzzy is the most useful mode for reviewing refactors (moved and
+            // then edited blocks), so the UI enables it out of the box.
+            move_detection: MoveDetectionMode::Fuzzy,
             ignore_whitespace: diff.whitespace_mode,
             show_inline: true,
             lock_scroll: true,
@@ -765,7 +767,7 @@ mod tests {
         assert!(loaded.filetype_mappings.is_empty());
         assert_eq!(loaded.window_size, [DEFAULT_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]]);
         assert_eq!(loaded.ui_zoom, MAX_UI_ZOOM);
-        assert_eq!(loaded.file_diff.move_detection, MoveDetectionMode::Off);
+        assert_eq!(loaded.file_diff.move_detection, MoveDetectionMode::Fuzzy);
         assert_eq!(loaded.file_diff.ignore_whitespace, WhitespaceMode::All);
         assert!(loaded.file_diff.show_inline);
         assert!(loaded.git_vcs.show_conflicted);
