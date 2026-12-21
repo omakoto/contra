@@ -3585,3 +3585,92 @@ fn dragging_link_map_bar_resizes_panes_and_persists_on_release() {
     run_frame(&mut tab, &mut appearance, click);
     assert_eq!(appearance.pane_splits.two_way, 0.5);
 }
+
+#[test]
+fn diff_view_ime_preedit_blocks_tab_and_find_bar_shortcuts() {
+    let ctx = egui::Context::default();
+    let mut tab = make_two_way_tab(&ctx, "hello\n", "hello\n");
+    let mut prefs = FileDiffSettings::default();
+    let mut appearance = TestAppearance::default();
+    let palette = Palette::dark();
+    let ext = ExternalEditorConfig {
+        use_default_system_editor: true,
+        command: String::new(),
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+    let mut run_frame = |tab: &mut FileDiffTab, events: Vec<egui::Event>| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(
+                        ui,
+                        &mut prefs,
+                        &mut diff_appearance,
+                        &palette,
+                        0,
+                        EditorViewOptions::default(),
+                        &ext,
+                        true,
+                    );
+                });
+            },
+        );
+    };
+    let key = |k: Key, mods: Modifiers| egui::Event::Key {
+        key: k,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: mods,
+    };
+
+    // Focus pane 0 and type an undoable edit.
+    tab.focused_pane = 0;
+    tab.request_focus();
+    for _ in 0..3 {
+        run_frame(&mut tab, vec![]);
+    }
+    run_frame(&mut tab, vec![egui::Event::Text("abc".into())]);
+    assert_eq!(tab.panes[0].buf.rope().to_string(), "abchello\n");
+
+    // Leave Find bar visible while pane 0 retains focus, then start IME preedit.
+    tab.find_open = true;
+    run_frame(
+        &mut tab,
+        vec![egui::Event::Ime(egui::ImeEvent::Preedit("にほん".into()))],
+    );
+    assert!(tab.has_active_ime_preedit());
+
+    // Ctrl+Z and Ctrl+H must be ignored while preedit is active.
+    run_frame(
+        &mut tab,
+        vec![
+            key(Key::Z, Modifiers::COMMAND),
+            key(Key::H, Modifiers::COMMAND),
+        ],
+    );
+    assert_eq!(tab.panes[0].buf.rope().to_string(), "abchello\n");
+    assert!(!tab.find_replace_mode);
+    assert!(tab.has_active_ime_preedit());
+
+    // Cancelling preedit with Escape + Disabled must keep Find bar open and clear preedit.
+    run_frame(
+        &mut tab,
+        vec![
+            key(Key::Escape, Modifiers::NONE),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+        ],
+    );
+    assert!(tab.find_open, "Escape cancelling IME preedit must not close Find bar");
+    assert!(!tab.has_active_ime_preedit());
+
+    // Subsequent Escape (no preedit) closes Find bar normally.
+    run_frame(&mut tab, vec![key(Key::Escape, Modifiers::NONE)]);
+    assert!(!tab.find_open);
+}

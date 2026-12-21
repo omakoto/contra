@@ -82,6 +82,14 @@ impl Tab {
         matches!(self, Self::GitLog(tab) if tab.has_unsaved_changes())
     }
 
+    fn has_active_ime_preedit(&self) -> bool {
+        match self {
+            Self::FileDiff(tab) => tab.has_active_ime_preedit(),
+            Self::GitLog(tab) => tab.has_active_ime_preedit(),
+            _ => false,
+        }
+    }
+
     fn has_active_mutation(&self) -> bool {
         match self {
             Self::DirDiff(tab) => tab.is_mutating(),
@@ -526,6 +534,12 @@ impl ContraApp {
             Tab::Launcher(_) => false,
         });
         self.pending_close_id.is_some() || self.pending_quit || tab_modal
+    }
+
+    fn has_active_ime_preedit(&self) -> bool {
+        self.tabs
+            .get(self.active)
+            .is_some_and(|entry| entry.kind.has_active_ime_preedit())
     }
 
     fn open_target(&mut self, ctx: &egui::Context, target: LaunchTarget) {
@@ -1517,7 +1531,9 @@ impl ContraApp {
             }
         }
 
-        if !self.has_modal_open() && !self.allow_close {
+        let ime_active_before =
+            self.has_active_ime_preedit() || crate::editor_pane::ctx_has_ime_activity(ctx);
+        if !self.has_modal_open() && !self.allow_close && !ime_active_before {
             self.handle_window_shortcuts(ctx);
         }
 
@@ -1810,7 +1826,7 @@ impl ContraApp {
             }
         }
         self.show_unsaved_dialog(ctx);
-        if !self.allow_close {
+        if !self.allow_close && !ime_active_before && !self.has_active_ime_preedit() {
             self.handle_zoom_shortcuts(ctx);
         }
         if self.prefs_dirty && !dialog_status.defer_persist {

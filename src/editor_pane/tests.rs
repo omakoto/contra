@@ -1,4 +1,7 @@
-use super::line_layout::{build_line_layout_jobs, build_line_layout_jobs_for_row, expand_tabs, slice_char_segments};
+use super::line_layout::{
+    build_line_layout_jobs, build_line_layout_jobs_for_row, expand_tabs, slice_char_segments,
+    splice_preedit_into_layout_job,
+};
 use super::wrap_layout::WrapLayout;
 use super::*;
 use eframe::egui::{CentralPanel, PointerButton, RawInput};
@@ -1280,6 +1283,467 @@ fn ime_output_preedit_and_commit_work_for_editable_focused_pane() {
     pane.read_only = true;
     let (_, ime_ro) = run_frame(&mut pane, vec![], true);
     assert!(ime_ro.is_none());
+}
+
+#[test]
+fn ime_output_rect_tracks_caret_and_preedit_span_instead_of_pane_clip() {
+    let ctx = egui::Context::default();
+    let mappings = CompiledFiletypeMappings::default();
+    let palette = Palette::for_theme(ThemeId::Dark);
+    let font_id = FontId::monospace(13.0);
+    let opts = EditorViewOptions::default();
+
+    let mut pane = EditorPane::new("ime_rect".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(
+        TextBuffer::from_str_content("line 0\nline 1\nhello world\n"),
+        None,
+        &mappings,
+    );
+    pane.move_cursor_to_pos(2, 6);
+
+    let run_frame = |pane: &mut EditorPane, events: Vec<Event>, request_focus: bool| {
+        let mut pane_out = None;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    pane_out = Some(pane.show(
+                        ui,
+                        Id::new("ime_rect_pane"),
+                        &font_id,
+                        0,
+                        opts,
+                        &palette,
+                        ui.available_rect_before_wrap(),
+                        request_focus,
+                        true,
+                        EditorContextMenuState::default(),
+                        |_| RowDecoration::default(),
+                    ));
+                });
+            },
+        );
+        (pane_out.unwrap(), out.platform_output.ime)
+    };
+
+    let _ = run_frame(&mut pane, vec![], true);
+    let (po, ime_idle) = run_frame(&mut pane, vec![], false);
+    let ime_idle = ime_idle.expect("focused editable pane must emit IMEOutput");
+    assert_eq!(
+        ime_idle.rect, ime_idle.cursor_rect,
+        "IMEOutput::rect must match caret rect for egui-winit set_ime_cursor_area"
+    );
+    assert!(
+        ime_idle.rect.min.x > po.viewport_rect.left() + TEXT_LEFT_PAD + 10.0,
+        "IME rect x ({}) should be at col 6, not pane left ({})",
+        ime_idle.rect.min.x,
+        po.viewport_rect.left()
+    );
+    assert!(
+        ime_idle.rect.min.y >= po.viewport_rect.top() + po.row_height * 1.5,
+        "IME rect y ({}) should be on line 2, not pane top ({})",
+        ime_idle.rect.min.y,
+        po.viewport_rect.top()
+    );
+    assert!(
+        ime_idle.rect.height() <= po.row_height + 1.0,
+        "IME rect height ({}) should be single row height ({}), not full pane ({})",
+        ime_idle.rect.height(),
+        po.row_height,
+        po.viewport_rect.height()
+    );
+    assert!(ime_idle.rect.width() <= 4.0);
+
+    // During preedit, `min` stays horizontally anchored at the preedit start while width grows.
+    let (_, ime_pre1) = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("にほん".into()))],
+        false,
+    );
+    let ime_pre1 = ime_pre1.expect("preedit must emit IMEOutput");
+    assert_eq!(ime_pre1.rect, ime_pre1.cursor_rect);
+    assert!(
+        (ime_pre1.rect.min.x - ime_idle.rect.min.x).abs() < 0.5
+            && (ime_pre1.rect.min.y - ime_idle.rect.min.y).abs() < 0.5,
+        "preedit anchor {:?} should stay at caret start {:?}",
+        ime_pre1.rect.min,
+        ime_idle.rect.min
+    );
+    assert!(ime_pre1.rect.width() > 10.0);
+
+    let (_, ime_pre2) = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("にほんご".into()))],
+        false,
+    );
+    let ime_pre2 = ime_pre2.expect("updated preedit must emit IMEOutput");
+    assert!(
+        (ime_pre2.rect.min.x - ime_pre1.rect.min.x).abs() < 0.5,
+        "candidate window anchor must not jump horizontally as preedit grows"
+    );
+    assert!(ime_pre2.rect.width() > ime_pre1.rect.width());
+
+    // Scrolling the cursor far off-screen falls back to a valid clamped rect inside the viewport.
+    let mut long_text = String::new();
+    for i in 0..80 {
+        long_text.push_str(&format!("line {i}\n"));
+    }
+    pane.set_buffer(TextBuffer::from_str_content(&long_text), None, &mappings);
+    pane.move_cursor_to_pos(0, 2);
+    let _ = run_frame(&mut pane, vec![], false);
+    pane.set_scroll_y(1000.0);
+    let (po_off, ime_off) = run_frame(&mut pane, vec![], false);
+    let ime_off = ime_off.expect("focused editable pane must still emit IMEOutput when scrolled away");
+    assert_eq!(ime_off.rect, ime_off.cursor_rect);
+    assert!(ime_off.rect.is_positive());
+    assert!(po_off.viewport_rect.contains_rect(ime_off.rect));
+}
+
+#[test]
+fn ime_preedit_suppresses_leaked_keys_and_preserves_focus_on_escape() {
+    let ctx = egui::Context::default();
+    let mappings = CompiledFiletypeMappings::default();
+    let palette = Palette::for_theme(ThemeId::Dark);
+    let font_id = FontId::monospace(13.0);
+    let opts = EditorViewOptions::default();
+
+    let mut pane = EditorPane::new("ime_keys".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(TextBuffer::from_str_content("hello world"), None, &mappings);
+    pane.move_cursor_to_pos(0, 6);
+
+    let key_ev = |key: Key, modifiers: Modifiers, repeat: bool| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers,
+    };
+
+    let run_frame = |pane: &mut EditorPane, events: Vec<Event>, request_focus: bool| {
+        let mut pane_out = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    pane_out = Some(pane.show(
+                        ui,
+                        Id::new("ime_keys_pane"),
+                        &font_id,
+                        0,
+                        opts,
+                        &palette,
+                        ui.available_rect_before_wrap(),
+                        request_focus,
+                        true,
+                        EditorContextMenuState::default(),
+                        |_| RowDecoration::default(),
+                    ));
+                });
+            },
+        );
+        pane_out.unwrap()
+    };
+
+    let _ = run_frame(&mut pane, vec![], true);
+    let _ = run_frame(&mut pane, vec![], false);
+
+    // First-frame preedit suppresses leaked keys, companion Text before or after Preedit, and Alt+W.
+    let po = run_frame(
+        &mut pane,
+        vec![
+            key_ev(Key::W, Modifiers::ALT, false),
+            key_ev(Key::Backspace, Modifiers::NONE, false),
+            Event::Text("n".into()),
+            Event::Ime(egui::ImeEvent::Preedit("にほん".into())),
+            Event::Text("i".into()),
+        ],
+        false,
+    );
+    assert!(!po.edited);
+    assert!(pane.has_ime_preedit());
+    assert_eq!(pane.buf.rope().to_string(), "hello world");
+    assert_eq!(pane.cursor, Pos { line: 0, col: 6 });
+    assert_eq!(pane.selection(), None);
+
+    // Leaked editing/navigation/shortcut keys during active preedit must not mutate buffer or cursor.
+    let po = run_frame(
+        &mut pane,
+        vec![
+            key_ev(Key::Backspace, Modifiers::NONE, false),
+            key_ev(Key::Delete, Modifiers::NONE, false),
+            key_ev(Key::ArrowLeft, Modifiers::NONE, false),
+            key_ev(Key::ArrowRight, Modifiers::NONE, false),
+            key_ev(Key::Home, Modifiers::NONE, false),
+            key_ev(Key::End, Modifiers::NONE, false),
+            key_ev(Key::Enter, Modifiers::NONE, false),
+            key_ev(Key::Tab, Modifiers::NONE, false),
+            key_ev(Key::A, Modifiers::COMMAND, false),
+            key_ev(Key::W, Modifiers::ALT, false),
+            key_ev(Key::Backspace, Modifiers::NONE, true),
+        ],
+        false,
+    );
+    assert!(!po.edited);
+    assert_eq!(pane.buf.rope().to_string(), "hello world");
+    assert_eq!(pane.cursor, Pos { line: 0, col: 6 });
+    assert_eq!(pane.selection(), None);
+    assert_eq!(pane.ime_preedit.as_deref(), Some("にほん"));
+
+    // Escape during active preedit must keep keyboard focus locked to the pane.
+    let po = run_frame(&mut pane, vec![key_ev(Key::Escape, Modifiers::NONE, false)], false);
+    assert!(po.focused, "Escape while preedit is active must not unfocus EditorPane");
+    assert_eq!(pane.ime_preedit.as_deref(), Some("にほん"));
+
+    // Control-only preedit (e.g. "\n") is sanitized to empty and clears active preedit;
+    // mixed preedit strips embedded newlines so layout remains single-row.
+    let _ = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("あ\nい".into()))],
+        false,
+    );
+    assert_eq!(pane.ime_preedit.as_deref(), Some("あい"));
+    let _ = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("\n".into()))],
+        false,
+    );
+    assert!(!pane.has_ime_preedit());
+
+    // Backspacing the last preedit char sends Backspace, companion Text, and empty Preedit:
+    // preedit clears, but committed buffer text before the caret is untouched.
+    let _ = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("ん".into()))],
+        false,
+    );
+    let po = run_frame(
+        &mut pane,
+        vec![
+            key_ev(Key::Backspace, Modifiers::NONE, false),
+            Event::Text(" ".into()),
+            Event::Ime(egui::ImeEvent::Preedit(String::new())),
+        ],
+        false,
+    );
+    assert!(!po.edited);
+    assert!(!pane.has_ime_preedit());
+    assert_eq!(pane.buf.rope().to_string(), "hello world");
+    assert_eq!(pane.cursor, Pos { line: 0, col: 6 });
+
+    // Committing with a leaked Enter or Space Text in the same frame must not insert stray chars.
+    let _ = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("日本".into()))],
+        false,
+    );
+    let po = run_frame(
+        &mut pane,
+        vec![
+            Event::Ime(egui::ImeEvent::Commit("日本".into())),
+            key_ev(Key::Enter, Modifiers::NONE, false),
+            Event::Text(" ".into()),
+        ],
+        false,
+    );
+    assert!(po.edited);
+    assert!(!pane.has_ime_preedit());
+    assert_eq!(pane.buf.rope().to_string(), "hello 日本world");
+
+    // Direct Ime::Commit without prior preedit also suppresses leaked companion Key/Text.
+    let po = run_frame(
+        &mut pane,
+        vec![
+            Event::Ime(egui::ImeEvent::Commit("。".into())),
+            key_ev(Key::Enter, Modifiers::NONE, false),
+            Event::Text(".".into()),
+        ],
+        false,
+    );
+    assert!(po.edited);
+    assert_eq!(pane.buf.rope().to_string(), "hello 日本。world");
+
+    // Plain Event::Text on a frame without IME events recovers from a stale preedit and inserts.
+    let _ = run_frame(
+        &mut pane,
+        vec![Event::Ime(egui::ImeEvent::Preedit("かな".into()))],
+        false,
+    );
+    let po = run_frame(&mut pane, vec![Event::Text("!".into())], false);
+    assert!(po.edited);
+    assert!(!pane.has_ime_preedit());
+    assert_eq!(pane.buf.rope().to_string(), "hello 日本。!world");
+
+    // Once preedit is inactive, Enter works normally on the next frame.
+    let po = run_frame(&mut pane, vec![key_ev(Key::Enter, Modifiers::NONE, false)], false);
+    assert!(po.edited);
+    assert_eq!(pane.buf.rope().to_string(), "hello 日本。!\nworld");
+
+    // Read-only panes ignore Ime::Preedit and keep arrow navigation working.
+    pane.read_only = true;
+    pane.move_cursor_to_pos(0, 5);
+    let _ = run_frame(
+        &mut pane,
+        vec![
+            Event::Ime(egui::ImeEvent::Preedit("にほん".into())),
+            key_ev(Key::ArrowLeft, Modifiers::NONE, false),
+        ],
+        false,
+    );
+    assert!(!pane.has_ime_preedit());
+    assert_eq!(pane.cursor, Pos { line: 0, col: 4 });
+}
+
+#[test]
+fn splice_preedit_into_layout_job_shifts_suffix_and_preserves_styles() {
+    let palette = Palette::for_theme(ThemeId::Dark);
+    let font_id = FontId::monospace(13.0);
+    let raw = "alpha 日本 beta";
+    let syntax_spans = vec![
+        (0..6, Color32::RED),
+        (6..12, Color32::GREEN),
+        (12..17, Color32::BLUE),
+    ];
+    let inline_spans = vec![(6..17, Color32::YELLOW)];
+    let (jobs, _, _) = build_line_layout_jobs(
+        raw,
+        &syntax_spans,
+        &inline_spans,
+        None,
+        &font_id,
+        &palette,
+        None,
+        4,
+        false,
+        0..1,
+    );
+    let orig = &jobs[0].1;
+
+    let cases = [
+        (0usize, "かなalpha 日本 beta"),
+        (2, "alかなpha 日本 beta"),
+        (6, "alpha かな日本 beta"),
+        (7, "alpha 日かな本 beta"),
+        (13, "alpha 日本 betaかな"),
+    ];
+    for (col, expected_text) in cases {
+        let spliced =
+            splice_preedit_into_layout_job(orig, col, "かな", &font_id, palette.editor_text);
+        assert_eq!(spliced.text, expected_text);
+        let mut cursor = 0usize;
+        let mut saw_preedit = false;
+        for sec in &spliced.sections {
+            assert_eq!(sec.byte_range.start, cursor, "sections must be contiguous");
+            assert!(sec.byte_range.end > sec.byte_range.start);
+            assert!(spliced.text.is_char_boundary(sec.byte_range.start));
+            assert!(spliced.text.is_char_boundary(sec.byte_range.end));
+            if &spliced.text[sec.byte_range.clone()] == "かな" {
+                saw_preedit = true;
+                assert_eq!(sec.format.color, palette.editor_text);
+            }
+            cursor = sec.byte_range.end;
+        }
+        assert_eq!(cursor, spliced.text.len());
+        assert!(saw_preedit);
+    }
+
+    // Verify prefix and shifted suffix keep their original colors and backgrounds.
+    let mid = splice_preedit_into_layout_job(orig, 7, "かな", &font_id, palette.editor_text);
+    let sec_colors: Vec<(&str, Color32, Color32)> = mid
+        .sections
+        .iter()
+        .map(|s| (&mid.text[s.byte_range.clone()], s.format.color, s.format.background))
+        .collect();
+    assert_eq!(
+        sec_colors,
+        vec![
+            ("alpha ", Color32::RED, Color32::TRANSPARENT),
+            ("日", Color32::GREEN, Color32::YELLOW),
+            ("かな", palette.editor_text, Color32::TRANSPARENT),
+            ("本", Color32::GREEN, Color32::YELLOW),
+            (" beta", Color32::BLUE, Color32::YELLOW),
+        ]
+    );
+
+    // Splicing into an empty line produces a single valid preedit section with single-row layout.
+    let empty_job = egui::text::LayoutJob::default();
+    let spliced_empty =
+        splice_preedit_into_layout_job(&empty_job, 0, "にほん", &font_id, palette.editor_text);
+    assert_eq!(spliced_empty.text, "にほん");
+    assert!(!spliced_empty.break_on_newline);
+    assert_eq!(spliced_empty.sections.len(), 1);
+    assert_eq!(spliced_empty.sections[0].byte_range, 0.."にほん".len());
+
+    // Rendering preedit over a wrapped tabbed line with whitespace and both selection directions
+    // succeeds cleanly and keeps IMEOutput anchored to the preedit span.
+    let ctx = egui::Context::default();
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("wrap_ime".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(
+        TextBuffer::from_str_content("\talpha beta gamma delta\n"),
+        None,
+        &mappings,
+    );
+    let wrap_opts = EditorViewOptions {
+        wrap_lines: true,
+        wrap_width: 12,
+        tab_width: 4,
+        show_whitespace: true,
+        ..EditorViewOptions::default()
+    };
+    let run_wrap = |pane: &mut EditorPane, events: Vec<Event>, request_focus: bool| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = pane.show(
+                        ui,
+                        Id::new("wrap_ime_pane"),
+                        &font_id,
+                        0,
+                        wrap_opts,
+                        &palette,
+                        ui.available_rect_before_wrap(),
+                        request_focus,
+                        true,
+                        EditorContextMenuState::default(),
+                        |_| RowDecoration::default(),
+                    );
+                });
+            },
+        )
+        .platform_output
+        .ime
+    };
+    let _ = run_wrap(&mut pane, vec![], true);
+    let _ = run_wrap(&mut pane, vec![], false);
+    // Selection with cursor == sel_start (right-to-left) and cursor == sel_end (left-to-right).
+    for (anchor, cursor) in [
+        (Pos { line: 0, col: 10 }, Pos { line: 0, col: 3 }),
+        (Pos { line: 0, col: 1 }, Pos { line: 0, col: 5 }),
+    ] {
+        pane.anchor = Some(anchor);
+        pane.cursor = cursor;
+        let ime = run_wrap(
+            &mut pane,
+            vec![Event::Ime(egui::ImeEvent::Preedit("日本語".into()))],
+            false,
+        )
+        .expect("wrapped tabbed pane with selection must emit IMEOutput during preedit");
+        assert_eq!(ime.rect, ime.cursor_rect);
+        assert!(ime.rect.width() > 10.0);
+    }
 }
 
 #[test]

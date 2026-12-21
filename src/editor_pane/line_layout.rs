@@ -500,6 +500,93 @@ fn build_segment_layout_job(
     job
 }
 
+/// Returns a copy of `orig` with `preedit` spliced at character column `col_in_seg`
+/// so inline IME composition shifts trailing characters right without mutating the buffer.
+pub(super) fn splice_preedit_into_layout_job(
+    orig: &LayoutJob,
+    col_in_seg: usize,
+    preedit: &str,
+    font_id: &FontId,
+    text_color: Color32,
+) -> LayoutJob {
+    if preedit.is_empty() {
+        return orig.clone();
+    }
+    let split_byte = orig
+        .text
+        .char_indices()
+        .nth(col_in_seg)
+        .map_or(orig.text.len(), |(byte_idx, _)| byte_idx);
+    let preedit_len = preedit.len();
+
+    let mut text = String::with_capacity(orig.text.len() + preedit_len);
+    text.push_str(&orig.text[..split_byte]);
+    text.push_str(preedit);
+    text.push_str(&orig.text[split_byte..]);
+
+    let mut sections = Vec::with_capacity(orig.sections.len() + 2);
+    let mut preedit_inserted = false;
+    let push_preedit = |sections: &mut Vec<egui::text::LayoutSection>| {
+        sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: split_byte..(split_byte + preedit_len),
+            format: TextFormat {
+                font_id: font_id.clone(),
+                color: text_color,
+                background: Color32::TRANSPARENT,
+                ..Default::default()
+            },
+        });
+    };
+
+    for sec in &orig.sections {
+        if sec.byte_range.end <= split_byte {
+            sections.push(sec.clone());
+        } else if sec.byte_range.start >= split_byte {
+            if !preedit_inserted {
+                push_preedit(&mut sections);
+                preedit_inserted = true;
+            }
+            sections.push(egui::text::LayoutSection {
+                leading_space: sec.leading_space,
+                byte_range: (sec.byte_range.start + preedit_len)
+                    ..(sec.byte_range.end + preedit_len),
+                format: sec.format.clone(),
+            });
+        } else {
+            sections.push(egui::text::LayoutSection {
+                leading_space: sec.leading_space,
+                byte_range: sec.byte_range.start..split_byte,
+                format: sec.format.clone(),
+            });
+            if !preedit_inserted {
+                push_preedit(&mut sections);
+                preedit_inserted = true;
+            }
+            sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: (split_byte + preedit_len)..(sec.byte_range.end + preedit_len),
+                format: sec.format.clone(),
+            });
+        }
+    }
+    if !preedit_inserted {
+        push_preedit(&mut sections);
+    }
+
+    LayoutJob {
+        text,
+        sections,
+        wrap: orig.wrap.clone(),
+        first_row_min_height: orig.first_row_min_height,
+        // Keep the spliced segment strictly on a single visual row even if raw input contains newlines.
+        break_on_newline: false,
+        halign: orig.halign,
+        justify: orig.justify,
+        round_output_to_gui: orig.round_output_to_gui,
+    }
+}
+
 pub(super) fn hash_row_decoration(inline: &[(Range<usize>, Color32)], search: Option<&Range<usize>>) -> u64 {
     let mut hasher = DefaultHasher::new();
     for (r, color) in inline {

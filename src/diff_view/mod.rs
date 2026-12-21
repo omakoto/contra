@@ -451,6 +451,10 @@ impl FileDiffTab {
         self.panes.iter().any(|p| p.buf.is_dirty())
     }
 
+    pub fn has_active_ime_preedit(&self) -> bool {
+        self.panes.iter().any(EditorPane::has_ime_preedit)
+    }
+
     pub fn has_modal_open(&self) -> bool {
         self.pending_modal.is_some()
     }
@@ -1479,7 +1483,12 @@ impl FileDiffTab {
         external_editor: &ExternalEditorConfig,
         popup_was_open: bool,
     ) {
-        if !ui.is_enabled() || popup_was_open || ui.ctx().memory(|m| m.any_popup_open()) {
+        if !ui.is_enabled()
+            || popup_was_open
+            || ui.ctx().memory(|m| m.any_popup_open())
+            || self.has_active_ime_preedit()
+            || crate::editor_pane::ctx_has_ime_activity(ui.ctx())
+        {
             return;
         }
         if !self.bar_input_focused() {
@@ -2061,8 +2070,11 @@ impl FileDiffTab {
         if self.ui_toolbar_open {
             self.show_ui_toolbar(ui, appearance, palette);
         }
-        let bar_shortcuts =
-            shortcuts_enabled && !popup_was_open && !ui.ctx().memory(|m| m.any_popup_open());
+        let bar_shortcuts = shortcuts_enabled
+            && !popup_was_open
+            && !self.has_active_ime_preedit()
+            && !crate::editor_pane::ctx_has_ime_activity(ui.ctx())
+            && !ui.ctx().memory(|m| m.any_popup_open());
         if self.goto_open {
             self.show_goto_line_bar(ui, palette, bar_shortcuts);
         } else {

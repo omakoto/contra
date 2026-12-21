@@ -3422,3 +3422,93 @@ fn alt_drag_two_frame_unfocused_press_cancellations_and_expiration() {
     );
     assert!(!AltDragHarness::root_cmds(&expired_focus).contains(&egui::ViewportCommand::StartDrag));
 }
+
+#[test]
+fn ime_preedit_blocks_app_window_and_zoom_shortcuts() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.txt");
+    let right_path = dir.path().join("right.txt");
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![left_path, right_path],
+            labels: Vec::new(),
+            output: None,
+        },
+        LoadedSettings {
+            settings: Settings::default(),
+            load_failed: false,
+        },
+        1.0,
+    );
+    let run_frame = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.update_ui(ctx);
+        });
+    };
+    let key = |k: Key, mods: Modifiers| egui::Event::Key {
+        key: k,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: mods,
+    };
+
+    for _ in 0..3 {
+        run_frame(&ctx, &mut app, vec![]);
+    }
+    let initial_tabs = app.tabs.len();
+    let initial_zoom = app.settings.ui_zoom;
+
+    // Even on the first preedit frame, Ctrl+N (New Tab) and Ctrl+Plus (Zoom In) must yield.
+    run_frame(
+        &ctx,
+        &mut app,
+        vec![
+            key(Key::N, Modifiers::COMMAND),
+            key(Key::Plus, Modifiers::COMMAND),
+            egui::Event::Ime(egui::ImeEvent::Preedit("にほん".into())),
+        ],
+    );
+    assert!(app.has_active_ime_preedit());
+    assert_eq!(app.tabs.len(), initial_tabs);
+    assert_eq!(app.settings.ui_zoom, initial_zoom);
+
+    // Subsequent frames with active preedit continue to suppress window and zoom shortcuts.
+    run_frame(
+        &ctx,
+        &mut app,
+        vec![
+            key(Key::N, Modifiers::COMMAND),
+            key(Key::Equals, Modifiers::COMMAND),
+        ],
+    );
+    assert_eq!(app.tabs.len(), initial_tabs);
+    assert_eq!(app.settings.ui_zoom, initial_zoom);
+
+    // Commit ends preedit while still suppressing shortcuts on the commit frame.
+    run_frame(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("日本".into())),
+            key(Key::N, Modifiers::COMMAND),
+        ],
+    );
+    assert!(!app.has_active_ime_preedit());
+    assert_eq!(app.tabs.len(), initial_tabs);
+
+    // Next frame (no preedit) restores window shortcuts normally.
+    run_frame(&ctx, &mut app, vec![key(Key::N, Modifiers::COMMAND)]);
+    assert_eq!(app.tabs.len(), initial_tabs + 1);
+}

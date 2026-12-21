@@ -370,7 +370,13 @@ impl AmendModalState {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) -> AmendShortcuts {
         let popup_open =
             self.editor_context_menu_open || ctx.memory(|m| m.any_popup_open());
-        if popup_open || self.confirm_discard {
+        // Yield modal shortcuts (Escape, Ctrl+Z, Ctrl+Enter, Alt+E) while an IME composition
+        // is active so cancelling or editing preedit does not dismiss the modal or mutate history.
+        if popup_open
+            || self.confirm_discard
+            || self.editor.has_ime_preedit()
+            || crate::editor_pane::ctx_has_ime_activity(ctx)
+        {
             return AmendShortcuts::default();
         }
         let cancel = ctx.input_mut(crate::escape_shortcut_pressed);

@@ -21,7 +21,8 @@ mod wrap_layout;
 mod tests;
 
 use line_layout::{
-    build_line_layout_jobs_for_row, hash_row_decoration, seg_col_to_x, CacheEpoch, CachedLine,
+    build_line_layout_jobs_for_row, hash_row_decoration, seg_col_to_x,
+    splice_preedit_into_layout_job, CacheEpoch, CachedLine,
 };
 use wrap_layout::{
     line_raw_to_vis_col, line_vis_to_raw_col, line_visual_len, tab_advance, vis_col_to_segment,
@@ -113,6 +114,24 @@ pub fn pane_width_for_wrap_cols(
 
 pub fn editor_row_height(ui: &Ui, font_id: &FontId) -> f32 {
     ui.fonts(|f| (f.row_height(font_id) + ROW_PAD_Y).ceil().max(12.0))
+}
+
+/// Removes control characters from transient IME preedit strings so inline
+/// composition always renders cleanly on a single visual row.
+fn sanitize_ime_preedit(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Returns `true` when the current frame carries a non-empty IME preedit or commit
+/// event, so pre-render shortcut handlers yield even on the first composition frame.
+pub fn ctx_has_ime_activity(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|event| match event {
+            Event::Ime(egui::ImeEvent::Preedit(text)) => text.chars().any(|c| !c.is_control()),
+            Event::Ime(egui::ImeEvent::Commit(_)) => true,
+            _ => false,
+        })
+    })
 }
 
 /// Drains all `Ctrl+Z` (undo) and `Ctrl+Shift+Z`/`Ctrl+Y` (redo) key presses in
@@ -280,6 +299,10 @@ impl EditorPane {
             ime_preedit: None,
             search_match: None,
         }
+    }
+
+    pub fn has_ime_preedit(&self) -> bool {
+        self.ime_preedit.is_some()
     }
 
     #[cfg(test)]
@@ -885,6 +908,10 @@ impl EditorPane {
             let mut pasted = false;
             if out.focused && ui.is_enabled() && keyboard_enabled && !popup_open {
                 if !gained_focus_now || pointer_activated {
+                    let view_h = viewport.height().max(row_height);
+                    pasted = self.handle_keyboard(ui, row_height, view_h, cur_scroll_y, view_opts, &mut out);
+                    // Keep Escape locked to the editor while an IME preedit is active so
+                    // cancelling composition does not surrender keyboard focus from the pane.
                     ui.memory_mut(|m| {
                         m.set_focus_lock_filter(
                             id,
@@ -892,12 +919,10 @@ impl EditorPane {
                                 tab: self.is_editable(),
                                 horizontal_arrows: true,
                                 vertical_arrows: true,
-                                escape: false,
+                                escape: self.ime_preedit.is_some(),
                             },
                         );
                     });
-                    let view_h = viewport.height().max(row_height);
-                    pasted = self.handle_keyboard(ui, row_height, view_h, cur_scroll_y, view_opts, &mut out);
                 } else if self.pending_paste_frames > 0 && self.is_editable() {
                     // Process a context-menu paste even if focus returned to the pane on this frame.
                     pasted = self.consume_paste_events(ui, &mut out);
@@ -955,7 +980,7 @@ impl EditorPane {
 
             let painter = ui.painter_at(clip_rect);
             painter.rect_filled(clip_rect, 0.0, palette.editor_bg);
-            let caret_rect = self.paint_visible_rows(
+            let ime_anchor_rect = self.paint_visible_rows(
                 ui,
                 &painter,
                 clip_rect,
@@ -971,24 +996,33 @@ impl EditorPane {
                 out.focused,
             );
             if ime_active {
-                let cursor_rect = caret_rect
-                    .unwrap_or_else(|| {
-                        Rect::from_min_size(clip_rect.left_top(), vec2(1.5, row_height))
-                    })
+                let fallback_rect = Rect::from_min_size(
+                    clip_rect.left_top(),
+                    vec2(
+                        1.5_f32.min(clip_rect.width().max(1.0)),
+                        row_height.min(clip_rect.height().max(1.0)),
+                    ),
+                );
+                let cursor_rect = ime_anchor_rect
+                    .unwrap_or(fallback_rect)
                     .intersect(clip_rect);
                 let cursor_rect = if cursor_rect.is_positive() {
                     cursor_rect
                 } else {
-                    Rect::from_min_size(clip_rect.left_top(), vec2(1.5, row_height))
+                    fallback_rect
                 };
                 let to_global = ui
                     .ctx()
                     .layer_transform_to_global(ui.layer_id())
                     .unwrap_or_default();
+                let global_cursor = to_global * cursor_rect;
+                // `egui-winit` passes `IMEOutput::rect` to `winit::Window::set_ime_cursor_area`,
+                // while web/other backends read `cursor_rect`; publish the clamped caret/preedit
+                // bounds in both so the IME candidate window tracks the active edit spot.
                 ui.ctx().output_mut(|o| {
                     o.ime = Some(egui::output::IMEOutput {
-                        rect: to_global * clip_rect,
-                        cursor_rect: to_global * cursor_rect,
+                        rect: global_cursor,
+                        cursor_rect: global_cursor,
                     });
                 });
             }
@@ -1249,7 +1283,7 @@ impl EditorPane {
         let wrap_width = view_opts.active_wrap_width();
         let selection = self.selection();
         let line_count = self.buf.editor_line_count();
-        let mut caret_rect = None;
+        let mut ime_anchor_rect = None;
         for vis_row in visible_vis {
             let (row, seg_idx) = self.wrap_layout.visual_row_to_line(vis_row, line_count);
             if row >= line_count {
@@ -1285,85 +1319,169 @@ impl EditorPane {
                 let seg_end_vis = wrap_width.map_or(entry.vis_len, |w| ((seg_idx + 1) * w).min(entry.vis_len));
                 let is_last_seg = wrap_width.is_none_or(|w| seg_idx + 1 >= entry.vis_len.max(1).div_ceil(w));
 
-                if let Some((sel_start, sel_end)) = selection {
-                    if row >= sel_start.line && row <= sel_end.line {
-                        let start_col = if row == sel_start.line { sel_start.col } else { 0 };
-                        let end_col = if row == sel_end.line {
-                            sel_end.col
-                        } else {
-                            self.buf.line_len_chars(row)
-                        };
-                        let start_vis = entry.raw_to_vis(start_col);
-                        let end_vis = entry.raw_to_vis(end_col);
-                        let seg_sel_start = start_vis.max(seg_start_vis).min(seg_end_vis);
-                        let seg_sel_end = end_vis.max(seg_start_vis).min(seg_end_vis);
-                        let has_seg_selection = seg_sel_end > seg_sel_start
-                            || (row < sel_end.line && is_last_seg && start_vis <= seg_end_vis);
-                        if has_seg_selection {
-                            let x0 = text_pos.x + seg_col_to_x(galley, seg_sel_start - seg_start_vis);
-                            let mut x1 = text_pos.x + seg_col_to_x(galley, seg_sel_end - seg_start_vis);
-                            if row < sel_end.line && is_last_seg {
-                                x1 = (x1 + 8.0).max(x0 + 8.0);
-                            }
-                            if x1 > x0 {
-                                let sel_rect =
-                                    Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + row_height));
-                                painter.rect_filled(sel_rect, 0.0, palette.selection_bg);
-                            }
-                        }
-                    }
-                }
-                painter.galley(text_pos, Arc::clone(galley), palette.editor_text);
-
-                if focused && self.cursor.line == row {
+                let cursor_col_in_seg = (focused && self.cursor.line == row).then(|| {
                     let cursor_vis = entry.raw_to_vis(self.cursor.col);
-                    let (cur_seg, col_in_seg) = vis_col_to_segment(cursor_vis, entry.vis_len, wrap_width);
-                    if cur_seg == seg_idx {
+                    vis_col_to_segment(cursor_vis, entry.vis_len, wrap_width)
+                })
+                .and_then(|(cur_seg, col_in_seg)| (cur_seg == seg_idx).then_some(col_in_seg));
+
+                // Splice active IME preedit into a transient layout of the cursor's segment so
+                // trailing characters shift right cleanly without mutating the underlying buffer.
+                let preedit_layout = cursor_col_in_seg.and_then(|col_in_seg| {
+                    let preedit = self.is_editable().then_some(self.ime_preedit.as_deref())??;
+                    let spliced_job = splice_preedit_into_layout_job(
+                        &galley.job,
+                        col_in_seg,
+                        preedit,
+                        font_id,
+                        palette.editor_text,
+                    );
+                    let spliced_galley = ui.fonts(|f| f.layout_job(spliced_job));
+                    Some((col_in_seg, preedit.chars().count(), spliced_galley))
+                });
+                let paint_galley: Arc<egui::Galley> = match &preedit_layout {
+                    Some((_, _, spliced)) => Arc::clone(spliced),
+                    None => Arc::clone(galley),
+                };
+                let preedit_shift = preedit_layout.as_ref().map(|&(col, len, _)| (col, len));
+
+                if let Some((sel_start, sel_end)) = selection {
+                    self.paint_segment_selection(
+                        painter,
+                        &paint_galley,
+                        entry,
+                        row,
+                        seg_start_vis,
+                        seg_end_vis,
+                        is_last_seg,
+                        sel_start,
+                        sel_end,
+                        preedit_shift,
+                        text_pos.x,
+                        y,
+                        row_height,
+                        palette.selection_bg,
+                    );
+                }
+
+                if let Some((col_in_seg, preedit_chars, spliced_galley)) = &preedit_layout {
+                    ime_anchor_rect = Some(Self::paint_row_with_preedit(
+                        painter,
+                        text_pos,
+                        y,
+                        row_height,
+                        *col_in_seg,
+                        *preedit_chars,
+                        spliced_galley,
+                        palette,
+                    ));
+                } else {
+                    painter.galley(text_pos, paint_galley, palette.editor_text);
+                    if let Some(col_in_seg) = cursor_col_in_seg {
                         let cx = text_pos.x + seg_col_to_x(galley, col_in_seg);
-                        let caret_x = if self.is_editable() {
-                            if let Some(preedit) = &self.ime_preedit {
-                                let preedit_galley = ui.fonts(|f| {
-                                    f.layout_no_wrap(
-                                        preedit.clone(),
-                                        font_id.clone(),
-                                        palette.editor_text,
-                                    )
-                                });
-                                let preedit_w = preedit_galley.size().x.max(2.0);
-                                let bg_rect = Rect::from_min_size(
-                                    Pos2::new(cx, y),
-                                    vec2(preedit_w, row_height),
-                                );
-                                painter.rect_filled(bg_rect, 0.0, palette.editor_bg);
-                                painter.rect_filled(bg_rect, 0.0, palette.selection_bg);
-                                painter.galley(
-                                    Pos2::new(cx, y + ROW_PAD_Y * 0.5),
-                                    preedit_galley,
-                                    palette.editor_text,
-                                );
-                                painter.line_segment(
-                                    [
-                                        Pos2::new(cx, y + row_height - 1.5),
-                                        Pos2::new(cx + preedit_w, y + row_height - 1.5),
-                                    ],
-                                    Stroke::new(1.0_f32, palette.cursor),
-                                );
-                                cx + preedit_w
-                            } else {
-                                cx
-                            }
-                        } else {
-                            cx
-                        };
-                        let rect =
-                            Rect::from_min_size(Pos2::new(caret_x, y + 1.0), vec2(1.5, row_height - 2.0));
-                        painter.rect_filled(rect, 0.0, palette.cursor);
-                        caret_rect = Some(rect);
+                        let caret_rect = Rect::from_min_size(
+                            Pos2::new(cx, y + 1.0),
+                            vec2(1.5, row_height - 2.0),
+                        );
+                        painter.rect_filled(caret_rect, 0.0, palette.cursor);
+                        ime_anchor_rect =
+                            Some(Rect::from_min_size(Pos2::new(cx, y), vec2(1.5, row_height)));
                     }
                 }
             }
         }
-        caret_rect
+        ime_anchor_rect
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_row_with_preedit(
+        painter: &egui::Painter,
+        text_pos: Pos2,
+        y: f32,
+        row_height: f32,
+        col_in_seg: usize,
+        preedit_chars: usize,
+        spliced_galley: &Arc<egui::Galley>,
+        palette: &Palette,
+    ) -> Rect {
+        let cx = text_pos.x + seg_col_to_x(spliced_galley, col_in_seg);
+        let preedit_end_x = (text_pos.x
+            + seg_col_to_x(spliced_galley, col_in_seg + preedit_chars))
+        .max(cx + 2.0);
+        let preedit_w = preedit_end_x - cx;
+        let preedit_rect = Rect::from_min_size(Pos2::new(cx, y), vec2(preedit_w, row_height));
+        painter.rect_filled(preedit_rect, 0.0, palette.selection_bg);
+        painter.galley(text_pos, Arc::clone(spliced_galley), palette.editor_text);
+        painter.line_segment(
+            [
+                Pos2::new(cx, y + row_height - 1.5),
+                Pos2::new(preedit_end_x, y + row_height - 1.5),
+            ],
+            Stroke::new(1.0_f32, palette.cursor),
+        );
+        let caret_rect = Rect::from_min_size(
+            Pos2::new(preedit_end_x, y + 1.0),
+            vec2(1.5, row_height - 2.0),
+        );
+        painter.rect_filled(caret_rect, 0.0, palette.cursor);
+        // Anchor IME output to the full preedit span starting at `cx` so the candidate
+        // window stays horizontally stable during composition and avoids occluding it.
+        preedit_rect
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_segment_selection(
+        &self,
+        painter: &egui::Painter,
+        galley: &egui::Galley,
+        entry: &CachedLine,
+        row: usize,
+        seg_start_vis: usize,
+        seg_end_vis: usize,
+        is_last_seg: bool,
+        sel_start: Pos,
+        sel_end: Pos,
+        preedit_shift: Option<(usize, usize)>,
+        text_x: f32,
+        y: f32,
+        row_height: f32,
+        selection_bg: Color32,
+    ) {
+        if row < sel_start.line || row > sel_end.line {
+            return;
+        }
+        let start_col = if row == sel_start.line { sel_start.col } else { 0 };
+        let end_col = if row == sel_end.line {
+            sel_end.col
+        } else {
+            self.buf.line_len_chars(row)
+        };
+        let start_vis = entry.raw_to_vis(start_col);
+        let end_vis = entry.raw_to_vis(end_col);
+        let seg_sel_start = start_vis.max(seg_start_vis).min(seg_end_vis);
+        let seg_sel_end = end_vis.max(seg_start_vis).min(seg_end_vis);
+        let has_seg_selection = seg_sel_end > seg_sel_start
+            || (row < sel_end.line && is_last_seg && start_vis <= seg_end_vis);
+        if !has_seg_selection {
+            return;
+        }
+        let mut c0 = seg_sel_start - seg_start_vis;
+        let mut c1 = seg_sel_end - seg_start_vis;
+        if let Some((preedit_col, preedit_chars)) = preedit_shift {
+            if c0 >= preedit_col {
+                c0 += preedit_chars;
+                c1 += preedit_chars;
+            }
+        }
+        let x0 = text_x + seg_col_to_x(galley, c0);
+        let mut x1 = text_x + seg_col_to_x(galley, c1);
+        if row < sel_end.line && is_last_seg {
+            x1 = (x1 + 8.0).max(x0 + 8.0);
+        }
+        if x1 > x0 {
+            let sel_rect = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + row_height));
+            painter.rect_filled(sel_rect, 0.0, selection_bg);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1669,11 +1787,46 @@ impl EditorPane {
         view_opts: EditorViewOptions,
         out: &mut PaneRenderOutput,
     ) -> bool {
+        let had_preedit = self.ime_preedit.is_some();
+        let (frame_has_preedit, frame_has_commit, frame_has_any_ime) = ui.input(|i| {
+            let mut has_preedit = false;
+            let mut has_commit = false;
+            let mut has_any = false;
+            for event in &i.events {
+                match event {
+                    Event::Ime(egui::ImeEvent::Preedit(text)) => {
+                        has_any = true;
+                        if text.chars().any(|c| !c.is_control()) {
+                            has_preedit = true;
+                        }
+                    }
+                    Event::Ime(egui::ImeEvent::Commit(_)) => {
+                        has_any = true;
+                        has_commit = true;
+                    }
+                    Event::Ime(egui::ImeEvent::Disabled) => {
+                        has_any = true;
+                    }
+                    _ => {}
+                }
+            }
+            (has_preedit, has_commit, has_any)
+        });
+        // Suppress editing/navigation keys and companion text on any frame carrying active IME
+        // composition, commit, or cancel events so leaked backend keystrokes cannot mutate the
+        // buffer or move the cursor underneath the IME. Plain `Event::Text` on frames without IME
+        // events still clears a stale preedit and inserts normally.
+        let suppress_ime_keys =
+            self.is_editable() && (had_preedit || frame_has_preedit || frame_has_commit);
+        let suppress_ime_text = self.is_editable()
+            && (frame_has_preedit || frame_has_commit || (had_preedit && frame_has_any_ime));
+
         // Consume Alt+W before reading raw events so any companion Event::Text("w")
         // emitted by the platform is stripped instead of replacing the selected word.
-        if ui
-            .input_mut(|i| crate::consume_exact_binding(i, &[(Modifiers::ALT, Key::W, ())]))
-            .is_some()
+        if !suppress_ime_keys
+            && ui
+                .input_mut(|i| crate::consume_exact_binding(i, &[(Modifiers::ALT, Key::W, ())]))
+                .is_some()
         {
             self.select_current_word();
         }
@@ -1683,6 +1836,9 @@ impl EditorPane {
         for event in events {
             match event {
                 Event::Text(text) if self.is_editable() => {
+                    if suppress_ime_text {
+                        continue;
+                    }
                     self.ime_preedit = None;
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
@@ -1699,9 +1855,10 @@ impl EditorPane {
                     }
                 }
                 Event::Ime(egui::ImeEvent::Preedit(text)) if self.is_editable() => {
-                    if !text.is_empty() {
+                    let clean = sanitize_ime_preedit(&text);
+                    if !clean.is_empty() {
                         self.pending_scroll_to_cursor = true;
-                        self.ime_preedit = Some(text);
+                        self.ime_preedit = Some(clean);
                     } else {
                         self.ime_preedit = None;
                     }
@@ -1741,7 +1898,7 @@ impl EditorPane {
                     pressed: true,
                     modifiers,
                     ..
-                } => self.handle_key_press(
+                } if !suppress_ime_keys => self.handle_key_press(
                     key,
                     modifiers,
                     row_height,

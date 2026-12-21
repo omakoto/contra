@@ -201,6 +201,12 @@ impl GitLogTab {
                 .is_some_and(|(_, modal)| modal.editor.buf.is_dirty())
     }
 
+    pub fn has_active_ime_preedit(&self) -> bool {
+        self.amend_modal
+            .as_ref()
+            .is_some_and(|modal| modal.editor.has_ime_preedit())
+    }
+
     /// Forces an immediate reload check if an Amend Commit Message draft is open
     /// in an external editor, so unsaved-close checks reflect just-saved edits.
     pub fn sync_external_amend_file(&mut self) {

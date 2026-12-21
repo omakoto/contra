@@ -1365,3 +1365,102 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
         .as_deref()
         .is_some_and(|m| m.contains("merge commits")));
 }
+
+#[test]
+fn amend_modal_ime_preedit_blocks_escape_undo_and_apply_shortcuts() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let palette = Palette::dark();
+    let editor_cfg = AmendEditorConfig {
+        font_size: 13.0,
+        font_generation: 0,
+        view_opts: EditorViewOptions::default(),
+        wrap_to_window: true,
+    };
+    let ext_cfg = noop_external_editor();
+    let mut tab = GitLogTab::new(&ctx, 1, dir.path().to_path_buf(), None);
+    tab.load_handle = None;
+    tab.amend_modal = Some(AmendModalState::new(sample_commit(), "Initial", ThemeId::Dark));
+
+    let run = |tab: &mut GitLogTab, events: Vec<egui::Event>| {
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+            },
+        );
+    };
+    let key = |k: Key, mods: Modifiers| egui::Event::Key {
+        key: k,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: mods,
+    };
+
+    // Settle focus on EditorPane and make a dirty edit.
+    for _ in 0..3 {
+        run(&mut tab, vec![]);
+    }
+    run(&mut tab, vec![egui::Event::Text(" edit".into())]);
+    assert!(tab.amend_modal.as_ref().unwrap().editor.buf.is_dirty());
+    assert_eq!(
+        tab.amend_modal.as_ref().unwrap().editor.buf.rope().to_string(),
+        " editInitial"
+    );
+
+    // Start IME preedit.
+    run(
+        &mut tab,
+        vec![egui::Event::Ime(egui::ImeEvent::Preedit("にほん".into()))],
+    );
+    assert!(tab.has_active_ime_preedit());
+
+    // Ctrl+Z and Ctrl+Enter must be suppressed while IME preedit is active.
+    run(&mut tab, vec![key(Key::Z, Modifiers::COMMAND)]);
+    assert_eq!(
+        tab.amend_modal.as_ref().unwrap().editor.buf.rope().to_string(),
+        " editInitial",
+        "Ctrl+Z must not undo while IME preedit is active"
+    );
+    assert!(tab.has_active_ime_preedit());
+
+    run(&mut tab, vec![key(Key::Enter, Modifiers::COMMAND)]);
+    assert!(
+        tab.amend_modal.is_some() && tab.mutation_modal.is_none(),
+        "Ctrl+Enter must not apply while IME preedit is active"
+    );
+
+    // Cancelling IME composition with Escape + Disabled must keep the Amend modal open
+    // without triggering the Discard confirmation dialog and keep editor focus intact.
+    run(
+        &mut tab,
+        vec![
+            key(Key::Escape, Modifiers::NONE),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+        ],
+    );
+    let modal = tab
+        .amend_modal
+        .as_ref()
+        .expect("Escape during IME preedit must not dismiss Amend modal");
+    assert!(
+        !modal.confirm_discard,
+        "Escape during IME preedit must not open Discard confirmation dialog"
+    );
+    assert!(!modal.editor.has_ime_preedit());
+    assert!(
+        ctx.memory(|m| m.focused().is_some()),
+        "EditorPane must retain keyboard focus after cancelling IME preedit with Escape"
+    );
+
+    // Pressing Escape again once preedit has cleared triggers Discard confirmation normally.
+    run(&mut tab, vec![key(Key::Escape, Modifiers::NONE)]);
+    assert!(
+        tab.amend_modal.as_ref().unwrap().confirm_discard,
+        "Escape after preedit ends should prompt Discard confirmation on dirty draft"
+    );
+}
