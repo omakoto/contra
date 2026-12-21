@@ -14,11 +14,12 @@ pub(super) struct RowPaintState {
     pub(super) is_selected: bool,
     pub(super) is_base: bool,
     pub(super) edit_state: Option<CommitEditActionState>,
+    pub(super) open_context_menu: bool,
 }
 
 pub(super) struct RowPaintOutcome {
     pub(super) trigger: Option<RowTrigger>,
-    pub(super) menu_status: crate::tree_list::RowMenuStatus,
+    pub(super) menu_outcome: crate::context_menu::ContextMenuOutcome,
 }
 
 fn row_widget_id(ui: &Ui, row: &GitLogRow) -> egui::Id {
@@ -330,6 +331,7 @@ pub(super) fn paint_log_row(
         is_selected,
         is_base,
         edit_state,
+        open_context_menu,
     } = state;
     let job = build_row_layout_job(row, is_base, palette, metrics);
     let galley = ui.painter().layout_job(job);
@@ -370,56 +372,47 @@ pub(super) fn paint_log_row(
         None
     };
 
-    let menu_status = if let Some(edit_state) = edit_state {
-        crate::tree_list::show_row_context_menu(ui, &resp, |ui| {
-            if ui.button("Open Diff (Enter)").clicked() {
+    let menu_outcome = if let Some(edit_state) = edit_state {
+        let open_at = open_context_menu.then(|| crate::context_menu::row_menu_anchor(ui, rect, 24.0));
+        crate::context_menu::show_context_menu(ui, &resp, open_at, |menu| {
+            if menu.button("Open Diff (Enter)") {
                 trig = Some(RowTrigger::Activate(idx));
-                ui.close_menu();
             }
-            if ui.button("Toggle Base Commit (Tab)").clicked() {
+            if menu.button("Toggle Base Commit (Tab)") {
                 trig = Some(RowTrigger::ToggleBase(idx));
-                ui.close_menu();
             }
-            ui.separator();
-            if ui.button("Copy Commit Hash").clicked() {
+            menu.separator();
+            if menu.button("Copy Commit Hash") {
                 trig = Some(RowTrigger::CopyCommitHash(idx));
-                ui.close_menu();
             }
-            if ui.button("Copy Short Hash").clicked() {
+            if menu.button("Copy Short Hash") {
                 trig = Some(RowTrigger::CopyShortHash(idx));
-                ui.close_menu();
             }
-            ui.separator();
-            let mut inject_resp = ui.add_enabled(
+            menu.separator();
+            if menu.add_button(
                 edit_state.can_inject,
                 egui::Button::new("Inject Local Changes... (Ctrl+K)"),
-            );
-            if let Some(tip) = edit_state.inject_disabled_tip {
-                inject_resp = inject_resp.on_disabled_hover_text(tip);
-            }
-            if inject_resp.clicked() {
+                None,
+                edit_state.inject_disabled_tip,
+            ) {
                 trig = Some(RowTrigger::Inject(idx));
-                ui.close_menu();
             }
-            let mut amend_resp = ui.add_enabled(
+            if menu.add_button(
                 edit_state.can_amend,
                 egui::Button::new("Amend Commit Message... (Ctrl+G)"),
-            );
-            if let Some(tip) = edit_state.amend_disabled_tip {
-                amend_resp = amend_resp.on_disabled_hover_text(tip);
-            }
-            if amend_resp.clicked() {
+                None,
+                edit_state.amend_disabled_tip,
+            ) {
                 trig = Some(RowTrigger::AmendMessage(idx));
-                ui.close_menu();
             }
         })
     } else {
-        crate::tree_list::RowMenuStatus::Closed
+        crate::context_menu::ContextMenuOutcome::Closed
     };
 
     RowPaintOutcome {
         trigger: trig,
-        menu_status,
+        menu_outcome,
     }
 }
 

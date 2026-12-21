@@ -102,6 +102,7 @@ pub struct GitLogTab {
     stashed_amend_modal: Option<(u64, AmendModalState)>,
     repo_changed: bool,
     open_context_menu_id: Option<Id>,
+    pending_keyboard_menu: crate::context_menu::PendingKeyboardMenu,
 }
 
 fn format_tab_title(repo_root: &Path, subdir: Option<&Path>) -> String {
@@ -175,6 +176,7 @@ impl GitLogTab {
             stashed_amend_modal: None,
             repo_changed: false,
             open_context_menu_id: None,
+            pending_keyboard_menu: crate::context_menu::PendingKeyboardMenu::default(),
         }
     }
 
@@ -314,6 +316,7 @@ impl GitLogTab {
         self.preview_rx = None;
         self.inject_prep_rx = None;
         self.pending_scroll_to = None;
+        self.pending_keyboard_menu.clear();
         self.load_handle = Some(spawn_git_log_stream(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
             self.repo_root.clone(),
@@ -356,6 +359,7 @@ impl GitLogTab {
         self.stashed_amend_modal = None;
         self.mutation_modal = None;
         self.repo_changed = true;
+        self.pending_keyboard_menu.clear();
         self.load_handle = Some(spawn_git_log_stream(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
             self.repo_root.clone(),
@@ -369,6 +373,7 @@ impl GitLogTab {
             .selected_row
             .and_then(|i| self.rows.get(i))
             .map(GitLogRow::stable_key);
+        self.pending_keyboard_menu.clear();
     }
 
     pub(crate) fn poll_mutation(&mut self, ctx: &egui::Context) {
@@ -517,6 +522,7 @@ impl GitLogTab {
                     self.rows.splice(0..old_header_count, new_headers);
                     self.header_count = new_header_count;
                     self.submodules = submodules;
+                    self.pending_keyboard_menu.clear();
 
                     // Keep the viewport anchored when header rows are inserted above scrolled content.
                     let delta_rows = new_header_count as isize - old_header_count as isize;
@@ -936,6 +942,12 @@ impl GitLogTab {
     ) -> Option<GitLogOpenDiff> {
         self.poll_background(ui.ctx());
         self.ensure_preview_for_selection(ui.ctx());
+        if ui.is_enabled() && shortcuts_enabled {
+            crate::context_menu::lock_focus_if_open(ui.ctx(), self.open_context_menu_id);
+        } else {
+            self.pending_keyboard_menu.clear();
+            crate::context_menu::clear_open_context_menu(ui.ctx(), &mut self.open_context_menu_id);
+        }
 
         let popup_open =
             ui.ctx().memory(|m| m.any_popup_open()) || self.is_context_menu_open();
@@ -950,7 +962,8 @@ impl GitLogTab {
         self.show_toolbar(ui, palette);
 
         if let Some(err) = &self.error {
-            crate::tree_list::clear_open_context_menu(ui, &mut self.open_context_menu_id);
+            self.pending_keyboard_menu.clear();
+            crate::context_menu::clear_open_context_menu(ui.ctx(), &mut self.open_context_menu_id);
             ui.colored_label(palette.status_error, err);
             return None;
         }
@@ -1199,6 +1212,7 @@ impl GitLogTab {
                     if self.selected_row != prev_sel {
                         self.pending_restore_key = None;
                         self.user_selected = true;
+                        self.pending_keyboard_menu.clear();
                     }
                     self.selected_key = self
                         .selected_row
@@ -1212,6 +1226,7 @@ impl GitLogTab {
                         Escape,
                         Inject,
                         AmendMessage,
+                        OpenContextMenu,
                     }
                     const LOG_BINDINGS: &[(Modifiers, Key, LogKey)] = &[
                         (Modifiers::NONE, Key::Enter, LogKey::Enter),
@@ -1219,6 +1234,7 @@ impl GitLogTab {
                         (Modifiers::NONE, Key::Escape, LogKey::Escape),
                         (Modifiers::COMMAND, Key::K, LogKey::Inject),
                         (Modifiers::COMMAND, Key::G, LogKey::AmendMessage),
+                        (Modifiers::NONE, Key::F10, LogKey::OpenContextMenu),
                     ];
                     if let Some(action) =
                         ui.input_mut(|i| crate::consume_exact_binding(i, LOG_BINDINGS))
@@ -1250,7 +1266,24 @@ impl GitLogTab {
                                     trigger = Some(RowTrigger::AmendMessage(idx));
                                 }
                             }
+                            LogKey::OpenContextMenu => {
+                                if let Some(idx) = self.selected_row {
+                                    if matches!(self.rows.get(idx), Some(GitLogRow::Commit(_))) {
+                                        self.pending_keyboard_menu.request(idx);
+                                    }
+                                }
+                            }
                         }
+                    }
+                }
+
+                self.pending_keyboard_menu
+                    .retain_if(|idx| matches!(self.rows.get(idx), Some(GitLogRow::Commit(_))));
+                if let Some(idx) = self.pending_keyboard_menu.row_idx() {
+                    if let Some(y) =
+                        crate::scroll_row_into_view(idx, self.scroll_y, self.viewport_h, row_stride)
+                    {
+                        scroll_to = Some(y);
                     }
                 }
 
@@ -1260,7 +1293,8 @@ impl GitLogTab {
                 if let Some(y) = scroll_to {
                     scroll = scroll.vertical_scroll_offset(y);
                 }
-                let mut menu_tracker = crate::tree_list::RowMenuFrameTracker::default();
+                let mut menu_tracker = crate::context_menu::RowMenuFrameTracker::default();
+                let mut pending_kb_menu = self.pending_keyboard_menu;
                 let out = scroll.show_rows(ui, row_height, self.rows.len(), |ui, range| {
                     for idx in range {
                         let row = &self.rows[idx];
@@ -1273,6 +1307,7 @@ impl GitLogTab {
                             }
                             _ => None,
                         };
+                        let open_context_menu = pending_kb_menu.take_if_matches(idx);
                         let painted = paint_log_row(
                             ui,
                             idx,
@@ -1281,17 +1316,20 @@ impl GitLogTab {
                                 is_selected,
                                 is_base,
                                 edit_state,
+                                open_context_menu,
                             },
                             palette,
                             metrics,
                         );
-                        menu_tracker.record(painted.menu_status);
+                        menu_tracker.record(painted.menu_outcome);
                         if let Some(row_trig) = painted.trigger {
                             trigger = Some(row_trig);
                         }
                     }
                 });
-                menu_tracker.finish(ui, &mut self.open_context_menu_id);
+                pending_kb_menu.finish_frame(ui.ctx());
+                self.pending_keyboard_menu = pending_kb_menu;
+                menu_tracker.finish(ui.ctx(), &mut self.open_context_menu_id);
                 self.scroll_y = out.state.offset.y;
                 self.viewport_h = out.inner_rect.height().max(row_height);
             });

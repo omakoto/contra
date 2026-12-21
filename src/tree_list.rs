@@ -29,91 +29,6 @@ pub fn allocate_row_with_id(
     (rect, resp)
 }
 
-/// Per-row outcome returned by [`show_row_context_menu`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowMenuStatus {
-    Closed,
-    JustClosed(egui::Id),
-    Open(egui::Id),
-}
-
-/// Aggregates [`RowMenuStatus`] across rendered rows in a frame so stale open
-/// context menus are closed when their owning row is no longer rendered, without
-/// issuing synthetic `ui.interact` calls against rows that were rendered normally.
-#[derive(Default)]
-pub struct RowMenuFrameTracker {
-    status: Option<RowMenuStatus>,
-}
-
-impl RowMenuFrameTracker {
-    pub fn record(&mut self, status: RowMenuStatus) {
-        match status {
-            RowMenuStatus::Closed => {}
-            RowMenuStatus::JustClosed(id) => {
-                if !matches!(self.status, Some(RowMenuStatus::Open(_))) {
-                    self.status = Some(RowMenuStatus::JustClosed(id));
-                }
-            }
-            RowMenuStatus::Open(id) => {
-                self.status = Some(RowMenuStatus::Open(id));
-            }
-        }
-    }
-
-    pub fn finish(self, ui: &Ui, tracked_id: &mut Option<egui::Id>) {
-        match self.status {
-            Some(RowMenuStatus::Open(id)) => {
-                *tracked_id = Some(id);
-            }
-            Some(RowMenuStatus::JustClosed(_)) => {
-                *tracked_id = None;
-            }
-            Some(RowMenuStatus::Closed) | None => {
-                if let Some(stale_id) = tracked_id.take() {
-                    let dummy = ui.interact(egui::Rect::NOTHING, stale_id, egui::Sense::empty());
-                    if dummy.context_menu_opened() {
-                        dummy.context_menu(|ui| ui.close_menu());
-                        ui.ctx().request_repaint();
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Shows a row context menu while `ui` is enabled, closes any open menu when `ui`
-/// becomes disabled (for example while a modal overlays the view), consumes `Escape`
-/// when it dismisses the menu, and reports whether the menu is open or just closed.
-pub fn show_row_context_menu(
-    ui: &Ui,
-    resp: &egui::Response,
-    add_contents: impl FnOnce(&mut Ui),
-) -> RowMenuStatus {
-    let menu_was_open = resp.context_menu_opened();
-    if ui.is_enabled() {
-        resp.context_menu(add_contents);
-    } else if menu_was_open {
-        resp.context_menu(|ui| ui.close_menu());
-        ui.ctx().request_repaint();
-    }
-    let menu_is_open = resp.context_menu_opened();
-    if menu_was_open && !menu_is_open && ui.is_enabled() {
-        let _ = ui.input_mut(crate::escape_shortcut_pressed);
-    }
-    if menu_is_open {
-        RowMenuStatus::Open(resp.id)
-    } else if menu_was_open {
-        RowMenuStatus::JustClosed(resp.id)
-    } else {
-        RowMenuStatus::Closed
-    }
-}
-
-/// Closes any tracked context menu when row rendering is skipped (e.g. error or empty view).
-pub fn clear_open_context_menu(ui: &Ui, tracked_id: &mut Option<egui::Id>) {
-    RowMenuFrameTracker::default().finish(ui, tracked_id);
-}
-
 /// Result of rendering a tree view's toolbar filter text box.
 pub struct FilterInputOutcome {
     pub changed: bool,
@@ -171,6 +86,7 @@ pub struct TreeListState {
     pub viewport_h: f32,
     pub last_row_stride: Option<f32>,
     pub open_context_menu_id: Option<egui::Id>,
+    pub pending_keyboard_menu: crate::context_menu::PendingKeyboardMenu,
 }
 
 impl Default for TreeListState {
@@ -188,6 +104,7 @@ impl TreeListState {
             viewport_h: 400.0,
             last_row_stride: None,
             open_context_menu_id: None,
+            pending_keyboard_menu: crate::context_menu::PendingKeyboardMenu::default(),
         }
     }
 
@@ -198,6 +115,20 @@ impl TreeListState {
     pub fn clear_selection(&mut self) {
         self.selected_row = None;
         self.selected_key = None;
+        self.pending_keyboard_menu.clear();
+    }
+
+    /// Queues a keyboard-triggered (`F10`) context menu for the currently selected
+    /// row and returns any scroll offset needed to bring that row into view.
+    pub fn request_keyboard_context_menu(&mut self, len: usize, row_stride: f32) -> Option<f32> {
+        let idx = self.selected_row.filter(|&i| i < len)?;
+        self.pending_keyboard_menu.request(idx);
+        crate::scroll_row_into_view(idx, self.scroll_y, self.viewport_h, row_stride)
+    }
+
+    pub fn scroll_for_pending_keyboard_menu(&self, row_stride: f32) -> Option<f32> {
+        let idx = self.pending_keyboard_menu.row_idx()?;
+        crate::scroll_row_into_view(idx, self.scroll_y, self.viewport_h, row_stride)
     }
 
     pub fn set_selected_row(
@@ -208,6 +139,7 @@ impl TreeListState {
     ) {
         self.selected_row = row.filter(|&i| i < len);
         self.selected_key = self.selected_row.map(key_of);
+        self.pending_keyboard_menu.clear();
     }
 
     /// Re-resolves `selected_row` from `selected_key` after the flat row list is rebuilt.
@@ -216,6 +148,7 @@ impl TreeListState {
             .selected_key
             .as_ref()
             .and_then(|target| (0..len).find(|&idx| key_matches(idx, target)));
+        self.pending_keyboard_menu.clear();
     }
 
     /// Steps selection forward (`delta >= 0`) or backward (`delta < 0`) across rows
@@ -277,6 +210,7 @@ impl TreeListState {
         );
         if self.selected_row != prev_selected {
             self.selected_key = self.selected_row.map(key_of);
+            self.pending_keyboard_menu.clear();
         }
         scroll_to
     }

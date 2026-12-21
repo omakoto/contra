@@ -55,6 +55,7 @@ enum DirShortcut {
     OpenExternal,
     SwapPanes,
     StopAction,
+    OpenContextMenu,
 }
 
 #[derive(Default)]
@@ -188,6 +189,16 @@ impl DirDiffTab {
         let (tx, rx) = std::sync::mpsc::channel();
         self.action_rx = Some(("Copying...", rx));
         tx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn list_selected_for_test(&self) -> Option<usize> {
+        self.list.selected_row
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_context_menu_open_for_test(&self) -> bool {
+        self.list.is_context_menu_open()
     }
 
     pub fn notify_close_blocked_by_mutation(&mut self) {
@@ -714,6 +725,7 @@ impl DirDiffTab {
             (CMD, Key::D, DirShortcut::StepChange(1)),
             (CMD_SHIFT, Key::O, DirShortcut::OpenExternal),
             (ALT, Key::Backslash, DirShortcut::SwapPanes),
+            (NONE, Key::F10, DirShortcut::OpenContextMenu),
         ];
         let action = ui.input_mut(|i| crate::consume_exact_binding(i, DIR_BINDINGS))?;
         match action {
@@ -730,11 +742,17 @@ impl DirDiffTab {
             DirShortcut::StepChange(delta) => return self.step_change(delta, row_stride),
             DirShortcut::OpenExternal => self.open_selected_external(external_editor),
             DirShortcut::SwapPanes => self.swap_roots(ui.ctx()),
+            DirShortcut::OpenContextMenu => {
+                return self
+                    .list
+                    .request_keyboard_context_menu(self.flat_rows.len(), row_stride);
+            }
         }
         None
     }
 
     fn restart_scan(&mut self, ctx: &egui::Context) {
+        self.list.pending_keyboard_menu.clear();
         if self.action_rx.is_some() {
             self.pending_rescan = true;
             return;
@@ -1048,9 +1066,10 @@ impl DirDiffTab {
         tree_font: &TreeFontMetrics,
         arrow_w: f32,
         row_h: f32,
+        open_context_menu: bool,
         clicked_row: &mut Option<usize>,
         row_action: &mut Option<DirRowAction>,
-    ) -> crate::tree_list::RowMenuStatus {
+    ) -> crate::context_menu::ContextMenuOutcome {
         let row = &self.flat_rows[row_pos];
         let selected = self.list.selected_row == Some(row_pos);
         let width = ui.available_width();
@@ -1141,14 +1160,16 @@ impl DirDiffTab {
 
         // Compute disk existence and action eligibility lazily only while the context
         // menu is actually open so normal repaint frames avoid per-row stat syscalls.
-        crate::tree_list::show_row_context_menu(ui, &resp, |ui| {
-            self.show_row_context_menu(ui, row_pos, row_action);
+        let open_at =
+            open_context_menu.then(|| crate::context_menu::row_menu_anchor(ui, rect, indent + 24.0));
+        crate::context_menu::show_context_menu(ui, &resp, open_at, |menu| {
+            self.show_row_context_menu(menu, row_pos, row_action);
         })
     }
 
     fn show_row_context_menu(
         &self,
-        ui: &mut Ui,
+        menu: &mut crate::context_menu::ContextMenuUi<'_>,
         row_pos: usize,
         row_action: &mut Option<DirRowAction>,
     ) {
@@ -1160,7 +1181,7 @@ impl DirDiffTab {
         let (has_left, has_right) = self.row_side_presence(row);
         let has_real_entry = has_left || has_right;
 
-        let mut menu_item = |ui: &mut Ui,
+        let mut menu_item = |menu: &mut crate::context_menu::ContextMenuUi<'_>,
                              enabled: bool,
                              label: &str,
                              shortcut: Option<&str>,
@@ -1171,23 +1192,15 @@ impl DirDiffTab {
             if let Some(sc) = shortcut {
                 btn = btn.shortcut_text(sc);
             }
-            let mut resp = ui.add_enabled(enabled, btn);
-            if let Some(tip) = hover {
-                resp = resp.on_hover_text(tip);
-            }
-            if let Some(tip) = disabled_tip {
-                resp = resp.on_disabled_hover_text(tip);
-            }
-            if resp.clicked() {
+            if menu.add_button(enabled, btn, hover, disabled_tip) {
                 *row_action = Some(action);
-                ui.close_menu();
             }
         };
 
         if row.is_dir {
             let label = if row.expanded { "Collapse" } else { "Expand" };
             menu_item(
-                ui,
+                menu,
                 true,
                 label,
                 Some("Enter"),
@@ -1198,7 +1211,7 @@ impl DirDiffTab {
         } else {
             let can_open = self.row_can_open_diff(row);
             menu_item(
-                ui,
+                menu,
                 can_open,
                 "Open Diff",
                 Some("Enter"),
@@ -1213,7 +1226,7 @@ impl DirDiffTab {
                     .ok()
                     .is_some_and(|p| p.exists());
             menu_item(
-                ui,
+                menu,
                 any_exists,
                 "Open in External Editor",
                 Some("Shift+Ctrl+O"),
@@ -1223,9 +1236,9 @@ impl DirDiffTab {
             );
         }
 
-        ui.separator();
+        menu.separator();
         menu_item(
-            ui,
+            menu,
             has_real_entry,
             "Copy Filename",
             None,
@@ -1237,7 +1250,7 @@ impl DirDiffTab {
             },
         );
         menu_item(
-            ui,
+            menu,
             has_real_entry,
             "Copy Relative Path",
             None,
@@ -1249,7 +1262,7 @@ impl DirDiffTab {
             },
         );
         menu_item(
-            ui,
+            menu,
             has_left,
             "Copy Left Full Path",
             None,
@@ -1261,7 +1274,7 @@ impl DirDiffTab {
             },
         );
         menu_item(
-            ui,
+            menu,
             has_right,
             "Copy Right Full Path",
             None,
@@ -1273,7 +1286,7 @@ impl DirDiffTab {
             },
         );
 
-        ui.separator();
+        menu.separator();
         let can_copy_left = !busy && !matches!(row.status, EntryStatus::LeftOnly | EntryStatus::Error(_));
         let copy_left_disabled_tip = if busy {
             "A directory copy/delete operation is already in progress"
@@ -1283,7 +1296,7 @@ impl DirDiffTab {
             "Entry does not exist on the right side"
         };
         menu_item(
-            ui,
+            menu,
             can_copy_left,
             "Copy <-",
             Some("Alt+Left"),
@@ -1302,7 +1315,7 @@ impl DirDiffTab {
             "Entry does not exist on the left side"
         };
         menu_item(
-            ui,
+            menu,
             can_copy_right,
             "Copy ->",
             Some("Alt+Right"),
@@ -1318,7 +1331,7 @@ impl DirDiffTab {
             "Cannot delete an error entry"
         };
         menu_item(
-            ui,
+            menu,
             can_delete,
             "Delete...",
             Some("Delete"),
@@ -1391,6 +1404,15 @@ impl DirDiffTab {
         shortcuts_enabled: bool,
     ) -> Option<DirOpenAction> {
         self.poll_scan(ui.ctx());
+        if ui.is_enabled() && shortcuts_enabled {
+            crate::context_menu::lock_focus_if_open(ui.ctx(), self.list.open_context_menu_id);
+        } else {
+            self.list.pending_keyboard_menu.clear();
+            crate::context_menu::clear_open_context_menu(
+                ui.ctx(),
+                &mut self.list.open_context_menu_id,
+            );
+        }
         let prefs_before = self.prefs();
         let popup_open =
             ui.ctx().memory(|m| m.any_popup_open()) || self.list.is_context_menu_open();
@@ -1446,23 +1468,28 @@ impl DirDiffTab {
             && !toolbar.filter_focused
             && !self.has_modal_open()
             && !popup_open;
+        let nav_scroll_y = {
+            let rows = &self.flat_rows;
+            self.list.handle_keyboard_nav(
+                ui,
+                !keys_active,
+                rows.len(),
+                row_stride,
+                |i| (rows[i].rel_path.clone(), rows[i].is_dir),
+            )
+        };
         let change_scroll_y = if keys_active {
             self.handle_shortcuts(ui, row_stride, external_editor)
         } else {
             None
         };
 
+        self.list
+            .pending_keyboard_menu
+            .retain_if(|idx| idx < self.flat_rows.len());
         let pending_scroll_y = change_scroll_y
-            .or_else(|| {
-                let rows = &self.flat_rows;
-                self.list.handle_keyboard_nav(
-                    ui,
-                    !keys_active,
-                    rows.len(),
-                    row_stride,
-                    |i| (rows[i].rel_path.clone(), rows[i].is_dir),
-                )
-            })
+            .or(nav_scroll_y)
+            .or_else(|| self.list.scroll_for_pending_keyboard_menu(row_stride))
             .or(rescaled_scroll_y);
 
         let mut row_action: Option<DirRowAction> = None;
@@ -1479,7 +1506,8 @@ impl DirDiffTab {
         }
 
         let mut clicked_row: Option<usize> = None;
-        let mut menu_tracker = crate::tree_list::RowMenuFrameTracker::default();
+        let mut menu_tracker = crate::context_menu::RowMenuFrameTracker::default();
+        let mut pending_kb_menu = self.list.pending_keyboard_menu;
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(self.id.with("rows"))
             .auto_shrink([false, false]);
@@ -1491,6 +1519,7 @@ impl DirDiffTab {
             // text and clicks/right-clicks over labels pass through to the row response.
             ui.style_mut().interaction.selectable_labels = false;
             for row_pos in range {
+                let open_context_menu = pending_kb_menu.take_if_matches(row_pos);
                 menu_tracker.record(self.render_tree_row(
                     ui,
                     row_pos,
@@ -1498,12 +1527,15 @@ impl DirDiffTab {
                     &tree_font,
                     arrow_w,
                     row_h,
+                    open_context_menu,
                     &mut clicked_row,
                     &mut row_action,
                 ));
             }
         });
-        menu_tracker.finish(ui, &mut self.list.open_context_menu_id);
+        pending_kb_menu.finish_frame(ui.ctx());
+        self.list.pending_keyboard_menu = pending_kb_menu;
+        menu_tracker.finish(ui.ctx(), &mut self.list.open_context_menu_id);
         self.list.sync_viewport(
             scroll_out.state.offset.y,
             scroll_out.inner_rect.height(),
@@ -2864,5 +2896,139 @@ mod tests {
             !tab.list.is_context_menu_open(),
             "restoring a filtered row must not reopen its dismissed context menu"
         );
+
+        // F10 with no selection is a no-op.
+        tab.list.clear_selection();
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::F10, Modifiers::NONE),
+        );
+        assert!(!tab.list.is_context_menu_open());
+
+        // F10 on LeftOnly row z_other.txt: enabled items are
+        // [0: Open Diff, 1: Open in External Editor, 2: Copy Filename, 3: Copy Relative Path,
+        //  4: Copy Left Full Path, 5: Copy ->, 6: Delete...] (Copy Right Full Path & Copy <- disabled).
+        let z_idx = tab
+            .flat_rows
+            .iter()
+            .position(|r| r.name == "z_other.txt")
+            .unwrap();
+        tab.set_selected_row(Some(z_idx));
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::F10, Modifiers::NONE),
+        );
+        assert!(tab.list.is_context_menu_open());
+        for _ in 0..4 {
+            let _ = pump_dir_tab(
+                &ctx,
+                &mut tab,
+                &mut prefs,
+                &mut file_filters,
+                true,
+                key_input(Key::ArrowDown, Modifiers::NONE),
+            );
+        }
+        let (enter_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::Enter, Modifiers::NONE),
+        );
+        assert_eq!(
+            copied_texts(&enter_out),
+            vec![crate::tree_list::full_path_for_copy(
+                left.path(),
+                std::path::Path::new("z_other.txt")
+            )]
+        );
+        assert!(!tab.list.is_context_menu_open());
+
+        // F10 toggles menu closed when already open.
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::F10, Modifiers::NONE),
+        );
+        assert!(tab.list.is_context_menu_open());
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::F10, Modifiers::NONE),
+        );
+        assert!(!tab.list.is_context_menu_open());
+
+        // Closing the context menu surrenders row focus so ArrowDown -> Enter opens the newly
+        // selected row rather than synthetically re-clicking the old row.
+        tab.set_selected_row(Some(0));
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::F10, Modifiers::NONE),
+        );
+        assert!(tab.list.is_context_menu_open());
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::F10, Modifiers::NONE),
+        );
+        assert!(!tab.list.is_context_menu_open());
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::ArrowDown, Modifiers::NONE),
+        );
+        assert_eq!(tab.list.selected_row, Some(1));
+        let (_, opened) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::Enter, Modifiers::NONE),
+        );
+        let opened = opened.expect("Enter after ArrowDown should open the newly selected row");
+        assert_eq!(opened.rel_path, PathBuf::from("z_other.txt"));
     }
 }

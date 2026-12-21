@@ -961,6 +961,105 @@ fn context_menu_handles_copy_cut_paste_paths_and_read_only_gating() {
         .commands
         .iter()
         .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "HELLO")));
+
+    // F10 opens the context menu on a focused read-only pane, skips disabled items
+    // (Undo/Redo/Cut/Paste, leaving [0: Copy, 1: Copy File Name, 2: Copy File Full Path]),
+    // navigates with ArrowDown, activates with Enter, and keeps the pane focused.
+    let ro_menu_state = EditorContextMenuState::default();
+    let key_ev = |key: Key| {
+        let mut inp = base_input();
+        inp.events.push(Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        inp
+    };
+    let (_, out_f10) = run_frame(&mut rel_pane, key_ev(Key::F10), ro_menu_state);
+    assert!(out_f10.context_menu_open);
+    let (_, out_down) = run_frame(&mut rel_pane, key_ev(Key::ArrowDown), ro_menu_state);
+    assert!(out_down.context_menu_open);
+    let (full_enter, out_enter) = run_frame(&mut rel_pane, key_ev(Key::Enter), ro_menu_state);
+    assert!(!out_enter.context_menu_open);
+    assert!(out_enter.focused);
+    assert!(full_enter
+        .platform_output
+        .commands
+        .iter()
+        .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "foo.rs")));
+
+    // Pressing F10 while menu is open closes it and keeps the pane focused.
+    let (_, out_open) = run_frame(&mut rel_pane, key_ev(Key::F10), ro_menu_state);
+    assert!(out_open.context_menu_open);
+    let (_, out_toggle_close) = run_frame(&mut rel_pane, key_ev(Key::F10), ro_menu_state);
+    assert!(!out_toggle_close.context_menu_open);
+    assert!(out_toggle_close.focused);
+
+    // F10 is ignored during active IME preedit or same-frame IME Commit (e.g. Japanese F10
+    // half-width conversion) and commits the text into the buffer instead of opening a menu.
+    rel_pane.read_only = false;
+    rel_pane.ime_preedit = Some("かな".into());
+    let (_, out_ime) = run_frame(&mut rel_pane, key_ev(Key::F10), menu_state);
+    assert!(
+        !out_ime.context_menu_open,
+        "F10 must not open context menu while IME preedit is active"
+    );
+
+    rel_pane.ime_preedit = None;
+    rel_pane.move_cursor_to_pos(0, 0);
+    let mut commit_with_f10 = key_ev(Key::F10);
+    commit_with_f10
+        .events
+        .push(Event::Ime(egui::ImeEvent::Commit("XYZ".into())));
+    let (_, out_commit) = run_frame(&mut rel_pane, commit_with_f10, menu_state);
+    assert!(
+        !out_commit.context_menu_open,
+        "F10 paired with ImeEvent::Commit must not open context menu"
+    );
+    assert!(rel_pane.buf.rope().to_string().starts_with("XYZ"));
+
+    // Closing the context menu via F10 preserves the editor's arrow/Tab focus lock immediately
+    // on the next frame even when sibling focusable buttons are rendered in the same panel.
+    let run_with_sibling = |pane: &mut EditorPane, raw: RawInput| {
+        let mut out: Option<PaneRenderOutput> = None;
+        let _ = ctx.run(raw, |ctx| {
+            let palette = Palette::dark();
+            let font_id = FontId::monospace(13.0);
+            CentralPanel::default().show(ctx, |ui| {
+                let _ = ui.button("Top Sibling");
+                let rect = Rect::from_min_size(Pos2::new(0.0, 30.0), vec2(450.0, 300.0));
+                out = Some(pane.show(
+                    ui,
+                    id,
+                    &font_id,
+                    0,
+                    EditorViewOptions::default(),
+                    &palette,
+                    rect,
+                    false,
+                    true,
+                    menu_state,
+                    |_| RowDecoration::default(),
+                ));
+                let _ = ui.button("Bottom Sibling");
+            });
+        });
+        out.unwrap()
+    };
+    let _ = run_with_sibling(&mut rel_pane, base_input());
+    let out_open = run_with_sibling(&mut rel_pane, key_ev(Key::F10));
+    assert!(out_open.context_menu_open);
+    let out_close = run_with_sibling(&mut rel_pane, key_ev(Key::F10));
+    assert!(!out_close.context_menu_open);
+    assert!(out_close.focused);
+    let out_after_tab = run_with_sibling(&mut rel_pane, key_ev(Key::Tab));
+    assert!(
+        out_after_tab.focused,
+        "Tab immediately after closing context menu must stay in the editor instead of moving focus to sibling buttons"
+    );
+    assert!(out_after_tab.edited);
 }
 
 #[test]

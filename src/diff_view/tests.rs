@@ -1830,6 +1830,46 @@ fn editor_context_menu_integrates_undo_redo_paths_and_escape_gating() {
         tab.status_message.as_deref(),
         Some("Copied full path: /tmp/example/right.rs")
     );
+
+    // F10 opens the context menu on the focused pane (right.rs), End selects "Copy File Full Path",
+    // Enter copies it; when the Find bar is open and focused, F10 does not open the pane menu.
+    let key_ev = |key: Key| {
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    let _ = run_frame(&mut tab, key_ev(Key::F10));
+    assert!(tab.editor_context_menu_open);
+    let _ = run_frame(&mut tab, key_ev(Key::End));
+    let out_enter = run_frame(&mut tab, key_ev(Key::Enter));
+    assert!(!tab.editor_context_menu_open);
+    assert!(out_enter
+        .platform_output
+        .commands
+        .iter()
+        .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "/tmp/example/right.rs")));
+
+    // Focus the Find bar via Ctrl+F: F10 must not open an editor context menu while Find is focused.
+    let _ = run_frame(
+        &mut tab,
+        vec![egui::Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }],
+    );
+    let _ = run_frame(&mut tab, vec![]);
+    let _ = run_frame(&mut tab, key_ev(Key::F10));
+    assert!(
+        !tab.editor_context_menu_open,
+        "F10 must not open an editor context menu while the Find bar is focused"
+    );
 }
 
 #[cfg(unix)]

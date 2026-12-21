@@ -194,6 +194,7 @@ impl GitVcsTab {
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
+        self.list.pending_keyboard_menu.clear();
         if self.action_rx.is_some() {
             return;
         }
@@ -728,6 +729,7 @@ impl GitVcsTab {
             OpenExternal,
             Revert,
             Delete,
+            OpenContextMenu,
         }
         const NONE: Modifiers = Modifiers::NONE;
         const ALT: Modifiers = Modifiers::ALT;
@@ -742,6 +744,7 @@ impl GitVcsTab {
             (ALT, Key::ArrowRight, VcsShortcut::Revert),
             (NONE, Key::Delete, VcsShortcut::Delete),
             (ALT, Key::Delete, VcsShortcut::Delete),
+            (NONE, Key::F10, VcsShortcut::OpenContextMenu),
         ];
         let action = ui.input_mut(|i| crate::consume_exact_binding(i, VCS_BINDINGS))?;
         match action {
@@ -756,6 +759,11 @@ impl GitVcsTab {
                 if let Some(idx) = self.list.selected_row {
                     self.request_delete_row(idx);
                 }
+            }
+            VcsShortcut::OpenContextMenu => {
+                return self
+                    .list
+                    .request_keyboard_context_menu(self.flat_rows.len(), row_stride);
             }
         }
         None
@@ -778,9 +786,10 @@ impl GitVcsTab {
         tree_font: &TreeFontMetrics,
         arrow_w: f32,
         row_h: f32,
+        open_context_menu: bool,
         clicked_row: &mut Option<usize>,
         row_action: &mut Option<RowAction>,
-    ) -> crate::tree_list::RowMenuStatus {
+    ) -> crate::context_menu::ContextMenuOutcome {
         let row = &self.flat_rows[row_pos];
         let entry = row.entry_idx.and_then(|idx| self.entries.get(idx));
         let selected = self.list.selected_row == Some(row_pos);
@@ -867,14 +876,16 @@ impl GitVcsTab {
 
         // Compute revert/delete eligibility and disk existence lazily only while the
         // context menu is actually open so normal repaint frames stay allocation-free.
-        crate::tree_list::show_row_context_menu(ui, &resp, |ui| {
-            self.show_row_context_menu(ui, row_pos, row_action);
+        let open_at =
+            open_context_menu.then(|| crate::context_menu::row_menu_anchor(ui, rect, indent + 24.0));
+        crate::context_menu::show_context_menu(ui, &resp, open_at, |menu| {
+            self.show_row_context_menu(menu, row_pos, row_action);
         })
     }
 
     fn show_row_context_menu(
         &self,
-        ui: &mut Ui,
+        menu: &mut crate::context_menu::ContextMenuUi<'_>,
         row_pos: usize,
         row_action: &mut Option<RowAction>,
     ) {
@@ -887,57 +898,52 @@ impl GitVcsTab {
 
         if row.is_dir {
             let label = if row.expanded { "Collapse" } else { "Expand" };
-            if ui.button(label).clicked() {
+            if menu.button(label) {
                 *row_action = Some(RowAction::ToggleDir(row.tree_path.clone()));
-                ui.close_menu();
             }
         } else if let Some(entry_idx) = row.entry_idx {
-            if ui.button("Open Diff").clicked() {
+            if menu.button("Open Diff") {
                 *row_action = Some(RowAction::OpenDiff(entry_idx));
-                ui.close_menu();
             }
             let worktree_exists = entry.is_some_and(|e| e.abs_worktree_path().exists());
-            if ui
-                .add_enabled(worktree_exists, Button::new("Open in External Editor"))
-                .clicked()
-            {
+            if menu.add_button(
+                worktree_exists,
+                Button::new("Open in External Editor"),
+                None,
+                None,
+            ) {
                 *row_action = Some(RowAction::OpenExternal(entry_idx));
-                ui.close_menu();
             }
         }
-        ui.separator();
-        if ui.button("Copy Filename").clicked() {
+        menu.separator();
+        if menu.button("Copy Filename") {
             *row_action = Some(RowAction::CopyText {
                 label: "filename",
                 text: row.name.clone(),
             });
-            ui.close_menu();
         }
-        if ui.button("Copy Relative Path").clicked() {
+        if menu.button("Copy Relative Path") {
             *row_action = Some(RowAction::CopyText {
                 label: "relative path",
                 text: row.tree_path.display().to_string(),
             });
-            ui.close_menu();
         }
-        if ui.button("Copy Full Path").clicked() {
+        if menu.button("Copy Full Path") {
             *row_action = Some(RowAction::CopyText {
                 label: "full path",
                 text: crate::tree_list::full_path_for_copy(&self.request.repo_root, &row.tree_path),
             });
-            ui.close_menu();
         }
-        ui.separator();
+        menu.separator();
 
         let revert_label = if row.is_dir {
             format!("Revert Folder to {left_label}...")
         } else {
             format!("Revert to {left_label}...")
         };
-        if worktree_context_button(ui, self.row_can_revert(row_pos), right_is_worktree, &revert_label)
+        if worktree_context_button(menu, self.row_can_revert(row_pos), right_is_worktree, &revert_label)
         {
             *row_action = Some(RowAction::RevertRow(row_pos));
-            ui.close_menu();
         }
 
         let delete_label = if row.is_dir {
@@ -945,10 +951,9 @@ impl GitVcsTab {
         } else {
             "Delete from Working Tree..."
         };
-        if worktree_context_button(ui, self.row_can_delete(row_pos), right_is_worktree, delete_label)
+        if worktree_context_button(menu, self.row_can_delete(row_pos), right_is_worktree, delete_label)
         {
             *row_action = Some(RowAction::DeleteRow(row_pos));
-            ui.close_menu();
         }
     }
 
@@ -998,6 +1003,15 @@ impl GitVcsTab {
         shortcuts_enabled: bool,
     ) -> Option<GitOpenAction> {
         self.poll_scan(ui.ctx());
+        if ui.is_enabled() && shortcuts_enabled {
+            crate::context_menu::lock_focus_if_open(ui.ctx(), self.list.open_context_menu_id);
+        } else {
+            self.list.pending_keyboard_menu.clear();
+            crate::context_menu::clear_open_context_menu(
+                ui.ctx(),
+                &mut self.list.open_context_menu_id,
+            );
+        }
         let prefs_before = self.prefs();
         let popup_open =
             ui.ctx().memory(|m| m.any_popup_open()) || self.list.is_context_menu_open();
@@ -1046,12 +1060,14 @@ impl GitVcsTab {
         }
 
         if let Some(err) = &self.error {
-            crate::tree_list::clear_open_context_menu(ui, &mut self.list.open_context_menu_id);
+            self.list.pending_keyboard_menu.clear();
+            crate::context_menu::clear_open_context_menu(ui.ctx(), &mut self.list.open_context_menu_id);
             ui.colored_label(palette.status_error, err);
             return None;
         }
         if self.action_rx.is_none() && self.scan.is_none() && self.entries.is_empty() {
-            crate::tree_list::clear_open_context_menu(ui, &mut self.list.open_context_menu_id);
+            self.list.pending_keyboard_menu.clear();
+            crate::context_menu::clear_open_context_menu(ui.ctx(), &mut self.list.open_context_menu_id);
             let empty_msg = match self.request.mode {
                 GitDiffMode::Status => "Working tree is clean.",
                 GitDiffMode::Diff { .. } | GitDiffMode::AllSubmodules { .. } => {
@@ -1071,23 +1087,28 @@ impl GitVcsTab {
             self.list
                 .rescale_scroll(row_stride, item_spacing_y, self.flat_rows.len());
 
+        let nav_scroll_y = {
+            let rows = &self.flat_rows;
+            self.list.handle_keyboard_nav(
+                ui,
+                !keys_active,
+                rows.len(),
+                row_stride,
+                |i| (rows[i].tree_path.clone(), rows[i].is_dir),
+            )
+        };
         let change_scroll_y = if keys_active {
             self.handle_shortcuts(ui, row_stride, external_editor)
         } else {
             None
         };
 
+        self.list
+            .pending_keyboard_menu
+            .retain_if(|idx| idx < self.flat_rows.len());
         let pending_scroll_y = change_scroll_y
-            .or_else(|| {
-                let rows = &self.flat_rows;
-                self.list.handle_keyboard_nav(
-                    ui,
-                    !keys_active,
-                    rows.len(),
-                    row_stride,
-                    |i| (rows[i].tree_path.clone(), rows[i].is_dir),
-                )
-            })
+            .or(nav_scroll_y)
+            .or_else(|| self.list.scroll_for_pending_keyboard_menu(row_stride))
             .or(rescaled_scroll_y);
 
         let mut row_action: Option<RowAction> = None;
@@ -1104,7 +1125,8 @@ impl GitVcsTab {
         }
 
         let mut clicked_row: Option<usize> = None;
-        let mut menu_tracker = crate::tree_list::RowMenuFrameTracker::default();
+        let mut menu_tracker = crate::context_menu::RowMenuFrameTracker::default();
+        let mut pending_kb_menu = self.list.pending_keyboard_menu;
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(self.id.with("rows"))
             .auto_shrink([false, false]);
@@ -1116,6 +1138,7 @@ impl GitVcsTab {
             // text and clicks/right-clicks over labels pass through to the row response.
             ui.style_mut().interaction.selectable_labels = false;
             for row_pos in range {
+                let open_context_menu = pending_kb_menu.take_if_matches(row_pos);
                 menu_tracker.record(self.render_tree_row(
                     ui,
                     row_pos,
@@ -1123,12 +1146,15 @@ impl GitVcsTab {
                     &tree_font,
                     arrow_w,
                     row_h,
+                    open_context_menu,
                     &mut clicked_row,
                     &mut row_action,
                 ));
             }
         });
-        menu_tracker.finish(ui, &mut self.list.open_context_menu_id);
+        pending_kb_menu.finish_frame(ui.ctx());
+        self.list.pending_keyboard_menu = pending_kb_menu;
+        menu_tracker.finish(ui.ctx(), &mut self.list.open_context_menu_id);
         self.list
             .sync_viewport(scroll_out.state.offset.y, scroll_out.inner_rect.height(), row_stride);
 
@@ -1210,18 +1236,14 @@ fn build_delete_prompt(target_label: &str, is_dir: bool, entries: &[GitEntry]) -
 }
 
 fn worktree_context_button(
-    ui: &mut Ui,
+    menu: &mut crate::context_menu::ContextMenuUi<'_>,
     enabled: bool,
     right_is_worktree: bool,
     label: &str,
 ) -> bool {
-    let btn = ui.add_enabled(enabled, Button::new(label));
-    let btn = if !right_is_worktree {
-        btn.on_disabled_hover_text("Only available when comparing against the working tree")
-    } else {
-        btn
-    };
-    btn.clicked()
+    let disabled_tip =
+        (!right_is_worktree).then_some("Only available when comparing against the working tree");
+    menu.add_button(enabled, Button::new(label), None, disabled_tip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1656,6 +1678,46 @@ mod tests {
         // Second Escape clears status_message normally.
         let _ = pump(&mut tab, &mut prefs, key_input(Key::Escape, Modifiers::NONE));
         assert!(tab.status_message.is_none());
+
+        // F10 with no selection is a no-op.
+        tab.list.clear_selection();
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::F10, Modifiers::NONE));
+        assert!(!tab.list.is_context_menu_open());
+
+        // F10 on selected file row opens menu; ArrowDown skips disabled "Open in External Editor"
+        // (file is not on disk) and moves from "Open Diff" (0) to "Copy Filename" (1).
+        tab.set_selected_row(Some(1));
+        let _ = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::F10, Modifiers::NONE));
+        assert!(tab.list.is_context_menu_open());
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::ArrowDown, Modifiers::NONE));
+        assert_eq!(
+            tab.list.selected_row,
+            Some(1),
+            "ArrowDown inside open menu must not move tree selection"
+        );
+        let enter_out = pump(&mut tab, &mut prefs, key_input(Key::Enter, Modifiers::NONE));
+        assert_eq!(copied_texts(&enter_out), vec!["new_name.rs".to_owned()]);
+        assert!(!tab.list.is_context_menu_open());
+
+        // Pressing F10 while menu is open closes it, and subsequent ArrowDown -> Enter opens the
+        // newly selected row (verifying temporary row focus was surrendered on close).
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::F10, Modifiers::NONE));
+        assert!(tab.list.is_context_menu_open());
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::F10, Modifiers::NONE));
+        assert!(!tab.list.is_context_menu_open());
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::ArrowDown, Modifiers::NONE));
+        assert_eq!(tab.list.selected_row, Some(2));
+        let mut opened = None;
+        let _ = ctx.run(key_input(Key::Enter, Modifiers::NONE), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                opened = tab.show(ui, &mut prefs, &palette, 13.0, &ext, true);
+            });
+        });
+        assert_eq!(
+            opened.expect("Enter should open row 2").entry.tree_path,
+            PathBuf::from("gone.rs")
+        );
     }
 
     #[test]

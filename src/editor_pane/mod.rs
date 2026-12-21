@@ -837,7 +837,7 @@ impl EditorPane {
                 &decorations,
             );
 
-            let menu_was_open = response.context_menu_opened();
+            let menu_was_open = crate::context_menu::is_open_for(ui.ctx(), response.id);
             let primary_just_pressed = ui.input(|i| i.pointer.button_pressed(PointerButton::Primary));
             let primary_down_started = response.is_pointer_button_down_on() && primary_just_pressed;
             let primary_clicked_same_frame =
@@ -852,27 +852,39 @@ impl EditorPane {
                 response.request_focus();
             }
 
+            let open_at = if ui.is_enabled()
+                && keyboard_enabled
+                && was_focused
+                && !menu_was_open
+                && self.ime_preedit.is_none()
+                && !ctx_has_ime_activity(ui.ctx())
+                && !ui.ctx().memory(|m| m.any_popup_open())
+                && ui.input_mut(crate::context_menu_shortcut_pressed)
+            {
+                Some(self.caret_context_menu_anchor(
+                    ui,
+                    clip_rect,
+                    cur_scroll_x,
+                    cur_scroll_y,
+                    row_height,
+                    view_opts,
+                ))
+            } else {
+                None
+            };
+
             let mut menu_action = None;
-            if ui.is_enabled() {
-                response.context_menu(|ui| {
-                    menu_action = self.show_context_menu(ui, context_menu);
+            let menu_outcome =
+                crate::context_menu::show_context_menu(ui, &response, open_at, |menu| {
+                    menu_action = self.show_context_menu(menu, context_menu);
                 });
-            } else if menu_was_open {
-                // Close any open context menu when a modal disables the editor so egui's
-                // shared menu state does not reopen it once the modal is dismissed.
-                response.context_menu(|ui| ui.close_menu());
-                ui.ctx().request_repaint();
-            }
-            let menu_is_open = response.context_menu_opened();
-            let dismissed_by_escape = menu_was_open
-                && !menu_is_open
-                && ui.is_enabled()
-                && ui.input_mut(crate::escape_shortcut_pressed);
-            if menu_action.is_some() || dismissed_by_escape {
+            let menu_is_open = menu_outcome.is_open();
+            let menu_restored_focus = menu_action.is_some() || menu_outcome.dismissed_by_keyboard();
+            if menu_restored_focus {
                 response.request_focus();
             }
             out.context_menu_open = menu_is_open;
-            out.focused = response.has_focus();
+            out.focused = response.has_focus() || menu_restored_focus;
             let gained_focus_now = (!was_focused && out.focused) || response.gained_focus();
             if gained_focus_now {
                 // Schedule a follow-up pass because egui only applies set_focus_lock_filter once had_focus_last_frame is true.
@@ -910,23 +922,26 @@ impl EditorPane {
                 if !gained_focus_now || pointer_activated {
                     let view_h = viewport.height().max(row_height);
                     pasted = self.handle_keyboard(ui, row_height, view_h, cur_scroll_y, view_opts, &mut out);
-                    // Keep Escape locked to the editor while an IME preedit is active so
-                    // cancelling composition does not surrender keyboard focus from the pane.
-                    ui.memory_mut(|m| {
-                        m.set_focus_lock_filter(
-                            id,
-                            EventFilter {
-                                tab: self.is_editable(),
-                                horizontal_arrows: true,
-                                vertical_arrows: true,
-                                escape: self.ime_preedit.is_some(),
-                            },
-                        );
-                    });
                 } else if self.pending_paste_frames > 0 && self.is_editable() {
                     // Process a context-menu paste even if focus returned to the pane on this frame.
                     pasted = self.consume_paste_events(ui, &mut out);
                 }
+            }
+            if out.focused && ui.is_enabled() && !menu_is_open {
+                // Keep arrows/Tab locked to the editor across menu-close frames as well so the
+                // next arrow/Tab key cannot move focus onto sibling buttons, and keep Escape
+                // locked while an IME preedit is active.
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        id,
+                        EventFilter {
+                            tab: self.is_editable(),
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: self.ime_preedit.is_some(),
+                        },
+                    );
+                });
             }
             if !paste_requested_now && self.pending_paste_frames > 0 {
                 if pasted || !out.focused || !self.is_editable() || !ui.is_enabled() {
@@ -1678,9 +1693,50 @@ impl EditorPane {
         true
     }
 
+    fn caret_context_menu_anchor(
+        &self,
+        ui: &Ui,
+        clip_rect: Rect,
+        scroll_x: f32,
+        scroll_y: f32,
+        row_height: f32,
+        view_opts: EditorViewOptions,
+    ) -> Pos2 {
+        let line_count = self.buf.editor_line_count();
+        let line = self.cursor.line.min(line_count.saturating_sub(1));
+        let wrap_width = view_opts.active_wrap_width();
+        let (seg_idx, x_local) = if let Some(entry) = self.galley_cache.get(&line) {
+            let cursor_vis = entry.raw_to_vis(self.cursor.col);
+            let (seg, col_in_seg) = vis_col_to_segment(cursor_vis, entry.vis_len, wrap_width);
+            let x = entry
+                .segments
+                .get(&seg)
+                .map(|g| clip_rect.left() + TEXT_LEFT_PAD - scroll_x + seg_col_to_x(g, col_in_seg))
+                .unwrap_or(clip_rect.left() + 24.0);
+            (seg, x)
+        } else {
+            (0, clip_rect.left() + 24.0)
+        };
+        let vis_row = self.wrap_layout.line_to_visual_start(line, line_count) + seg_idx;
+        let y_local = clip_rect.top()
+            + (vis_row as f64 * row_height as f64 - scroll_y as f64) as f32
+            + row_height;
+        let max_x = (clip_rect.right() - 4.0).max(clip_rect.left() + 4.0);
+        let max_y = (clip_rect.bottom() - 4.0).max(clip_rect.top() + 4.0);
+        let clamped_local = Pos2::new(
+            x_local.clamp(clip_rect.left() + 4.0, max_x),
+            y_local.clamp(clip_rect.top() + 4.0, max_y),
+        );
+        let to_global = ui
+            .ctx()
+            .layer_transform_to_global(ui.layer_id())
+            .unwrap_or_default();
+        to_global * clamped_local
+    }
+
     fn show_context_menu(
         &self,
-        ui: &mut Ui,
+        menu: &mut crate::context_menu::ContextMenuUi<'_>,
         menu_state: EditorContextMenuState,
     ) -> Option<PendingContextAction> {
         let mut action = None;
@@ -1688,7 +1744,7 @@ impl EditorPane {
         let editable = self.is_editable();
         let has_path = self.effective_path().is_some();
 
-        let mut item = |ui: &mut Ui,
+        let mut item = |menu: &mut crate::context_menu::ContextMenuUi<'_>,
                         enabled: bool,
                         label: &str,
                         shortcut: Option<&str>,
@@ -1697,21 +1753,20 @@ impl EditorPane {
             if let Some(sc) = shortcut {
                 btn = btn.shortcut_text(sc);
             }
-            if ui.add_enabled(enabled, btn).clicked() {
+            if menu.add_button(enabled, btn, None, None) {
                 action = Some(act);
-                ui.close_menu();
             }
         };
 
-        item(ui, menu_state.can_undo, "Undo", Some("Ctrl+Z"), PendingContextAction::Undo);
-        item(ui, menu_state.can_redo, "Redo", Some("Ctrl+Shift+Z"), PendingContextAction::Redo);
-        ui.separator();
-        item(ui, editable && has_selection, "Cut", Some("Ctrl+X"), PendingContextAction::Cut);
-        item(ui, !self.loading && has_selection, "Copy", Some("Ctrl+C"), PendingContextAction::Copy);
-        item(ui, editable, "Paste", Some("Ctrl+V"), PendingContextAction::Paste);
-        ui.separator();
-        item(ui, has_path, "Copy File Name", None, PendingContextAction::CopyFileName);
-        item(ui, has_path, "Copy File Full Path", None, PendingContextAction::CopyFullPath);
+        item(menu, menu_state.can_undo, "Undo", Some("Ctrl+Z"), PendingContextAction::Undo);
+        item(menu, menu_state.can_redo, "Redo", Some("Ctrl+Shift+Z"), PendingContextAction::Redo);
+        menu.separator();
+        item(menu, editable && has_selection, "Cut", Some("Ctrl+X"), PendingContextAction::Cut);
+        item(menu, !self.loading && has_selection, "Copy", Some("Ctrl+C"), PendingContextAction::Copy);
+        item(menu, editable, "Paste", Some("Ctrl+V"), PendingContextAction::Paste);
+        menu.separator();
+        item(menu, has_path, "Copy File Name", None, PendingContextAction::CopyFileName);
+        item(menu, has_path, "Copy File Full Path", None, PendingContextAction::CopyFullPath);
 
         action
     }

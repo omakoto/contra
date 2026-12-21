@@ -855,9 +855,13 @@ impl ContraApp {
         match action {
             Some(WinAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Some(WinAction::NewTab) => {
+                crate::context_menu::close_any(ctx);
                 self.push_launcher_tab();
             }
-            Some(WinAction::CloseTab) => self.request_close_tab(ctx, self.active),
+            Some(WinAction::CloseTab) => {
+                crate::context_menu::close_any(ctx);
+                self.request_close_tab(ctx, self.active);
+            }
             Some(WinAction::ToggleFullscreen) => {
                 self.is_fullscreen = !self.is_fullscreen(ctx);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
@@ -872,6 +876,7 @@ impl ContraApp {
                 let max_idx = self.tabs.len().saturating_sub(1) as isize;
                 let next = (self.active as isize + delta).clamp(0, max_idx) as usize;
                 if next != self.active {
+                    crate::context_menu::close_any(ctx);
                     self.active = next;
                     self.focus_active_file_tab();
                 }
@@ -886,6 +891,7 @@ impl ContraApp {
                 }
             }
             Some(WinAction::SelectTab(idx)) if idx < self.tabs.len() && idx != self.active => {
+                crate::context_menu::close_any(ctx);
                 self.active = idx;
                 self.focus_active_file_tab();
             }
@@ -1321,6 +1327,9 @@ impl ContraApp {
         if !self.allow_close {
             let mut switched_tab = false;
             if let Some(idx) = select_idx {
+                if idx != self.active {
+                    crate::context_menu::close_any(ctx);
+                }
                 self.active = idx;
                 switched_tab = true;
             }
@@ -1338,9 +1347,11 @@ impl ContraApp {
                 self.focus_active_file_tab();
             }
             if let Some(idx) = close_idx {
+                crate::context_menu::close_any(ctx);
                 self.request_close_tab(ctx, idx);
             }
             if add_launcher && !self.allow_close {
+                crate::context_menu::close_any(ctx);
                 self.push_launcher_tab();
             }
         }
@@ -2247,6 +2258,7 @@ impl PointerButtonsDown {
 }
 
 fn surrender_focus_and_popups(ctx: &egui::Context) {
+    crate::context_menu::close_any(ctx);
     ctx.memory_mut(|m| {
         if let Some(id) = m.focused() {
             m.surrender_focus(id);

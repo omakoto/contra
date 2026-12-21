@@ -94,6 +94,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Open keyboard shortcuts reference",
             },
             ShortcutEntry {
+                keys: "F10",
+                action: "Open context menu for focused pane or selected row",
+            },
+            ShortcutEntry {
                 keys: "Escape",
                 action: "Dismiss modal dialog or Settings window",
             },

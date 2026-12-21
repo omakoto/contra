@@ -3512,3 +3512,93 @@ fn ime_preedit_blocks_app_window_and_zoom_shortcuts() {
     run_frame(&ctx, &mut app, vec![key(Key::N, Modifiers::COMMAND)]);
     assert_eq!(app.tabs.len(), initial_tabs + 1);
 }
+
+#[test]
+fn settings_shortcut_and_tab_switch_close_open_context_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_dir = dir.path().join("left");
+    let right_dir = dir.path().join("right");
+    std::fs::create_dir_all(&left_dir).unwrap();
+    std::fs::create_dir_all(&right_dir).unwrap();
+    std::fs::write(left_dir.join("a.txt"), "left\n").unwrap();
+    std::fs::write(right_dir.join("a.txt"), "right\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Dirs {
+            left: left_dir,
+            right: right_dir,
+        },
+        LoadedSettings {
+            settings: Settings::default(),
+            load_failed: false,
+        },
+        1.0,
+    );
+    app.push_launcher_tab();
+    app.active = 0;
+
+    let run_frame = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        raw.focused = true;
+        let _ = ctx.run(raw, |ctx| app.update_ui(ctx));
+    };
+    let key = |k: Key, mods: Modifiers| egui::Event::Key {
+        key: k,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: mods,
+    };
+
+    // Wait for directory scan to populate rows.
+    for _ in 0..80 {
+        run_frame(&ctx, &mut app, vec![]);
+        if matches!(&app.tabs[0].kind, Tab::DirDiff(tab) if !tab.is_mutating()) {
+            // Press ArrowDown to select row 0 once scan finishes.
+            run_frame(&ctx, &mut app, vec![key(Key::ArrowDown, Modifiers::NONE)]);
+            if matches!(&app.tabs[0].kind, Tab::DirDiff(tab) if tab.list_selected_for_test().is_some()) {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Open row context menu with F10, then open Settings with Ctrl+? -> menu closes cleanly.
+    run_frame(&ctx, &mut app, vec![key(Key::F10, Modifiers::NONE)]);
+    assert!(matches!(&app.tabs[0].kind, Tab::DirDiff(tab) if tab.is_context_menu_open_for_test()));
+    run_frame(
+        &ctx,
+        &mut app,
+        vec![key(Key::Questionmark, Modifiers::COMMAND)],
+    );
+    assert!(app.settings_dialog.open);
+    assert!(matches!(&app.tabs[0].kind, Tab::DirDiff(tab) if !tab.is_context_menu_open_for_test()));
+
+    // Close Settings, re-open menu with F10, switch to tab 1 and back -> menu stays closed.
+    app.settings_dialog.open = false;
+    run_frame(&ctx, &mut app, vec![]);
+    run_frame(&ctx, &mut app, vec![key(Key::F10, Modifiers::NONE)]);
+    assert!(matches!(&app.tabs[0].kind, Tab::DirDiff(tab) if tab.is_context_menu_open_for_test()));
+
+    run_frame(
+        &ctx,
+        &mut app,
+        vec![key(Key::PageDown, Modifiers::COMMAND)],
+    );
+    assert_eq!(app.active, 1);
+    run_frame(&ctx, &mut app, vec![key(Key::PageUp, Modifiers::COMMAND)]);
+    assert_eq!(app.active, 0);
+    assert!(
+        matches!(&app.tabs[0].kind, Tab::DirDiff(tab) if !tab.is_context_menu_open_for_test()),
+        "switching tabs must close the previous tab's context menu so it does not reopen on return"
+    );
+}

@@ -1,4 +1,5 @@
 mod app;
+mod context_menu;
 mod diff_engine;
 mod diff_view;
 mod dir_diff;
@@ -237,6 +238,12 @@ pub fn consume_exact_binding<T: Copy>(
 pub fn escape_shortcut_pressed(input: &mut egui::InputState) -> bool {
     const ESC: &[(egui::Modifiers, egui::Key, ())] = &[(egui::Modifiers::NONE, egui::Key::Escape, ())];
     consume_exact_binding(input, ESC).is_some()
+}
+
+/// Consumes a bare `F10` key press (no modifiers) to open or toggle a context menu.
+pub fn context_menu_shortcut_pressed(input: &mut egui::InputState) -> bool {
+    const F10: &[(egui::Modifiers, egui::Key, ())] = &[(egui::Modifiers::NONE, egui::Key::F10, ())];
+    consume_exact_binding(input, F10).is_some()
 }
 
 /// Returns `true` and consumes the event when Meld's refresh shortcut (`Ctrl+R` / `F5`) is pressed.

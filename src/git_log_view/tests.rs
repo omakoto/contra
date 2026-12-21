@@ -1700,4 +1700,81 @@ fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() 
         key_input(Key::Escape, Modifiers::NONE),
     );
     assert!(tab.base_target.is_none());
+
+    // F10 on [Local changes] (non-commit row 0) does not open a context menu.
+    tab.set_selected_row(Some(0));
+    let _ = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let _ = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::F10, Modifiers::NONE),
+    );
+    assert!(!tab.is_context_menu_open());
+
+    // F10 on commit_b opens the menu, ArrowDown x2 moves to "Copy Commit Hash", Enter copies it.
+    let commit_b_idx = tab
+        .rows
+        .iter()
+        .position(|r| matches!(r, GitLogRow::Commit(c) if c.full_hash == full_b))
+        .unwrap();
+    tab.set_selected_row(Some(commit_b_idx));
+    let _ = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let _ = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::F10, Modifiers::NONE),
+    );
+    assert!(tab.is_context_menu_open());
+    // Enabled items on pushed commit_b: [0: Open Diff, 1: Toggle Base, 2: Copy Commit Hash, 3: Copy Short Hash].
+    let _ = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::ArrowDown, Modifiers::NONE),
+    );
+    let _ = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::ArrowDown, Modifiers::NONE),
+    );
+    let enter_out = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::Enter, Modifiers::NONE),
+    );
+    assert_eq!(copied_texts(&enter_out), vec![full_b.to_owned()]);
+    assert!(!tab.is_context_menu_open());
+
+    // F10 -> ArrowUp wraps to the last enabled item ("Copy Short Hash"), Space activates it.
+    let _ = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::F10, Modifiers::NONE),
+    );
+    assert!(tab.is_context_menu_open());
+    let _ = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::ArrowUp, Modifiers::NONE),
+    );
+    let space_out = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::Space, Modifiers::NONE),
+    );
+    assert_eq!(copied_texts(&space_out), vec!["bbbbbbb".to_owned()]);
+    assert!(!tab.is_context_menu_open());
+
+    // Pressing F10 while the context menu is open toggles it closed.
+    let _ = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::F10, Modifiers::NONE),
+    );
+    assert!(tab.is_context_menu_open());
+    let _ = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::F10, Modifiers::NONE),
+    );
+    assert!(!tab.is_context_menu_open());
 }
