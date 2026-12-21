@@ -946,7 +946,13 @@ fn wrap_to_window_tracks_viewport_width_and_keeps_panes_aligned() {
                 tab.show(ui, &mut prefs, &mut diff_appearance, &palette, 0, opts, &ext, true);
             });
         });
-        tab.last_wrap_width.expect("wrap width should be active")
+        let cols: Vec<usize> = tab
+            .last_wrap_width
+            .iter()
+            .map(|w| w.expect("wrap width should be active"))
+            .collect();
+        assert_eq!(cols[0], cols[1], "evenly split panes should share one wrap width");
+        cols[0]
     };
 
     let narrow_cols = run_at(&mut tab, &mut appearance, 760.0);
@@ -970,6 +976,43 @@ fn wrap_to_window_tracks_viewport_width_and_keeps_panes_aligned() {
     let shrunk_cols = run_at(&mut tab, &mut appearance, 760.0);
     assert_eq!(shrunk_cols, narrow_cols);
     assert_eq!(tab.panes[0].scroll_x, 0.0);
+}
+
+#[test]
+fn wrap_to_window_uses_each_panes_own_width_for_uneven_split() {
+    let ctx = egui::Context::default();
+    let long_line = format!("{}\n", "a".repeat(400));
+    let mut tab = make_two_way_tab(&ctx, &long_line, &long_line);
+    let palette = Palette::dark();
+    let mut prefs = FileDiffSettings::default();
+    let opts = EditorViewOptions::default();
+    let ext = ExternalEditorConfig {
+        use_default_system_editor: true,
+        command: String::new(),
+    };
+    let mut appearance = TestAppearance {
+        wrap_lines: true,
+        wrap_to_window: true,
+        wrap_width: 100,
+        ..TestAppearance::default()
+    };
+    appearance.pane_splits.set(2, &[0.3]);
+
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 600.0))),
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let mut diff_appearance = appearance.borrow();
+            tab.show(ui, &mut prefs, &mut diff_appearance, &palette, 0, opts, &ext, true);
+        });
+    });
+
+    let left = tab.last_wrap_width[0].expect("left wrap width should be active");
+    let right = tab.last_wrap_width[1].expect("right wrap width should be active");
+    assert!(right > left * 2, "wider pane should wrap at more columns: left={left}, right={right}");
+    assert!(tab.panes[1].line_to_visual_start(1) < tab.panes[0].line_to_visual_start(1));
 }
 
 fn run_git_test(dir: &Path, args: &[&str]) {

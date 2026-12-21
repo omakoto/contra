@@ -173,7 +173,7 @@ pub struct FileDiffTab {
     last_scroll_x: Vec<f32>,
     last_row_height: f32,
     last_viewport_h: f32,
-    last_wrap_width: Option<usize>,
+    last_wrap_width: Vec<Option<usize>>,
     layout_initialized: bool,
     ui_toolbar_open: bool,
     find_open: bool,
@@ -369,7 +369,7 @@ impl FileDiffTab {
             last_scroll_x: vec![0.0; pane_count],
             last_row_height: 17.0,
             last_viewport_h: 400.0,
-            last_wrap_width: None,
+            last_wrap_width: Vec::new(),
             layout_initialized: false,
             ui_toolbar_open: false,
             find_open: false,
@@ -2104,14 +2104,15 @@ impl FileDiffTab {
             self.layout_panes(ui, full, pane_count, min_pane_w, appearance.pane_splits);
 
         let est_row_h = editor_row_height(ui, &font_id);
-        let effective_view_opts = self.resolve_view_opts(
+        let pane_view_opts = self.resolve_view_opts(
             ui,
             view_opts,
             appearance,
             &font_id,
             &pane_rects,
         );
-        let active_wrap = effective_view_opts.active_wrap_width();
+        let active_wrap: Vec<Option<usize>> =
+            pane_view_opts.iter().map(|o| o.active_wrap_width()).collect();
         let row_h_changed = (est_row_h - self.last_row_height).abs() > 0.01 && self.last_row_height > 0.0;
         let wrap_changed = active_wrap != self.last_wrap_width;
         if self.layout_initialized && (row_h_changed || wrap_changed) {
@@ -2126,9 +2127,9 @@ impl FileDiffTab {
                     self.panes[src]
                         .visual_row_to_fractional_line((self.panes[src].scroll_y + bias) / old_h)
                 };
-                for pane in &mut self.panes {
-                    pane.sync_wrap_layout(effective_view_opts);
-                    if wrap_changed && active_wrap.is_some() {
+                for (i, pane) in self.panes.iter_mut().enumerate() {
+                    pane.sync_wrap_layout(pane_view_opts[i]);
+                    if self.last_wrap_width.get(i) != Some(&active_wrap[i]) && active_wrap[i].is_some() {
                         pane.set_scroll_x(0.0);
                     }
                 }
@@ -2153,15 +2154,15 @@ impl FileDiffTab {
                     set_anchor(&mut self.panes[i], anchor, self.last_viewport_h, at_top && anchor <= 0.0);
                 }
             } else {
-                for pane in &mut self.panes {
+                for (i, pane) in self.panes.iter_mut().enumerate() {
                     let at_top = pane.scroll_y <= 0.5;
                     let anchor = if at_top {
                         0.0
                     } else {
                         pane.visual_row_to_fractional_line((pane.scroll_y + bias) / old_h)
                     };
-                    pane.sync_wrap_layout(effective_view_opts);
-                    if wrap_changed && active_wrap.is_some() {
+                    pane.sync_wrap_layout(pane_view_opts[i]);
+                    if self.last_wrap_width.get(i) != Some(&active_wrap[i]) && active_wrap[i].is_some() {
                         pane.set_scroll_x(0.0);
                     }
                     if at_top {
@@ -2177,8 +2178,8 @@ impl FileDiffTab {
             }
             self.snapshot_scrolls();
         } else {
-            for pane in &mut self.panes {
-                pane.sync_wrap_layout(effective_view_opts);
+            for (pane, opts) in self.panes.iter_mut().zip(&pane_view_opts) {
+                pane.sync_wrap_layout(*opts);
             }
         }
         self.layout_initialized = true;
@@ -2245,12 +2246,14 @@ impl FileDiffTab {
                 lfs_toggle = Some((pane_idx, show_content));
             }
         }
-        let mut effective_view_opts = effective_view_opts;
+        let mut pane_view_opts = pane_view_opts;
         if let Some(sel) = picked_syntax {
             self.set_syntax_selection(sel);
             if !matches!(sel, SyntaxSelection::PlainText) && !*appearance.syntax_highlight {
                 *appearance.syntax_highlight = true;
-                effective_view_opts.syntax_highlight = true;
+                for opts in &mut pane_view_opts {
+                    opts.syntax_highlight = true;
+                }
             }
             ui.ctx().request_repaint();
         }
@@ -2276,7 +2279,7 @@ impl FileDiffTab {
                 pane_id,
                 &font_id,
                 font_generation,
-                effective_view_opts,
+                pane_view_opts[pane_idx],
                 palette,
                 editor_rect,
                 focus_target == Some(pane_idx),
@@ -2501,28 +2504,33 @@ impl FileDiffTab {
         appearance: &DiffAppearance<'_>,
         font_id: &FontId,
         pane_rects: &[Rect],
-    ) -> EditorViewOptions {
+    ) -> Vec<EditorViewOptions> {
         let mut opts = base;
         opts.wrap_lines = *appearance.wrap_lines;
         opts.wrap_width = *appearance.wrap_width;
         // Preserve caller-side suppression (such as Frame 0 startup deferral) while
         // still letting the toolbar checkbox toggle the user's setting live.
         opts.syntax_highlight = base.syntax_highlight && *appearance.syntax_highlight;
-        if opts.wrap_lines && *appearance.wrap_to_window {
-            // Share the narrowest pane's column count across all panes so matching lines
-            // wrap to identical visual row counts and stay aligned side-by-side.
-            let PaneTextMetrics { char_w, max_gutter, scrollbar_reserve } =
-                self.pane_text_metrics(ui, font_id, opts.show_line_numbers);
-            let min_pane_w = pane_rects
-                .iter()
-                .map(|r| r.width())
-                .fold(f32::INFINITY, f32::min);
-            if min_pane_w.is_finite() {
-                opts.wrap_width =
-                    wrap_cols_for_pane_width(min_pane_w, max_gutter, char_w, scrollbar_reserve);
-            }
+        if !(opts.wrap_lines && *appearance.wrap_to_window) {
+            return vec![opts; pane_rects.len()];
         }
-        opts
+        // Each pane wraps to its own width so a resized split uses all of every pane.
+        // The widest gutter is used for all panes so equal-width panes still get the same
+        // column count, keeping matching lines aligned row-for-row in the default split.
+        let PaneTextMetrics { char_w, max_gutter, scrollbar_reserve } =
+            self.pane_text_metrics(ui, font_id, opts.show_line_numbers);
+        pane_rects
+            .iter()
+            .map(|r| EditorViewOptions {
+                wrap_width: wrap_cols_for_pane_width(
+                    r.width(),
+                    max_gutter,
+                    char_w,
+                    scrollbar_reserve,
+                ),
+                ..opts
+            })
+            .collect()
     }
 
     fn show_toolbar(
@@ -3552,17 +3560,18 @@ impl FileDiffTab {
         let pane_rev = self.panes[pane_idx].buf.revision();
         let total_vis_usize = self.panes[pane_idx].total_visual_rows().max(1);
         let total_vis = total_vis_usize as f32;
+        let pane_wrap = self.last_wrap_width.get(pane_idx).copied().flatten();
 
         let cache = &mut self.diffmap_cache[cache_slot];
         if cache.generation != self.view.applied_generation
             || cache.pane_revision != pane_rev
-            || cache.wrap_width != self.last_wrap_width
+            || cache.wrap_width != pane_wrap
             || cache.total_vis_rows != total_vis_usize
             || cache.buckets_len != buckets_len
         {
             cache.generation = self.view.applied_generation;
             cache.pane_revision = pane_rev;
-            cache.wrap_width = self.last_wrap_width;
+            cache.wrap_width = pane_wrap;
             cache.total_vis_rows = total_vis_usize;
             cache.buckets_len = buckets_len;
             cache.runs = rasterize_diffmap(
