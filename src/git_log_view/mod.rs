@@ -27,7 +27,7 @@ mod modals;
 #[cfg(test)]
 mod tests;
 
-use ansi::{cached_preview_galley, paint_log_row, PreviewGalleyCache};
+use ansi::{cached_preview_galley, paint_log_row, PreviewGalleyCache, RowPaintState};
 pub use modals::AmendEditorConfig;
 use modals::{
     AmendModalState, InjectModalState, MutationModalState, MutationStatus, SubmodulePickerState,
@@ -46,6 +46,8 @@ enum RowTrigger {
     Select(usize),
     Activate(usize),
     ToggleBase(usize),
+    CopyCommitHash(usize),
+    CopyShortHash(usize),
     Inject(usize),
     AmendMessage(usize),
 }
@@ -99,6 +101,7 @@ pub struct GitLogTab {
     /// hook rejections, rebase failures, or user cancellations restore the user's draft.
     stashed_amend_modal: Option<(u64, AmendModalState)>,
     repo_changed: bool,
+    open_context_menu_id: Option<Id>,
 }
 
 fn format_tab_title(repo_root: &Path, subdir: Option<&Path>) -> String {
@@ -171,7 +174,12 @@ impl GitLogTab {
             amend_modal: None,
             stashed_amend_modal: None,
             repo_changed: false,
+            open_context_menu_id: None,
         }
+    }
+
+    fn is_context_menu_open(&self) -> bool {
+        self.open_context_menu_id.is_some()
     }
 
     pub fn title(&self) -> &str {
@@ -929,13 +937,20 @@ impl GitLogTab {
         self.poll_background(ui.ctx());
         self.ensure_preview_for_selection(ui.ctx());
 
-        if shortcuts_enabled && !self.has_modal_open() && crate::refresh_shortcut_pressed(ui) {
+        let popup_open =
+            ui.ctx().memory(|m| m.any_popup_open()) || self.is_context_menu_open();
+        if shortcuts_enabled
+            && !self.has_modal_open()
+            && !popup_open
+            && crate::refresh_shortcut_pressed(ui)
+        {
             self.refresh(ui.ctx());
         }
 
         self.show_toolbar(ui, palette);
 
         if let Some(err) = &self.error {
+            crate::tree_list::clear_open_context_menu(ui, &mut self.open_context_menu_id);
             ui.colored_label(palette.status_error, err);
             return None;
         }
@@ -980,6 +995,22 @@ impl GitLogTab {
                 RowTrigger::ToggleBase(idx) => {
                     self.set_selected_row(Some(idx));
                     self.toggle_base_on_selected();
+                }
+                RowTrigger::CopyCommitHash(idx) => {
+                    self.set_selected_row(Some(idx));
+                    if let Some(GitLogRow::Commit(commit)) = self.rows.get(idx) {
+                        let hash = commit.full_hash.clone();
+                        ui.ctx().copy_text(hash.clone());
+                        self.status_message = Some(format!("Copied commit hash: {hash}"));
+                    }
+                }
+                RowTrigger::CopyShortHash(idx) => {
+                    self.set_selected_row(Some(idx));
+                    if let Some(GitLogRow::Commit(commit)) = self.rows.get(idx) {
+                        let hash = commit.short_hash.clone();
+                        ui.ctx().copy_text(hash.clone());
+                        self.status_message = Some(format!("Copied short hash: {hash}"));
+                    }
                 }
                 RowTrigger::Inject(idx) => {
                     self.set_selected_row(Some(idx));
@@ -1133,7 +1164,8 @@ impl GitLogTab {
                     )
                 });
 
-                let popup_open = ui.ctx().memory(|m| m.any_popup_open());
+                let popup_open =
+                    ui.ctx().memory(|m| m.any_popup_open()) || self.is_context_menu_open();
                 if shortcuts_enabled && !self.has_modal_open() && !popup_open {
                     // Hold focus on the log list with Tab locked so pressing Tab toggles the base
                     // commit instead of moving focus onto toolbar buttons that Enter would click.
@@ -1228,6 +1260,7 @@ impl GitLogTab {
                 if let Some(y) = scroll_to {
                     scroll = scroll.vertical_scroll_offset(y);
                 }
+                let mut menu_tracker = crate::tree_list::RowMenuFrameTracker::default();
                 let out = scroll.show_rows(ui, row_height, self.rows.len(), |ui, range| {
                     for idx in range {
                         let row = &self.rows[idx];
@@ -1240,20 +1273,25 @@ impl GitLogTab {
                             }
                             _ => None,
                         };
-                        if let Some(row_trig) = paint_log_row(
+                        let painted = paint_log_row(
                             ui,
                             idx,
                             row,
-                            is_selected,
-                            is_base,
-                            edit_state,
+                            RowPaintState {
+                                is_selected,
+                                is_base,
+                                edit_state,
+                            },
                             palette,
                             metrics,
-                        ) {
+                        );
+                        menu_tracker.record(painted.menu_status);
+                        if let Some(row_trig) = painted.trigger {
                             trigger = Some(row_trig);
                         }
                     }
                 });
+                menu_tracker.finish(ui, &mut self.open_context_menu_id);
                 self.scroll_y = out.state.offset.y;
                 self.viewport_h = out.inner_rect.height().max(row_height);
             });

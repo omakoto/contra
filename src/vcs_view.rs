@@ -4,8 +4,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use eframe::egui::{
-    self, vec2, Align, Button, Color32, Id, Key, Layout, Modifiers, RichText, ScrollArea, Sense,
-    Ui, Window,
+    self, vec2, Align, Button, Color32, Id, Key, Layout, Modifiers, RichText, ScrollArea, Ui,
+    Window,
 };
 
 use crate::external_editor::ExternalEditorConfig;
@@ -68,7 +68,7 @@ enum RowAction {
     ToggleDir(PathBuf),
     OpenDiff(usize),
     OpenExternal(usize),
-    CopyPath(String),
+    CopyText { label: &'static str, text: String },
     RevertRow(usize),
     DeleteRow(usize),
 }
@@ -780,12 +780,14 @@ impl GitVcsTab {
         row_h: f32,
         clicked_row: &mut Option<usize>,
         row_action: &mut Option<RowAction>,
-    ) {
+    ) -> crate::tree_list::RowMenuStatus {
         let row = &self.flat_rows[row_pos];
         let entry = row.entry_idx.and_then(|idx| self.entries.get(idx));
         let selected = self.list.selected_row == Some(row_pos);
         let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+        let row_key = (&row.tree_path, row.is_dir);
+        let (rect, resp) =
+            crate::tree_list::allocate_row_with_id(ui, vec2(width, row_h), ui.id().with(row_key));
         if selected {
             ui.painter().rect_filled(rect, 0.0, palette.selection_bg);
         } else if resp.hovered() {
@@ -796,6 +798,7 @@ impl GitVcsTab {
         let indent = row.depth as f32 * arrow_w + 8.0;
         let mut row_ui = ui.new_child(
             egui::UiBuilder::new()
+                .id_salt(row_key)
                 .max_rect(rect)
                 .layout(Layout::right_to_left(Align::Center)),
         );
@@ -864,9 +867,9 @@ impl GitVcsTab {
 
         // Compute revert/delete eligibility and disk existence lazily only while the
         // context menu is actually open so normal repaint frames stay allocation-free.
-        resp.context_menu(|ui| {
+        crate::tree_list::show_row_context_menu(ui, &resp, |ui| {
             self.show_row_context_menu(ui, row_pos, row_action);
-        });
+        })
     }
 
     fn show_row_context_menu(
@@ -902,8 +905,26 @@ impl GitVcsTab {
                 ui.close_menu();
             }
         }
-        if ui.button("Copy Path").clicked() {
-            *row_action = Some(RowAction::CopyPath(row.tree_path.display().to_string()));
+        ui.separator();
+        if ui.button("Copy Filename").clicked() {
+            *row_action = Some(RowAction::CopyText {
+                label: "filename",
+                text: row.name.clone(),
+            });
+            ui.close_menu();
+        }
+        if ui.button("Copy Relative Path").clicked() {
+            *row_action = Some(RowAction::CopyText {
+                label: "relative path",
+                text: row.tree_path.display().to_string(),
+            });
+            ui.close_menu();
+        }
+        if ui.button("Copy Full Path").clicked() {
+            *row_action = Some(RowAction::CopyText {
+                label: "full path",
+                text: crate::tree_list::full_path_for_copy(&self.request.repo_root, &row.tree_path),
+            });
             ui.close_menu();
         }
         ui.separator();
@@ -950,9 +971,9 @@ impl GitVcsTab {
                 self.open_entry_external(entry_idx, external_editor);
                 None
             }
-            Some(RowAction::CopyPath(path)) => {
-                ctx.copy_text(path.clone());
-                self.status_message = Some(format!("Copied path: {path}"));
+            Some(RowAction::CopyText { label, text }) => {
+                ctx.copy_text(text.clone());
+                self.status_message = Some(format!("Copied {label}: {text}"));
                 None
             }
             Some(RowAction::RevertRow(row_pos)) => {
@@ -978,8 +999,12 @@ impl GitVcsTab {
     ) -> Option<GitOpenAction> {
         self.poll_scan(ui.ctx());
         let prefs_before = self.prefs();
-        let focus_filter =
-            shortcuts_enabled && !self.has_modal_open() && crate::find_shortcut_pressed(ui);
+        let popup_open =
+            ui.ctx().memory(|m| m.any_popup_open()) || self.list.is_context_menu_open();
+        let focus_filter = shortcuts_enabled
+            && !self.has_modal_open()
+            && !popup_open
+            && crate::find_shortcut_pressed(ui);
         let toolbar = self.show_toolbar(ui, palette, focus_filter);
         prefs.merge_diff(prefs_before, self.prefs());
 
@@ -989,7 +1014,8 @@ impl GitVcsTab {
         let keys_active = ui.is_enabled()
             && shortcuts_enabled
             && !toolbar.filter_focused
-            && !self.has_modal_open();
+            && !self.has_modal_open()
+            && !popup_open;
         if keys_active && ui.input_mut(crate::escape_shortcut_pressed) {
             if let Some(handle) = self.scan.take() {
                 handle.cancel();
@@ -999,7 +1025,12 @@ impl GitVcsTab {
             }
         }
 
-        if toolbar.refresh || (shortcuts_enabled && crate::refresh_shortcut_pressed(ui)) {
+        if toolbar.refresh
+            || (shortcuts_enabled
+                && !self.has_modal_open()
+                && !popup_open
+                && crate::refresh_shortcut_pressed(ui))
+        {
             self.refresh(ui.ctx());
         } else if toolbar.refilter {
             self.rebuild_flat();
@@ -1015,10 +1046,12 @@ impl GitVcsTab {
         }
 
         if let Some(err) = &self.error {
+            crate::tree_list::clear_open_context_menu(ui, &mut self.list.open_context_menu_id);
             ui.colored_label(palette.status_error, err);
             return None;
         }
         if self.action_rx.is_none() && self.scan.is_none() && self.entries.is_empty() {
+            crate::tree_list::clear_open_context_menu(ui, &mut self.list.open_context_menu_id);
             let empty_msg = match self.request.mode {
                 GitDiffMode::Status => "Working tree is clean.",
                 GitDiffMode::Diff { .. } | GitDiffMode::AllSubmodules { .. } => {
@@ -1071,6 +1104,7 @@ impl GitVcsTab {
         }
 
         let mut clicked_row: Option<usize> = None;
+        let mut menu_tracker = crate::tree_list::RowMenuFrameTracker::default();
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(self.id.with("rows"))
             .auto_shrink([false, false]);
@@ -1078,8 +1112,11 @@ impl GitVcsTab {
             scroll_area = scroll_area.vertical_scroll_offset(target_y);
         }
         let scroll_out = scroll_area.show_rows(ui, row_h, self.flat_rows.len(), |ui, range| {
+            // Keep tree row labels non-selectable so mouse-dragging does not highlight
+            // text and clicks/right-clicks over labels pass through to the row response.
+            ui.style_mut().interaction.selectable_labels = false;
             for row_pos in range {
-                self.render_tree_row(
+                menu_tracker.record(self.render_tree_row(
                     ui,
                     row_pos,
                     palette,
@@ -1088,9 +1125,10 @@ impl GitVcsTab {
                     row_h,
                     &mut clicked_row,
                     &mut row_action,
-                );
+                ));
             }
         });
+        menu_tracker.finish(ui, &mut self.list.open_context_menu_id);
         self.list
             .sync_viewport(scroll_out.state.offset.y, scroll_out.inner_rect.height(), row_stride);
 
@@ -1468,5 +1506,283 @@ mod tests {
         assert_eq!(tab.query, "beta");
         assert_eq!(tab.flat_rows.len(), 1);
         assert_eq!(tab.flat_rows[0].name, "beta.rs");
+    }
+
+    #[test]
+    fn tree_rows_disable_text_selection_and_context_menu_copies_filename_rel_and_full_path() {
+        use std::path::Path;
+        use crate::tree_list::test_support::{
+            copied_texts, drag_across_rect_and_copy, find_text_center, find_text_rect, key_input,
+            pointer_button_input,
+        };
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let req = GitDiffRequest::status(dir.path().to_path_buf());
+        let mut tab = GitVcsTab::new(&ctx, 4, req, &GitVcsSettings::default());
+        tab.cancel_in_flight_scan();
+        let mut renamed = make_entry(dir.path(), "sub/new_name.rs", GitStatusKind::Renamed);
+        renamed.orig_path = Some(PathBuf::from("sub/old_name.rs"));
+        let deleted = make_entry(dir.path(), "gone.rs", GitStatusKind::Deleted);
+        tab.entries = vec![renamed, deleted];
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
+        collect_initial_expanded_dirs(&tab.tree, &mut tab.expanded);
+        tab.rebuild_flat();
+        // Flat rows: [0: sub/, 1: sub/new_name.rs, 2: gone.rs]
+        assert_eq!(tab.flat_rows.len(), 3);
+
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let mut prefs = GitVcsSettings::default();
+
+        let pump = |tab: &mut GitVcsTab, prefs: &mut GitVcsSettings, input: egui::RawInput| {
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tab.show(ui, prefs, &palette, 13.0, &ext, true);
+                });
+            })
+        };
+        let click = |tab: &mut GitVcsTab,
+                     prefs: &mut GitVcsSettings,
+                     pos: egui::Pos2,
+                     button: egui::PointerButton| {
+            let _ = pump(tab, prefs, pointer_button_input(pos, button, true));
+            pump(tab, prefs, pointer_button_input(pos, button, false))
+        };
+
+        let initial = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let file_rect = find_text_rect(&initial.shapes, &|t| t == "new_name.rs (<- old_name.rs)")
+            .expect("renamed file label should be rendered");
+
+        // Mouse-dragging across the filename text must NOT select text for Ctrl+C.
+        let dragged = drag_across_rect_and_copy(file_rect, |input| pump(&mut tab, &mut prefs, input));
+        assert!(
+            dragged.is_empty(),
+            "mouse drag over tree row label must not select text"
+        );
+
+        // Right-clicking directly on the filename text selects the row and opens the context menu.
+        let expected_rel = Path::new("sub").join("new_name.rs").display().to_string();
+        let expected_full = crate::tree_list::full_path_for_copy(
+            dir.path(),
+            &Path::new("sub").join("new_name.rs"),
+        );
+        for (menu_item, expected_copy, expected_status) in [
+            ("Copy Filename", "new_name.rs", "Copied filename: new_name.rs"),
+            (
+                "Copy Relative Path",
+                expected_rel.as_str(),
+                &format!("Copied relative path: {expected_rel}"),
+            ),
+            (
+                "Copy Full Path",
+                expected_full.as_str(),
+                &format!("Copied full path: {expected_full}"),
+            ),
+        ] {
+            let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+            let file_pos =
+                find_text_center(&frame.shapes, &|t| t == "new_name.rs (<- old_name.rs)")
+                    .expect("file row should be rendered");
+            let _ = click(&mut tab, &mut prefs, file_pos, egui::PointerButton::Secondary);
+            assert_eq!(tab.list.selected_row, Some(1));
+            assert!(tab.list.is_context_menu_open());
+
+            let menu_out = pump(&mut tab, &mut prefs, egui::RawInput::default());
+            let item_pos = find_text_center(&menu_out.shapes, &|t| t == menu_item)
+                .unwrap_or_else(|| panic!("context menu item '{menu_item}' should be rendered"));
+            let out = click(&mut tab, &mut prefs, item_pos, egui::PointerButton::Primary);
+            assert_eq!(copied_texts(&out), vec![expected_copy.to_owned()]);
+            assert_eq!(tab.status_message.as_deref(), Some(expected_status));
+            assert!(!tab.list.is_context_menu_open());
+        }
+
+        // Deleted file still supports Copy Full Path.
+        let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let gone_pos = find_text_center(&frame.shapes, &|t| t == "gone.rs")
+            .expect("deleted file row should be rendered");
+        let _ = click(&mut tab, &mut prefs, gone_pos, egui::PointerButton::Secondary);
+        let menu_out = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let copy_full_pos = find_text_center(&menu_out.shapes, &|t| t == "Copy Full Path")
+            .expect("Copy Full Path should be rendered for deleted file");
+        let out = click(&mut tab, &mut prefs, copy_full_pos, egui::PointerButton::Primary);
+        assert_eq!(
+            copied_texts(&out),
+            vec![crate::tree_list::full_path_for_copy(dir.path(), Path::new("gone.rs"))]
+        );
+
+        // Directory row context menu copies directory name, relative path, and full path without trailing slash.
+        let expected_dir_full = crate::tree_list::full_path_for_copy(dir.path(), Path::new("sub"));
+        for (menu_item, expected_copy) in [
+            ("Copy Filename", "sub"),
+            ("Copy Relative Path", "sub"),
+            ("Copy Full Path", expected_dir_full.as_str()),
+        ] {
+            let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+            let dir_pos = find_text_center(&frame.shapes, &|t| t == "sub/")
+                .expect("directory row should be rendered");
+            let _ = click(&mut tab, &mut prefs, dir_pos, egui::PointerButton::Secondary);
+            assert_eq!(tab.list.selected_row, Some(0));
+            let menu_out = pump(&mut tab, &mut prefs, egui::RawInput::default());
+            let item_pos = find_text_center(&menu_out.shapes, &|t| t == menu_item)
+                .unwrap_or_else(|| panic!("dir menu item '{menu_item}' should be rendered"));
+            let out = click(&mut tab, &mut prefs, item_pos, egui::PointerButton::Primary);
+            assert_eq!(copied_texts(&out), vec![expected_copy.to_owned()]);
+        }
+
+        // Shortcuts (Ctrl+R, F5, Ctrl+F, ArrowDown) and Escape are gated while context menu is open.
+        tab.status_message = Some("keep me".into());
+        let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let file_pos = find_text_center(&frame.shapes, &|t| t == "new_name.rs (<- old_name.rs)")
+            .expect("file row should be rendered");
+        let _ = click(&mut tab, &mut prefs, file_pos, egui::PointerButton::Secondary);
+        assert!(tab.list.is_context_menu_open());
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::R, Modifiers::COMMAND));
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::F5, Modifiers::NONE));
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::F, Modifiers::COMMAND));
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::ArrowDown, Modifiers::NONE));
+        assert!(tab.scan.is_none(), "refresh shortcut must not start scan behind context menu");
+        assert!(!ctx.memory(|m| m.has_focus(tab.id.with("filter_input"))));
+        assert_eq!(tab.list.selected_row, Some(1));
+
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::Escape, Modifiers::NONE));
+        assert!(!tab.list.is_context_menu_open());
+        assert_eq!(tab.status_message.as_deref(), Some("keep me"));
+
+        // Second Escape clears status_message normally.
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::Escape, Modifiers::NONE));
+        assert!(tab.status_message.is_none());
+    }
+
+    #[test]
+    fn context_menu_handles_all_submodules_paths_and_row_shifts_or_filtering() {
+        use std::path::Path;
+        use crate::tree_list::test_support::{
+            copied_texts, find_text_center, pointer_button_input,
+        };
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let super_dir = tempfile::tempdir().unwrap();
+        let req = GitDiffRequest {
+            repo_root: super_dir.path().to_path_buf(),
+            left: GitSide::Tree {
+                rev: "HEAD".into(),
+                label: "HEAD".into(),
+            },
+            right: GitSide::Worktree,
+            mode: GitDiffMode::AllSubmodules {
+                no_rename_detection: false,
+            },
+        };
+        let mut tab = GitVcsTab::new(&ctx, 5, req, &GitVcsSettings::default());
+        tab.cancel_in_flight_scan();
+        tab.entries = vec![GitEntry {
+            repo_root: super_dir.path().join("deps").join("submod"),
+            tree_path: Path::new("deps").join("submod").join("lib.rs"),
+            rel_path: PathBuf::from("lib.rs"),
+            orig_path: None,
+            status_code: "M".into(),
+            similarity: None,
+            kind: GitStatusKind::Modified,
+            left_present: true,
+            right_present: true,
+            right_is_symlink: false,
+        }];
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
+        collect_initial_expanded_dirs(&tab.tree, &mut tab.expanded);
+        tab.rebuild_flat();
+
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let mut prefs = GitVcsSettings::default();
+        let pump = |tab: &mut GitVcsTab, prefs: &mut GitVcsSettings, input: egui::RawInput| {
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tab.show(ui, prefs, &palette, 13.0, &ext, true);
+                });
+            })
+        };
+        let click = |tab: &mut GitVcsTab,
+                     prefs: &mut GitVcsSettings,
+                     pos: egui::Pos2,
+                     button: egui::PointerButton| {
+            let _ = pump(tab, prefs, pointer_button_input(pos, button, true));
+            pump(tab, prefs, pointer_button_input(pos, button, false))
+        };
+
+        // In AllSubmodules mode, Copy Relative Path includes submodule prefix and Copy Full Path
+        // joins against the superproject tree root.
+        let expected_rel = Path::new("deps")
+            .join("submod")
+            .join("lib.rs")
+            .display()
+            .to_string();
+        let expected_full = crate::tree_list::full_path_for_copy(
+            super_dir.path(),
+            &Path::new("deps").join("submod").join("lib.rs"),
+        );
+        for (menu_item, expected_copy) in [
+            ("Copy Relative Path", expected_rel.as_str()),
+            ("Copy Full Path", expected_full.as_str()),
+        ] {
+            let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+            let lib_pos = find_text_center(&frame.shapes, &|t| t == "lib.rs")
+                .expect("submodule file should be rendered");
+            let _ = click(&mut tab, &mut prefs, lib_pos, egui::PointerButton::Secondary);
+            let menu_out = pump(&mut tab, &mut prefs, egui::RawInput::default());
+            let item_pos = find_text_center(&menu_out.shapes, &|t| t == menu_item)
+                .unwrap_or_else(|| panic!("menu item '{menu_item}' should be rendered"));
+            let out = click(&mut tab, &mut prefs, item_pos, egui::PointerButton::Primary);
+            assert_eq!(copied_texts(&out), vec![expected_copy.to_owned()]);
+        }
+
+        // Open menu on lib.rs, then insert an alphabetically earlier folder above it:
+        // stable row IDs keep the open menu bound to lib.rs.
+        let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let lib_pos = find_text_center(&frame.shapes, &|t| t == "lib.rs").unwrap();
+        let _ = click(&mut tab, &mut prefs, lib_pos, egui::PointerButton::Secondary);
+        assert!(tab.list.is_context_menu_open());
+
+        tab.entries.push(make_entry(
+            super_dir.path(),
+            "aaa/first.rs",
+            GitStatusKind::Untracked,
+        ));
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
+        collect_initial_expanded_dirs(&tab.tree, &mut tab.expanded);
+        tab.rebuild_flat();
+        let shifted_menu = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        assert!(tab.list.is_context_menu_open());
+        let copy_name_pos = find_text_center(&shifted_menu.shapes, &|t| t == "Copy Filename")
+            .expect("menu should remain open after row shift");
+        let shifted_out = click(&mut tab, &mut prefs, copy_name_pos, egui::PointerButton::Primary);
+        assert_eq!(copied_texts(&shifted_out), vec!["lib.rs".to_owned()]);
+
+        // Filtering out the owning row closes egui's menu state so clearing the filter does not reopen it.
+        let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let lib_pos = find_text_center(&frame.shapes, &|t| t == "lib.rs").unwrap();
+        let _ = click(&mut tab, &mut prefs, lib_pos, egui::PointerButton::Secondary);
+        assert!(tab.list.is_context_menu_open());
+
+        tab.query = "first.rs".into();
+        tab.rebuild_flat();
+        let _ = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        assert!(!tab.list.is_context_menu_open());
+
+        tab.query.clear();
+        tab.rebuild_flat();
+        let _ = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        assert!(
+            !tab.list.is_context_menu_open(),
+            "restoring a filtered row must not reopen its dismissed context menu"
+        );
     }
 }

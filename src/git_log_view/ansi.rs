@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, text::LayoutJob, vec2, Color32, FontId, Galley, Sense, Stroke, TextFormat, Ui,
+    self, text::LayoutJob, vec2, Color32, FontId, Galley, Stroke, TextFormat, Ui,
 };
 
 use crate::fonts::TreeFontMetrics;
@@ -9,6 +9,28 @@ use crate::git_log::GitLogRow;
 use crate::theme::{Palette, ThemeId};
 
 use super::{CommitEditActionState, RowTrigger};
+
+pub(super) struct RowPaintState {
+    pub(super) is_selected: bool,
+    pub(super) is_base: bool,
+    pub(super) edit_state: Option<CommitEditActionState>,
+}
+
+pub(super) struct RowPaintOutcome {
+    pub(super) trigger: Option<RowTrigger>,
+    pub(super) menu_status: crate::tree_list::RowMenuStatus,
+}
+
+fn row_widget_id(ui: &Ui, row: &GitLogRow) -> egui::Id {
+    match row {
+        GitLogRow::AllSubmodules => ui.id().with("all_submodules"),
+        GitLogRow::LocalChanges => ui.id().with("local_changes"),
+        GitLogRow::ParentRepo(p) => ui.id().with(("parent", p)),
+        GitLogRow::DirtySubmodule(s) => ui.id().with(("dirty_sub", &s.rel_path)),
+        GitLogRow::SubmodulesMenu => ui.id().with("submodules_menu"),
+        GitLogRow::Commit(c) => ui.id().with(("commit", c.full_hash.as_str())),
+    }
+}
 
 type PreviewGalleyKey = (u64, u64, ThemeId, u32, u32, u32, u32);
 pub(super) type PreviewGalleyCache = Option<(PreviewGalleyKey, Arc<Galley>)>;
@@ -300,16 +322,21 @@ pub(super) fn paint_log_row(
     ui: &mut Ui,
     idx: usize,
     row: &GitLogRow,
-    is_selected: bool,
-    is_base: bool,
-    edit_state: Option<CommitEditActionState>,
+    state: RowPaintState,
     palette: &Palette,
     metrics: &TreeFontMetrics,
-) -> Option<RowTrigger> {
+) -> RowPaintOutcome {
+    let RowPaintState {
+        is_selected,
+        is_base,
+        edit_state,
+    } = state;
     let job = build_row_layout_job(row, is_base, palette, metrics);
     let galley = ui.painter().layout_job(job);
     let desired_w = (galley.size().x + 16.0).max(ui.available_width());
-    let (rect, resp) = ui.allocate_exact_size(vec2(desired_w, metrics.row_height), Sense::click());
+    let row_id = row_widget_id(ui, row);
+    let (rect, resp) =
+        crate::tree_list::allocate_row_with_id(ui, vec2(desired_w, metrics.row_height), row_id);
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -337,20 +364,29 @@ pub(super) fn paint_log_row(
 
     let mut trig = if resp.double_clicked() {
         Some(RowTrigger::Activate(idx))
-    } else if resp.clicked() {
+    } else if resp.clicked() || (edit_state.is_some() && resp.secondary_clicked()) {
         Some(RowTrigger::Select(idx))
     } else {
         None
     };
 
-    if let Some(edit_state) = edit_state {
-        resp.context_menu(|ui| {
+    let menu_status = if let Some(edit_state) = edit_state {
+        crate::tree_list::show_row_context_menu(ui, &resp, |ui| {
             if ui.button("Open Diff (Enter)").clicked() {
                 trig = Some(RowTrigger::Activate(idx));
                 ui.close_menu();
             }
             if ui.button("Toggle Base Commit (Tab)").clicked() {
                 trig = Some(RowTrigger::ToggleBase(idx));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Copy Commit Hash").clicked() {
+                trig = Some(RowTrigger::CopyCommitHash(idx));
+                ui.close_menu();
+            }
+            if ui.button("Copy Short Hash").clicked() {
+                trig = Some(RowTrigger::CopyShortHash(idx));
                 ui.close_menu();
             }
             ui.separator();
@@ -376,9 +412,14 @@ pub(super) fn paint_log_row(
                 trig = Some(RowTrigger::AmendMessage(idx));
                 ui.close_menu();
             }
-        });
-    }
+        })
+    } else {
+        crate::tree_list::RowMenuStatus::Closed
+    };
 
-    trig
+    RowPaintOutcome {
+        trigger: trig,
+        menu_status,
+    }
 }
 

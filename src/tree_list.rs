@@ -1,6 +1,118 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Ui};
+
+/// Joins `root` and `rel_path` and lexically normalizes the result against the
+/// current working directory when relative, producing a clean full path string
+/// for clipboard copy actions even when the entry does not exist on disk.
+pub fn full_path_for_copy(root: &Path, rel_path: &Path) -> String {
+    let joined = root.join(rel_path);
+    let owned_cwd = joined
+        .is_relative()
+        .then(|| std::env::current_dir().ok())
+        .flatten();
+    crate::normalize_path(&joined, owned_cwd.as_deref())
+        .display()
+        .to_string()
+}
+
+/// Allocates a row rectangle of `size` and interacts with it under a stable
+/// semantic `id`, keeping virtualized `ScrollArea::show_rows` interactions and
+/// open context menus bound to row identity across scrolling and list updates.
+pub fn allocate_row_with_id(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    id: egui::Id,
+) -> (egui::Rect, egui::Response) {
+    let (_, rect) = ui.allocate_space(size);
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    (rect, resp)
+}
+
+/// Per-row outcome returned by [`show_row_context_menu`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowMenuStatus {
+    Closed,
+    JustClosed(egui::Id),
+    Open(egui::Id),
+}
+
+/// Aggregates [`RowMenuStatus`] across rendered rows in a frame so stale open
+/// context menus are closed when their owning row is no longer rendered, without
+/// issuing synthetic `ui.interact` calls against rows that were rendered normally.
+#[derive(Default)]
+pub struct RowMenuFrameTracker {
+    status: Option<RowMenuStatus>,
+}
+
+impl RowMenuFrameTracker {
+    pub fn record(&mut self, status: RowMenuStatus) {
+        match status {
+            RowMenuStatus::Closed => {}
+            RowMenuStatus::JustClosed(id) => {
+                if !matches!(self.status, Some(RowMenuStatus::Open(_))) {
+                    self.status = Some(RowMenuStatus::JustClosed(id));
+                }
+            }
+            RowMenuStatus::Open(id) => {
+                self.status = Some(RowMenuStatus::Open(id));
+            }
+        }
+    }
+
+    pub fn finish(self, ui: &Ui, tracked_id: &mut Option<egui::Id>) {
+        match self.status {
+            Some(RowMenuStatus::Open(id)) => {
+                *tracked_id = Some(id);
+            }
+            Some(RowMenuStatus::JustClosed(_)) => {
+                *tracked_id = None;
+            }
+            Some(RowMenuStatus::Closed) | None => {
+                if let Some(stale_id) = tracked_id.take() {
+                    let dummy = ui.interact(egui::Rect::NOTHING, stale_id, egui::Sense::empty());
+                    if dummy.context_menu_opened() {
+                        dummy.context_menu(|ui| ui.close_menu());
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shows a row context menu while `ui` is enabled, closes any open menu when `ui`
+/// becomes disabled (for example while a modal overlays the view), consumes `Escape`
+/// when it dismisses the menu, and reports whether the menu is open or just closed.
+pub fn show_row_context_menu(
+    ui: &Ui,
+    resp: &egui::Response,
+    add_contents: impl FnOnce(&mut Ui),
+) -> RowMenuStatus {
+    let menu_was_open = resp.context_menu_opened();
+    if ui.is_enabled() {
+        resp.context_menu(add_contents);
+    } else if menu_was_open {
+        resp.context_menu(|ui| ui.close_menu());
+        ui.ctx().request_repaint();
+    }
+    let menu_is_open = resp.context_menu_opened();
+    if menu_was_open && !menu_is_open && ui.is_enabled() {
+        let _ = ui.input_mut(crate::escape_shortcut_pressed);
+    }
+    if menu_is_open {
+        RowMenuStatus::Open(resp.id)
+    } else if menu_was_open {
+        RowMenuStatus::JustClosed(resp.id)
+    } else {
+        RowMenuStatus::Closed
+    }
+}
+
+/// Closes any tracked context menu when row rendering is skipped (e.g. error or empty view).
+pub fn clear_open_context_menu(ui: &Ui, tracked_id: &mut Option<egui::Id>) {
+    RowMenuFrameTracker::default().finish(ui, tracked_id);
+}
 
 /// Result of rendering a tree view's toolbar filter text box.
 pub struct FilterInputOutcome {
@@ -58,6 +170,7 @@ pub struct TreeListState {
     pub scroll_y: f32,
     pub viewport_h: f32,
     pub last_row_stride: Option<f32>,
+    pub open_context_menu_id: Option<egui::Id>,
 }
 
 impl Default for TreeListState {
@@ -74,7 +187,12 @@ impl TreeListState {
             scroll_y: 0.0,
             viewport_h: 400.0,
             last_row_stride: None,
+            open_context_menu_id: None,
         }
+    }
+
+    pub fn is_context_menu_open(&self) -> bool {
+        self.open_context_menu_id.is_some()
     }
 
     pub fn clear_selection(&mut self) {
@@ -170,6 +288,101 @@ impl TreeListState {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use eframe::egui::{self, Modifiers, PointerButton, Pos2, RawInput};
+
+    pub(crate) fn find_text_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        predicate: &dyn Fn(&str) -> bool,
+    ) -> Option<egui::Rect> {
+        fn visit(
+            shape: &egui::epaint::Shape,
+            predicate: &dyn Fn(&str) -> bool,
+        ) -> Option<egui::Rect> {
+            match shape {
+                egui::epaint::Shape::Text(t) if predicate(t.galley.text()) => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| visit(s, predicate)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|c| visit(&c.shape, predicate))
+    }
+
+    pub(crate) fn find_text_center(
+        shapes: &[egui::epaint::ClippedShape],
+        predicate: &dyn Fn(&str) -> bool,
+    ) -> Option<Pos2> {
+        find_text_rect(shapes, predicate).map(|r| r.center())
+    }
+
+    pub(crate) fn copied_texts(out: &egui::FullOutput) -> Vec<String> {
+        out.platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn pointer_button_input(
+        pos: Pos2,
+        button: PointerButton,
+        pressed: bool,
+    ) -> RawInput {
+        RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn key_input(key: egui::Key, modifiers: Modifiers) -> RawInput {
+        RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Simulates a primary-button drag across `rect` followed by `Event::Copy` and
+    /// returns any `OutputCommand::CopyText` payloads emitted by egui.
+    pub(crate) fn drag_across_rect_and_copy(
+        rect: egui::Rect,
+        mut pump: impl FnMut(RawInput) -> egui::FullOutput,
+    ) -> Vec<String> {
+        let start = egui::pos2(rect.left() + 2.0, rect.center().y);
+        let end = egui::pos2(rect.right() - 2.0, rect.center().y);
+        let _ = pump(pointer_button_input(start, PointerButton::Primary, true));
+        let _ = pump(RawInput {
+            events: vec![egui::Event::PointerMoved(end)],
+            ..Default::default()
+        });
+        let _ = pump(pointer_button_input(end, PointerButton::Primary, false));
+        let copy_out = pump(RawInput {
+            events: vec![egui::Event::Copy],
+            ..Default::default()
+        });
+        copied_texts(&copy_out)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -237,5 +450,24 @@ mod tests {
         // Unfiltering restores selection to row 1.
         state.restore_selection(rows.len(), |i, target| rows[i] == *target);
         assert_eq!(state.selected_row, Some(1));
+    }
+
+    #[test]
+    fn full_path_for_copy_normalizes_absolute_and_relative_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let abs_root = temp.path().join("sub").join("..");
+        let abs_rel = Path::new("src").join("main.rs");
+        let abs = full_path_for_copy(&abs_root, &abs_rel);
+        let expected_abs = crate::normalize_path(&temp.path().join(&abs_rel), None)
+            .display()
+            .to_string();
+        assert_eq!(abs, expected_abs);
+
+        let rel_path = Path::new("dir").join("file.txt");
+        let rel = full_path_for_copy(Path::new("."), &rel_path);
+        let expected_rel = crate::normalize_path(&std::env::current_dir().unwrap().join(&rel_path), None)
+            .display()
+            .to_string();
+        assert_eq!(rel, expected_rel);
     }
 }

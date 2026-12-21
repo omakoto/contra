@@ -1464,3 +1464,240 @@ fn amend_modal_ime_preedit_blocks_escape_undo_and_apply_shortcuts() {
         "Escape after preedit ends should prompt Discard confirmation on dirty draft"
     );
 }
+
+#[test]
+fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() {
+    use crate::tree_list::test_support::{
+        copied_texts, find_text_center, key_input, pointer_button_input,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+
+    let full_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let full_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let commit_a = GitLogCommit {
+        full_hash: full_a.into(),
+        short_hash: "aaaaaaa".into(),
+        date: "2026-12-20 09:00:00".into(),
+        author_email: "dev@example.com".into(),
+        branches: Vec::new(),
+        is_upstream_base: false,
+        subject: "First commit".into(),
+    };
+    let commit_b = GitLogCommit {
+        full_hash: full_b.into(),
+        short_hash: "bbbbbbb".into(),
+        date: "2026-12-19 09:00:00".into(),
+        author_email: "dev@example.com".into(),
+        branches: Vec::new(),
+        is_upstream_base: false,
+        subject: "Second pushed commit".into(),
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut tab = GitLogTab::new_with_stream(
+        101,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx),
+    );
+    tx.send(GitLogEvent::Meta {
+        main_dirty: true,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tx.send(GitLogEvent::CommitsBatch(vec![commit_a, commit_b]))
+        .unwrap();
+    // Mark commits as pushed (non-rewritable) to ensure hash copy stays enabled.
+    tx.send(GitLogEvent::Editability(CommitEditability::Partitioned {
+        editable: HashSet::new(),
+        other_reason: CommitEditBlockReason::OnRemote,
+    }))
+    .unwrap();
+    tx.send(GitLogEvent::Done { elapsed_ms: 1.0 }).unwrap();
+    tab.poll_background(&ctx);
+
+    let mut preview_h = 200.0;
+    let pump = |tab: &mut GitLogTab, preview_h: &mut f32, input: egui::RawInput| {
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &palette, 13.0, 0, preview_h, true);
+            });
+        })
+    };
+    let click = |tab: &mut GitLogTab,
+                 preview_h: &mut f32,
+                 pos: egui::Pos2,
+                 button: egui::PointerButton| {
+        let _ = pump(tab, preview_h, pointer_button_input(pos, button, true));
+        pump(tab, preview_h, pointer_button_input(pos, button, false))
+    };
+
+    // Initial selection is row 0 ([Local changes]); right-clicking [Local changes] opens no menu.
+    let initial = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let local_pos = find_text_center(&initial.shapes, &|t| t.contains("[Local changes]"))
+        .expect("[Local changes] row should be rendered");
+    let _ = click(
+        &mut tab,
+        &mut preview_h,
+        local_pos,
+        egui::PointerButton::Secondary,
+    );
+    assert!(!tab.is_context_menu_open());
+
+    // Right-click unselected commit_b (row 2) -> selects row 2 and opens context menu.
+    let commit_b_pos = find_text_center(&initial.shapes, &|t| t.contains("Second pushed commit"))
+        .expect("commit_b row should be rendered");
+    let _ = click(
+        &mut tab,
+        &mut preview_h,
+        commit_b_pos,
+        egui::PointerButton::Secondary,
+    );
+    assert_eq!(tab.selected_row, Some(2));
+    assert!(tab.is_context_menu_open());
+
+    // Ctrl+R / F5 must be ignored while the context menu is open.
+    assert!(tab.load_handle.is_none());
+    let _ = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::R, Modifiers::COMMAND),
+    );
+    let _ = pump(&mut tab, &mut preview_h, key_input(Key::F5, Modifiers::NONE));
+    assert!(
+        tab.load_handle.is_none() && tab.is_context_menu_open(),
+        "refresh shortcuts must not fire while context menu is open"
+    );
+
+    let menu_out = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let copy_full_pos = find_text_center(&menu_out.shapes, &|t| t == "Copy Commit Hash")
+        .expect("Copy Commit Hash item should be rendered");
+    let click_full_out = click(
+        &mut tab,
+        &mut preview_h,
+        copy_full_pos,
+        egui::PointerButton::Primary,
+    );
+    assert_eq!(copied_texts(&click_full_out), vec![full_b.to_owned()]);
+    assert_eq!(
+        tab.status_message.as_deref(),
+        Some(format!("Copied commit hash: {full_b}").as_str())
+    );
+    assert!(!tab.is_context_menu_open());
+
+    // Re-open menu on commit_b and click "Copy Short Hash".
+    let _ = click(
+        &mut tab,
+        &mut preview_h,
+        commit_b_pos,
+        egui::PointerButton::Secondary,
+    );
+    let menu_out = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let copy_short_pos = find_text_center(&menu_out.shapes, &|t| t == "Copy Short Hash")
+        .expect("Copy Short Hash item should be rendered");
+    let click_short_out = click(
+        &mut tab,
+        &mut preview_h,
+        copy_short_pos,
+        egui::PointerButton::Primary,
+    );
+    assert_eq!(copied_texts(&click_short_out), vec!["bbbbbbb".to_owned()]);
+    assert_eq!(
+        tab.status_message.as_deref(),
+        Some("Copied short hash: bbbbbbb")
+    );
+
+    // Inserting a new row above while commit_b's menu is open keeps the menu bound to commit_b.
+    let _ = click(
+        &mut tab,
+        &mut preview_h,
+        commit_b_pos,
+        egui::PointerButton::Secondary,
+    );
+    assert!(tab.is_context_menu_open());
+    let inserted = GitLogCommit {
+        full_hash: "cccccccccccccccccccccccccccccccccccccccc".into(),
+        short_hash: "ccccccc".into(),
+        date: "2026-12-21 09:00:00".into(),
+        author_email: "dev@example.com".into(),
+        branches: Vec::new(),
+        is_upstream_base: false,
+        subject: "Inserted commit".into(),
+    };
+    tab.rows.insert(1, GitLogRow::Commit(inserted));
+    let shifted_menu = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    assert!(tab.is_context_menu_open());
+    let copy_short_pos = find_text_center(&shifted_menu.shapes, &|t| t == "Copy Short Hash")
+        .expect("Copy Short Hash item should stay open after row shift");
+    let shifted_out = click(
+        &mut tab,
+        &mut preview_h,
+        copy_short_pos,
+        egui::PointerButton::Primary,
+    );
+    assert_eq!(
+        copied_texts(&shifted_out),
+        vec!["bbbbbbb".to_owned()],
+        "open menu must remain bound to commit_b after rows shift above it"
+    );
+
+    // Removing the owning row closes egui's menu state so re-adding it does not reopen it.
+    let frame = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let commit_b_pos = find_text_center(&frame.shapes, &|t| t.contains("Second pushed commit"))
+        .expect("commit_b row should be rendered");
+    let _ = click(
+        &mut tab,
+        &mut preview_h,
+        commit_b_pos,
+        egui::PointerButton::Secondary,
+    );
+    assert!(tab.is_context_menu_open());
+    let removed = tab.rows.pop().unwrap();
+    let _ = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    assert!(!tab.is_context_menu_open());
+    tab.rows.push(removed);
+    let _ = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    assert!(
+        !tab.is_context_menu_open(),
+        "restoring a previously removed row must not spontaneously reopen its old context menu"
+    );
+
+    // Pressing Escape while the context menu is open dismisses only the menu, not base_target.
+    tab.base_target = Some(DiffTarget::Commit {
+        full_hash: full_a.into(),
+        short_hash: "aaaaaaa".into(),
+    });
+    let frame = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let commit_b_pos = find_text_center(&frame.shapes, &|t| t.contains("Second pushed commit"))
+        .expect("commit_b row should be rendered");
+    let _ = click(
+        &mut tab,
+        &mut preview_h,
+        commit_b_pos,
+        egui::PointerButton::Secondary,
+    );
+    assert!(tab.is_context_menu_open());
+    let _ = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::Escape, Modifiers::NONE),
+    );
+    assert!(!tab.is_context_menu_open());
+    assert!(
+        tab.base_target.is_some(),
+        "Escape dismissing context menu must not clear base_target"
+    );
+
+    // A second Escape now clears base_target normally.
+    let _ = pump(
+        &mut tab,
+        &mut preview_h,
+        key_input(Key::Escape, Modifiers::NONE),
+    );
+    assert!(tab.base_target.is_none());
+}

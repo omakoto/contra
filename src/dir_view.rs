@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::thread;
 
 use eframe::egui::{
-    self, vec2, Align, Button, Color32, Id, Key, Layout, Modifiers, RichText, ScrollArea, Sense,
-    Ui, Window,
+    self, vec2, Align, Button, Color32, Id, Key, Layout, Modifiers, RichText, ScrollArea, Ui,
+    Window,
 };
 
 use crate::dir_diff::{
@@ -18,7 +18,7 @@ use crate::dir_diff::{
 };
 use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledFileFilters, FileFilterRule};
-use crate::fonts::{tree_arrow_width, tree_font_metrics};
+use crate::fonts::{tree_arrow_width, tree_font_metrics, TreeFontMetrics};
 use crate::settings::DirDiffSettings;
 use crate::theme::Palette;
 use crate::tree_list::TreeListState;
@@ -66,6 +66,16 @@ struct ToolbarOutcome {
     copy_to_left: bool,
     copy_to_right: bool,
     delete_selected: bool,
+}
+
+enum DirRowAction {
+    ToggleDir(PathBuf),
+    OpenDiff(usize),
+    OpenExternal(usize),
+    CopyText { label: &'static str, text: String },
+    CopyToLeft(usize),
+    CopyToRight(usize),
+    DeleteRow(usize),
 }
 
 pub(crate) struct DirActionOutcome {
@@ -234,15 +244,16 @@ impl DirDiffTab {
     }
 
     fn request_copy(&mut self, ctx: &egui::Context, to_right: bool) {
+        if let Some(row_idx) = self.list.selected_row {
+            self.request_copy_row(ctx, row_idx, to_right);
+        }
+    }
+
+    fn request_copy_row(&mut self, ctx: &egui::Context, row_idx: usize, to_right: bool) {
         if self.action_rx.is_some() {
             return;
         }
-        let Some(row) = self
-            .list
-            .selected_row
-            .and_then(|i| self.flat_rows.get(i))
-            .cloned()
-        else {
+        let Some(row) = self.flat_rows.get(row_idx).cloned() else {
             return;
         };
         let (src_root, dst_root) = if to_right {
@@ -336,15 +347,16 @@ impl DirDiffTab {
     }
 
     fn request_delete(&mut self) {
+        if let Some(row_idx) = self.list.selected_row {
+            self.request_delete_row(row_idx);
+        }
+    }
+
+    fn request_delete_row(&mut self, row_idx: usize) {
         if self.action_rx.is_some() {
             return;
         }
-        let Some(row) = self
-            .list
-            .selected_row
-            .and_then(|i| self.flat_rows.get(i))
-            .cloned()
-        else {
+        let Some(row) = self.flat_rows.get(row_idx).cloned() else {
             return;
         };
         let left = checked_child_path(&self.left_root, &row.rel_path)
@@ -374,12 +386,13 @@ impl DirDiffTab {
     }
 
     fn open_selected_external(&mut self, external_editor: &ExternalEditorConfig) {
-        let Some(row) = self
-            .list
-            .selected_row
-            .and_then(|i| self.flat_rows.get(i))
-            .cloned()
-        else {
+        if let Some(row_idx) = self.list.selected_row {
+            self.open_row_external(row_idx, external_editor);
+        }
+    }
+
+    fn open_row_external(&mut self, row_idx: usize, external_editor: &ExternalEditorConfig) {
+        let Some(row) = self.flat_rows.get(row_idx).cloned() else {
             return;
         };
         let mut targets = Vec::new();
@@ -984,6 +997,388 @@ impl DirDiffTab {
         }
     }
 
+    fn row_side_presence(&self, row: &FlatDirRow) -> (bool, bool) {
+        let Ok(left_path) = checked_child_path(&self.left_root, &row.rel_path) else {
+            return (false, false);
+        };
+        match row.status {
+            EntryStatus::LeftOnly => (true, false),
+            EntryStatus::RightOnly => (false, true),
+            EntryStatus::Modified | EntryStatus::Same | EntryStatus::TypeMismatch => (true, true),
+            EntryStatus::Error(_) => {
+                let left = fs::symlink_metadata(&left_path).is_ok();
+                let right = checked_child_path(&self.right_root, &row.rel_path)
+                    .ok()
+                    .is_some_and(|p| fs::symlink_metadata(&p).is_ok());
+                (left, right)
+            }
+        }
+    }
+
+    fn row_open_paths(&self, row: &FlatDirRow) -> (Option<PathBuf>, Option<PathBuf>) {
+        let left = match row.status {
+            EntryStatus::RightOnly => None,
+            _ => Some(self.left_root.join(&row.rel_path)),
+        };
+        let right = match row.status {
+            EntryStatus::LeftOnly => None,
+            _ => Some(self.right_root.join(&row.rel_path)),
+        };
+        (left, right)
+    }
+
+    fn row_can_open_diff(&self, row: &FlatDirRow) -> bool {
+        if row.is_dir
+            || matches!(row.status, EntryStatus::Error(_) | EntryStatus::TypeMismatch)
+        {
+            return false;
+        }
+        let (left, right) = self.row_open_paths(row);
+        left.iter()
+            .chain(right.iter())
+            .all(|path| is_openable_regular_file(path))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_tree_row(
+        &self,
+        ui: &mut Ui,
+        row_pos: usize,
+        palette: &Palette,
+        tree_font: &TreeFontMetrics,
+        arrow_w: f32,
+        row_h: f32,
+        clicked_row: &mut Option<usize>,
+        row_action: &mut Option<DirRowAction>,
+    ) -> crate::tree_list::RowMenuStatus {
+        let row = &self.flat_rows[row_pos];
+        let selected = self.list.selected_row == Some(row_pos);
+        let width = ui.available_width();
+        let row_key = (&row.rel_path, row.is_dir);
+        let (rect, resp) =
+            crate::tree_list::allocate_row_with_id(ui, vec2(width, row_h), ui.id().with(row_key));
+        if selected {
+            ui.painter().rect_filled(rect, 0.0, palette.selection_bg);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, 0.0, palette.active_line_tint);
+        }
+        let color = status_color(&row.status, palette);
+        let indent = row.depth as f32 * arrow_w + 8.0;
+        let mut row_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(row_key)
+                .max_rect(rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        row_ui.add_space(8.0);
+        let status_text = match &row.status {
+            EntryStatus::Error(msg) => format!("Error: {msg}"),
+            other => other.label().to_owned(),
+        };
+        row_ui.label(
+            RichText::new(status_text)
+                .font(tree_font.secondary.clone())
+                .color(color),
+        );
+        row_ui.add_space(12.0);
+        row_ui.label(
+            RichText::new(format_size(row.right_size))
+                .font(tree_font.mono_small.clone())
+                .color(palette.muted),
+        );
+        row_ui.label(
+            RichText::new(format_size(row.left_size))
+                .font(tree_font.mono_small.clone())
+                .color(palette.muted),
+        );
+        row_ui.add_space(8.0);
+        row_ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.add_space(indent);
+            if row.is_dir {
+                let arrow = if row.expanded { "v" } else { ">" };
+                if ui
+                    .add_sized(
+                        [arrow_w, row_h],
+                        Button::new(RichText::new(arrow).font(tree_font.primary.clone()))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    *row_action = Some(DirRowAction::ToggleDir(row.rel_path.clone()));
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{}/", row.name))
+                            .font(tree_font.primary.clone())
+                            .strong()
+                            .color(color),
+                    )
+                    .truncate(),
+                );
+            } else {
+                ui.allocate_space(vec2(arrow_w, row_h));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&row.name)
+                            .font(tree_font.primary.clone())
+                            .color(color),
+                    )
+                    .truncate(),
+                );
+            }
+        });
+
+        if resp.clicked() || resp.secondary_clicked() {
+            *clicked_row = Some(row_pos);
+        }
+        if resp.double_clicked() {
+            if row.is_dir {
+                *row_action = Some(DirRowAction::ToggleDir(row.rel_path.clone()));
+            } else {
+                *row_action = Some(DirRowAction::OpenDiff(row_pos));
+            }
+        }
+
+        // Compute disk existence and action eligibility lazily only while the context
+        // menu is actually open so normal repaint frames avoid per-row stat syscalls.
+        crate::tree_list::show_row_context_menu(ui, &resp, |ui| {
+            self.show_row_context_menu(ui, row_pos, row_action);
+        })
+    }
+
+    fn show_row_context_menu(
+        &self,
+        ui: &mut Ui,
+        row_pos: usize,
+        row_action: &mut Option<DirRowAction>,
+    ) {
+        let Some(row) = self.flat_rows.get(row_pos) else {
+            return;
+        };
+        let busy = self.action_rx.is_some();
+        let is_error = matches!(row.status, EntryStatus::Error(_));
+        let (has_left, has_right) = self.row_side_presence(row);
+        let has_real_entry = has_left || has_right;
+
+        let mut menu_item = |ui: &mut Ui,
+                             enabled: bool,
+                             label: &str,
+                             shortcut: Option<&str>,
+                             hover: Option<&str>,
+                             disabled_tip: Option<&str>,
+                             action: DirRowAction| {
+            let mut btn = Button::new(label);
+            if let Some(sc) = shortcut {
+                btn = btn.shortcut_text(sc);
+            }
+            let mut resp = ui.add_enabled(enabled, btn);
+            if let Some(tip) = hover {
+                resp = resp.on_hover_text(tip);
+            }
+            if let Some(tip) = disabled_tip {
+                resp = resp.on_disabled_hover_text(tip);
+            }
+            if resp.clicked() {
+                *row_action = Some(action);
+                ui.close_menu();
+            }
+        };
+
+        if row.is_dir {
+            let label = if row.expanded { "Collapse" } else { "Expand" };
+            menu_item(
+                ui,
+                true,
+                label,
+                Some("Enter"),
+                None,
+                None,
+                DirRowAction::ToggleDir(row.rel_path.clone()),
+            );
+        } else {
+            let can_open = self.row_can_open_diff(row);
+            menu_item(
+                ui,
+                can_open,
+                "Open Diff",
+                Some("Enter"),
+                None,
+                Some("Only matching regular files can be opened in file diff"),
+                DirRowAction::OpenDiff(row_pos),
+            );
+            let any_exists = checked_child_path(&self.left_root, &row.rel_path)
+                .ok()
+                .is_some_and(|p| p.exists())
+                || checked_child_path(&self.right_root, &row.rel_path)
+                    .ok()
+                    .is_some_and(|p| p.exists());
+            menu_item(
+                ui,
+                any_exists,
+                "Open in External Editor",
+                Some("Shift+Ctrl+O"),
+                None,
+                Some("Entry does not exist on disk"),
+                DirRowAction::OpenExternal(row_pos),
+            );
+        }
+
+        ui.separator();
+        menu_item(
+            ui,
+            has_real_entry,
+            "Copy Filename",
+            None,
+            None,
+            None,
+            DirRowAction::CopyText {
+                label: "filename",
+                text: row.name.clone(),
+            },
+        );
+        menu_item(
+            ui,
+            has_real_entry,
+            "Copy Relative Path",
+            None,
+            None,
+            None,
+            DirRowAction::CopyText {
+                label: "relative path",
+                text: row.rel_path.display().to_string(),
+            },
+        );
+        menu_item(
+            ui,
+            has_left,
+            "Copy Left Full Path",
+            None,
+            None,
+            Some("Entry does not exist on the left side"),
+            DirRowAction::CopyText {
+                label: "left full path",
+                text: crate::tree_list::full_path_for_copy(&self.left_root, &row.rel_path),
+            },
+        );
+        menu_item(
+            ui,
+            has_right,
+            "Copy Right Full Path",
+            None,
+            None,
+            Some("Entry does not exist on the right side"),
+            DirRowAction::CopyText {
+                label: "right full path",
+                text: crate::tree_list::full_path_for_copy(&self.right_root, &row.rel_path),
+            },
+        );
+
+        ui.separator();
+        let can_copy_left = !busy && !matches!(row.status, EntryStatus::LeftOnly | EntryStatus::Error(_));
+        let copy_left_disabled_tip = if busy {
+            "A directory copy/delete operation is already in progress"
+        } else if is_error {
+            "Cannot copy an error entry"
+        } else {
+            "Entry does not exist on the right side"
+        };
+        menu_item(
+            ui,
+            can_copy_left,
+            "Copy <-",
+            Some("Alt+Left"),
+            Some("Copy entry from right to left (Alt+Left)"),
+            Some(copy_left_disabled_tip),
+            DirRowAction::CopyToLeft(row_pos),
+        );
+
+        let can_copy_right =
+            !busy && !matches!(row.status, EntryStatus::RightOnly | EntryStatus::Error(_));
+        let copy_right_disabled_tip = if busy {
+            "A directory copy/delete operation is already in progress"
+        } else if is_error {
+            "Cannot copy an error entry"
+        } else {
+            "Entry does not exist on the left side"
+        };
+        menu_item(
+            ui,
+            can_copy_right,
+            "Copy ->",
+            Some("Alt+Right"),
+            Some("Copy entry from left to right (Alt+Right)"),
+            Some(copy_right_disabled_tip),
+            DirRowAction::CopyToRight(row_pos),
+        );
+
+        let can_delete = !busy && !is_error;
+        let delete_disabled_tip = if busy {
+            "A directory copy/delete operation is already in progress"
+        } else {
+            "Cannot delete an error entry"
+        };
+        menu_item(
+            ui,
+            can_delete,
+            "Delete...",
+            Some("Delete"),
+            Some("Delete entry from disk (Delete)"),
+            Some(delete_disabled_tip),
+            DirRowAction::DeleteRow(row_pos),
+        );
+    }
+
+    fn apply_row_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: Option<DirRowAction>,
+        external_editor: &ExternalEditorConfig,
+    ) -> Option<DirOpenAction> {
+        match action {
+            Some(DirRowAction::ToggleDir(rel)) => {
+                if !self.expanded.remove(&rel) {
+                    populate_one_side_children(
+                        &mut self.nodes,
+                        &rel,
+                        &self.left_root,
+                        &self.right_root,
+                        &self.options.file_filters,
+                    );
+                    self.expanded.insert(rel);
+                }
+                self.rebuild_flat();
+                None
+            }
+            Some(DirRowAction::OpenDiff(idx)) => self
+                .flat_rows
+                .get(idx)
+                .cloned()
+                .and_then(|row| self.action_for_row(&row)),
+            Some(DirRowAction::OpenExternal(idx)) => {
+                self.open_row_external(idx, external_editor);
+                None
+            }
+            Some(DirRowAction::CopyText { label, text }) => {
+                ctx.copy_text(text.clone());
+                self.status_message = Some(format!("Copied {label}: {text}"));
+                None
+            }
+            Some(DirRowAction::CopyToLeft(idx)) => {
+                self.request_copy_row(ctx, idx, false);
+                None
+            }
+            Some(DirRowAction::CopyToRight(idx)) => {
+                self.request_copy_row(ctx, idx, true);
+                None
+            }
+            Some(DirRowAction::DeleteRow(idx)) => {
+                self.request_delete_row(idx);
+                None
+            }
+            None => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -997,8 +1392,12 @@ impl DirDiffTab {
     ) -> Option<DirOpenAction> {
         self.poll_scan(ui.ctx());
         let prefs_before = self.prefs();
-        let focus_filter =
-            shortcuts_enabled && !self.has_modal_open() && crate::find_shortcut_pressed(ui);
+        let popup_open =
+            ui.ctx().memory(|m| m.any_popup_open()) || self.list.is_context_menu_open();
+        let focus_filter = shortcuts_enabled
+            && !self.has_modal_open()
+            && !popup_open
+            && crate::find_shortcut_pressed(ui);
         let toolbar = self.show_toolbar(ui, palette, file_filters, focus_filter);
         prefs.merge_diff(prefs_before, self.prefs());
         if let Some(err) = &self.scan_error {
@@ -1015,7 +1414,12 @@ impl DirDiffTab {
         if toolbar.filters_changed {
             self.options.file_filters = Arc::new(CompiledFileFilters::compile(file_filters));
             self.restart_scan(ui.ctx());
-        } else if toolbar.rescan || (shortcuts_enabled && crate::refresh_shortcut_pressed(ui)) {
+        } else if toolbar.rescan
+            || (shortcuts_enabled
+                && !self.has_modal_open()
+                && !popup_open
+                && crate::refresh_shortcut_pressed(ui))
+        {
             self.restart_scan(ui.ctx());
         } else if toolbar.refilter {
             self.rebuild_flat();
@@ -1028,9 +1432,6 @@ impl DirDiffTab {
             self.request_delete();
         }
 
-        let mut toggle_dir: Option<PathBuf> = None;
-        let mut open_row_idx: Option<usize> = None;
-        let mut open_action: Option<DirOpenAction> = None;
         let tree_font = tree_font_metrics(ui, tree_font_size);
         let arrow_w = tree_arrow_width(ui, &tree_font.primary);
         let row_h = tree_font.row_height;
@@ -1040,8 +1441,11 @@ impl DirDiffTab {
             self.list
                 .rescale_scroll(row_stride, item_spacing_y, self.flat_rows.len());
 
-        let keys_active =
-            ui.is_enabled() && shortcuts_enabled && !toolbar.filter_focused && !self.has_modal_open();
+        let keys_active = ui.is_enabled()
+            && shortcuts_enabled
+            && !toolbar.filter_focused
+            && !self.has_modal_open()
+            && !popup_open;
         let change_scroll_y = if keys_active {
             self.handle_shortcuts(ui, row_stride, external_editor)
         } else {
@@ -1060,6 +1464,8 @@ impl DirDiffTab {
                 )
             })
             .or(rescaled_scroll_y);
+
+        let mut row_action: Option<DirRowAction> = None;
         let no_mods = ui.input(|i| !i.modifiers.command && !i.modifiers.alt);
         if keys_active && no_mods {
             if let Some(row) = self.list.selected_row.and_then(|i| self.flat_rows.get(i)) {
@@ -1067,11 +1473,13 @@ impl DirDiffTab {
                     && ((ui.input(|i| i.key_pressed(Key::ArrowRight)) && !row.expanded)
                         || (ui.input(|i| i.key_pressed(Key::ArrowLeft)) && row.expanded))
                 {
-                    toggle_dir = Some(row.rel_path.clone());
+                    row_action = Some(DirRowAction::ToggleDir(row.rel_path.clone()));
                 }
             }
         }
 
+        let mut clicked_row: Option<usize> = None;
+        let mut menu_tracker = crate::tree_list::RowMenuFrameTracker::default();
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(self.id.with("rows"))
             .auto_shrink([false, false]);
@@ -1079,134 +1487,47 @@ impl DirDiffTab {
             scroll_area = scroll_area.vertical_scroll_offset(target_y);
         }
         let scroll_out = scroll_area.show_rows(ui, row_h, self.flat_rows.len(), |ui, range| {
-                for idx in range {
-                    let row = &self.flat_rows[idx];
-                    let selected = self.list.selected_row == Some(idx);
-                    let width = ui.available_width();
-                    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-                    if selected {
-                        ui.painter().rect_filled(rect, 0.0, palette.selection_bg);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(rect, 0.0, palette.active_line_tint);
-                    }
-                    let color = status_color(&row.status, palette);
-                    let indent = row.depth as f32 * arrow_w + 8.0;
-                    let mut row_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(rect)
-                            .layout(Layout::right_to_left(Align::Center)),
-                    );
-                    row_ui.add_space(8.0);
-                    let status_text = match &row.status {
-                        EntryStatus::Error(msg) => format!("Error: {msg}"),
-                        other => other.label().to_owned(),
-                    };
-                    row_ui.label(
-                        RichText::new(status_text)
-                            .font(tree_font.secondary.clone())
-                            .color(color),
-                    );
-                    row_ui.add_space(12.0);
-                    row_ui.label(
-                        RichText::new(format_size(row.right_size))
-                            .font(tree_font.mono_small.clone())
-                            .color(palette.muted),
-                    );
-                    row_ui.label(
-                        RichText::new(format_size(row.left_size))
-                            .font(tree_font.mono_small.clone())
-                            .color(palette.muted),
-                    );
-                    row_ui.add_space(8.0);
-                    row_ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add_space(indent);
-                        if row.is_dir {
-                            let arrow = if row.expanded { "v" } else { ">" };
-                            if ui
-                                .add_sized(
-                                    [arrow_w, row_h],
-                                    Button::new(
-                                        RichText::new(arrow).font(tree_font.primary.clone()),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                toggle_dir = Some(row.rel_path.clone());
-                            }
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("{}/", row.name))
-                                        .font(tree_font.primary.clone())
-                                        .strong()
-                                        .color(color),
-                                )
-                                .truncate(),
-                            );
-                        } else {
-                            ui.allocate_space(vec2(arrow_w, row_h));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&row.name)
-                                        .font(tree_font.primary.clone())
-                                        .color(color),
-                                )
-                                .truncate(),
-                            );
-                        }
-                    });
-
-                    if resp.double_clicked() {
-                        if row.is_dir {
-                            toggle_dir = Some(row.rel_path.clone());
-                        } else {
-                            open_row_idx = Some(idx);
-                        }
-                    }
-                    if resp.clicked() {
-                        self.set_selected_row(Some(idx));
-                    }
-                }
-            });
+            // Keep tree row labels non-selectable so mouse-dragging does not highlight
+            // text and clicks/right-clicks over labels pass through to the row response.
+            ui.style_mut().interaction.selectable_labels = false;
+            for row_pos in range {
+                menu_tracker.record(self.render_tree_row(
+                    ui,
+                    row_pos,
+                    palette,
+                    &tree_font,
+                    arrow_w,
+                    row_h,
+                    &mut clicked_row,
+                    &mut row_action,
+                ));
+            }
+        });
+        menu_tracker.finish(ui, &mut self.list.open_context_menu_id);
         self.list.sync_viewport(
             scroll_out.state.offset.y,
             scroll_out.inner_rect.height(),
             row_stride,
         );
 
-        if keys_active && no_mods && ui.input(|i| i.key_pressed(Key::Enter)) {
+        if let Some(pos) = clicked_row {
+            self.set_selected_row(Some(pos));
+        }
+
+        if row_action.is_none() && keys_active && no_mods && ui.input(|i| i.key_pressed(Key::Enter))
+        {
             if let Some(idx) = self.list.selected_row {
                 if let Some(row) = self.flat_rows.get(idx) {
                     if row.is_dir {
-                        toggle_dir = Some(row.rel_path.clone());
+                        row_action = Some(DirRowAction::ToggleDir(row.rel_path.clone()));
                     } else {
-                        open_row_idx = Some(idx);
+                        row_action = Some(DirRowAction::OpenDiff(idx));
                     }
                 }
             }
         }
 
-        if let Some(idx) = open_row_idx {
-            if let Some(row) = self.flat_rows.get(idx).cloned() {
-                open_action = self.action_for_row(&row);
-            }
-        }
-
-        if let Some(rel) = toggle_dir {
-            if !self.expanded.remove(&rel) {
-                populate_one_side_children(
-                    &mut self.nodes,
-                    &rel,
-                    &self.left_root,
-                    &self.right_root,
-                    &self.options.file_filters,
-                );
-                self.expanded.insert(rel);
-            }
-            self.rebuild_flat();
-        }
-
-        open_action
+        self.apply_row_action(ui.ctx(), row_action, external_editor)
     }
 
     fn action_for_row(&mut self, row: &FlatDirRow) -> Option<DirOpenAction> {
@@ -1224,14 +1545,7 @@ impl DirDiffTab {
             ));
             return None;
         }
-        let left = match row.status {
-            EntryStatus::RightOnly => None,
-            _ => Some(self.left_root.join(&row.rel_path)),
-        };
-        let right = match row.status {
-            EntryStatus::LeftOnly => None,
-            _ => Some(self.right_root.join(&row.rel_path)),
-        };
+        let (left, right) = self.row_open_paths(row);
         for path in left.iter().chain(right.iter()) {
             if !is_openable_regular_file(path) {
                 self.status_message = Some(format!(
@@ -1775,5 +2089,780 @@ mod tests {
         assert_eq!(tab.filter.query, "beta");
         assert_eq!(tab.flat_rows.len(), 1);
         assert_eq!(tab.flat_rows[0].name, "beta.txt");
+    }
+
+    fn pump_dir_tab(
+        ctx: &egui::Context,
+        tab: &mut DirDiffTab,
+        prefs: &mut DirDiffSettings,
+        file_filters: &mut [FileFilterRule],
+        enabled: bool,
+        input: egui::RawInput,
+    ) -> (egui::FullOutput, Option<DirOpenAction>) {
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let mut opened = None;
+        let full = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    opened = tab.show(ui, prefs, file_filters, &palette, 13.0, &ext, enabled);
+                });
+            });
+        });
+        (full, opened)
+    }
+
+    fn click_dir_tab(
+        ctx: &egui::Context,
+        tab: &mut DirDiffTab,
+        prefs: &mut DirDiffSettings,
+        file_filters: &mut [FileFilterRule],
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+    ) -> (egui::FullOutput, Option<DirOpenAction>) {
+        use crate::tree_list::test_support::pointer_button_input;
+        let _ = pump_dir_tab(
+            ctx,
+            tab,
+            prefs,
+            file_filters,
+            true,
+            pointer_button_input(pos, button, true),
+        );
+        pump_dir_tab(
+            ctx,
+            tab,
+            prefs,
+            file_filters,
+            true,
+            pointer_button_input(pos, button, false),
+        )
+    }
+
+    #[test]
+    fn tree_rows_disable_text_selection_and_context_menu_copies_file_and_dir_paths() {
+        use std::path::Path;
+        use crate::tree_list::test_support::{
+            copied_texts, drag_across_rect_and_copy, find_text_center, find_text_rect,
+        };
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::create_dir_all(left.path().join("sub")).unwrap();
+        fs::create_dir_all(right.path().join("sub")).unwrap();
+        fs::write(left.path().join("sub").join("mod.txt"), "left").unwrap();
+        fs::write(right.path().join("sub").join("mod.txt"), "right").unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            89,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &DirDiffSettings::default(),
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+        // Flat rows: [0: sub/, 1: sub/mod.txt]
+        assert_eq!(tab.flat_rows.len(), 2);
+
+        let mut prefs = DirDiffSettings::default();
+        let mut file_filters = Vec::new();
+
+        let (initial, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let mod_rect = find_text_rect(&initial.shapes, &|t| t == "mod.txt")
+            .expect("mod.txt label should be rendered");
+
+        // Mouse-dragging across filename text must NOT select label text.
+        let dragged = drag_across_rect_and_copy(mod_rect, |input| {
+            pump_dir_tab(&ctx, &mut tab, &mut prefs, &mut file_filters, true, input).0
+        });
+        assert!(
+            dragged.is_empty(),
+            "mouse drag over dir tree label must not select text"
+        );
+
+        // Two-sided modified file row: all four copy actions work via right-click on filename text.
+        let rel_mod = Path::new("sub").join("mod.txt");
+        let expected_rel = rel_mod.display().to_string();
+        let expected_left_full = crate::tree_list::full_path_for_copy(left.path(), &rel_mod);
+        let expected_right_full = crate::tree_list::full_path_for_copy(right.path(), &rel_mod);
+        for (menu_item, expected_copy, expected_status) in [
+            ("Copy Filename", "mod.txt", "Copied filename: mod.txt"),
+            (
+                "Copy Relative Path",
+                expected_rel.as_str(),
+                &format!("Copied relative path: {expected_rel}"),
+            ),
+            (
+                "Copy Left Full Path",
+                expected_left_full.as_str(),
+                &format!("Copied left full path: {expected_left_full}"),
+            ),
+            (
+                "Copy Right Full Path",
+                expected_right_full.as_str(),
+                &format!("Copied right full path: {expected_right_full}"),
+            ),
+        ] {
+            let (frame, _) = pump_dir_tab(
+                &ctx,
+                &mut tab,
+                &mut prefs,
+                &mut file_filters,
+                true,
+                egui::RawInput::default(),
+            );
+            let mod_pos = find_text_center(&frame.shapes, &|t| t == "mod.txt")
+                .expect("mod.txt row should be rendered");
+            let _ = click_dir_tab(
+                &ctx,
+                &mut tab,
+                &mut prefs,
+                &mut file_filters,
+                mod_pos,
+                egui::PointerButton::Secondary,
+            );
+            assert_eq!(tab.list.selected_row, Some(1));
+            assert!(tab.list.is_context_menu_open());
+
+            let (menu_out, _) = pump_dir_tab(
+                &ctx,
+                &mut tab,
+                &mut prefs,
+                &mut file_filters,
+                true,
+                egui::RawInput::default(),
+            );
+            let item_pos = find_text_center(&menu_out.shapes, &|t| t == menu_item)
+                .unwrap_or_else(|| panic!("context menu item '{menu_item}' should be rendered"));
+            let (out, _) = click_dir_tab(
+                &ctx,
+                &mut tab,
+                &mut prefs,
+                &mut file_filters,
+                item_pos,
+                egui::PointerButton::Primary,
+            );
+            assert_eq!(copied_texts(&out), vec![expected_copy.to_owned()]);
+            assert_eq!(tab.status_message.as_deref(), Some(expected_status));
+            assert!(!tab.list.is_context_menu_open());
+        }
+
+        // Directory row context menu copies name without trailing slash, omits Open Diff,
+        // and toggles Collapse.
+        let expected_dir_left = crate::tree_list::full_path_for_copy(left.path(), Path::new("sub"));
+        let expected_dir_right =
+            crate::tree_list::full_path_for_copy(right.path(), Path::new("sub"));
+        for (menu_item, expected_copy) in [
+            ("Copy Filename", "sub"),
+            ("Copy Relative Path", "sub"),
+            ("Copy Left Full Path", expected_dir_left.as_str()),
+            ("Copy Right Full Path", expected_dir_right.as_str()),
+        ] {
+            let (frame, _) = pump_dir_tab(
+                &ctx,
+                &mut tab,
+                &mut prefs,
+                &mut file_filters,
+                true,
+                egui::RawInput::default(),
+            );
+            let dir_pos = find_text_center(&frame.shapes, &|t| t == "sub/")
+                .expect("sub/ directory row should be rendered");
+            let _ = click_dir_tab(
+                &ctx,
+                &mut tab,
+                &mut prefs,
+                &mut file_filters,
+                dir_pos,
+                egui::PointerButton::Secondary,
+            );
+            let (menu_out, _) = pump_dir_tab(
+                &ctx,
+                &mut tab,
+                &mut prefs,
+                &mut file_filters,
+                true,
+                egui::RawInput::default(),
+            );
+            assert!(
+                find_text_center(&menu_out.shapes, &|t| t == "Open Diff").is_none(),
+                "directory row menu must not show Open Diff"
+            );
+            let item_pos = find_text_center(&menu_out.shapes, &|t| t == menu_item)
+                .unwrap_or_else(|| panic!("dir menu item '{menu_item}' should be rendered"));
+            let (out, _) = click_dir_tab(
+                &ctx,
+                &mut tab,
+                &mut prefs,
+                &mut file_filters,
+                item_pos,
+                egui::PointerButton::Primary,
+            );
+            assert_eq!(copied_texts(&out), vec![expected_copy.to_owned()]);
+        }
+
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let dir_pos = find_text_center(&frame.shapes, &|t| t == "sub/").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            dir_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let collapse_pos = find_text_center(&menu_out.shapes, &|t| t == "Collapse")
+            .expect("expanded directory row menu should show Collapse");
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            collapse_pos,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(tab.flat_rows.len(), 1);
+    }
+
+    #[test]
+    fn context_menu_handles_one_sided_type_mismatch_error_and_file_actions() {
+        use std::path::Path;
+        use crate::tree_list::test_support::{copied_texts, find_text_center};
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::write(left.path().join("both.txt"), "l").unwrap();
+        fs::write(right.path().join("both.txt"), "r").unwrap();
+        fs::write(left.path().join("left_only.txt"), "only_l").unwrap();
+        fs::write(right.path().join("right_only.txt"), "only_r").unwrap();
+        fs::write(left.path().join("mismatch"), "file").unwrap();
+        fs::create_dir(right.path().join("mismatch")).unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            90,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &DirDiffSettings::default(),
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+        let mut prefs = DirDiffSettings::default();
+        let mut file_filters = Vec::new();
+
+        // Open Diff on regular modified file returns DirOpenAction.
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let both_pos = find_text_center(&frame.shapes, &|t| t == "both.txt").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            both_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let open_pos = find_text_center(&menu_out.shapes, &|t| t == "Open Diff").unwrap();
+        let (_, opened) = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            open_pos,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(opened.unwrap().rel_path, PathBuf::from("both.txt"));
+
+        // LeftOnly row: Copy Right Full Path is disabled; Copy Left Full Path and Copy -> work.
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let left_only_pos = find_text_center(&frame.shapes, &|t| t == "left_only.txt").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            left_only_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let copy_right_pos =
+            find_text_center(&menu_out.shapes, &|t| t == "Copy Right Full Path").unwrap();
+        let (disabled_out, _) = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            copy_right_pos,
+            egui::PointerButton::Primary,
+        );
+        assert!(copied_texts(&disabled_out).is_empty());
+        assert!(tab.list.is_context_menu_open());
+
+        let copy_to_right_pos = find_text_center(&menu_out.shapes, &|t| t == "Copy ->").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            copy_to_right_pos,
+            egui::PointerButton::Primary,
+        );
+        wait_for_scan(&ctx, &mut tab);
+        assert_eq!(
+            fs::read_to_string(right.path().join("left_only.txt")).unwrap(),
+            "only_l"
+        );
+
+        // RightOnly row: Copy Left Full Path is disabled; Copy Right Full Path and Delete... work.
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let right_only_pos = find_text_center(&frame.shapes, &|t| t == "right_only.txt").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            right_only_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let copy_left_pos =
+            find_text_center(&menu_out.shapes, &|t| t == "Copy Left Full Path").unwrap();
+        let (disabled_out, _) = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            copy_left_pos,
+            egui::PointerButton::Primary,
+        );
+        assert!(copied_texts(&disabled_out).is_empty());
+        let copy_right_pos =
+            find_text_center(&menu_out.shapes, &|t| t == "Copy Right Full Path").unwrap();
+        let (right_out, _) = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            copy_right_pos,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(
+            copied_texts(&right_out),
+            vec![crate::tree_list::full_path_for_copy(
+                right.path(),
+                Path::new("right_only.txt")
+            )]
+        );
+
+        // TypeMismatch row: Open Diff is disabled while Copy Left/Right Full Path stay enabled.
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let mismatch_pos = find_text_center(&frame.shapes, &|t| t == "mismatch").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            mismatch_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let open_pos = find_text_center(&menu_out.shapes, &|t| t == "Open Diff").unwrap();
+        let (_, opened) = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            open_pos,
+            egui::PointerButton::Primary,
+        );
+        assert!(opened.is_none());
+        assert!(tab.list.is_context_menu_open());
+
+        let del_pos = find_text_center(&menu_out.shapes, &|t| t == "Delete...").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            del_pos,
+            egui::PointerButton::Primary,
+        );
+        assert!(tab.has_modal_open());
+        tab.pending_confirm = None;
+
+        // Synthetic error row disables Copy Filename; real error row enables existing-side Copy Full Path.
+        tab.flat_rows = vec![
+            FlatDirRow {
+                rel_path: PathBuf::from("<left read error #1>"),
+                name: "<left read error #1>".into(),
+                depth: 0,
+                is_dir: false,
+                expanded: false,
+                status: EntryStatus::Error("permission denied".into()),
+                left_size: None,
+                right_size: None,
+            },
+            FlatDirRow {
+                rel_path: PathBuf::from("both.txt"),
+                name: "both.txt".into(),
+                depth: 0,
+                is_dir: false,
+                expanded: false,
+                status: EntryStatus::Error("io error".into()),
+                left_size: None,
+                right_size: None,
+            },
+        ];
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let synth_pos = find_text_center(&frame.shapes, &|t| t == "<left read error #1>").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            synth_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let copy_name_pos = find_text_center(&menu_out.shapes, &|t| t == "Copy Filename").unwrap();
+        let (out, _) = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            copy_name_pos,
+            egui::PointerButton::Primary,
+        );
+        assert!(
+            copied_texts(&out).is_empty(),
+            "synthetic error row must disable Copy Filename"
+        );
+
+        let real_err_pos = find_text_center(&frame.shapes, &|t| t == "both.txt").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            real_err_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let copy_left_pos =
+            find_text_center(&menu_out.shapes, &|t| t == "Copy Left Full Path").unwrap();
+        let (out, _) = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            copy_left_pos,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(
+            copied_texts(&out),
+            vec![crate::tree_list::full_path_for_copy(
+                left.path(),
+                Path::new("both.txt")
+            )]
+        );
+    }
+
+    #[test]
+    fn context_menu_gates_shortcuts_closes_on_disable_and_stays_bound_across_row_shifts() {
+        use crate::tree_list::test_support::{copied_texts, find_text_center, key_input};
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::write(left.path().join("target.txt"), "l").unwrap();
+        fs::write(right.path().join("target.txt"), "r").unwrap();
+        fs::write(left.path().join("z_other.txt"), "only_l").unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            91,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &DirDiffSettings::default(),
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+        let mut prefs = DirDiffSettings::default();
+        let mut file_filters = Vec::new();
+
+        // Shortcuts (Ctrl+R, F5, Ctrl+F, ArrowDown, Delete) are gated while context menu is open,
+        // and Escape dismisses only the menu without clearing status_message.
+        tab.status_message = Some("keep status".into());
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let target_pos = find_text_center(&frame.shapes, &|t| t == "target.txt").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            target_pos,
+            egui::PointerButton::Secondary,
+        );
+        assert!(tab.list.is_context_menu_open());
+        assert_eq!(tab.list.selected_row, Some(0));
+
+        for input in [
+            key_input(Key::R, Modifiers::COMMAND),
+            key_input(Key::F5, Modifiers::NONE),
+            key_input(Key::F, Modifiers::COMMAND),
+            key_input(Key::ArrowDown, Modifiers::NONE),
+            key_input(Key::Delete, Modifiers::NONE),
+        ] {
+            let _ = pump_dir_tab(&ctx, &mut tab, &mut prefs, &mut file_filters, true, input);
+        }
+        assert!(tab.scan.is_none());
+        assert!(!tab.has_modal_open());
+        assert!(!ctx.memory(|m| m.has_focus(tab.id.with("filter_input"))));
+        assert_eq!(tab.list.selected_row, Some(0));
+
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::Escape, Modifiers::NONE),
+        );
+        assert!(!tab.list.is_context_menu_open());
+        assert_eq!(tab.status_message.as_deref(), Some("keep status"));
+
+        // Disabling UI (e.g., modal opening) closes the menu and does not reopen it later.
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            target_pos,
+            egui::PointerButton::Secondary,
+        );
+        assert!(tab.list.is_context_menu_open());
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            false,
+            egui::RawInput::default(),
+        );
+        assert!(!tab.list.is_context_menu_open());
+        let (re_enabled, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        assert!(!tab.list.is_context_menu_open());
+
+        // Inserting a row above while target.txt's menu is open keeps it bound to target.txt.
+        let target_pos = find_text_center(&re_enabled.shapes, &|t| t == "target.txt").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            target_pos,
+            egui::PointerButton::Secondary,
+        );
+        assert!(tab.list.is_context_menu_open());
+        tab.flat_rows.insert(
+            0,
+            FlatDirRow {
+                rel_path: PathBuf::from("aaa_inserted.txt"),
+                name: "aaa_inserted.txt".into(),
+                depth: 0,
+                is_dir: false,
+                expanded: false,
+                status: EntryStatus::LeftOnly,
+                left_size: Some(1),
+                right_size: None,
+            },
+        );
+        let (shifted_menu, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let copy_name_pos = find_text_center(&shifted_menu.shapes, &|t| t == "Copy Filename")
+            .expect("menu should stay open on target.txt after row insertion");
+        let (out, _) = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            copy_name_pos,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(copied_texts(&out), vec!["target.txt".to_owned()]);
+
+        // Filtering out the owning row closes egui's menu so clearing the filter does not reopen it.
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let target_pos = find_text_center(&frame.shapes, &|t| t == "target.txt").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            target_pos,
+            egui::PointerButton::Secondary,
+        );
+        assert!(tab.list.is_context_menu_open());
+        tab.filter.query = "z_other".into();
+        tab.rebuild_flat();
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        assert!(!tab.list.is_context_menu_open());
+
+        tab.filter.query.clear();
+        tab.rebuild_flat();
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        assert!(
+            !tab.list.is_context_menu_open(),
+            "restoring a filtered row must not reopen its dismissed context menu"
+        );
     }
 }
