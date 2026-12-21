@@ -37,7 +37,6 @@ pub struct SubmoduleInfo {
     pub rel_path: PathBuf,
     pub abs_path: PathBuf,
     pub dirty: bool,
-    pub last_commit_time: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -624,21 +623,33 @@ fn load_submodules(repo_root: &Path) -> Vec<SubmoduleInfo> {
         .map(|rel_path| {
             let abs_path = repo_root.join(&rel_path);
             let dirty = is_submodule_dirty(&abs_path);
-            let last_commit_time = get_submodule_commit_time(&abs_path);
             SubmoduleInfo {
                 rel_path,
                 abs_path,
                 dirty,
-                last_commit_time,
             }
         })
         .collect();
-    infos.sort_by(|a, b| {
-        b.last_commit_time
-            .cmp(&a.last_commit_time)
-            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    // Alphabetical (case-insensitive) order keeps the list predictable and lets
+    // the submodule picker jump to entries by their first letter.
+    infos.sort_by_cached_key(|s| {
+        (
+            s.rel_path.to_string_lossy().to_lowercase(),
+            s.rel_path.clone(),
+        )
     });
     infos
+}
+
+/// Returns the index of the first submodule whose relative path starts with
+/// `ch` (case-insensitive), for type-ahead navigation in the submodule picker.
+pub fn find_submodule_by_initial(submodules: &[SubmoduleInfo], ch: char) -> Option<usize> {
+    let needle: Vec<char> = ch.to_lowercase().collect();
+    submodules.iter().position(|s| {
+        let path = s.rel_path.to_string_lossy();
+        let mut chars = path.chars().flat_map(char::to_lowercase);
+        needle.iter().all(|n| chars.next() == Some(*n))
+    })
 }
 
 fn is_submodule_dirty(sub_abs: &Path) -> bool {
@@ -646,16 +657,6 @@ fn is_submodule_dirty(sub_abs: &Path) -> bool {
         .args(["status", "--porcelain"])
         .output()
         .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
-}
-
-fn get_submodule_commit_time(sub_abs: &Path) -> i64 {
-    git_command(sub_abs)
-        .args(["log", "-1", "--no-show-signature", "--format=%ct", "HEAD", "--"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<i64>().ok())
-        .unwrap_or(0)
 }
 
 fn get_upstream_merge_bases(repo_root: &Path) -> HashSet<String> {
@@ -3087,7 +3088,7 @@ fn load_row_preview(repo_root: &Path, row: &GitLogRow, submodules: &[SubmoduleIn
             if submodules.is_empty() {
                 return "No initialized submodules.".into();
             }
-            let mut out = String::from("\x1b[36mSubmodules (newest commit first):\x1b[m\n\n");
+            let mut out = String::from("\x1b[36mSubmodules:\x1b[m\n\n");
             for sub in submodules {
                 if sub.dirty {
                     out.push_str(&format!(
@@ -3108,6 +3109,21 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn find_submodule_by_initial_matches_first_entry_case_insensitively() {
+        let sub = |p: &str| SubmoduleInfo {
+            rel_path: PathBuf::from(p),
+            abs_path: PathBuf::from("/repo").join(p),
+            dirty: false,
+        };
+        let subs = vec![sub("Alpha"), sub("beta"), sub("bravo"), sub("ext/charlie")];
+        assert_eq!(find_submodule_by_initial(&subs, 'a'), Some(0));
+        assert_eq!(find_submodule_by_initial(&subs, 'B'), Some(1));
+        assert_eq!(find_submodule_by_initial(&subs, 'e'), Some(3));
+        assert_eq!(find_submodule_by_initial(&subs, 'c'), None);
+        assert_eq!(find_submodule_by_initial(&[], 'a'), None);
+    }
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")

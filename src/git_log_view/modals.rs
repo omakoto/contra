@@ -1241,6 +1241,17 @@ impl GitLogTab {
                     } else if i.key_pressed(Key::End) {
                         picker.selected = len - 1;
                     }
+                    // Type-ahead: a typed character jumps to the first submodule
+                    // whose path starts with it.
+                    let typed = i.events.iter().find_map(|event| match event {
+                        egui::Event::Text(text) => text.chars().next(),
+                        _ => None,
+                    });
+                    if let Some(idx) = typed.and_then(|ch| {
+                        crate::git_log::find_submodule_by_initial(&self.submodules, ch)
+                    }) {
+                        picker.selected = idx;
+                    }
                 }
             });
             kb_moved = picker.selected != prev_sel;
