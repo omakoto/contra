@@ -748,31 +748,29 @@ struct GlEnvOverrides {
 
 /// Returns `true` when `contra` should force Mesa software rendering (`LIBGL_ALWAYS_SOFTWARE=1`)
 /// to skip failing DRI2/Zink hardware probes while honoring explicit user driver overrides.
+/// Evaluates `has_gpu` lazily so explicit GL overrides avoid probing `/dev/dri`.
 #[cfg(any(test, target_os = "linux"))]
-fn should_force_software_gl(has_gpu: bool, overrides: GlEnvOverrides) -> bool {
-    !has_gpu
-        && !overrides.libgl_always_software
+fn should_force_software_gl(overrides: GlEnvOverrides, has_gpu: impl FnOnce() -> bool) -> bool {
+    !overrides.libgl_always_software
         && !overrides.gallium_driver
         && !overrides.mesa_loader_driver_override
+        && !has_gpu()
 }
 
 /// Resolves the Linux display backend.
 /// - `CONTRA_BACKEND=wayland|x11` always takes precedence.
 /// - On WSL with `DISPLAY`, defaults to X11 because WSLg's Weston Wayland
 ///   compositor can drop `winit`/EGL connections at startup (`EPIPE`).
-/// - On hosts without an accessible hardware DRM GPU and with `DISPLAY`,
-///   defaults to X11 to avoid slower Wayland software-EGL and CSD startup.
 #[cfg(any(test, target_os = "linux"))]
 fn resolve_linux_backend(
     override_backend: Option<LinuxBackend>,
-    is_wsl: impl FnOnce() -> bool,
-    has_gpu: impl FnOnce() -> bool,
+    is_wsl: bool,
     has_display: bool,
 ) -> LinuxBackend {
     if let Some(backend) = override_backend {
         return backend;
     }
-    if has_display && (is_wsl() || !has_gpu()) {
+    if has_display && is_wsl {
         LinuxBackend::X11
     } else {
         LinuxBackend::Auto
@@ -833,14 +831,9 @@ fn parse_linux_backend_env(warn_invalid: bool) -> Option<LinuxBackend> {
 }
 
 #[cfg(target_os = "linux")]
-fn select_linux_backend(is_wsl: bool, has_gpu: bool, warn_invalid: bool) -> LinuxBackend {
+fn select_linux_backend(is_wsl: bool, warn_invalid: bool) -> LinuxBackend {
     let override_backend = parse_linux_backend_env(warn_invalid);
-    resolve_linux_backend(
-        override_backend,
-        || is_wsl,
-        || has_gpu,
-        has_non_empty_env("DISPLAY"),
-    )
+    resolve_linux_backend(override_backend, is_wsl, has_non_empty_env("DISPLAY"))
 }
 
 #[cfg(target_os = "linux")]
@@ -959,20 +952,19 @@ fn main() -> ExitCode {
     // and strictly before `StartupPrefetch::start` spawns any background threads.
     #[cfg(target_os = "linux")]
     let (event_loop_builder, may_use_wayland, use_custom_titlebar) = {
-        let has_gpu = has_drm_gpu_device();
         if should_force_software_gl(
-            has_gpu,
             GlEnvOverrides {
                 libgl_always_software: has_non_empty_env("LIBGL_ALWAYS_SOFTWARE"),
                 gallium_driver: has_non_empty_env("GALLIUM_DRIVER"),
                 mesa_loader_driver_override: has_non_empty_env("MESA_LOADER_DRIVER_OVERRIDE"),
             },
+            has_drm_gpu_device,
         ) {
             std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
             FORCED_SOFTWARE_GL.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let is_wsl = is_running_in_wsl();
-        let backend = select_linux_backend(is_wsl, has_gpu, !is_detached_child);
+        let backend = select_linux_backend(is_wsl, !is_detached_child);
         let use_custom_titlebar =
             should_use_custom_titlebar(is_wsl, backend, has_non_empty_env("WAYLAND_DISPLAY"));
         (
@@ -1354,48 +1346,23 @@ mod tests {
         assert_eq!(parse_linux_backend_override("unknown"), Err(()));
 
         // WSL prefers X11 whenever DISPLAY is available, otherwise leaves auto selection.
-        assert_eq!(
-            resolve_linux_backend(None, || true, || true, true),
-            LinuxBackend::X11
-        );
-        assert_eq!(
-            resolve_linux_backend(
-                None,
-                || unreachable!("should skip WSL probe without DISPLAY"),
-                || unreachable!("should skip GPU probe without DISPLAY"),
-                false
-            ),
-            LinuxBackend::Auto
-        );
+        assert_eq!(resolve_linux_backend(None, true, true), LinuxBackend::X11);
+        assert_eq!(resolve_linux_backend(None, true, false), LinuxBackend::Auto);
 
-        // Non-WSL Linux with a GPU leaves backend selection to winit defaults, while
-        // GPU-less hosts with DISPLAY fall back to X11 for faster software-GL startup.
-        assert_eq!(
-            resolve_linux_backend(None, || false, || true, true),
-            LinuxBackend::Auto
-        );
-        assert_eq!(
-            resolve_linux_backend(None, || false, || false, true),
-            LinuxBackend::X11
-        );
+        // Non-WSL Linux leaves backend selection to winit defaults.
+        assert_eq!(resolve_linux_backend(None, false, true), LinuxBackend::Auto);
 
-        // Explicit overrides short-circuit automatic detection regardless of DISPLAY, WSL, or GPU.
+        // Explicit overrides take precedence regardless of DISPLAY or WSL.
         assert_eq!(
-            resolve_linux_backend(
-                Some(LinuxBackend::Wayland),
-                || unreachable!("override should skip WSL probe"),
-                || unreachable!("override should skip GPU probe"),
-                false
-            ),
+            resolve_linux_backend(Some(LinuxBackend::Wayland), true, true),
             LinuxBackend::Wayland
         );
         assert_eq!(
-            resolve_linux_backend(
-                Some(LinuxBackend::X11),
-                || unreachable!("override should skip WSL probe"),
-                || unreachable!("override should skip GPU probe"),
-                false
-            ),
+            resolve_linux_backend(Some(LinuxBackend::Wayland), false, false),
+            LinuxBackend::Wayland
+        );
+        assert_eq!(
+            resolve_linux_backend(Some(LinuxBackend::X11), false, false),
             LinuxBackend::X11
         );
 
@@ -1497,28 +1464,28 @@ mod tests {
         // Software-GL fallback activates only when no usable DRM GPU is present and
         // no explicit Mesa/Gallium override is configured.
         let no_overrides = GlEnvOverrides::default();
-        assert!(should_force_software_gl(false, no_overrides));
-        assert!(!should_force_software_gl(true, no_overrides));
+        assert!(should_force_software_gl(no_overrides, || false));
+        assert!(!should_force_software_gl(no_overrides, || true));
         assert!(!should_force_software_gl(
-            false,
             GlEnvOverrides {
                 libgl_always_software: true,
                 ..no_overrides
-            }
+            },
+            || unreachable!("GL override should skip DRM probe")
         ));
         assert!(!should_force_software_gl(
-            false,
             GlEnvOverrides {
                 gallium_driver: true,
                 ..no_overrides
-            }
+            },
+            || unreachable!("GL override should skip DRM probe")
         ));
         assert!(!should_force_software_gl(
-            false,
             GlEnvOverrides {
                 mesa_loader_driver_override: true,
                 ..no_overrides
-            }
+            },
+            || unreachable!("GL override should skip DRM probe")
         ));
     }
 
