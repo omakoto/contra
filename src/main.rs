@@ -1,5 +1,6 @@
 mod app;
 mod context_menu;
+mod detach;
 mod diff_engine;
 mod diff_view;
 mod dir_diff;
@@ -374,6 +375,10 @@ struct Cli {
     #[arg(short = 'C', long = "repo", value_name = "DIR")]
     repo: Option<PathBuf>,
 
+    /// Stay attached to the terminal until the window closes (default detaches after startup).
+    #[arg(long = "wait")]
+    wait: bool,
+
     /// Zero paths (Git log in a repo, else launcher), 1 dir (Git log), 1 file (Git diff vs. HEAD), 2 files/folders, or 3 files.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
@@ -455,13 +460,19 @@ fn push_repo_dir(repo_dir: &mut Option<PathBuf>, dir: &OsStr) {
     });
 }
 
+struct ParsedGitDiffCli {
+    spec: GitDiffCliSpec,
+    wait: bool,
+}
+
 /// Parses `--git-diff` mode directly from raw OS arguments without spawning `git`
 /// subprocesses, so hyphenated `git diff` flags pass through untouched and
 /// repository/revision resolution can run in the background.
-fn parse_git_diff_cli_spec(args: &[OsString]) -> Result<GitDiffCliSpec, String> {
+fn parse_git_diff_cli_args(args: &[OsString]) -> Result<ParsedGitDiffCli, String> {
     let mut include_untracked = false;
     let mut all_submodules = false;
     let mut no_rename_detection = false;
+    let mut wait = false;
     let mut repo_dir: Option<PathBuf> = None;
     let mut raw_diff_args: Vec<OsString> = Vec::new();
     let mut saw_git_diff = false;
@@ -479,6 +490,11 @@ fn parse_git_diff_cli_spec(args: &[OsString]) -> Result<GitDiffCliSpec, String> 
         }
         if arg == "--git-diff" {
             saw_git_diff = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--wait" {
+            wait = true;
             i += 1;
             continue;
         }
@@ -551,13 +567,19 @@ fn parse_git_diff_cli_spec(args: &[OsString]) -> Result<GitDiffCliSpec, String> 
         }
         None => std::env::current_dir().map_err(|err| format!("Failed to determine cwd: {err}"))?,
     };
-    GitDiffCliSpec::new(
+    let spec = GitDiffCliSpec::new(
         work_dir,
         raw_diff_args,
         include_untracked,
         all_submodules,
         no_rename_detection,
-    )
+    )?;
+    Ok(ParsedGitDiffCli { spec, wait })
+}
+
+#[cfg(test)]
+fn parse_git_diff_cli_spec(args: &[OsString]) -> Result<GitDiffCliSpec, String> {
+    parse_git_diff_cli_args(args).map(|parsed| parsed.spec)
 }
 
 #[cfg(test)]
@@ -794,20 +816,25 @@ fn should_use_custom_titlebar(
 }
 
 #[cfg(target_os = "linux")]
-fn select_linux_backend(is_wsl: bool, has_gpu: bool) -> LinuxBackend {
-    let override_backend = match std::env::var_os("CONTRA_BACKEND") {
-        None => None,
-        Some(raw) => match raw.to_str().map(parse_linux_backend_override) {
-            Some(Ok(parsed)) => parsed,
-            Some(Err(())) | None => {
+fn parse_linux_backend_env(warn_invalid: bool) -> Option<LinuxBackend> {
+    let raw = std::env::var_os("CONTRA_BACKEND")?;
+    match raw.to_str().map(parse_linux_backend_override) {
+        Some(Ok(parsed)) => parsed,
+        Some(Err(())) | None => {
+            if warn_invalid {
                 eprintln!(
                     "contra: ignoring unknown CONTRA_BACKEND={:?} (expected \"x11\" or \"wayland\")",
                     raw.to_string_lossy()
                 );
-                None
             }
-        },
-    };
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn select_linux_backend(is_wsl: bool, has_gpu: bool, warn_invalid: bool) -> LinuxBackend {
+    let override_backend = parse_linux_backend_env(warn_invalid);
     resolve_linux_backend(
         override_backend,
         || is_wsl,
@@ -836,18 +863,23 @@ fn build_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
     None
 }
 
-fn main() -> ExitCode {
-    let raw_args: Vec<OsString> = std::env::args_os().collect();
-    let target = if is_git_diff_invocation(&raw_args) {
-        match parse_git_diff_cli_spec(&raw_args) {
-            Ok(spec) => LaunchTarget::GitDiffDeferred(spec),
-            Err(err) => {
-                eprintln!("contra: {err}");
-                return ExitCode::from(2);
-            }
+enum CliOutcome {
+    Launch { target: LaunchTarget, wait: bool },
+    Exit(ExitCode),
+    Error { code: u8, message: String },
+}
+
+fn parse_cli(raw_args: &[OsString], is_detached_child: bool) -> CliOutcome {
+    if is_git_diff_invocation(raw_args) {
+        match parse_git_diff_cli_args(raw_args) {
+            Ok(parsed) => CliOutcome::Launch {
+                target: LaunchTarget::GitDiffDeferred(parsed.spec),
+                wait: parsed.wait,
+            },
+            Err(message) => CliOutcome::Error { code: 2, message },
         }
     } else {
-        if let (true, Some(help_or_ver)) = scan_cli_git_diff_and_help(&raw_args) {
+        if let (true, Some(help_or_ver)) = scan_cli_git_diff_and_help(raw_args) {
             let prog = raw_args
                 .first()
                 .map(OsString::as_os_str)
@@ -855,25 +887,72 @@ fn main() -> ExitCode {
             if let Err(err) = Cli::try_parse_from([prog, help_or_ver]) {
                 let _ = err.print();
             }
-            return ExitCode::SUCCESS;
+            return CliOutcome::Exit(ExitCode::SUCCESS);
         }
-        let cli = Cli::parse_from(&raw_args);
+        let cli = match Cli::try_parse_from(raw_args) {
+            Ok(cli) => cli,
+            Err(err) => {
+                let code = err.exit_code().clamp(0, 255) as u8;
+                if is_detached_child && code != 0 {
+                    return CliOutcome::Error {
+                        code,
+                        message: err.to_string().trim().to_owned(),
+                    };
+                }
+                let _ = err.print();
+                return CliOutcome::Exit(ExitCode::from(code));
+            }
+        };
         if cli.include_untracked
             || cli.all_submodules
             || cli.no_rename_detection
             || cli.repo.is_some()
         {
-            eprintln!("contra: --include-untracked, --all-submodules, --no-rename-detection, and -C/--repo require --git-diff.");
-            return ExitCode::from(2);
+            return CliOutcome::Error {
+                code: 2,
+                message: "--include-untracked, --all-submodules, --no-rename-detection, and -C/--repo require --git-diff.".into(),
+            };
         }
         match LaunchTarget::from_cli(cli.paths, cli.labels, cli.output) {
-            Ok(target) => target,
-            Err(err) => {
-                eprintln!("contra: {err}");
-                return ExitCode::from(2);
+            Ok(target) => CliOutcome::Launch {
+                target,
+                wait: cli.wait,
+            },
+            Err(message) => CliOutcome::Error { code: 2, message },
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    // Must run before any background threads are spawned because it removes the
+    // internal handoff env var on detached child startup.
+    let ready_notifier = detach::take_ready_notifier();
+    let is_detached_child = ready_notifier.is_some();
+
+    let (target, wait) = match parse_cli(&raw_args, is_detached_child) {
+        CliOutcome::Launch { target, wait } => (target, wait),
+        CliOutcome::Exit(code) => {
+            if let Some(ref notifier) = ready_notifier {
+                notifier.notify_ok();
             }
+            return code;
+        }
+        CliOutcome::Error { code, message } => {
+            if let Some(ref notifier) = ready_notifier {
+                notifier.notify_err(code, &message);
+            } else {
+                eprintln!("contra: {message}");
+            }
+            return ExitCode::from(code);
         }
     };
+
+    if !wait && !is_detached_child && detach::SUPPORTED {
+        #[cfg(target_os = "linux")]
+        let _ = parse_linux_backend_env(true);
+        return detach::spawn_detached_and_wait(&raw_args);
+    }
 
     // Probe DRM devices and apply `LIBGL_ALWAYS_SOFTWARE` after CLI validation
     // (so `--help`/`--version` and invalid invocations never touch `/dev/dri`),
@@ -893,7 +972,7 @@ fn main() -> ExitCode {
             FORCED_SOFTWARE_GL.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let is_wsl = is_running_in_wsl();
-        let backend = select_linux_backend(is_wsl, has_gpu);
+        let backend = select_linux_backend(is_wsl, has_gpu, !is_detached_child);
         let use_custom_titlebar =
             should_use_custom_titlebar(is_wsl, backend, has_non_empty_env("WAYLAND_DISPLAY"));
         (
@@ -929,28 +1008,36 @@ fn main() -> ExitCode {
         ..Default::default()
     };
 
+    let creator_ready = ready_notifier.clone();
     match eframe::run_native(
         icon::APP_ID,
         options,
         Box::new(move |cc| {
             let prefetched_dpi = std::mem::take(&mut prefetch.dpi);
             let base_scale = dpi::detect_base_scale(cc, prefetched_dpi);
-            Ok(Box::new(
-                ContraApp::new_with_prefetch(
-                    &cc.egui_ctx,
-                    target,
-                    loaded_settings,
-                    base_scale,
-                    prefetch,
-                )
-                .with_custom_titlebar(use_custom_titlebar)
-                .with_alt_drag(alt_drag_enabled),
-            ))
+            let app = ContraApp::new_with_prefetch(
+                &cc.egui_ctx,
+                target,
+                loaded_settings,
+                base_scale,
+                prefetch,
+            )
+            .with_custom_titlebar(use_custom_titlebar)
+            .with_alt_drag(alt_drag_enabled);
+            if let Some(notifier) = creator_ready {
+                notifier.notify_ok();
+            }
+            Ok(Box::new(app))
         }),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("contra: failed to start window: {err}");
+            let msg = format!("failed to start window: {err}");
+            if let Some(notifier) = ready_notifier {
+                notifier.notify_err(1, &msg);
+            } else {
+                eprintln!("contra: {msg}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -1577,5 +1664,95 @@ mod tests {
     #[test]
     fn cli_rejects_removed_git_log_flag() {
         assert!(Cli::try_parse_from(["contra", "--git-log"]).is_err());
+    }
+
+    #[test]
+    fn cli_wait_flag_works_in_normal_and_git_diff_modes_without_shadowing_git_args() {
+        // Default mode omits `--wait`; `--wait` enables waiting; `-w` is not a contra flag.
+        let default_cli = Cli::try_parse_from(["contra"]).unwrap();
+        assert!(!default_cli.wait);
+
+        let wait_cli = Cli::try_parse_from(["contra", "--wait", "a.txt", "b.txt"]).unwrap();
+        assert!(wait_cli.wait);
+        assert_eq!(
+            wait_cli.paths,
+            vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+        );
+
+        let label_wait = Cli::try_parse_from(["contra", "-L", "--wait", "a.txt", "b.txt"]).unwrap();
+        assert!(!label_wait.wait);
+        assert_eq!(label_wait.labels, vec!["--wait".to_owned()]);
+
+        assert!(Cli::try_parse_from(["contra", "-w"]).is_err());
+
+        // `--git-diff` mode consumes `--wait` both before and after `--git-diff`,
+        // while preserving `-w`, `-S --wait`, and pathspecs after `--`.
+        let repo = tempfile::tempdir().unwrap();
+        let st = Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let before = parse_git_diff_cli_args(&[
+            "contra".into(),
+            "--wait".into(),
+            "-C".into(),
+            repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "-w".into(),
+        ])
+        .unwrap();
+        assert!(before.wait);
+        assert_eq!(before.spec.raw_diff_args, vec![OsString::from("-w")]);
+
+        let after = parse_git_diff_cli_args(&[
+            "contra".into(),
+            "-C".into(),
+            repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "--wait".into(),
+            "-S".into(),
+            "--wait".into(),
+        ])
+        .unwrap();
+        assert!(after.wait);
+        assert_eq!(
+            after.spec.raw_diff_args,
+            vec![OsString::from("-S"), OsString::from("--wait")]
+        );
+
+        let pickaxe_only = parse_git_diff_cli_args(&[
+            "contra".into(),
+            "-C".into(),
+            repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "-S".into(),
+            "--wait".into(),
+        ])
+        .unwrap();
+        assert!(!pickaxe_only.wait);
+        assert_eq!(
+            pickaxe_only.spec.raw_diff_args,
+            vec![OsString::from("-S"), OsString::from("--wait")]
+        );
+
+        let pathspec_wait = parse_git_diff_cli_args(&[
+            "contra".into(),
+            "-C".into(),
+            repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "--".into(),
+            "--wait".into(),
+        ])
+        .unwrap();
+        assert!(!pathspec_wait.wait);
+        assert_eq!(
+            pathspec_wait.spec.raw_diff_args,
+            vec![OsString::from("--"), OsString::from("--wait")]
+        );
     }
 }

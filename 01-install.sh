@@ -74,8 +74,8 @@ install_linux_desktop_integration() {
 
     local replaced=0
     while IFS= read -r line || [[ -n "${line}" ]]; do
-        if [[ "${line}" == "Exec=contra %F" ]]; then
-            printf 'Exec=%s %%F\n' "${exec_quoted}"
+        if [[ "${line}" == "Exec=contra --wait %F" ]]; then
+            printf 'Exec=%s --wait %%F\n' "${exec_quoted}"
             replaced=1
         else
             printf '%s\n' "${line}"
@@ -83,7 +83,7 @@ install_linux_desktop_integration() {
     done < assets/contra.desktop > "${TMP_DESKTOP}"
 
     if [[ "${replaced}" -ne 1 ]]; then
-        echo "01-install.sh: assets/contra.desktop is missing expected 'Exec=contra %F' line" >&2
+        echo "01-install.sh: assets/contra.desktop is missing expected 'Exec=contra --wait %F' line" >&2
         return 1
     fi
 

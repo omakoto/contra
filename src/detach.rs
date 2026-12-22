@@ -1,0 +1,603 @@
+use std::ffi::OsString;
+use std::process::ExitCode;
+
+#[cfg(unix)]
+use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
+
+/// Internal environment variable passed to a detached child process on Unix.
+/// Format: `<parent_pid>:<write_fd>`. Removed immediately upon startup in the child
+/// before any background threads are spawned.
+#[cfg(unix)]
+const READY_FD_ENV: &str = "CONTRA_DETACH_READY_FD";
+
+/// Internal environment variable used on Windows to prevent a detached child
+/// from re-spawning itself.
+#[cfg(windows)]
+const DETACHED_ENV: &str = "CONTRA_DETACHED_CHILD";
+
+#[cfg(unix)]
+const STATUS_OK: u8 = 0x00;
+#[cfg(unix)]
+const STATUS_ERR: u8 = 0x01;
+#[cfg(unix)]
+const MAX_ERROR_MSG_BYTES: usize = 64 * 1024;
+
+/// Whether this platform supports detaching `contra` from the launching terminal.
+pub(crate) const SUPPORTED: bool = cfg!(any(unix, windows));
+
+/// Notifier held by a detached child process to report GUI startup success or
+/// failure back to the launching terminal process.
+#[derive(Clone)]
+pub(crate) struct ReadyNotifier {
+    #[cfg(unix)]
+    pipe: Arc<Mutex<Option<std::fs::File>>>,
+}
+
+impl ReadyNotifier {
+    /// Signals to the waiting parent process that window and OpenGL setup
+    /// succeeded so the parent can return to the terminal immediately.
+    pub(crate) fn notify_ok(&self) {
+        #[cfg(unix)]
+        {
+            let mut guard = self.pipe.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut file) = guard.take() {
+                let _ = file.write_all(&[STATUS_OK]);
+                let _ = file.flush();
+            }
+        }
+    }
+
+    /// Signals a startup error back to the waiting parent process so it can
+    /// print the error on the terminal's stderr and exit with `exit_code`.
+    pub(crate) fn notify_err(&self, exit_code: u8, message: &str) {
+        #[cfg(unix)]
+        {
+            let mut guard = self.pipe.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut file) = guard.take() {
+                let code = if exit_code == 0 { 1 } else { exit_code };
+                let msg_bytes = truncate_utf8(message, MAX_ERROR_MSG_BYTES);
+                let mut payload = Vec::with_capacity(2 + msg_bytes.len());
+                payload.push(STATUS_ERR);
+                payload.push(code);
+                payload.extend_from_slice(msg_bytes);
+                let _ = file.write_all(&payload);
+                let _ = file.flush();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (exit_code, message);
+        }
+    }
+}
+
+/// Checks whether the current process is a detached child launched by a parent
+/// `contra` process and, if so, removes the internal handoff environment variable
+/// and returns its `ReadyNotifier`.
+///
+/// Must be called near the start of `main()` before spawning any threads.
+pub(crate) fn take_ready_notifier() -> Option<ReadyNotifier> {
+    #[cfg(unix)]
+    {
+        unix_impl::take_ready_notifier()
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::take_ready_notifier()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Re-launches the current `contra` executable in a detached session with stdio
+/// redirected to null, waits until window initialization succeeds or fails (on
+/// Unix), and returns the exit code for the terminal parent process.
+pub(crate) fn spawn_detached_and_wait(raw_args: &[OsString]) -> ExitCode {
+    #[cfg(unix)]
+    {
+        unix_impl::spawn_detached_and_wait(raw_args)
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::spawn_detached_and_wait(raw_args)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = raw_args;
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(unix)]
+fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
+    if s.len() <= max_bytes {
+        return s.as_bytes();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
+}
+
+#[cfg(unix)]
+mod unix_impl {
+    use super::*;
+    use std::ffi::{c_int, OsStr};
+    use std::fs::File;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+
+    // Standard POSIX `fcntl` constants shared across Linux, macOS, and BSDs.
+    const F_DUPFD: c_int = 0;
+    const F_GETFD: c_int = 1;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+
+    extern "C" {
+        fn pipe(fds: *mut c_int) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        fn setsid() -> c_int;
+        fn getppid() -> c_int;
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum ReadyOutcome {
+        Ok,
+        Error { code: u8, message: String },
+        UnexpectedEof,
+    }
+
+    pub(super) fn parse_ready_env(raw: &OsStr) -> Option<(u32, RawFd)> {
+        let s = raw.to_str()?;
+        let (ppid_str, fd_str) = s.split_once(':')?;
+        let ppid = ppid_str.parse::<u32>().ok().filter(|&p| p > 0)?;
+        let fd = fd_str.parse::<RawFd>().ok().filter(|&f| f > 2)?;
+        Some((ppid, fd))
+    }
+
+    fn set_cloexec(fd: RawFd) -> io::Result<()> {
+        let flags = unsafe { fcntl(fd, F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { fcntl(fd, F_SETFD, flags | FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn fd_is_open(fd: RawFd) -> bool {
+        unsafe { fcntl(fd, F_GETFD) >= 0 }
+    }
+
+    fn move_above_stdio(file: File) -> io::Result<File> {
+        if file.as_raw_fd() > 2 {
+            return Ok(file);
+        }
+        let duped = unsafe { fcntl(file.as_raw_fd(), F_DUPFD, 3 as c_int) };
+        if duped < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let duped_file = unsafe { File::from_raw_fd(duped) };
+        set_cloexec(duped_file.as_raw_fd())?;
+        Ok(duped_file)
+    }
+
+    pub(super) fn create_ready_pipe() -> io::Result<(File, File)> {
+        let mut fds: [c_int; 2] = [-1, -1];
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Wrap immediately in `File` so any error path closes both descriptors.
+        let read_file = unsafe { File::from_raw_fd(fds[0]) };
+        let write_file = unsafe { File::from_raw_fd(fds[1]) };
+
+        // Keep both pipe ends `FD_CLOEXEC` in the parent so concurrent spawns
+        // cannot inherit the write end; `pre_exec` clears `FD_CLOEXEC` on
+        // `write_fd` exclusively in the target detached child.
+        set_cloexec(read_file.as_raw_fd())?;
+        set_cloexec(write_file.as_raw_fd())?;
+
+        // If stdin/stdout/stderr were closed by the caller, `pipe()` may assign fd 0..=2.
+        // Move both ends above fd 2 so the internal pipe never aliases stdio and
+        // `Command`'s `/dev/null` redirection cannot overwrite `write_fd` before `exec`.
+        let read_file = move_above_stdio(read_file)?;
+        let write_file = move_above_stdio(write_file)?;
+        Ok((read_file, write_file))
+    }
+
+    pub(super) fn take_ready_notifier() -> Option<ReadyNotifier> {
+        let raw = std::env::var_os(READY_FD_ENV)?;
+        // Remove immediately while single-threaded so child processes (git, editors)
+        // never inherit the internal handoff variable.
+        std::env::remove_var(READY_FD_ENV);
+
+        let (expected_ppid, fd) = parse_ready_env(&raw)?;
+        let actual_ppid = unsafe { getppid() };
+        if actual_ppid <= 0 || actual_ppid as u32 != expected_ppid {
+            return None;
+        }
+        if !fd_is_open(fd) {
+            return None;
+        }
+        // Mark `FD_CLOEXEC` so background helper processes started during startup
+        // prefetch never inherit the write end and keep the parent blocked on EOF.
+        let _ = set_cloexec(fd);
+        let file = unsafe { File::from_raw_fd(fd) };
+        Some(ReadyNotifier {
+            pipe: Arc::new(Mutex::new(Some(file))),
+        })
+    }
+
+    pub(super) fn read_ready_outcome(read_file: &mut File) -> io::Result<ReadyOutcome> {
+        let mut tag = [0u8; 1];
+        loop {
+            match read_file.read(&mut tag) {
+                Ok(0) => return Ok(ReadyOutcome::UnexpectedEof),
+                Ok(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        match tag[0] {
+            STATUS_OK => Ok(ReadyOutcome::Ok),
+            STATUS_ERR => {
+                let mut rest = Vec::new();
+                read_file
+                    .take((MAX_ERROR_MSG_BYTES + 1) as u64)
+                    .read_to_end(&mut rest)?;
+                let code = rest
+                    .first()
+                    .copied()
+                    .filter(|&c| c != 0)
+                    .unwrap_or(1);
+                let message = if rest.len() > 1 {
+                    String::from_utf8_lossy(&rest[1..]).into_owned()
+                } else {
+                    "failed to start window".into()
+                };
+                Ok(ReadyOutcome::Error { code, message })
+            }
+            _ => Ok(ReadyOutcome::UnexpectedEof),
+        }
+    }
+
+    pub(super) fn spawn_detached_command(
+        exe: &Path,
+        args: &[OsString],
+    ) -> io::Result<(Child, File)> {
+        let (read_file, write_file) = create_ready_pipe()?;
+        let write_fd = write_file.as_raw_fd();
+        let ready_env = format!("{}:{write_fd}", std::process::id());
+
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
+            .env(READY_FD_ENV, ready_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        // SAFETY: `setsid()` and `fcntl()` are async-signal-safe. Running the
+        // detached GUI in its own session creates a fresh process group and detaches
+        // from the terminal's controlling tty so `Ctrl+C` and closing the terminal
+        // never terminate it; clearing `FD_CLOEXEC` on `write_fd` exposes the ready
+        // pipe exclusively to this child.
+        unsafe {
+            cmd.pre_exec(move || {
+                if setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                let flags = fcntl(write_fd, F_GETFD);
+                if flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if fcntl(write_fd, F_SETFD, flags & !FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn()?;
+        // Drop the parent's copy of the write end immediately so EOF is observed if
+        // the child exits before signaling readiness.
+        drop(write_file);
+        Ok((child, read_file))
+    }
+
+    fn format_exit_detail(status: std::process::ExitStatus) -> String {
+        if let Some(code) = status.code() {
+            format!("exited with status {code}")
+        } else if let Some(sig) = status.signal() {
+            format!("terminated by signal {sig}")
+        } else {
+            "exited unexpectedly".into()
+        }
+    }
+
+    pub(super) fn wait_for_detached_child(mut child: Child, mut read_file: File) -> ExitCode {
+        let outcome = read_ready_outcome(&mut read_file);
+        // Close the read end before waiting on the child so an oversized or
+        // malformed writer can never block on a full pipe during `child.wait()`.
+        drop(read_file);
+        match outcome {
+            Ok(ReadyOutcome::Ok) => ExitCode::SUCCESS,
+            Ok(ReadyOutcome::Error { code, message }) => {
+                eprintln!("contra: {message}");
+                let _ = child.wait();
+                ExitCode::from(code)
+            }
+            Ok(ReadyOutcome::UnexpectedEof) => {
+                let detail = match child.wait() {
+                    Ok(status) => format_exit_detail(status),
+                    Err(err) => format!("wait failed: {err}"),
+                };
+                eprintln!(
+                    "contra: failed to start window ({detail}); re-run with --wait for details"
+                );
+                ExitCode::FAILURE
+            }
+            Err(err) => {
+                eprintln!("contra: failed to read startup status: {err}");
+                let _ = child.try_wait();
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    pub(super) fn spawn_detached_and_wait(raw_args: &[OsString]) -> ExitCode {
+        let exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("contra: failed to locate executable to detach: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let child_args = raw_args.get(1..).unwrap_or(&[]);
+        match spawn_detached_command(&exe, child_args) {
+            Ok((child, read_file)) => wait_for_detached_child(child, read_file),
+            Err(err) => {
+                eprintln!("contra: failed to detach process: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    pub(super) fn take_ready_notifier() -> Option<ReadyNotifier> {
+        std::env::var_os(DETACHED_ENV)?;
+        std::env::remove_var(DETACHED_ENV);
+        Some(ReadyNotifier {})
+    }
+
+    pub(super) fn spawn_detached_and_wait(raw_args: &[OsString]) -> ExitCode {
+        let exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("contra: failed to locate executable to detach: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let child_args = raw_args.get(1..).unwrap_or(&[]);
+        match Command::new(exe)
+            .args(child_args)
+            .env(DETACHED_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+        {
+            Ok(_child) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("contra: failed to detach process: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::unix_impl::*;
+    use super::*;
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn parse_ready_env_validates_pid_and_fd() {
+        assert_eq!(parse_ready_env(OsStr::new("1234:5")), Some((1234, 5)));
+        assert_eq!(parse_ready_env(OsStr::new("1:3")), Some((1, 3)));
+        assert_eq!(parse_ready_env(OsStr::new("0:5")), None);
+        assert_eq!(parse_ready_env(OsStr::new("1234:0")), None);
+        assert_eq!(parse_ready_env(OsStr::new("1234:1")), None);
+        assert_eq!(parse_ready_env(OsStr::new("1234:2")), None);
+        assert_eq!(parse_ready_env(OsStr::new("1234:-1")), None);
+        assert_eq!(parse_ready_env(OsStr::new("1234")), None);
+        assert_eq!(parse_ready_env(OsStr::new("abc:5")), None);
+        assert_eq!(parse_ready_env(OsStr::new("")), None);
+    }
+
+    #[test]
+    fn ready_notifier_reports_ok_err_and_eof() {
+        // OK signal completes without requiring EOF on the write end.
+        let (mut read_file, write_file) = create_ready_pipe().unwrap();
+        let notifier = ReadyNotifier {
+            pipe: Arc::new(Mutex::new(Some(write_file))),
+        };
+        let clone_for_err = notifier.clone();
+        notifier.notify_ok();
+        // Subsequent error notifications after OK are ignored.
+        clone_for_err.notify_err(1, "late error");
+        assert_eq!(read_ready_outcome(&mut read_file).unwrap(), ReadyOutcome::Ok);
+
+        // Error signal propagates exit code and message.
+        let (mut read_file, write_file) = create_ready_pipe().unwrap();
+        let notifier = ReadyNotifier {
+            pipe: Arc::new(Mutex::new(Some(write_file))),
+        };
+        notifier.notify_err(2, "failed to start window: no display");
+        assert_eq!(
+            read_ready_outcome(&mut read_file).unwrap(),
+            ReadyOutcome::Error {
+                code: 2,
+                message: "failed to start window: no display".into(),
+            }
+        );
+
+        // Zero exit code coerces to 1 and an empty message falls back cleanly.
+        let (mut read_file, write_file) = create_ready_pipe().unwrap();
+        let notifier = ReadyNotifier {
+            pipe: Arc::new(Mutex::new(Some(write_file))),
+        };
+        notifier.notify_err(0, "");
+        assert_eq!(
+            read_ready_outcome(&mut read_file).unwrap(),
+            ReadyOutcome::Error {
+                code: 1,
+                message: "failed to start window".into(),
+            }
+        );
+
+        // Dropping the notifier without signaling yields UnexpectedEof.
+        let (mut read_file, write_file) = create_ready_pipe().unwrap();
+        let notifier = ReadyNotifier {
+            pipe: Arc::new(Mutex::new(Some(write_file))),
+        };
+        drop(notifier);
+        assert_eq!(
+            read_ready_outcome(&mut read_file).unwrap(),
+            ReadyOutcome::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn truncate_utf8_and_malformed_ready_payloads_are_handled_safely() {
+        // Multi-byte UTF-8 characters are never split mid-sequence.
+        assert_eq!(truncate_utf8("abc", 10), b"abc");
+        assert_eq!(truncate_utf8("aé", 2), b"a");
+        assert_eq!(truncate_utf8("aé", 3), "aé".as_bytes());
+        assert_eq!(truncate_utf8("🦀", 3), b"");
+        assert_eq!(truncate_utf8("🦀", 4), "🦀".as_bytes());
+
+        // Truncated STATUS_ERR with no exit code or message falls back to code 1.
+        let (mut read_file, mut write_file) = create_ready_pipe().unwrap();
+        write_file.write_all(&[STATUS_ERR]).unwrap();
+        drop(write_file);
+        assert_eq!(
+            read_ready_outcome(&mut read_file).unwrap(),
+            ReadyOutcome::Error {
+                code: 1,
+                message: "failed to start window".into(),
+            }
+        );
+
+        // STATUS_ERR with code 0 and invalid UTF-8 coerces code to 1 and decodes lossily.
+        let (mut read_file, mut write_file) = create_ready_pipe().unwrap();
+        write_file.write_all(&[STATUS_ERR, 0, b'x', 0xff]).unwrap();
+        drop(write_file);
+        assert_eq!(
+            read_ready_outcome(&mut read_file).unwrap(),
+            ReadyOutcome::Error {
+                code: 1,
+                message: "x\u{fffd}".into(),
+            }
+        );
+
+        // Unknown status tag is treated as UnexpectedEof.
+        let (mut read_file, mut write_file) = create_ready_pipe().unwrap();
+        write_file.write_all(&[0xff]).unwrap();
+        drop(write_file);
+        assert_eq!(
+            read_ready_outcome(&mut read_file).unwrap(),
+            ReadyOutcome::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn spawn_detached_command_returns_promptly_on_ok_in_new_session() {
+        extern "C" {
+            fn getsid(pid: i32) -> i32;
+        }
+        let parent_sid = unsafe { getsid(0) };
+
+        // Child extracts the inherited ready fd from CONTRA_DETACH_READY_FD, writes
+        // STATUS_OK (`\0`), and keeps running to verify the parent returns without
+        // waiting for the child to exit or close the pipe.
+        let script = concat!(
+            "fd=${CONTRA_DETACH_READY_FD#*:}; ",
+            "printf '\\000' > \"/dev/fd/${fd}\"; ",
+            "exec sleep 30"
+        );
+        let args = vec![OsString::from("-c"), OsString::from(script)];
+        let start = Instant::now();
+        let (mut child, mut read_file) =
+            spawn_detached_command(Path::new("/bin/sh"), &args).unwrap();
+        let outcome = read_ready_outcome(&mut read_file).unwrap();
+        let elapsed = start.elapsed();
+
+        let child_pid = child.id() as i32;
+        let child_sid = unsafe { getsid(child_pid) };
+        let still_running = child.try_wait().unwrap().is_none();
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(outcome, ReadyOutcome::Ok);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "parent should return promptly without waiting for child sleep (took {elapsed:?})"
+        );
+        assert!(still_running, "detached child should still be running after OK");
+        assert_eq!(child_sid, child_pid, "detached child must be a new session leader");
+        assert_ne!(child_sid, parent_sid, "detached child must leave parent session");
+    }
+
+    #[test]
+    fn spawn_detached_command_propagates_error_and_unexpected_exit() {
+        // Explicit error payload from child.
+        let err_script = concat!(
+            "fd=${CONTRA_DETACH_READY_FD#*:}; ",
+            "printf '\\001\\002no display' > \"/dev/fd/${fd}\"; ",
+            "exit 2"
+        );
+        let args = vec![OsString::from("-c"), OsString::from(err_script)];
+        let (mut child, mut read_file) =
+            spawn_detached_command(Path::new("/bin/sh"), &args).unwrap();
+        let outcome = read_ready_outcome(&mut read_file).unwrap();
+        let _ = child.wait();
+        assert_eq!(
+            outcome,
+            ReadyOutcome::Error {
+                code: 2,
+                message: "no display".into(),
+            }
+        );
+
+        // Immediate crash / exit without writing to ready fd.
+        let crash_args = vec![OsString::from("-c"), OsString::from("exit 42")];
+        let (mut child, mut read_file) =
+            spawn_detached_command(Path::new("/bin/sh"), &crash_args).unwrap();
+        let outcome = read_ready_outcome(&mut read_file).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(outcome, ReadyOutcome::UnexpectedEof);
+        assert_eq!(status.code(), Some(42));
+    }
+}

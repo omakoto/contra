@@ -64,7 +64,7 @@ The release binary is written to `target/release/contra`.
 
 ```text
 contra [OPTIONS] [PATH]...
-contra [-C <DIR>] --git-diff [--repo <DIR>] [--include-untracked] [--all-submodules] [--no-rename-detection] [GIT_DIFF_ARGS...]
+contra [--wait] [-C <DIR>] --git-diff [--repo <DIR>] [--include-untracked] [--all-submodules] [--no-rename-detection] [GIT_DIFF_ARGS...]
 
 Options:
   -L, --label <LABEL>     Custom pane label (repeatable, matched positionally)
@@ -74,9 +74,12 @@ Options:
       --all-submodules    With `--git-diff`, diff HEAD vs. working tree across repo & initialized submodules
       --no-rename-detection With `--git-diff`, disable Git rename detection (`--no-renames`)
   -C, --repo <DIR>        With `--git-diff`, run Git inside `<DIR>` instead of cwd (`-C` must appear before `--git-diff`)
+      --wait              Stay attached to the terminal until the window closes (default detaches after startup)
   -h, --help              Print help
   -V, --version           Print version
 ```
+
+By default, `contra` validates CLI arguments, launches the GUI window in a detached session, and returns control to the terminal as soon as window initialization succeeds (display/startup errors are still printed with a non-zero exit code). Pass `--wait` to stay attached to the terminal until the window closes (required by tools such as `git difftool` and `git mergetool` that clean up temporary files or continue once the command exits).
 
 Examples:
 
@@ -108,12 +111,12 @@ Ensure `contra` is installed on your `PATH` (for example via `./01-install.sh` i
 
 ### 1. `git difftool` (recommended)
 
-Keeps plain `git diff` in the terminal and registers `contra` for `git difftool`:
+Keeps plain `git diff` in the terminal and registers `contra` for `git difftool` (passing `--wait` so Git keeps temporary diff files alive until you close the window):
 
 ```bash
 git config --global diff.tool contra
 git config --global difftool.prompt false
-git config --global difftool.contra.cmd 'contra -L "a/$MERGED" -L "b/$MERGED" "$LOCAL" "$REMOTE"'
+git config --global difftool.contra.cmd 'contra --wait -L "a/$MERGED" -L "b/$MERGED" "$LOCAL" "$REMOTE"'
 ```
 
 Equivalent `~/.gitconfig` snippet (double quotes must be backslash-escaped in INI values):
@@ -124,7 +127,7 @@ Equivalent `~/.gitconfig` snippet (double quotes must be backslash-escaped in IN
 [difftool]
 	prompt = false
 [difftool "contra"]
-	cmd = contra -L \"a/$MERGED\" -L \"b/$MERGED\" \"$LOCAL\" \"$REMOTE\"
+	cmd = contra --wait -L \"a/$MERGED\" -L \"b/$MERGED\" \"$LOCAL\" \"$REMOTE\"
 ```
 
 Directory diff mode (`git difftool -d`) works with Git's default `--symlinks` layout because `contra` follows symlinks that target regular files without traversing symlinked directories.
@@ -133,23 +136,23 @@ Optionally, configure `git mergetool` as well:
 
 ```bash
 git config --global merge.tool contra
-git config --global mergetool.contra.cmd 'contra -o "$MERGED" -L "LOCAL" -L "BASE" -L "REMOTE" "$LOCAL" "$BASE" "$REMOTE"'
+git config --global mergetool.contra.cmd 'contra --wait -o "$MERGED" -L "LOCAL" -L "BASE" -L "REMOTE" "$LOCAL" "$BASE" "$REMOTE"'
 ```
 
 ### 2. `git diff` (`GIT_EXTERNAL_DIFF` / `diff.external`)
 
-`contra` does not directly parse Git's 7-argument external diff invocation (`path old-file old-hex old-mode new-file new-hex new-mode`), so wrap it with `sh -c`.
+`contra` does not directly parse Git's 7-argument external diff invocation (`path old-file old-hex old-mode new-file new-hex new-mode`), so wrap it with `sh -c` (including `--wait` so Git waits before removing temporary files):
 
 One-off invocation:
 
 ```bash
-GIT_EXTERNAL_DIFF='sh -c '\''exec contra -L "a/$1" -L "b/$1" "$2" "$5"'\'' --' git diff
+GIT_EXTERNAL_DIFF='sh -c '\''exec contra --wait -L "a/$1" -L "b/$1" "$2" "$5"'\'' --' git diff
 ```
 
 Global config (overrides terminal `git diff` unless `--no-ext-diff` is passed, and opens changed files sequentially):
 
 ```bash
-git config --global diff.external 'sh -c '\''exec contra -L "a/$1" -L "b/$1" "$2" "$5"'\'' --'
+git config --global diff.external 'sh -c '\''exec contra --wait -L "a/$1" -L "b/$1" "$2" "$5"'\'' --'
 ```
 
 ## Shortcuts
@@ -170,6 +173,7 @@ No external syntax files are required. `syntect` (with pure-Rust `regex-fancy`) 
 ## Project Layout
 
 - `src/main.rs` — CLI parsing (`clap`), Linux X11/Wayland & WSLg software-GL startup selection, and `eframe` bootstrap.
+- `src/detach.rs` — Terminal detachment (`setsid` + readiness-pipe startup handoff on Unix; detached process creation on Windows) when `--wait` is not specified.
 - `src/dpi.rs` — Wayland GNOME `text-scaling-factor` DPI detection (`gsettings` with `xdg-desktop-portal` fallback) so high-DPI text scaling applies consistently alongside X11's `Xft.dpi`.
 - `src/app/` — Tab management, Settings & theme/font wiring, DPI-aware zoom shortcuts, and close/quit dialogs (`mod.rs`), custom Wayland/WSLg borderless titlebar (`titlebar.rs`), launcher tab (`launcher.rs`), and `LaunchTarget`/pane-spec builders (`launch.rs`).
 - `src/text_buf.rs` — `ropey` wrapper (`cr_lines`), probing/loading, atomic saving, undo/redo history, and wrapping text search.
