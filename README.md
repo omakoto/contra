@@ -75,6 +75,7 @@ Options:
       --no-rename-detection With `--git-diff`, disable Git rename detection (`--no-renames`)
   -C, --repo <DIR>        With `--git-diff`, run Git inside `<DIR>` instead of cwd (`-C` must appear before `--git-diff`)
       --wait              Stay attached to the terminal until the window closes (default detaches after startup)
+      --update            Update `contra` to the latest version using `cargo install`
   -h, --help              Print help
   -V, --version           Print version
 ```
@@ -174,6 +175,7 @@ No external syntax files are required. `syntect` (with pure-Rust `regex-fancy`) 
 
 - `src/main.rs` — CLI parsing (`clap`), Linux X11/Wayland & WSLg software-GL startup selection, and `eframe` bootstrap.
 - `src/detach.rs` — Terminal detachment (`setsid` + readiness-pipe startup handoff on Unix; detached process creation on Windows) when `--wait` is not specified.
+- `src/self_update.rs` — Self-update (`--update`) via `cargo install --git ... --locked` (`exec` on Unix; rename-and-wait with Ctrl+C restore on Windows).
 - `src/dpi.rs` — Wayland GNOME `text-scaling-factor` DPI detection (`gsettings` with `xdg-desktop-portal` fallback) so high-DPI text scaling applies consistently alongside X11's `Xft.dpi`.
 - `src/app/` — Tab management, Settings & theme/font wiring, DPI-aware zoom shortcuts, and close/quit dialogs (`mod.rs`), custom Wayland/WSLg borderless titlebar (`titlebar.rs`), launcher tab (`launcher.rs`), and `LaunchTarget`/pane-spec builders (`launch.rs`).
 - `src/text_buf.rs` — `ropey` wrapper (`cr_lines`), probing/loading, atomic saving, undo/redo history, and wrapping text search.

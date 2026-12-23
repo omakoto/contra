@@ -15,6 +15,7 @@ mod git_log_view;
 mod git_vcs;
 mod icon;
 mod move_detect;
+mod self_update;
 mod settings;
 mod settings_view;
 mod syntax;
@@ -392,6 +393,10 @@ struct Cli {
     #[arg(long = "wait")]
     wait: bool,
 
+    /// Update `contra` to the latest version using `cargo install`.
+    #[arg(long = "update", exclusive = true)]
+    update: bool,
+
     /// Zero paths (Git log in a repo, else launcher), 1 dir (Git log), 1 file (Git diff vs. HEAD), 2 files/folders, or 3 files.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
@@ -500,6 +505,9 @@ fn parse_git_diff_cli_args(args: &[OsString]) -> Result<ParsedGitDiffCli, String
         }
         if is_file_diff_only_flag(arg) {
             return Err("-L/--label and -o/--output cannot be used with --git-diff.".into());
+        }
+        if arg == "--update" {
+            return Err("--update cannot be used with --git-diff.".into());
         }
         if arg == "--git-diff" {
             saw_git_diff = true;
@@ -871,6 +879,7 @@ fn build_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
 
 enum CliOutcome {
     Launch { target: LaunchTarget, wait: bool },
+    Update,
     Exit(ExitCode),
     Error { code: u8, message: String },
 }
@@ -909,6 +918,9 @@ fn parse_cli(raw_args: &[OsString], is_detached_child: bool) -> CliOutcome {
                 return CliOutcome::Exit(ExitCode::from(code));
             }
         };
+        if cli.update {
+            return CliOutcome::Update;
+        }
         if cli.include_untracked
             || cli.all_submodules
             || cli.no_rename_detection
@@ -938,6 +950,7 @@ fn main() -> ExitCode {
 
     let (target, wait) = match parse_cli(&raw_args, is_detached_child) {
         CliOutcome::Launch { target, wait } => (target, wait),
+        CliOutcome::Update => return self_update::run_update(),
         CliOutcome::Exit(code) => {
             if let Some(ref notifier) = ready_notifier {
                 notifier.notify_ok();
@@ -1733,6 +1746,104 @@ mod tests {
         assert_eq!(
             pathspec_wait.spec.raw_diff_args,
             vec![OsString::from("--"), OsString::from("--wait")]
+        );
+    }
+
+    #[test]
+    fn cli_update_flag_parses_standalone_and_rejects_other_args() {
+        // Standalone `--update` returns `CliOutcome::Update`.
+        let standalone: Vec<OsString> = ["contra", "--update"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(matches!(parse_cli(&standalone, false), CliOutcome::Update));
+
+        // `--update` still allows `--help` / `--version`.
+        for info_flag in ["--help", "--version"] {
+            let err = Cli::try_parse_from(["contra", "--update", info_flag]).unwrap_err();
+            assert_eq!(err.exit_code(), 0, "expected exit 0 for {info_flag}");
+        }
+
+        // `--update` conflicts with paths and other contra flags.
+        for conflicting in [
+            vec!["contra", "--update", "a.txt"],
+            vec!["contra", "--update", "--wait"],
+            vec!["contra", "--update", "-L", "lbl"],
+            vec!["contra", "--update", "-o", "out.txt"],
+            vec!["contra", "--update", "--include-untracked"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&conflicting).is_err(),
+                "expected conflict for {conflicting:?}"
+            );
+        }
+
+        // `-L --update` treats `--update` as the label value rather than the flag.
+        let label_update =
+            Cli::try_parse_from(["contra", "-L", "--update", "a.txt", "b.txt"]).unwrap();
+        assert!(!label_update.update);
+        assert_eq!(label_update.labels, vec!["--update".to_owned()]);
+
+        // `--update` is rejected in `--git-diff` mode unless passed as a pickaxe value
+        // or after the `--` pathspec separator.
+        let repo = tempfile::tempdir().unwrap();
+        let st = Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        for rejected in [
+            vec![
+                OsString::from("contra"),
+                OsString::from("--update"),
+                OsString::from("-C"),
+                repo.path().as_os_str().to_os_string(),
+                OsString::from("--git-diff"),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("-C"),
+                repo.path().as_os_str().to_os_string(),
+                OsString::from("--git-diff"),
+                OsString::from("--update"),
+            ],
+        ] {
+            assert!(
+                parse_git_diff_cli_args(&rejected).is_err(),
+                "expected error for {rejected:?}"
+            );
+        }
+
+        let pickaxe_update = parse_git_diff_cli_args(&[
+            "contra".into(),
+            "-C".into(),
+            repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "-S".into(),
+            "--update".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            pickaxe_update.spec.raw_diff_args,
+            vec![OsString::from("-S"), OsString::from("--update")]
+        );
+
+        let pathspec_update = parse_git_diff_cli_args(&[
+            "contra".into(),
+            "-C".into(),
+            repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "--".into(),
+            "--update".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            pathspec_update.spec.raw_diff_args,
+            vec![OsString::from("--"), OsString::from("--update")]
         );
     }
 }
