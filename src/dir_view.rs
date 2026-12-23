@@ -1392,6 +1392,13 @@ impl DirDiffTab {
         }
     }
 
+    /// Draws the toolbar/header separator chrome without text while custom startup
+    /// fonts are loading, while continuing to poll the background directory scan.
+    pub fn show_loading_chrome(&mut self, ui: &mut Ui) {
+        self.poll_scan(ui.ctx());
+        crate::reserve_list_loading_header(ui);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,

@@ -2088,6 +2088,41 @@ fn background_editor_ignores_typing_while_settings_is_open() {
     );
 }
 
+fn shapes_contain_text(shapes: &[egui::epaint::ClippedShape]) -> bool {
+    fn has_text(shape: &egui::epaint::Shape) -> bool {
+        match shape {
+            egui::epaint::Shape::Text(_) => true,
+            egui::epaint::Shape::Vec(inner) => inner.iter().any(has_text),
+            _ => false,
+        }
+    }
+    shapes.iter().any(|cs| has_text(&cs.shape))
+}
+
+fn shapes_contain_rect(shapes: &[egui::epaint::ClippedShape]) -> bool {
+    fn has_rect(shape: &egui::epaint::Shape) -> bool {
+        match shape {
+            egui::epaint::Shape::Rect(_) => true,
+            egui::epaint::Shape::Vec(inner) => inner.iter().any(has_rect),
+            _ => false,
+        }
+    }
+    shapes.iter().any(|cs| has_rect(&cs.shape))
+}
+
+fn bundled_test_face() -> crate::fonts::LoadedFontFace {
+    let data = egui::FontDefinitions::default()
+        .font_data
+        .into_values()
+        .next()
+        .expect("egui default_fonts feature provides bundled font data");
+    crate::fonts::LoadedFontFace {
+        path: PathBuf::from("/test/bundled.ttf"),
+        index: 0,
+        data,
+    }
+}
+
 #[test]
 fn poll_startup_fonts_skips_slot_changed_by_user() {
     let ctx = egui::Context::default();
@@ -2097,25 +2132,302 @@ fn poll_startup_fonts_skips_slot_changed_by_user() {
 
     let (tx, rx) = std::sync::mpsc::channel();
     app.startup_fonts_rx = Some(rx);
+    app.awaiting_startup_fonts = true;
     // Simulate the user changing the editor font slot before startup font I/O completes.
     *app.settings.font_family_mut(FontSlot::Editor) = Some("UserPickedMono".into());
     let gen_before = app.font_generation;
 
-    tx.send(crate::fonts::StartupFontLoad {
-        slots: [
-            Some((
-                "OriginalMono".into(),
-                Err("stale startup error should be ignored".into()),
-            )),
-            None,
-            None,
-        ],
-        fallback: None,
-    })
+    tx.send(crate::fonts::StartupFontEvent::Slots([
+        Some((
+            "OriginalMono".into(),
+            Err("stale startup error should be ignored".into()),
+        )),
+        None,
+        None,
+    ]))
     .unwrap();
-    app.poll_startup_fonts(&ctx);
+    app.poll_startup_fonts(&ctx, true);
+    assert!(!app.awaiting_startup_fonts);
+    assert!(app.startup_fonts_rx.is_some());
+    assert_eq!(app.font_generation, gen_before);
+
+    tx.send(crate::fonts::StartupFontEvent::Fallback(None))
+        .unwrap();
+    app.poll_startup_fonts(&ctx, true);
     assert!(app.startup_fonts_rx.is_none());
     assert_eq!(app.font_generation, gen_before);
+}
+
+#[test]
+fn startup_fonts_suppress_text_while_drawing_chrome_and_hold_midframe_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let f1 = dir.path().join("left.txt");
+    let f2 = dir.path().join("right.txt");
+    std::fs::write(&f1, "alpha\n").unwrap();
+    std::fs::write(&f2, "beta\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut settings = test_loaded_settings();
+    *settings.settings.font_family_mut(FontSlot::Editor) = Some("CustomMono".into());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut prefetch = StartupPrefetch::empty();
+    prefetch.fonts = Some(rx);
+    let mut app = ContraApp::new_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![f1, f2],
+            labels: Vec::new(),
+            output: None,
+        },
+        settings,
+        1.0,
+        prefetch,
+    )
+    .with_custom_titlebar(true);
+    assert!(app.is_waiting_for_startup_fonts());
+
+    // Frame 0: fonts still loading -> chrome/panels draw with zero text.
+    let out0 = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(
+        !shapes_contain_text(&out0.shapes),
+        "must not render text while startup custom fonts are still loading"
+    );
+    assert!(
+        shapes_contain_rect(&out0.shapes),
+        "should still draw window frame, tab bar, and panel chrome while fonts load"
+    );
+
+    // Send custom slot font mid-lifecycle (without raw_input_hook) so poll runs
+    // after `begin_pass`: `ctx.set_fonts` takes effect on the *next* pass, so
+    // this pass must still suppress text and request a repaint.
+    tx.send(crate::fonts::StartupFontEvent::Slots([
+        Some(("CustomMono".into(), Ok(bundled_test_face()))),
+        None,
+        None,
+    ]))
+    .unwrap();
+    let out1 = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(!app.awaiting_startup_fonts);
+    assert!(app.pending_font_apply);
+    assert!(
+        !shapes_contain_text(&out1.shapes),
+        "must hold text for one pass when fonts arrive after begin_pass"
+    );
+
+    // Next pass: `begin_pass` has applied the new font atlas, so text renders now.
+    let out2 = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(!app.is_waiting_for_startup_fonts());
+    assert!(
+        shapes_contain_text(&out2.shapes),
+        "text should render once custom startup fonts are active"
+    );
+}
+
+#[test]
+fn startup_fonts_arriving_in_raw_input_hook_render_text_same_frame() {
+    use eframe::App as _;
+
+    let ctx = egui::Context::default();
+    let mut settings = test_loaded_settings();
+    *settings.settings.font_family_mut(FontSlot::Ui) = Some("CustomUi".into());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut prefetch = StartupPrefetch::empty();
+    prefetch.fonts = Some(rx);
+    let mut app = ContraApp::new_with_prefetch(&ctx, LaunchTarget::Empty, settings, 1.0, prefetch);
+    assert!(app.is_waiting_for_startup_fonts());
+
+    tx.send(crate::fonts::StartupFontEvent::Slots([
+        None,
+        None,
+        Some(("CustomUi".into(), Ok(bundled_test_face()))),
+    ]))
+    .unwrap();
+
+    // `eframe` invokes `raw_input_hook` right before `ctx.begin_pass`, so fonts
+    // installed there take effect on the very same frame without an extra hold.
+    let mut raw_input = egui::RawInput::default();
+    app.raw_input_hook(&ctx, &mut raw_input);
+    assert!(!app.is_waiting_for_startup_fonts());
+    let out = ctx.run(raw_input, |ctx| app.update_ui(ctx));
+    assert!(shapes_contain_text(&out.shapes));
+}
+
+#[test]
+fn startup_without_custom_fonts_renders_text_immediately() {
+    let ctx = egui::Context::default();
+    let settings = test_loaded_settings();
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut prefetch = StartupPrefetch::empty();
+    prefetch.fonts = Some(rx);
+
+    let mut app = ContraApp::new_with_prefetch(&ctx, LaunchTarget::Empty, settings, 1.0, prefetch);
+    assert!(!app.is_waiting_for_startup_fonts());
+    let out = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(shapes_contain_text(&out.shapes));
+}
+
+#[test]
+fn startup_fonts_disconnect_unblocks_text_rendering() {
+    let ctx = egui::Context::default();
+    let mut settings = test_loaded_settings();
+    *settings.settings.font_family_mut(FontSlot::Tree) = Some("CustomTree".into());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut prefetch = StartupPrefetch::empty();
+    prefetch.fonts = Some(rx);
+    let mut app = ContraApp::new_with_prefetch(&ctx, LaunchTarget::Empty, settings, 1.0, prefetch);
+    assert!(app.is_waiting_for_startup_fonts());
+
+    drop(tx);
+    let out = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(!app.is_waiting_for_startup_fonts());
+    assert!(shapes_contain_text(&out.shapes));
+}
+
+#[test]
+fn git_log_loading_chrome_draws_panels_without_text_or_mutating_preview_height() {
+    use eframe::App as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut settings = test_loaded_settings();
+    *settings.settings.font_family_mut(FontSlot::Tree) = Some("CustomTree".into());
+    settings.settings.git_log_preview_height = 345.0;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut prefetch = StartupPrefetch::empty();
+    prefetch.fonts = Some(rx);
+    let mut app = ContraApp::new_with_prefetch(
+        &ctx,
+        LaunchTarget::GitLog {
+            repo_root: dir.path().to_path_buf(),
+            subdir: None,
+        },
+        settings,
+        1.0,
+        prefetch,
+    );
+    assert!(app.is_waiting_for_startup_fonts());
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+    let raw_with_screen = || egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+
+    // Loading frame: zero text, preview panel chrome drawn at persisted height.
+    let out_loading = ctx.run(raw_with_screen(), |ctx| app.update_ui(ctx));
+    assert!(
+        !shapes_contain_text(&out_loading.shapes),
+        "GitLog loading chrome must not emit text shapes while startup fonts load"
+    );
+    assert!(
+        shapes_contain_rect(&out_loading.shapes),
+        "GitLog loading chrome should still render panel backgrounds"
+    );
+    assert_eq!(app.settings.git_log_preview_height, 345.0);
+
+    // Transition to the real view once custom slot fonts arrive.
+    tx.send(crate::fonts::StartupFontEvent::Slots([
+        None,
+        Some(("CustomTree".into(), Ok(bundled_test_face()))),
+        None,
+    ]))
+    .unwrap();
+    let mut raw1 = raw_with_screen();
+    app.raw_input_hook(&ctx, &mut raw1);
+    let out1 = ctx.run(raw1, |ctx| app.update_ui(ctx));
+    assert!(
+        shapes_contain_text(&out1.shapes),
+        "real GitLog view should render text once custom fonts arrive"
+    );
+    // Second real frame ensures `TopBottomPanel::bottom` did not collapse from
+    // cached PanelState and overwrite `git_log_preview_height` with MIN (80.0).
+    let mut raw2 = raw_with_screen();
+    app.raw_input_hook(&ctx, &mut raw2);
+    let _ = ctx.run(raw2, |ctx| app.update_ui(ctx));
+    assert!(
+        (app.settings.git_log_preview_height - 345.0).abs() <= 2.0,
+        "persisted git_log_preview_height should stay near 345.0 after loading transition, got {}",
+        app.settings.git_log_preview_height
+    );
+}
+
+#[test]
+fn startup_fonts_slot_errors_and_late_fallback_do_not_reblock_text() {
+    let ctx = egui::Context::default();
+    let mut settings = test_loaded_settings();
+    *settings.settings.font_family_mut(FontSlot::Editor) = Some("MissingMono".into());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut prefetch = StartupPrefetch::empty();
+    prefetch.fonts = Some(rx);
+    let mut app = ContraApp::new_with_prefetch(&ctx, LaunchTarget::Empty, settings, 1.0, prefetch);
+    assert!(app.is_waiting_for_startup_fonts());
+
+    // All configured slots fail -> text unblocks immediately without pending_font_apply.
+    tx.send(crate::fonts::StartupFontEvent::Slots([
+        Some(("MissingMono".into(), Err("font not found".into()))),
+        None,
+        None,
+    ]))
+    .unwrap();
+    let out_err = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(!app.awaiting_startup_fonts);
+    assert!(!app.pending_font_apply);
+    assert!(shapes_contain_text(&out_err.shapes));
+    assert_eq!(
+        app.settings_dialog.font_error(FontSlot::Editor),
+        Some("font not found")
+    );
+
+    // Late CJK fallback arrives during update_ui -> installs fallback and closes rx,
+    // without re-blocking text rendering for a frame.
+    let gen_before = app.font_generation;
+    tx.send(crate::fonts::StartupFontEvent::Fallback(Some(
+        bundled_test_face(),
+    )))
+    .unwrap();
+    let out_fb = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(app.startup_fonts_rx.is_none());
+    assert_eq!(app.font_generation, gen_before.wrapping_add(1));
+    assert!(!app.pending_font_apply);
+    assert!(shapes_contain_text(&out_fb.shapes));
+}
+
+#[test]
+fn close_request_while_waiting_for_startup_fonts_is_not_cancelled() {
+    let ctx = egui::Context::default();
+    let mut settings = test_loaded_settings();
+    *settings.settings.font_family_mut(FontSlot::Ui) = Some("CustomUi".into());
+
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut prefetch = StartupPrefetch::empty();
+    prefetch.fonts = Some(rx);
+    let mut app = ContraApp::new_with_prefetch(&ctx, LaunchTarget::Empty, settings, 1.0, prefetch);
+    assert!(app.is_waiting_for_startup_fonts());
+
+    let mut raw = egui::RawInput::default();
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let out = ctx.run(raw, |ctx| app.update_ui(ctx));
+    let cancelled = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .is_some_and(|vp| {
+            vp.commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::CancelClose))
+        });
+    assert!(
+        !cancelled,
+        "closing a clean window while startup fonts load must not be cancelled"
+    );
 }
 
 #[test]

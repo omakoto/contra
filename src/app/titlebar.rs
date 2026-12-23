@@ -130,6 +130,7 @@ pub(super) fn paint_titlebar_control_button(
     rect: egui::Rect,
     control: TitlebarControl,
     is_focused: bool,
+    show_tooltip: bool,
 ) -> egui::Response {
     let (id_salt, tooltip) = match control {
         TitlebarControl::Minimize => ("custom_title_bar_min", "Minimize"),
@@ -139,9 +140,10 @@ pub(super) fn paint_titlebar_control_button(
         }
         TitlebarControl::Close => ("custom_title_bar_close", "Close (Ctrl+Q)"),
     };
-    let resp = ui
-        .interact(rect, egui::Id::new(id_salt), egui::Sense::click())
-        .on_hover_text(tooltip);
+    let mut resp = ui.interact(rect, egui::Id::new(id_salt), egui::Sense::click());
+    if show_tooltip {
+        resp = resp.on_hover_text(tooltip);
+    }
 
     let visuals = ui.visuals();
     let is_close = matches!(control, TitlebarControl::Close);

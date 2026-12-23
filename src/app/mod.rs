@@ -11,7 +11,7 @@ use crate::editor_pane::EditorViewOptions;
 use crate::filters::{
     active_file_filter_patterns, active_text_filter_patterns, FileFilterRule, TextFilterRule,
 };
-use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState, StartupFontLoad};
+use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState, StartupFontEvent};
 use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
 use crate::git_vcs::spawn_deferred_git_diff_scan;
 use crate::settings::{
@@ -159,7 +159,9 @@ pub struct ContraApp {
     settings_dialog: SettingsDialog,
     font_catalog: FontCatalogState,
     font_state: FontState,
-    startup_fonts_rx: Option<Receiver<StartupFontLoad>>,
+    startup_fonts_rx: Option<Receiver<StartupFontEvent>>,
+    awaiting_startup_fonts: bool,
+    pending_font_apply: bool,
     font_generation: u64,
     base_scale: f32,
     last_zoom_factor: f32,
@@ -227,6 +229,10 @@ impl ContraApp {
                 .collect();
         let applied_trim_blank_lines = loaded.settings.trim_blank_lines;
         let applied_filetype_mappings = loaded.settings.filetype_mappings.clone();
+        let has_custom_startup_fonts = FontSlot::ALL
+            .into_iter()
+            .any(|slot| loaded.settings.font_family(slot).is_some());
+        let awaiting_startup_fonts = has_custom_startup_fonts && prefetch.fonts.is_some();
         let mut app = Self {
             next_id: 1,
             tabs: Vec::new(),
@@ -242,6 +248,8 @@ impl ContraApp {
             font_catalog: FontCatalogState::default(),
             font_state,
             startup_fonts_rx: prefetch.fonts,
+            awaiting_startup_fonts,
+            pending_font_apply: false,
             font_generation: 0,
             base_scale,
             last_zoom_factor: initial_zoom,
@@ -257,7 +265,7 @@ impl ContraApp {
             last_window_title: String::new(),
             has_presented_first_frame: false,
         };
-        app.poll_startup_fonts(ctx);
+        app.poll_startup_fonts(ctx, true);
         app.open_target_with_prefetch(ctx, initial, prefetch.work);
         app.last_window_title = app.active_window_title().to_owned();
         app
@@ -341,53 +349,78 @@ impl ContraApp {
         )
     }
 
-    fn poll_startup_fonts(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.startup_fonts_rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(loaded) => {
-                self.startup_fonts_rx = None;
-                let mut changed = false;
-                let mut had_error = false;
-                if let Some(fallback) = loaded.fallback {
-                    self.font_state.set_fallback(Some(fallback));
-                    changed = true;
-                }
-                for (slot, entry) in FontSlot::ALL.into_iter().zip(loaded.slots) {
-                    let Some((requested_family, result)) = entry else {
-                        continue;
-                    };
-                    // Skip applying a startup face if the user already changed this slot.
-                    if self.settings.font_family(slot).as_deref() != Some(requested_family.as_str())
-                    {
-                        continue;
+    fn is_waiting_for_startup_fonts(&self) -> bool {
+        self.awaiting_startup_fonts || self.pending_font_apply
+    }
+
+    fn poll_startup_fonts(&mut self, ctx: &egui::Context, before_begin_pass: bool) {
+        let was_awaiting = self.awaiting_startup_fonts;
+        let mut changed = false;
+        let mut slots_changed = false;
+        let mut had_error = false;
+        let mut close_rx = false;
+        if let Some(rx) = &self.startup_fonts_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(StartupFontEvent::Slots(slots)) => {
+                        self.awaiting_startup_fonts = false;
+                        for (slot, entry) in FontSlot::ALL.into_iter().zip(slots) {
+                            let Some((requested_family, result)) = entry else {
+                                continue;
+                            };
+                            // Skip applying a startup face if the user already changed this slot.
+                            if self.settings.font_family(slot).as_deref()
+                                != Some(requested_family.as_str())
+                            {
+                                continue;
+                            }
+                            match result {
+                                Ok(face) => {
+                                    self.font_state.set_slot_face(slot, Some(face));
+                                    self.settings_dialog.set_font_error(slot, None);
+                                    changed = true;
+                                    slots_changed = true;
+                                }
+                                Err(err) => {
+                                    eprintln!("contra: warning: {err}");
+                                    self.settings_dialog.set_font_error(slot, Some(err));
+                                    had_error = true;
+                                }
+                            }
+                        }
                     }
-                    match result {
-                        Ok(face) => {
-                            self.font_state.set_slot_face(slot, Some(face));
-                            self.settings_dialog.set_font_error(slot, None);
+                    Ok(StartupFontEvent::Fallback(fallback)) => {
+                        self.awaiting_startup_fonts = false;
+                        if let Some(face) = fallback {
+                            self.font_state.set_fallback(Some(face));
                             changed = true;
                         }
-                        Err(err) => {
-                            eprintln!("contra: warning: {err}");
-                            self.settings_dialog.set_font_error(slot, Some(err));
-                            had_error = true;
-                        }
+                        close_rx = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.awaiting_startup_fonts = false;
+                        close_rx = true;
+                        break;
                     }
                 }
-                if changed {
-                    self.font_state.install(ctx);
-                    self.font_generation = self.font_generation.wrapping_add(1);
-                }
-                if changed || had_error {
-                    ctx.request_repaint();
-                }
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.startup_fonts_rx = None;
+        }
+        if close_rx {
+            self.startup_fonts_rx = None;
+        }
+        if changed {
+            self.font_state.install(ctx);
+            self.font_generation = self.font_generation.wrapping_add(1);
+            if slots_changed && !before_begin_pass {
+                // `ctx.set_fonts` takes effect on the next `begin_pass`, so hold text
+                // rendering until the following pass uses the newly installed font atlas.
+                self.pending_font_apply = true;
             }
+        }
+        if changed || had_error || (was_awaiting && !self.awaiting_startup_fonts) {
+            ctx.request_repaint();
         }
     }
 
@@ -989,7 +1022,7 @@ impl ContraApp {
     /// (e.g., on WSLg Wayland to avoid Weston 9's `wl_shm_pool.resize` crash).
     /// Returns the bounding rectangle of the window-control buttons so resize edge
     /// detection does not steal clicks from the Close/Maximize/Minimize buttons.
-    fn show_custom_title_bar(&mut self, ctx: &egui::Context) -> Option<egui::Rect> {
+    fn show_custom_title_bar(&mut self, ctx: &egui::Context, hide_text: bool) -> Option<egui::Rect> {
         if self.is_fullscreen(ctx) {
             return None;
         }
@@ -1091,11 +1124,13 @@ impl ContraApp {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let _ = crate::icon::show_app_icon(ui, 16.0);
-                        ui.add(
-                            egui::Label::new(RichText::new(&title).color(title_color))
-                                .truncate()
-                                .selectable(false),
-                        );
+                        if !hide_text {
+                            ui.add(
+                                egui::Label::new(RichText::new(&title).color(title_color))
+                                    .truncate()
+                                    .selectable(false),
+                            );
+                        }
                     });
                 });
 
@@ -1118,6 +1153,7 @@ impl ContraApp {
                     min_rect,
                     TitlebarControl::Minimize,
                     is_focused,
+                    !hide_text,
                 )
                 .clicked()
                 {
@@ -1130,6 +1166,7 @@ impl ContraApp {
                         maximized: is_maximized,
                     },
                     is_focused,
+                    !hide_text,
                 )
                 .clicked()
                 {
@@ -1140,6 +1177,7 @@ impl ContraApp {
                     close_rect,
                     TitlebarControl::Close,
                     is_focused,
+                    !hide_text,
                 )
                 .clicked()
                 {
@@ -1280,6 +1318,55 @@ impl ContraApp {
             if primary_pressed && !self.allow_close {
                 self.alt_drag.on_compositor_drag_started();
                 ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
+
+    fn show_startup_loading_frame(&mut self, ctx: &egui::Context, palette: &Palette) {
+        self.capture_window_size(ctx);
+        let titlebar_controls_rect = if self.custom_titlebar {
+            self.show_custom_title_bar(ctx, true)
+        } else {
+            None
+        };
+        self.show_tab_bar_loading_chrome(ctx);
+        CentralPanel::default().show(ctx, |ui| {
+            self.show_active_tab_loading_chrome(ui, palette);
+        });
+        self.has_presented_first_frame = true;
+        self.sync_window_title(ctx);
+        if self.custom_titlebar {
+            self.handle_window_resize_borders(ctx, titlebar_controls_rect);
+        }
+        self.dispatch_pending_alt_drag(ctx);
+    }
+
+    fn show_tab_bar_loading_chrome(&self, ctx: &egui::Context) {
+        TopBottomPanel::top("tab_bar").show(ctx, |ui| {
+            let h = ui.spacing().interact_size.y;
+            ui.allocate_space(egui::vec2(ui.available_width(), h));
+        });
+    }
+
+    fn show_active_tab_loading_chrome(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let Some(entry) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        match &mut entry.kind {
+            Tab::Launcher(_) => {}
+            Tab::FileDiff(file_tab) => {
+                file_tab.show_loading_chrome(ui, &self.settings.diff_pane_splits, palette);
+            }
+            Tab::DirDiff(dir_tab) => dir_tab.show_loading_chrome(ui),
+            Tab::GitVcs(vcs_tab) => {
+                let was_pending = vcs_tab.has_pending_cli();
+                vcs_tab.show_loading_chrome(ui);
+                if was_pending && !vcs_tab.has_pending_cli() {
+                    entry.window_title = window_title_for_dir(vcs_tab.repo_root());
+                }
+            }
+            Tab::GitLog(log_tab) => {
+                log_tab.show_loading_chrome(ui, palette, self.settings.git_log_preview_height);
             }
         }
     }
@@ -1526,6 +1613,11 @@ fn show_confirm_dialog(
 
 impl ContraApp {
     fn update_ui(&mut self, ctx: &egui::Context) {
+        // Any `ctx.set_fonts` queued during the previous pass has been applied by
+        // `begin_pass`, so clear the single-frame hold before polling new events.
+        self.pending_font_apply = false;
+        self.poll_startup_fonts(ctx, false);
+
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             self.poll_tab_mutations(ctx);
             if let Some(idx) = self.tabs.iter().position(|t| t.kind.has_active_mutation()) {
@@ -1542,6 +1634,14 @@ impl ContraApp {
             }
         }
 
+        let palette = Palette::for_theme(self.settings.theme)
+            .with_diff_color_strength(self.settings.diff_color_strength);
+
+        if self.is_waiting_for_startup_fonts() {
+            self.show_startup_loading_frame(ctx, &palette);
+            return;
+        }
+
         let ime_active_before =
             self.has_active_ime_preedit() || crate::editor_pane::ctx_has_ime_activity(ctx);
         if !self.has_modal_open() && !self.allow_close && !ime_active_before {
@@ -1552,7 +1652,7 @@ impl ContraApp {
         self.capture_window_size(ctx);
 
         let titlebar_controls_rect = if self.custom_titlebar {
-            self.show_custom_title_bar(ctx)
+            self.show_custom_title_bar(ctx, false)
         } else {
             None
         };
@@ -1561,8 +1661,6 @@ impl ContraApp {
         // the Settings dialog in the same frame the confirmation window opens.
         let modal_open = self.has_modal_open();
 
-        let palette = Palette::for_theme(self.settings.theme)
-            .with_diff_color_strength(self.settings.diff_color_strength);
         let settings_was_open = self.settings_dialog.open;
         let ui_toolbar_was_open = matches!(
             self.tabs.get(self.active).map(|e| &e.kind),
@@ -1571,7 +1669,6 @@ impl ContraApp {
         if settings_was_open {
             self.font_catalog.ensure_scan_started(ctx);
         }
-        self.poll_startup_fonts(ctx);
         self.font_catalog.poll();
         let tab_shortcuts_enabled = !modal_open && !settings_was_open && !self.allow_close;
         let mut dir_action = None;
@@ -1853,6 +1950,8 @@ impl ContraApp {
 
 impl eframe::App for ContraApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.pending_font_apply = false;
+        self.poll_startup_fonts(ctx, true);
         self.preprocess_raw_input(ctx, raw_input);
     }
 

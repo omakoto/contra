@@ -133,11 +133,12 @@ pub struct LoadedFontFace {
     pub data: Arc<FontData>,
 }
 
-/// Asynchronous startup font resolution payload containing any configured user
-/// slot faces plus the probed non-Latin/CJK system fallback face.
-pub struct StartupFontLoad {
-    pub slots: [Option<(String, Result<LoadedFontFace, String>)>; 3],
-    pub fallback: Option<LoadedFontFace>,
+/// Asynchronous startup font resolution event emitted in two stages:
+/// configured user slot fonts first (so UI text can appear as soon as custom
+/// faces are ready), followed by the probed non-Latin/CJK system fallback face.
+pub enum StartupFontEvent {
+    Slots([Option<(String, Result<LoadedFontFace, String>)>; 3]),
+    Fallback(Option<LoadedFontFace>),
 }
 
 /// Holds the currently validated user font faces for the editor, tree views, and
@@ -340,39 +341,93 @@ pub fn spawn_font_scan(ctx: egui::Context) -> Receiver<Result<FontCatalog, Strin
 
 /// Resolves configured startup custom slot fonts and probes a system CJK/Unicode
 /// fallback font asynchronously so window startup never blocks on `fc-list` or
-/// font file reads.
+/// font file reads. Custom slot fonts are emitted first so UI text can appear
+/// without waiting for the CJK fallback probe.
 pub fn spawn_startup_font_load(
     notifier: crate::RepaintNotifier,
     families: [Option<String>; 3],
-) -> Option<Receiver<StartupFontLoad>> {
+) -> Option<Receiver<StartupFontEvent>> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("contra-font-init".into())
         .spawn(move || {
             let mut face_cache: HashMap<(PathBuf, u32), LoadedFontFace> = HashMap::new();
-            let mut resolved_cache: HashMap<String, Result<SystemFont, String>> = HashMap::new();
-            let mut slots: [Option<(String, Result<LoadedFontFace, String>)>; 3] =
-                [None, None, None];
-            for (slot_idx, family_opt) in families.into_iter().enumerate() {
-                let Some(family) = family_opt else {
-                    continue;
-                };
-                let key = family.to_lowercase();
-                let entry_res = resolved_cache
-                    .entry(key)
-                    .or_insert_with(|| resolve_single_font(&family))
-                    .clone();
-                let face_res = entry_res.and_then(|entry| {
-                    load_or_reuse_face(&entry.path, entry.index, &mut face_cache)
-                });
-                slots[slot_idx] = Some((family, face_res));
+            if families.iter().any(Option::is_some) {
+                let resolved_cache = resolve_distinct_families(&families);
+                let mut slots: [Option<(String, Result<LoadedFontFace, String>)>; 3] =
+                    [None, None, None];
+                for (slot_idx, family_opt) in families.into_iter().enumerate() {
+                    let Some(family) = family_opt else {
+                        continue;
+                    };
+                    let key = family.to_lowercase();
+                    let entry_res = resolved_cache
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| resolve_single_font(&family));
+                    let face_res = entry_res.and_then(|entry| {
+                        load_or_reuse_face(&entry.path, entry.index, &mut face_cache)
+                    });
+                    slots[slot_idx] = Some((family, face_res));
+                }
+                let _ = tx.send(StartupFontEvent::Slots(slots));
+                notifier.request_repaint();
             }
             let fallback = probe_system_fallback_font(&mut face_cache);
-            let _ = tx.send(StartupFontLoad { slots, fallback });
+            let _ = tx.send(StartupFontEvent::Fallback(fallback));
             notifier.request_repaint();
         })
         .ok()
         .map(|_| rx)
+}
+
+fn resolve_distinct_families(
+    families: &[Option<String>; 3],
+) -> HashMap<String, Result<SystemFont, String>> {
+    let mut distinct: Vec<(String, &str)> = Vec::new();
+    for family in families.iter().flatten() {
+        let key = family.to_lowercase();
+        if !distinct.iter().any(|(existing, _)| *existing == key) {
+            distinct.push((key, family.as_str()));
+        }
+    }
+    if distinct.len() <= 1 {
+        return distinct
+            .into_iter()
+            .map(|(key, family)| (key, resolve_single_font(family)))
+            .collect();
+    }
+    thread::scope(|s| {
+        enum ResolveTask<'scope> {
+            Spawned(thread::ScopedJoinHandle<'scope, Result<SystemFont, String>>),
+            Inline(Result<SystemFont, String>),
+        }
+        let tasks: Vec<_> = distinct
+            .into_iter()
+            .map(|(key, family)| {
+                let task = match thread::Builder::new()
+                    .name("contra-font-resolve".into())
+                    .spawn_scoped(s, move || resolve_single_font(family))
+                {
+                    Ok(handle) => ResolveTask::Spawned(handle),
+                    Err(_) => ResolveTask::Inline(resolve_single_font(family)),
+                };
+                (key, task)
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|(key, task)| {
+                let res = match task {
+                    ResolveTask::Spawned(handle) => handle
+                        .join()
+                        .unwrap_or_else(|_| Err("Font resolution thread panicked.".into())),
+                    ResolveTask::Inline(res) => res,
+                };
+                (key, res)
+            })
+            .collect()
+    })
 }
 
 fn load_or_reuse_face(

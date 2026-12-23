@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::diff_view::{prefetch_file_load, PaneSource, PaneSpec, PrefetchedFileLoad};
 use crate::dir_diff::{spawn_dir_scan_with_notifier, DirCompareOptions, DirScanHandle};
 use crate::filters::CompiledFileFilters;
-use crate::fonts::{spawn_startup_font_load, StartupFontLoad};
+use crate::fonts::{spawn_startup_font_load, StartupFontEvent};
 use crate::git_log::{spawn_git_log_stream, GitLogStreamHandle};
 use crate::git_vcs::{
     find_repo_root, git_blob_spec, repo_relative_path, spawn_deferred_git_diff_scan,
@@ -53,7 +53,7 @@ pub enum LaunchTarget {
 pub struct StartupPrefetch {
     pub(super) notifier: crate::RepaintNotifier,
     pub(crate) dpi: crate::dpi::PrefetchedScale,
-    pub(super) fonts: Option<Receiver<StartupFontLoad>>,
+    pub(super) fonts: Option<Receiver<StartupFontEvent>>,
     pub(super) work: PrefetchedTargetWork,
 }
 

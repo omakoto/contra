@@ -993,6 +993,13 @@ impl GitVcsTab {
         }
     }
 
+    /// Draws the toolbar/header separator chrome without text while custom startup
+    /// fonts are loading, while continuing to poll the background Git scan.
+    pub fn show_loading_chrome(&mut self, ui: &mut Ui) {
+        self.poll_scan(ui.ctx());
+        crate::reserve_list_loading_header(ui);
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,

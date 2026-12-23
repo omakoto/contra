@@ -40,7 +40,7 @@ mod tests;
 pub use bars::DiffAppearance;
 use bars::{
     compute_diff_layout, drag_pane_split, effective_pane_splits, pane_area_width,
-    format_size_with_bytes, pane_side_name, parse_goto_line_spec,
+    pane_header_height, format_size_with_bytes, pane_side_name, parse_goto_line_spec,
     poll_tab_shortcut, show_appearance_controls, show_pane_header, show_toolbar_combo,
     show_wrap_toolbar_combo,
 };
@@ -2033,6 +2033,62 @@ impl FileDiffTab {
     pub fn clear_status_message_if(&mut self, expected: &str) {
         if self.status_message.as_deref() == Some(expected) {
             self.status_message = None;
+        }
+    }
+
+    /// Draws the known diff pane layout (toolbar strip, overview maps, link maps,
+    /// pane headers, and editor backgrounds) without text while custom startup
+    /// fonts are still loading, while continuing to poll background file I/O.
+    pub fn show_loading_chrome(
+        &mut self,
+        ui: &mut Ui,
+        pane_splits: &DiffPaneSplits,
+        palette: &Palette,
+    ) {
+        self.poll_background();
+        let pane_count = self.panes.len();
+        if pane_count < 2 {
+            return;
+        }
+        ui.allocate_space(vec2(ui.available_width(), ui.spacing().interact_size.y));
+        ui.separator();
+
+        let full = ui.available_rect_before_wrap();
+        if !full.is_positive() {
+            return;
+        }
+        ui.allocate_rect(full, Sense::hover());
+        let (left_map_rect, right_map_rect, pane_rects, link_rects) = compute_diff_layout(
+            full,
+            pane_count,
+            self.show_overview_map,
+            pane_splits.get(pane_count),
+            0.0,
+        );
+        let painter = ui.painter();
+        if self.show_overview_map {
+            painter.rect_filled(left_map_rect, 0.0, palette.link_map_bg);
+            painter.rect_filled(right_map_rect, 0.0, palette.link_map_bg);
+        }
+        for link_rect in link_rects {
+            painter.rect_filled(link_rect, 0.0, palette.link_map_bg);
+        }
+        let header_h = pane_header_height(ui);
+        for area in pane_rects {
+            let header_rect =
+                Rect::from_min_size(area.min, vec2(area.width(), header_h.min(area.height())));
+            painter.rect_filled(header_rect, 0.0, palette.gutter_bg);
+            painter.rect_stroke(
+                header_rect,
+                0.0,
+                Stroke::new(1.0_f32, palette.gutter_border),
+                egui::StrokeKind::Inside,
+            );
+            let editor_rect =
+                Rect::from_min_max(Pos2::new(area.left(), header_rect.bottom()), area.max);
+            if editor_rect.is_positive() {
+                painter.rect_filled(editor_rect, 0.0, palette.editor_bg);
+            }
         }
     }
 

@@ -315,6 +315,13 @@ fn show_pane_syntax_combo(
     picked_syntax
 }
 
+pub(super) fn pane_header_height(ui: &Ui) -> f32 {
+    let small_h = ui.text_style_height(&egui::TextStyle::Small);
+    (small_h + 10.0)
+        .max(ui.spacing().interact_size.y + 6.0)
+        .max(24.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show_pane_header(
     ui: &mut Ui,
@@ -329,10 +336,7 @@ pub(super) fn show_pane_header(
     area: Rect,
     palette: &Palette,
 ) -> PaneHeaderOutput {
-    let small_h = ui.text_style_height(&egui::TextStyle::Small);
-    let header_h = (small_h + 10.0)
-        .max(ui.spacing().interact_size.y + 6.0)
-        .max(24.0);
+    let header_h = pane_header_height(ui);
     let header_rect = Rect::from_min_size(area.min, vec2(area.width(), header_h));
     ui.painter().rect_filled(header_rect, 0.0, palette.gutter_bg);
     ui.painter().rect_stroke(

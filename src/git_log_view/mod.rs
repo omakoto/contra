@@ -931,6 +931,31 @@ impl GitLogTab {
         self.amend_modal = Some(AmendModalState::new(commit, &msg, theme_id));
     }
 
+    /// Draws the toolbar chrome, persisted-height bottom preview panel, and commit
+    /// list background without text while custom startup fonts are loading, while
+    /// continuing to poll background Git log streaming.
+    pub fn show_loading_chrome(&mut self, ui: &mut Ui, palette: &Palette, preview_height: f32) {
+        self.poll_background(ui.ctx());
+        crate::reserve_list_loading_header(ui);
+
+        // Use a dedicated non-resizable loading panel ID so egui's remembered
+        // `PanelState` for `preview_panel` is untouched until the real view runs.
+        let preview_h = preview_height
+            .clamp(MIN_GIT_LOG_PREVIEW_HEIGHT, MAX_GIT_LOG_PREVIEW_HEIGHT)
+            .min(ui.available_height().max(0.0));
+        TopBottomPanel::bottom(self.id.with("preview_panel_loading"))
+            .resizable(false)
+            .exact_height(preview_h)
+            .frame(egui::Frame::NONE.fill(palette.gutter_bg).inner_margin(6.0))
+            .show_inside(ui, |ui| {
+                ui.allocate_space(ui.available_size());
+            });
+
+        CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(palette.editor_bg))
+            .show_inside(ui, |_ui| {});
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,

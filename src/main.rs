@@ -325,6 +325,19 @@ pub fn handle_list_keyboard_nav(
     scroll_row_into_view(next, scroll_y, viewport_h, row_stride)
 }
 
+/// Reserves the two-row toolbar/header strip and separator used by list views
+/// while custom startup fonts are still loading so the lower panel keeps its
+/// vertical position without drawing text.
+pub fn reserve_list_loading_header(ui: &mut egui::Ui) {
+    let row_w = ui.available_width();
+    ui.allocate_space(egui::vec2(row_w, ui.spacing().interact_size.y));
+    ui.allocate_space(egui::vec2(
+        row_w,
+        ui.text_style_height(&egui::TextStyle::Small),
+    ));
+    ui.separator();
+}
+
 /// Returns the target vertical scroll offset needed to bring row `index` into
 /// view, or `None` when it is already fully visible.
 pub fn scroll_row_into_view(
