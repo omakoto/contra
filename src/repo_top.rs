@@ -1,23 +1,26 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rayon::prelude::*;
 
 use crate::git_vcs::{
-    bytes_to_path_buf, finish_stderr, git_command, normalize_canonical_path,
-    run_cancellable_output, sanitize_git_env, spawn_stderr_collector, LfsCancelToken,
-    SUBPROCESS_STDERR_CAP, SUBPROCESS_STDERR_DRAIN_WAIT,
+    bytes_to_path_buf, finish_stderr, git_command, normalize_canonical_path, sanitize_git_env,
+    spawn_stderr_collector, SUBPROCESS_STDERR_CAP, SUBPROCESS_STDERR_DRAIN_WAIT,
 };
 
-const SCAN_BATCH_SIZE: usize = 16;
-const SCAN_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const INITIAL_BATCH_CAPACITY: usize = 32;
+const SCAN_FLUSH_INTERVAL: Duration = Duration::from_millis(80);
+const MAX_MANIFEST_WALK_DEPTH: usize = 4;
+const MAX_MANIFEST_WALK_ENTRIES: usize = 512;
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_STATUS_PREVIEW_LINES: usize = 60;
 const MAX_LOCAL_COMMITS_PREVIEW: usize = 20;
@@ -62,6 +65,7 @@ impl RepoProjectStatus {
     }
 }
 
+#[cfg_attr(test, derive(Debug))]
 pub enum RepoScanEvent {
     /// Emitted as soon as `repo list -p` finishes with all project paths sorted alphabetically.
     ProjectsListed { paths: Vec<PathBuf> },
@@ -75,9 +79,393 @@ pub enum RepoScanEvent {
     Error(String),
 }
 
+struct TrackedPid {
+    pid: u32,
+    terminated: bool,
+}
+
+fn remove_pid_locked(guard: &mut Vec<TrackedPid>, pid: u32) {
+    if let Some(pos) = guard.iter().position(|e| e.pid == pid) {
+        guard.swap_remove(pos);
+    }
+}
+
+/// Lightweight cancellation token for read-only `repo`/`git` scan commands.
+/// Spawns children without `pre_exec`/`setsid` so Linux uses `posix_spawn`
+/// (`vfork`) instead of `fork()`, avoiding kernel `mmap_lock` and COW stalls
+/// on the GUI / Mesa `llvmpipe` threads while still killing individual active
+/// child PIDs on cancel.
+pub struct RepoCancelToken {
+    cancelled: AtomicBool,
+    active_pids: Mutex<Vec<TrackedPid>>,
+}
+
+impl Default for RepoCancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RepoCancelToken {
+    pub fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            active_pids: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in guard.iter_mut() {
+            if !entry.terminated {
+                entry.terminated = true;
+                kill_single_pid(entry.pid);
+            }
+        }
+    }
+
+    /// Registers `pid` if cancellation has not been requested. When already
+    /// cancelled, returns `false` without signaling `pid` so the caller can
+    /// terminate its owned `Child` handle directly with zero PID-reuse risk.
+    fn register_pid(&self, pid: u32) -> bool {
+        let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        guard.push(TrackedPid {
+            pid,
+            terminated: false,
+        });
+        true
+    }
+
+    fn terminate_and_clear(&self, child: &mut Child) {
+        let pid = child.id();
+        {
+            let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+            remove_pid_locked(&mut guard, pid);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Reaps `child` while removing its PID atomically under `active_pids` so
+    /// `cancel()` can never signal a reused PID. Uses short exponential backoff
+    /// after pipes have already reached EOF so fast commands incur zero sleep.
+    fn wait_and_clear(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
+        let pid = child.id();
+        let mut sleep_ms = 1u64;
+        loop {
+            if self.is_cancelled() {
+                self.terminate_and_clear(child);
+                return Ok(None);
+            }
+            let status_opt = {
+                let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        remove_pid_locked(&mut guard, pid);
+                        Some(status)
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        remove_pid_locked(&mut guard, pid);
+                        drop(guard);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(err);
+                    }
+                }
+            };
+            if let Some(status) = status_opt {
+                return Ok((!self.is_cancelled()).then_some(status));
+            }
+            thread::sleep(Duration::from_millis(sleep_ms));
+            sleep_ms = (sleep_ms * 2).min(10);
+        }
+    }
+}
+
+fn kill_single_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const SIGKILL: std::ffi::c_int = 9;
+        if let Ok(raw_pid) = std::ffi::c_int::try_from(pid) {
+            if raw_pid > 0 {
+                // SAFETY: `pid` is tracked in `active_pids` prior to reaping, and positive
+                // `raw_pid` signals only that individual child process (never a process group).
+                unsafe {
+                    kill(raw_pid, SIGKILL);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        extern "system" {
+            fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32)
+                -> *mut c_void;
+            fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+            fn CloseHandle(object: *mut c_void) -> i32;
+        }
+        if pid > 0 {
+            // SAFETY: `pid` is tracked in `active_pids` prior to reaping, so terminating
+            // synchronously while the lock is held cannot race with PID reuse.
+            unsafe {
+                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !handle.is_null() {
+                    let _ = TerminateProcess(handle, 1);
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
+}
+
+/// Runs a read-only subprocess using `posix_spawn` (no `pre_exec`/`fork`) while
+/// concurrently draining both stdout and stderr without extra threads on Unix.
+fn run_fast_cancellable_output(
+    cmd: &mut Command,
+    cancel: &RepoCancelToken,
+) -> io::Result<Option<std::process::Output>> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Retry transient `ETXTBSY` (possible on Linux when another thread in the
+    // process briefly `fork()`s while a freshly written script/executable is closed).
+    let mut child = {
+        let mut attempts = 0u8;
+        loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(err)
+                    if err.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 5 =>
+                {
+                    if cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    attempts += 1;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    };
+    if !cancel.register_pid(child.id()) {
+        cancel.terminate_and_clear(&mut child);
+        return Ok(None);
+    }
+
+    #[cfg(unix)]
+    {
+        let (stdout, stderr) =
+            match drain_pipes_poll(child.stdout.take(), child.stderr.take(), cancel) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    cancel.terminate_and_clear(&mut child);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    cancel.terminate_and_clear(&mut child);
+                    if cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    return Err(err);
+                }
+            };
+        let Some(status) = cancel.wait_and_clear(&mut child)? else {
+            return Ok(None);
+        };
+        Ok(Some(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        }))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let stderr_collector = child
+            .stderr
+            .take()
+            .and_then(|stderr| spawn_stderr_collector(stderr, SUBPROCESS_STDERR_CAP));
+        let mut stdout = Vec::new();
+        if let Some(mut pipe) = child.stdout.take() {
+            if let Err(err) = pipe.read_to_end(&mut stdout) {
+                drop(pipe);
+                cancel.terminate_and_clear(&mut child);
+                let _ = finish_stderr(
+                    stderr_collector,
+                    SUBPROCESS_STDERR_CAP,
+                    SUBPROCESS_STDERR_DRAIN_WAIT,
+                );
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+        }
+        let Some(status) = cancel.wait_and_clear(&mut child)? else {
+            let _ = finish_stderr(
+                stderr_collector,
+                SUBPROCESS_STDERR_CAP,
+                SUBPROCESS_STDERR_DRAIN_WAIT,
+            );
+            return Ok(None);
+        };
+        let stderr = finish_stderr(
+            stderr_collector,
+            SUBPROCESS_STDERR_CAP,
+            SUBPROCESS_STDERR_DRAIN_WAIT,
+        );
+        Ok(Some(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        }))
+    }
+}
+
+#[cfg(unix)]
+fn drain_pipes_poll(
+    mut stdout: Option<std::process::ChildStdout>,
+    mut stderr: Option<std::process::ChildStderr>,
+    cancel: &RepoCancelToken,
+) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    use std::ffi::{c_int, c_short};
+    use std::os::fd::AsRawFd;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+
+    #[cfg(target_os = "linux")]
+    type Nfds = std::ffi::c_ulong;
+    #[cfg(not(target_os = "linux"))]
+    type Nfds = std::ffi::c_uint;
+
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
+    }
+
+    const POLLIN: c_short = 0x0001;
+    const POLLNVAL: c_short = 0x0020;
+
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+
+    while stdout.is_some() || stderr.is_some() {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let mut fds = [
+            PollFd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            };
+            2
+        ];
+        let mut nfds = 0usize;
+        let out_slot = stdout.as_ref().map(|p| {
+            let slot = nfds;
+            fds[slot] = PollFd {
+                fd: p.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+            slot
+        });
+        let err_slot = stderr.as_ref().map(|p| {
+            let slot = nfds;
+            fds[slot] = PollFd {
+                fd: p.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+            slot
+        });
+
+        // SAFETY: `fds` holds `nfds` valid `PollFd` entries owned by `stdout`/`stderr`.
+        let rc = unsafe { poll(fds.as_mut_ptr(), nfds as Nfds, 50) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            continue;
+        }
+
+        if let Some(slot) = out_slot {
+            let rev = fds[slot].revents;
+            if rev & POLLNVAL != 0 {
+                stdout = None;
+            } else if rev != 0 {
+                if let Some(pipe) = stdout.as_mut() {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => stdout = None,
+                        Ok(n) => out_buf.extend_from_slice(&chunk[..n]),
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        if let Some(slot) = err_slot {
+            let rev = fds[slot].revents;
+            if rev & POLLNVAL != 0 {
+                stderr = None;
+            } else if rev != 0 {
+                if let Some(pipe) = stderr.as_mut() {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => stderr = None,
+                        Ok(n) => {
+                            // Keep draining all stderr bytes so the child never blocks on a
+                            // full pipe, while bounding retained bytes to `SUBPROCESS_STDERR_CAP`.
+                            let room = SUBPROCESS_STDERR_CAP.saturating_sub(err_buf.len());
+                            if room > 0 {
+                                err_buf.extend_from_slice(&chunk[..n.min(room)]);
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some((out_buf, err_buf)))
+}
+
 pub struct RepoScanHandle {
     pub rx: Receiver<RepoScanEvent>,
-    cancel: Arc<LfsCancelToken>,
+    cancel: Arc<RepoCancelToken>,
 }
 
 impl RepoScanHandle {
@@ -85,7 +473,7 @@ impl RepoScanHandle {
     pub(crate) fn from_rx(rx: Receiver<RepoScanEvent>) -> Self {
         Self {
             rx,
-            cancel: Arc::new(LfsCancelToken::new()),
+            cancel: Arc::new(RepoCancelToken::new()),
         }
     }
 
@@ -232,7 +620,7 @@ pub fn parse_show_ref_head_remote(stdout: &str) -> (Option<String>, bool) {
 pub fn inspect_repo_project(
     repo_top: &Path,
     rel_path: &Path,
-    cancel: &LfsCancelToken,
+    cancel: &RepoCancelToken,
 ) -> Option<RepoProjectStatus> {
     if cancel.is_cancelled() {
         return None;
@@ -256,7 +644,7 @@ pub fn inspect_repo_project(
     // 1. Check whether HEAD matches any `refs/remotes/*` ref (fast ~2ms check).
     let mut show_ref_cmd = git_command(&abs_path);
     show_ref_cmd.args(["show-ref", "--head", "--dereference"]);
-    let head_not_remote = match run_cancellable_output(&mut show_ref_cmd, cancel) {
+    let head_not_remote = match run_fast_cancellable_output(&mut show_ref_cmd, cancel) {
         Ok(Some(out)) => {
             if out.status.success() {
                 let stdout = String::from_utf8_lossy(&out.stdout);
@@ -285,10 +673,21 @@ pub fn inspect_repo_project(
     };
 
     // 2. Check working tree / index dirtiness and current branch in a single command.
-    // `--no-ahead-behind` skips expensive upstream rev-walks when tracking branches
-    // lag far behind their remote.
+    // - `core.checkStat=minimal` + `core.trustctime=false` compare `mtime` (seconds),
+    //   `size`, and mode without re-hashing untouched prebuilt trees whose inode/ctime
+    //   changed across clones or snapshots (since `GIT_OPTIONAL_LOCKS=0` prevents
+    //   rewriting `.git/index`).
+    // - `index.threads=2` bounds Git's internal preload-index pool so dozens of
+    //   concurrent scans do not explode into hundreds of threads starving the UI.
+    // - `--no-ahead-behind` skips expensive upstream rev-walks on stale tracking branches.
     let mut status_cmd = git_command(&abs_path);
     status_cmd.args([
+        "-c",
+        "core.checkStat=minimal",
+        "-c",
+        "core.trustctime=false",
+        "-c",
+        "index.threads=2",
         "status",
         "--porcelain=v1",
         "-z",
@@ -297,7 +696,7 @@ pub fn inspect_repo_project(
         "--untracked-files=normal",
         "--ignore-submodules",
     ]);
-    let (branch, dirty_files) = match run_cancellable_output(&mut status_cmd, cancel) {
+    let (branch, dirty_files) = match run_fast_cancellable_output(&mut status_cmd, cancel) {
         Ok(Some(out)) => {
             if out.status.success() {
                 parse_porcelain_z_status(&out.stdout)
@@ -326,7 +725,7 @@ pub fn inspect_repo_project(
     let local_commits = if head_not_remote && error.is_none() {
         let mut rev_list_cmd = git_command(&abs_path);
         rev_list_cmd.args(["rev-list", "--count", "HEAD", "--not", "--remotes", "--"]);
-        match run_cancellable_output(&mut rev_list_cmd, cancel) {
+        match run_fast_cancellable_output(&mut rev_list_cmd, cancel) {
             Ok(Some(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout)
                 .trim()
                 .parse::<usize>()
@@ -350,25 +749,194 @@ pub fn inspect_repo_project(
     })
 }
 
-/// Spawns a cancellable background scan using `repo list -p` followed by a
-/// multi-threaded Rayon inspection of every project's Git status and HEAD ref.
-pub fn spawn_repo_scan(notifier: crate::RepaintNotifier, repo_top: PathBuf) -> RepoScanHandle {
-    spawn_repo_scan_with_bin(notifier, repo_top, OsString::from("repo"))
+/// Returns `true` when every entry under `dir` (skipping `.git`, bounded by
+/// depth and entry count) has `mtime <= list_mtime`, failing safe (`false`) on
+/// I/O errors or limits so callers fall back to `repo list -p`.
+fn manifest_dir_is_not_newer(
+    dir: &Path,
+    list_mtime: SystemTime,
+    depth: usize,
+    visited: &mut usize,
+) -> bool {
+    if depth > MAX_MANIFEST_WALK_DEPTH {
+        return false;
+    }
+    let Ok(dir_meta) = fs::metadata(dir) else {
+        return true;
+    };
+    if dir_meta.modified().is_ok_and(|t| t > list_mtime) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        *visited += 1;
+        if *visited > MAX_MANIFEST_WALK_ENTRIES {
+            return false;
+        }
+        let path = entry.path();
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if sym_meta.modified().is_ok_and(|t| t > list_mtime) {
+            return false;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            return false;
+        };
+        if meta.modified().is_ok_and(|t| t > list_mtime) {
+            return false;
+        }
+        if meta.is_dir() && !manifest_dir_is_not_newer(&path, list_mtime, depth + 1, visited) {
+            return false;
+        }
+    }
+    true
 }
 
+/// Reads `.repo/project.list` directly on single-manifest checkouts when it is
+/// at least as fresh as all manifest XMLs, symlinks, local manifests, and
+/// manifest git metadata, avoiding ~1-2s of Python startup in `repo list -p`.
+/// Returns `None` to fall back to `repo list -p`.
+fn try_read_project_list(repo_top: &Path) -> Option<Vec<PathBuf>> {
+    let repo_dir = repo_top.join(".repo");
+    if repo_dir.join("submanifests").exists() {
+        return None;
+    }
+    let list_path = repo_dir.join("project.list");
+    let list_meta = fs::metadata(&list_path).ok()?;
+    if !list_meta.is_file() {
+        return None;
+    }
+    let list_mtime = list_meta.modified().ok()?;
+
+    // Check symlink mtime on `manifest.xml` in addition to target mtime so
+    // `repo init -m <other.xml>` (re-pointing to an older target) invalidates cache.
+    let manifest_xml = repo_dir.join("manifest.xml");
+    if let Ok(sym_meta) = fs::symlink_metadata(&manifest_xml) {
+        if sym_meta.modified().ok()? > list_mtime {
+            return None;
+        }
+    }
+    for rel in [
+        "manifest.xml",
+        "local_manifest.xml",
+        "manifests.git/config",
+        "manifests.git/HEAD",
+        "manifests.git/index",
+        "manifests.git/packed-refs",
+    ] {
+        if let Ok(meta) = fs::metadata(repo_dir.join(rel)) {
+            if meta.modified().ok()? > list_mtime {
+                return None;
+            }
+        }
+    }
+
+    let mut visited = 0usize;
+    for dir_rel in ["local_manifests", "manifests"] {
+        let dir_path = repo_dir.join(dir_rel);
+        if dir_path.is_dir()
+            && !manifest_dir_is_not_newer(&dir_path, list_mtime, 0, &mut visited)
+        {
+            return None;
+        }
+    }
+
+    let raw = fs::read(&list_path).ok()?;
+    let paths = parse_repo_list_bytes(&raw);
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// Orders project indices by `.git/index` byte size descending (Longest
+/// Processing Time first) so large repositories start immediately rather than
+/// straggling at the tail of the parallel scan, while UI results remain keyed
+/// by alphabetical index. Returns `None` if cancelled during statting.
+fn compute_lpt_work_order(
+    repo_top: &Path,
+    paths: &[PathBuf],
+    cancel: &RepoCancelToken,
+) -> Option<Vec<usize>> {
+    let mut sized = Vec::with_capacity(paths.len());
+    for (idx, rel) in paths.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let sz = fs::metadata(repo_top.join(rel).join(".git").join("index"))
+            .map_or(0, |m| m.len());
+        sized.push((sz, idx));
+    }
+    sized.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Some(sized.into_iter().map(|(_, idx)| idx).collect())
+}
+
+/// Dynamically pops work items from `work_order` across `worker_threads`
+/// parallel workers using a shared atomic cursor so the largest LPT projects
+/// at the head of `work_order` run concurrently from `t = 0` rather than being
+/// serialized onto a single Rayon slice chunk.
+fn dispatch_lpt_work(
+    work_order: &[usize],
+    worker_threads: usize,
+    cancel: &RepoCancelToken,
+    scan_one: impl Fn(usize) + Sync,
+) {
+    let next = AtomicUsize::new(0);
+    let workers = worker_threads.max(1).min(work_order.len().max(1));
+    (0..workers).into_par_iter().for_each(|_| {
+        while !cancel.is_cancelled() {
+            let pos = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&idx) = work_order.get(pos) else {
+                break;
+            };
+            scan_one(idx);
+        }
+    });
+}
+
+/// Spawns a cancellable background scan (reading `.repo/project.list` when fresh
+/// or falling back to `repo list -p`), followed by a multi-threaded Rayon
+/// inspection of every project's Git status and HEAD ref.
+pub fn spawn_repo_scan(notifier: crate::RepaintNotifier, repo_top: PathBuf) -> RepoScanHandle {
+    spawn_repo_scan_inner(notifier, repo_top, OsString::from("repo"), true)
+}
+
+#[cfg(test)]
 pub(crate) fn spawn_repo_scan_with_bin(
     notifier: crate::RepaintNotifier,
     repo_top: PathBuf,
     repo_bin: OsString,
 ) -> RepoScanHandle {
+    spawn_repo_scan_inner(notifier, repo_top, repo_bin, false)
+}
+
+fn spawn_repo_scan_inner(
+    notifier: crate::RepaintNotifier,
+    repo_top: PathBuf,
+    repo_bin: OsString,
+    allow_project_list_cache: bool,
+) -> RepoScanHandle {
     let (tx, rx) = mpsc::channel();
-    let cancel = Arc::new(LfsCancelToken::new());
+    let cancel = Arc::new(RepoCancelToken::new());
     let cancel_worker = Arc::clone(&cancel);
 
     let spawn_res = thread::Builder::new()
         .name("contra-repo-scan".into())
         .spawn(move || {
-            run_repo_scan_worker(notifier, repo_top, repo_bin, tx, cancel_worker);
+            run_repo_scan_worker(
+                notifier,
+                repo_top,
+                repo_bin,
+                allow_project_list_cache,
+                tx,
+                cancel_worker,
+            );
         });
     if let Err(err) = spawn_res {
         // Fallback: if thread creation itself fails, surface the error cleanly.
@@ -381,28 +949,29 @@ pub(crate) fn spawn_repo_scan_with_bin(
     RepoScanHandle { rx, cancel }
 }
 
-fn run_repo_scan_worker(
-    notifier: crate::RepaintNotifier,
-    repo_top: PathBuf,
-    repo_bin: OsString,
-    tx: mpsc::Sender<RepoScanEvent>,
-    cancel: Arc<LfsCancelToken>,
-) {
-    let start = Instant::now();
-    let mut list_cmd = Command::new(&repo_bin);
+fn list_repo_projects(
+    repo_top: &Path,
+    repo_bin: &OsString,
+    allow_project_list_cache: bool,
+    cancel: &RepoCancelToken,
+) -> Result<Option<Vec<PathBuf>>, String> {
+    if allow_project_list_cache {
+        if let Some(paths) = try_read_project_list(repo_top) {
+            return Ok(Some(paths));
+        }
+    }
+    let mut list_cmd = Command::new(repo_bin);
     sanitize_git_env(&mut list_cmd);
-    list_cmd.current_dir(&repo_top).args(["list", "-p"]);
+    list_cmd.current_dir(repo_top).args(["list", "-p"]);
 
-    let list_out = match run_cancellable_output(&mut list_cmd, &cancel) {
+    let list_out = match run_fast_cancellable_output(&mut list_cmd, cancel) {
         Ok(Some(out)) => out,
-        Ok(None) => return,
+        Ok(None) => return Ok(None),
         Err(err) => {
-            let _ = tx.send(RepoScanEvent::Error(format!(
+            return Err(format!(
                 "Failed to run `{} list -p`: {err}",
                 repo_bin.to_string_lossy()
-            )));
-            notifier.request_repaint();
-            return;
+            ));
         }
     };
     if !list_out.status.success() {
@@ -412,15 +981,39 @@ fn run_repo_scan_worker(
         } else {
             stderr
         };
-        let _ = tx.send(RepoScanEvent::Error(format!(
+        return Err(format!(
             "`{} list -p` failed: {detail}",
             repo_bin.to_string_lossy()
-        )));
-        notifier.request_repaint();
-        return;
+        ));
     }
+    Ok(Some(parse_repo_list_bytes(&list_out.stdout)))
+}
 
-    let paths = parse_repo_list_bytes(&list_out.stdout);
+struct BatchState {
+    pending: Vec<(usize, RepoProjectStatus)>,
+    has_visible_update: bool,
+    sent_first_visible: bool,
+    last_repaint: Instant,
+}
+
+fn run_repo_scan_worker(
+    notifier: crate::RepaintNotifier,
+    repo_top: PathBuf,
+    repo_bin: OsString,
+    allow_project_list_cache: bool,
+    tx: mpsc::Sender<RepoScanEvent>,
+    cancel: Arc<RepoCancelToken>,
+) {
+    let start = Instant::now();
+    let paths = match list_repo_projects(&repo_top, &repo_bin, allow_project_list_cache, &cancel) {
+        Ok(Some(paths)) => paths,
+        Ok(None) => return,
+        Err(err) => {
+            let _ = tx.send(RepoScanEvent::Error(err));
+            notifier.request_repaint();
+            return;
+        }
+    };
     if cancel.is_cancelled() {
         return;
     }
@@ -442,27 +1035,48 @@ fn run_repo_scan_worker(
         return;
     }
 
-    // Use a dedicated bounded pool so parallel `git` checks do not starve global
-    // Rayon tasks or over-subscribe `git`'s internal index-preload threads.
+    let Some(work_order) = compute_lpt_work_order(&repo_top, &paths, &cancel) else {
+        return;
+    };
+
+    // Reserve CPU headroom for the UI thread, compositor, and software OpenGL
+    // (`llvmpipe`), while scaling cleanly up to 48 concurrent `git` workers.
     let worker_threads = thread::available_parallelism()
-        .map_or(8, |n| n.get().clamp(4, 24))
+        .map_or(8, |n| (n.get() * 3 / 4).clamp(4, 48))
         .min(paths.len().max(1));
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(worker_threads)
         .thread_name(|idx| format!("contra-repo-git-{idx}"))
         .build();
 
-    let batch_state = Mutex::new((Vec::<(usize, RepoProjectStatus)>::new(), Instant::now()));
+    let batch_state = Mutex::new(BatchState {
+        pending: Vec::with_capacity(INITIAL_BATCH_CAPACITY),
+        has_visible_update: false,
+        sent_first_visible: false,
+        last_repaint: Instant::now(),
+    });
     let scan_one = |idx: usize| {
         let Some(status) = inspect_repo_project(&repo_top, &paths[idx], &cancel) else {
             return;
         };
+        let visible_update = status.is_changed() || status.error.is_some();
+        // Repaint immediately on the very first changed/errored project so the main
+        // panel populates without waiting, then cap all subsequent flushes/repaints
+        // to `SCAN_FLUSH_INTERVAL` (~12 Hz) so software-GL stays responsive even if
+        // hundreds of projects are dirty or missing, and no batch sits unseen in `rx`.
         let flushed = {
             let mut guard = batch_state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.0.push((idx, status));
-            if guard.0.len() >= SCAN_BATCH_SIZE || guard.1.elapsed() >= SCAN_FLUSH_INTERVAL {
-                guard.1 = Instant::now();
-                Some(std::mem::take(&mut guard.0))
+            guard.pending.push((idx, status));
+            guard.has_visible_update |= visible_update;
+            let now = Instant::now();
+            let first_visible_ready = !guard.sent_first_visible && guard.has_visible_update;
+            if first_visible_ready || now.duration_since(guard.last_repaint) >= SCAN_FLUSH_INTERVAL {
+                if guard.has_visible_update {
+                    guard.sent_first_visible = true;
+                    guard.has_visible_update = false;
+                }
+                guard.last_repaint = now;
+                Some(std::mem::take(&mut guard.pending))
             } else {
                 None
             }
@@ -476,10 +1090,10 @@ fn run_repo_scan_worker(
 
     match pool {
         Ok(pool) => pool.install(|| {
-            (0..paths.len()).into_par_iter().for_each(scan_one);
+            dispatch_lpt_work(&work_order, worker_threads, &cancel, scan_one);
         }),
         Err(_) => {
-            (0..paths.len()).into_par_iter().for_each(scan_one);
+            dispatch_lpt_work(&work_order, worker_threads, &cancel, scan_one);
         }
     }
 
@@ -488,7 +1102,7 @@ fn run_repo_scan_worker(
     }
     let remaining = {
         let mut guard = batch_state.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut guard.0)
+        std::mem::take(&mut guard.pending)
     };
     if !remaining.is_empty() {
         let _ = tx.send(RepoScanEvent::Batch { updates: remaining });
@@ -799,7 +1413,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         init_repo_with_remote(tmp.path());
         let proj = tmp.path().join("proj");
-        let cancel = LfsCancelToken::new();
+        let cancel = RepoCancelToken::new();
 
         // 1. Clean & synced at remote ref -> not changed.
         let clean = inspect_repo_project(tmp.path(), Path::new("proj"), &cancel).unwrap();
@@ -932,7 +1546,7 @@ mod tests {
     #[test]
     fn inspect_repo_project_handles_unborn_no_remotes_head_file_and_deref_tags() {
         let tmp = tempfile::tempdir().unwrap();
-        let cancel = LfsCancelToken::new();
+        let cancel = RepoCancelToken::new();
 
         // 1. Newly initialized repo with unborn HEAD and no commits/remotes.
         let unborn = tmp.path().join("unborn");
@@ -1049,8 +1663,8 @@ mod tests {
         let fail_bin = make_script("fail-repo", "#!/bin/sh\necho 'manifest broken' >&2\nexit 1\n");
         let handle = spawn_repo_scan_with_bin(crate::RepaintNotifier::new(), top.clone(), fail_bin);
         match handle.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            RepoScanEvent::Error(msg) => assert!(msg.contains("manifest broken")),
-            _ => panic!("expected RepoScanEvent::Error"),
+            RepoScanEvent::Error(msg) => assert!(msg.contains("manifest broken"), "got: {msg}"),
+            other => panic!("expected RepoScanEvent::Error, got {other:?}"),
         }
 
         // 2. Empty `repo list -p` emits empty `ProjectsListed` followed by `Finished`.
@@ -1058,7 +1672,7 @@ mod tests {
         let handle = spawn_repo_scan_with_bin(crate::RepaintNotifier::new(), top.clone(), empty_bin);
         match handle.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             RepoScanEvent::ProjectsListed { paths } => assert!(paths.is_empty()),
-            _ => panic!("expected empty ProjectsListed"),
+            other => panic!("expected empty ProjectsListed, got {other:?}"),
         }
         assert!(matches!(
             handle.rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -1072,5 +1686,164 @@ mod tests {
         handle.cancel();
         assert!(handle.rx.recv_timeout(Duration::from_secs(5)).is_err());
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn project_list_cache_and_lpt_work_order_work_with_manifest_freshness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("ws");
+        let repo_dir = top.join(".repo");
+        fs::create_dir_all(repo_dir.join("manifests")).unwrap();
+        fs::create_dir_all(repo_dir.join("local_manifests")).unwrap();
+        fs::create_dir_all(repo_dir.join("manifests.git")).unwrap();
+
+        // Missing `.repo/project.list` -> returns None (fallback to `repo list -p`).
+        assert!(try_read_project_list(&top).is_none());
+
+        // Populate manifest files first, then wait briefly so `.repo/project.list`
+        // has a strictly newer mtime across filesystems with coarse timestamps.
+        fs::write(repo_dir.join("manifests/default.xml"), "<manifest/>\n").unwrap();
+        fs::write(repo_dir.join("manifests/other.xml"), "<manifest/>\n").unwrap();
+        fs::write(repo_dir.join("local_manifests/extra.xml"), "<manifest/>\n").unwrap();
+        fs::write(repo_dir.join("manifests.git/config"), "[core]\n").unwrap();
+        fs::write(repo_dir.join("manifest.xml"), "<manifest><include name=\"default.xml\"/></manifest>\n").unwrap();
+
+        let write_fresh_project_list = || {
+            thread::sleep(Duration::from_millis(20));
+            fs::write(repo_dir.join("project.list"), "cts\nart\nframeworks/base\n").unwrap();
+        };
+        write_fresh_project_list();
+        let expected = Some(vec![
+            PathBuf::from("art"),
+            PathBuf::from("cts"),
+            PathBuf::from("frameworks/base"),
+        ]);
+        assert_eq!(try_read_project_list(&top), expected);
+
+        // 1. In-place edit to `.repo/local_manifests/extra.xml` invalidates cache.
+        thread::sleep(Duration::from_millis(20));
+        fs::write(repo_dir.join("local_manifests/extra.xml"), "<manifest><project/></manifest>\n")
+            .unwrap();
+        assert!(try_read_project_list(&top).is_none());
+        write_fresh_project_list();
+        assert_eq!(try_read_project_list(&top), expected);
+
+        // 2. Legacy `.repo/local_manifest.xml` newer than project.list invalidates cache.
+        thread::sleep(Duration::from_millis(20));
+        fs::write(repo_dir.join("local_manifest.xml"), "<manifest/>\n").unwrap();
+        assert!(try_read_project_list(&top).is_none());
+        fs::remove_file(repo_dir.join("local_manifest.xml")).unwrap();
+        write_fresh_project_list();
+
+        // 3. Editing `.repo/manifests/default.xml` (included via wrapper manifest.xml) invalidates cache.
+        thread::sleep(Duration::from_millis(20));
+        fs::write(repo_dir.join("manifests/default.xml"), "<manifest><!-- edit --></manifest>\n")
+            .unwrap();
+        assert!(try_read_project_list(&top).is_none());
+        write_fresh_project_list();
+
+        // 4. Updating `.repo/manifests.git/config` (`repo init -g/-m`) invalidates cache.
+        thread::sleep(Duration::from_millis(20));
+        fs::write(repo_dir.join("manifests.git/config"), "[manifest]\ngroups = all\n").unwrap();
+        assert!(try_read_project_list(&top).is_none());
+        write_fresh_project_list();
+
+        // 5. Re-pointing a symlinked `manifest.xml` to an older XML target invalidates cache
+        // via `symlink_metadata`.
+        #[cfg(unix)]
+        {
+            fs::remove_file(repo_dir.join("manifest.xml")).unwrap();
+            std::os::unix::fs::symlink(
+                repo_dir.join("manifests/default.xml"),
+                repo_dir.join("manifest.xml"),
+            )
+            .unwrap();
+            write_fresh_project_list();
+            assert_eq!(try_read_project_list(&top), expected);
+
+            thread::sleep(Duration::from_millis(20));
+            fs::remove_file(repo_dir.join("manifest.xml")).unwrap();
+            std::os::unix::fs::symlink(
+                repo_dir.join("manifests/other.xml"),
+                repo_dir.join("manifest.xml"),
+            )
+            .unwrap();
+            assert!(try_read_project_list(&top).is_none());
+            write_fresh_project_list();
+        }
+
+        // 6. Multi-manifest checkout (`submanifests` present) falls back to `repo list -p`.
+        fs::create_dir_all(repo_dir.join("submanifests")).unwrap();
+        assert!(try_read_project_list(&top).is_none());
+        fs::remove_dir_all(repo_dir.join("submanifests")).unwrap();
+
+        // LPT ordering places projects with larger `.git/index` first while preserving
+        // alphabetical tie-breaking, and dynamic cursor dispatch starts all workers on
+        // the head items concurrently (proven by a 2-thread barrier on the top 2 items).
+        let paths = vec![
+            PathBuf::from("art"),
+            PathBuf::from("cts"),
+            PathBuf::from("frameworks/base"),
+            PathBuf::from("packages/apps"),
+        ];
+        for p in &paths {
+            fs::create_dir_all(top.join(p).join(".git")).unwrap();
+        }
+        fs::write(top.join("art/.git/index"), vec![0u8; 100]).unwrap();
+        fs::write(top.join("cts/.git/index"), vec![0u8; 100]).unwrap();
+        fs::write(top.join("frameworks/base/.git/index"), vec![0u8; 5000]).unwrap();
+        fs::write(top.join("packages/apps/.git/index"), vec![0u8; 4000]).unwrap();
+        let cancel = RepoCancelToken::new();
+        let order = compute_lpt_work_order(&top, &paths, &cancel).unwrap();
+        assert_eq!(order, vec![2, 3, 0, 1]);
+
+        let barrier = std::sync::Barrier::new(2);
+        let dispatched = Mutex::new(Vec::new());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        pool.install(|| {
+            dispatch_lpt_work(&order, 2, &cancel, |idx| {
+                if idx == 2 || idx == 3 {
+                    barrier.wait();
+                }
+                dispatched.lock().unwrap().push(idx);
+            });
+        });
+        let mut seen = dispatched.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, vec![0, 1, 2, 3]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_cancellable_output_drains_large_stdout_and_stderr_and_cancels_promptly() {
+        let cancel = RepoCancelToken::new();
+        // Simultaneous >64 KiB stdout AND >64 KiB stderr must complete without deadlock.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=96 2>/dev/null | tr '\\0' 'e' >&2 & \
+             dd if=/dev/zero bs=1024 count=96 2>/dev/null | tr '\\0' 'o'; wait",
+        ]);
+        let out = run_fast_cancellable_output(&mut cmd, &cancel)
+            .unwrap()
+            .expect("not cancelled");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 96 * 1024);
+        assert_eq!(out.stderr.len(), SUBPROCESS_STDERR_CAP);
+
+        // Cancelling a silent sleeping child returns `Ok(None)` promptly.
+        let sleep_cancel = Arc::new(RepoCancelToken::new());
+        let cancel_clone = Arc::clone(&sleep_cancel);
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            cancel_clone.cancel();
+        });
+        let mut sleep_cmd = Command::new("/bin/sh");
+        sleep_cmd.args(["-c", "exec sleep 30"]);
+        let start = Instant::now();
+        let res = run_fast_cancellable_output(&mut sleep_cmd, &sleep_cancel).unwrap();
+        killer.join().unwrap();
+        assert!(res.is_none());
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }

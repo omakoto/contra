@@ -15,7 +15,8 @@ use crate::git_vcs::{
 #[cfg(test)]
 use crate::git_vcs::spawn_git_scan_with_notifier;
 use crate::normalize_path;
-use crate::repo_top::{spawn_repo_scan, RepoScanHandle};
+#[cfg(test)]
+use crate::repo_top::RepoScanHandle;
 use crate::settings::Settings;
 
 use super::BASE_WINDOW_TITLE;
@@ -83,6 +84,7 @@ pub(super) enum PrefetchedTargetWork {
         subdir: Option<PathBuf>,
         handle: GitLogStreamHandle,
     },
+    #[cfg(test)]
     RepoTop {
         repo_top: PathBuf,
         handle: RepoScanHandle,
@@ -171,12 +173,11 @@ impl StartupPrefetch {
                     handle,
                 }
             }
-            LaunchTarget::RepoTop { repo_top } => {
-                let handle = spawn_repo_scan(notifier.clone(), repo_top.clone());
-                PrefetchedTargetWork::RepoTop {
-                    repo_top: repo_top.clone(),
-                    handle,
-                }
+            LaunchTarget::RepoTop { .. } => {
+                // Start the multi-threaded repo workspace scan after `eframe::run_native()`
+                // creates the window so Wayland/X11 and software-GL (`llvmpipe`) setup run
+                // without CPU/I/O contention.
+                PrefetchedTargetWork::None
             }
             #[cfg(test)]
             LaunchTarget::GitDiff(request) => {

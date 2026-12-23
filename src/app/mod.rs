@@ -724,6 +724,7 @@ impl ContraApp {
                 let tab = GitLogTab::new_with_stream(id, repo_root, subdir, handle);
                 self.push_tab(id, Tab::GitLog(Box::new(tab)), window_title, true);
             }
+            #[cfg(test)]
             (
                 _,
                 PrefetchedTargetWork::RepoTop { repo_top, handle },

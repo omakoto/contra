@@ -609,7 +609,18 @@ impl RepoTopTab {
                 if cancel_resp.clicked() {
                     out.cancel = true;
                 }
-                ui.spinner();
+                if !self.projects.is_empty() {
+                    // Use a non-animated progress bar instead of `ui.spinner()` so
+                    // software-GL (`llvmpipe`) sessions only repaint on throttled
+                    // scan progress updates rather than spinning at 60 FPS.
+                    let frac = (self.scanned_count as f32 / self.projects.len() as f32)
+                        .clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(72.0)
+                            .desired_height(ui.spacing().interact_size.y * 0.65),
+                    );
+                }
             } else {
                 let refresh_resp = ui
                     .button("Refresh")
@@ -644,7 +655,12 @@ impl RepoTopTab {
                 let mut drew_right = false;
                 if self.error.is_none() {
                     let summary = self.format_summary_text();
-                    ui.label(RichText::new(summary).small().color(palette.muted));
+                    let summary_color = if self.scan.is_some() {
+                        palette.status_modified
+                    } else {
+                        palette.muted
+                    };
+                    ui.label(RichText::new(summary).small().color(summary_color));
                     drew_right = true;
                 }
                 if let Some(msg) = &self.status_message {
@@ -687,7 +703,7 @@ impl RepoTopTab {
                 "Listing projects...".into()
             } else {
                 format!(
-                    "Scanning {}/{total} ({} changed{err_suffix})",
+                    "Scanning ({}/{total}) - {} changed{err_suffix}",
                     self.scanned_count, self.changed_count
                 )
             }
@@ -891,7 +907,7 @@ impl RepoTopTab {
                 "Listing Android repo projects...".into()
             } else {
                 format!(
-                    "Scanning projects ({} / {})... Changed projects will appear here as they are found.",
+                    "Scanning projects ({}/{})... Changed projects appear here as they are found.",
                     self.scanned_count,
                     self.projects.len()
                 )
@@ -1639,6 +1655,7 @@ mod tests {
 
         // 1st Escape cancels running scan (sets status_message, keeps query intact).
         assert!(tab.scan.is_some());
+        assert_eq!(tab.format_summary_text(), "Scanning (1/1) - 1 changed");
         let _ = run_frame(&ctx, &mut tab, esc());
         assert!(tab.scan.is_none());
         assert!(tab.cancelled);

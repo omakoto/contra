@@ -476,7 +476,7 @@ pub fn spawn_deferred_git_diff_scan(
     GitScanHandle { rx, cancel }
 }
 
-pub(crate) fn run_cancellable_output(
+fn run_cancellable_output(
     cmd: &mut Command,
     cancel: &LfsCancelToken,
 ) -> io::Result<Option<std::process::Output>> {
