@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -503,10 +503,7 @@ pub fn find_android_repo_top(dir: &Path) -> Result<PathBuf, String> {
         return Err(format!("Path does not exist: {}", dir.display()));
     }
     if !dir.is_dir() {
-        return Err(format!(
-            "--repo-top requires a directory path: {}",
-            dir.display()
-        ));
+        return Err(format!("Path is not a directory: {}", dir.display()));
     }
     let canon = normalize_canonical_path(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
     for ancestor in canon.ancestors() {
@@ -518,6 +515,61 @@ pub fn find_android_repo_top(dir: &Path) -> Result<PathBuf, String> {
         "Not an Android repo workspace (no .repo directory found at or above {}).",
         dir.display()
     ))
+}
+
+fn resolve_against_cwd(dir: &Path, cwd: Option<&Path>) -> PathBuf {
+    if dir.as_os_str().is_empty() || dir.is_absolute() {
+        dir.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(dir)
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+/// Resolves the Android `repo` workspace root for `--repo` / `--repo-top`:
+/// 1. If an explicit `--repo-top <DIR>` was provided, validates and resolves it directly.
+/// 2. Otherwise checks `$ANDROID_BUILD_TOP` first (if set and non-empty).
+/// 3. Falls back to walking up from `cwd` to find an enclosing `.repo/` directory.
+pub fn resolve_android_repo_top(
+    explicit_dir: Option<&Path>,
+    android_build_top: Option<&OsStr>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit_dir {
+        let resolved = resolve_against_cwd(dir, cwd);
+        return find_android_repo_top(&resolved);
+    }
+    let env_dir = android_build_top
+        .filter(|v| !v.is_empty())
+        .map(Path::new);
+    match env_dir {
+        Some(dir) => {
+            let resolved = resolve_against_cwd(dir, cwd);
+            match find_android_repo_top(&resolved) {
+                Ok(root) => Ok(root),
+                Err(env_err) => match cwd {
+                    Some(cwd_dir) => find_android_repo_top(cwd_dir).map_err(|cwd_err| {
+                        format!(
+                            "ANDROID_BUILD_TOP ({}) is not a valid Android repo workspace ({env_err}); fallback from cwd also failed: {cwd_err}",
+                            dir.display()
+                        )
+                    }),
+                    None => Err(format!(
+                        "ANDROID_BUILD_TOP ({}) is not a valid Android repo workspace ({env_err}), and current directory could not be determined.",
+                        dir.display()
+                    )),
+                },
+            }
+        }
+        None => match cwd {
+            Some(cwd_dir) => find_android_repo_top(cwd_dir),
+            None => Err(
+                "ANDROID_BUILD_TOP is not set and current working directory could not be determined."
+                    .into(),
+            ),
+        },
+    }
 }
 
 /// Parses newline-separated project paths from `repo list -p` raw bytes,
@@ -1541,6 +1593,70 @@ mod tests {
                 normalize_canonical_path(ws.canonicalize().unwrap())
             );
         }
+    }
+
+    #[test]
+    fn resolve_android_repo_top_prefers_explicit_then_env_then_cwd_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_a = tmp.path().join("ws_a");
+        let ws_b = tmp.path().join("ws_b");
+        let sub_b = ws_b.join("frameworks/base");
+        let plain = tmp.path().join("plain");
+        fs::create_dir_all(ws_a.join(".repo")).unwrap();
+        fs::create_dir_all(ws_b.join(".repo")).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+        fs::create_dir_all(&plain).unwrap();
+
+        let canon_a = normalize_canonical_path(ws_a.canonicalize().unwrap());
+        let canon_b = normalize_canonical_path(ws_b.canonicalize().unwrap());
+
+        // 1. Explicit `--repo-top` wins over both ANDROID_BUILD_TOP and cwd.
+        assert_eq!(
+            resolve_android_repo_top(Some(&sub_b), Some(ws_a.as_os_str()), Some(&ws_a)).unwrap(),
+            canon_b
+        );
+
+        // 2. Without explicit `--repo-top`, ANDROID_BUILD_TOP takes precedence over cwd.
+        assert_eq!(
+            resolve_android_repo_top(None, Some(ws_a.as_os_str()), Some(&sub_b)).unwrap(),
+            canon_a
+        );
+
+        // 3. Unset or empty ANDROID_BUILD_TOP falls back to walking up from cwd.
+        assert_eq!(
+            resolve_android_repo_top(None, None, Some(&sub_b)).unwrap(),
+            canon_b
+        );
+        assert_eq!(
+            resolve_android_repo_top(None, Some(OsStr::new("")), Some(&sub_b)).unwrap(),
+            canon_b
+        );
+
+        // 4. Stale/non-repo ANDROID_BUILD_TOP falls back to valid cwd workspace.
+        let missing = tmp.path().join("deleted_ws");
+        assert_eq!(
+            resolve_android_repo_top(None, Some(missing.as_os_str()), Some(&sub_b)).unwrap(),
+            canon_b
+        );
+
+        // 5. Relative explicit `--repo-top` and relative `ANDROID_BUILD_TOP` resolve against `cwd`.
+        assert_eq!(
+            resolve_android_repo_top(Some(Path::new("ws_b/frameworks/base")), None, Some(tmp.path()))
+                .unwrap(),
+            canon_b
+        );
+        assert_eq!(
+            resolve_android_repo_top(None, Some(OsStr::new("ws_a")), Some(tmp.path())).unwrap(),
+            canon_a
+        );
+        // Empty explicit path is rejected rather than collapsing to `cwd`.
+        assert!(resolve_android_repo_top(Some(Path::new("")), None, Some(&ws_a)).is_err());
+
+        // 6. Both invalid returns a clear error mentioning ANDROID_BUILD_TOP and cwd.
+        let err = resolve_android_repo_top(None, Some(missing.as_os_str()), Some(&plain))
+            .unwrap_err();
+        assert!(err.contains("ANDROID_BUILD_TOP"), "unexpected error: {err}");
+        assert!(err.contains("fallback from cwd"), "unexpected error: {err}");
     }
 
     #[test]

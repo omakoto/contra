@@ -18,7 +18,7 @@ A fast, pure-Rust desktop visual diff and merge tool inspired by Meld, built wit
 - **2-way directory comparison** powered by a cancellable parallel `rayon` walker with symlink safety (follows symlinks to regular files; compares other symlinks by link target without traversing symlinked dirs), Unix hard-link `(dev, ino)` short-circuiting, thread-local 64 KiB chunked byte comparison, an optional size+mtime fast check, configurable shell-glob/brace file filters (filtering `.git` and other VCS directories by default via the `Version Control` preset), lazy one-sided subdirectory expansion, status/name filters backed by descendant status bitmasks, and a virtualized tree view.
 - **Git VCS & native commit diff view** backed by the `git` CLI (`git status --porcelain=v1 -z -uall`, `git diff -z --raw`, and `git cat-file blob`) with **no temporary directory extraction**. Displays changes in a collapsible directory tree with rename/copy pairing, live refresh (`Ctrl+R`/`F5`), working-tree Revert/Delete actions (with Yes/No confirmation defaulting to No), and a right-click context menu. Supports `contra <file>` (`HEAD` vs. working tree), `[Local changes]` from the integrated Git log (status vs. `HEAD`), and `contra --git-diff` for arbitrary commit ranges (`A..B`, `A...B`), `--cached`/`--staged`, `--include-untracked`, and `--all-submodules`. During commit-to-commit or `--cached`/`--staged` diffs, when the right-pane file (edited or newly added) is byte-for-byte identical to the current regular working-tree file, the right pane automatically binds to the working-tree file as editable (`(Worktree)`). For Git LFS pointer panes (Git blobs or unsmudged pointer files inside a Git repository), an independent non-persisted **LFS content** checkbox in the pane header optionally previews the actual cached object read-only without automatic network fetches, prompting whether to fetch the object from the remote (`git lfs smudge`) when it is not yet in the local LFS cache.
 - **Integrated git log** (`contra` inside a Git repository opens the repo root log; `contra <DIR>` opens the log scoped to `<DIR>`) with a cancellable, streaming virtualized commit list (short hash, timestamp, author email, branch/upstream-base decorations, and subject) and a resizable, bounded ANSI-colored preview pane whose height is persisted in settings. Supports single-commit diffs (`Enter`), inclusive two-commit or working-tree range diffs (`Tab` to toggle a base commit, then `Enter`), special entries for `[All submodules]`, `[Local changes]`, `[Parent]`, dirty submodules, and an in-place `[Submodules]` switcher, plus **Inject** (`Ctrl+K`, fix up a commit with selected dirty files) and **Amend commit message** (`Ctrl+G`, edit in the built-in editor with an option to open in the configured external editor and auto-reload saves), both guarded against rewriting commits already reachable from any remote branch (`@{u}`, `@{push}`, or `refs/remotes/*`).
-- **Android `repo` workspace view** (`contra --repo-top [DIR]`) discovers Git projects from `.repo/project.list` when fresh (falling back to `repo list -p`) and inspects every project concurrently on a bounded multi-threaded Rayon pool using `posix_spawn`. Shows changed projects (dirty working tree/index files, `HEAD` not matching any remote ref, or scan errors) sorted alphabetically by default with live `(scanned/total)` toolbar progress, a **Show all projects** toggle, case-insensitive path/branch filtering (`Ctrl+F`), a resizable ANSI-colored `git status` + local/recent commits preview pane, and `Enter` / double-click (`Shift+Enter` for deferred background tabs) to open a Git commit log tab for any project while keeping the workspace overview tab open.
+- **Android `repo` workspace view** (`contra --repo [--repo-top <DIR>]` or `contra --repo-top <DIR>`) discovers Git projects from `.repo/project.list` when fresh (falling back to `repo list -p`) and inspects every project concurrently on a bounded multi-threaded Rayon pool using `posix_spawn`. When `--repo-top` is omitted, it checks `$ANDROID_BUILD_TOP` first and falls back to walking up from the current directory to find `.repo/`. Shows changed projects (dirty working tree/index files, `HEAD` not matching any remote ref, or scan errors) sorted alphabetically by default with live `(scanned/total)` toolbar progress, a **Show all projects** toggle, case-insensitive path/branch filtering (`Ctrl+F`), a resizable ANSI-colored `git status` + local/recent commits preview pane, and `Enter` / double-click (`Shift+Enter` for deferred background tabs) to open a Git commit log tab for any project while keeping the workspace overview tab open.
 - **Syntax highlighting** powered by `syntect` and `two-face` (`bat`'s extended Sublime Text grammar set, including TypeScript/TSX, TOML, Kotlin, Protobuf, Dockerfile, and more, embedded in the binary with no external syntax files), with automatic detection by custom filename/glob rules (`Settings -> Supported filetypes`), filename/extension, or first line, per-pane syntax overrides, live toggle in Settings and the diff `UI` toolbar, and built-in syntax themes paired with each of the 8 pre-made dark/light themes.
 - **Editing & file safety**:
   - Editable panes with LF/CRLF/CR line-ending detection, configurable tab width (`1–32`, default `8`), IME composition (`Preedit`/`Commit`) and automatic system CJK fallback font discovery (`fc-match`), mouse drag and double/triple-click selection, right-click context menu, clipboard support, per-pane syntax selector dropdown, bounded/coalesced undo-redo with accurate dirty tracking, find & replace bar with Unicode-safe wrapping search, 8 pre-made dark/light themes, external disk-change conflict checks on save (overwrite or reload), and unsaved-changes confirmation prompts on reload and tab/window close (preserving open tabs/window if saving fails).
@@ -65,8 +65,8 @@ The release binary is written to `target/release/contra`.
 
 ```text
 contra [OPTIONS] [PATH]...
-contra [--wait] --repo-top [DIR]
-contra [--wait] [-C <DIR>] --git-diff [--repo <DIR>] [--include-untracked] [--all-submodules] [--no-rename-detection] [GIT_DIFF_ARGS...]
+contra [--wait] --repo [--repo-top <DIR>]
+contra [--wait] [-C <DIR>] --git-diff [--git-repo <DIR>] [--include-untracked] [--all-submodules] [--no-rename-detection] [GIT_DIFF_ARGS...]
 
 Options:
   -L, --label <LABEL>     Custom pane label (repeatable, matched positionally)
@@ -75,8 +75,9 @@ Options:
       --include-untracked With `--git-diff`, include untracked files when diffing against working tree
       --all-submodules    With `--git-diff`, diff HEAD vs. working tree across repo & initialized submodules
       --no-rename-detection With `--git-diff`, disable Git rename detection (`--no-renames`)
-  -C, --repo <DIR>        With `--git-diff`, run Git inside `<DIR>` instead of cwd (`-C` must appear before `--git-diff`)
-      --repo-top [DIR]    Open an Android `repo` workspace overview (defaults to cwd)
+  -C, --git-repo <DIR>    With `--git-diff`, run Git inside `<DIR>` instead of cwd (`-C` must appear before `--git-diff`)
+      --repo              Open an Android `repo` workspace overview (uses `--repo-top`, `$ANDROID_BUILD_TOP`, or walks up from cwd to find `.repo/`)
+      --repo-top <DIR>    Android `repo` workspace directory (implies `--repo`)
       --wait              Stay attached to the terminal until the window closes (default detaches after startup)
       --update            Update `contra` to the latest version using `cargo install`
   -h, --help              Print help
@@ -108,9 +109,10 @@ contra --git-diff HEAD~1..HEAD
 contra --git-diff --include-untracked HEAD
 contra --git-diff --all-submodules
 
-# Android repo workspace overview (changed projects by default; defaults to cwd)
+# Android repo workspace overview (changed projects by default; uses $ANDROID_BUILD_TOP or cwd ancestor `.repo/`)
+contra --repo
+contra --repo --repo-top /android/main
 contra --repo-top /android/main
-contra --repo-top
 ```
 
 ## Git Integration
