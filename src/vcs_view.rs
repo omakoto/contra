@@ -19,8 +19,9 @@ use crate::git_vcs::{
 use crate::settings::GitVcsSettings;
 use crate::theme::Palette;
 use crate::tree_list::{
-    format_file_count_label, pointer_click_modifiers, show_modal_path_preview, TreeListState,
-    TreeOpenBatch, TreeRowClick,
+    existing_dir_for_row, format_dir_count_label, format_file_count_label,
+    open_directories_with_system_default, pointer_click_modifiers, show_modal_path_preview,
+    unique_existing_dirs_for_rows, TreeListState, TreeOpenBatch, TreeRowClick,
 };
 
 pub struct GitOpenAction {
@@ -70,6 +71,7 @@ enum RowAction {
     OpenDiff(usize),
     OpenBackground(Vec<usize>),
     OpenExternal(Vec<usize>),
+    OpenDirectories(Vec<PathBuf>),
     CopyText { label: String, text: String },
     RevertRows(Vec<usize>),
     DeleteRows(Vec<usize>),
@@ -1078,6 +1080,24 @@ impl GitVcsTab {
         ) {
             *row_action = Some(RowAction::OpenExternal(entry_indices.clone()));
         }
+        let dirs = unique_existing_dirs_for_rows(
+            &self.request.repo_root,
+            selected_rows
+                .iter()
+                .map(|&i| (self.flat_rows[i].tree_path.as_path(), self.flat_rows[i].is_dir)),
+        );
+        if menu.add_button(
+            !dirs.is_empty(),
+            Button::new(format_dir_count_label(
+                "Open Directory",
+                "Open Directories",
+                dirs.len(),
+            )),
+            None,
+            Some("None of the selected directories exist on disk"),
+        ) {
+            *row_action = Some(RowAction::OpenDirectories(dirs));
+        }
         menu.separator();
         if menu.button(format!("Copy Filenames ({count})")) {
             let text = selected_rows
@@ -1208,6 +1228,17 @@ impl GitVcsTab {
                 *row_action = Some(RowAction::OpenExternal(vec![entry_idx]));
             }
         }
+        let existing_dir = existing_dir_for_row(&self.request.repo_root, &row.tree_path, row.is_dir);
+        if menu.add_button(
+            existing_dir.is_some(),
+            Button::new("Open Directory"),
+            None,
+            Some("Directory does not exist on disk"),
+        ) {
+            if let Some(dir) = existing_dir {
+                *row_action = Some(RowAction::OpenDirectories(vec![dir]));
+            }
+        }
         menu.separator();
         if menu.button("Copy Filename") {
             *row_action = Some(RowAction::CopyText {
@@ -1285,6 +1316,15 @@ impl GitVcsTab {
             }
             Some(RowAction::OpenExternal(entry_indices)) => {
                 self.open_entries_external(&entry_indices, external_editor);
+                None
+            }
+            Some(RowAction::OpenDirectories(dirs)) => {
+                let missing_msg = if dirs.len() > 1 {
+                    "None of the selected directories exist on disk."
+                } else {
+                    "Directory does not exist on disk."
+                };
+                self.status_message = Some(open_directories_with_system_default(&dirs, missing_msg));
                 None
             }
             Some(RowAction::CopyText { label, text }) => {
@@ -2041,7 +2081,8 @@ mod tests {
 
         // F10 on selected file row opens menu; two ArrowDown presses step past
         // "Open Diff" (0) and "Open in Background" (1), skip disabled "Open in External Editor"
-        // (file is not on disk), and land on "Copy Filename" (2).
+        // and "Open Directory" (neither the file nor `sub/` exists on disk), and land on
+        // "Copy Filename" (2).
         tab.set_selected_row(Some(1));
         let _ = pump(&mut tab, &mut prefs, egui::RawInput::default());
         let _ = pump(&mut tab, &mut prefs, key_input(Key::F10, Modifiers::NONE));
@@ -2318,6 +2359,7 @@ mod tests {
         for expected in [
             "Open in Background (3 files)",
             "Open in External Editor (2 files)",
+            "Open Directories (2)",
             "Copy Filenames (3)",
             "Copy Relative Paths (3)",
             "Copy Full Paths (3)",
@@ -2403,5 +2445,238 @@ mod tests {
             vec![a_idx],
             "keyboard shortcuts while filter TextEdit is focused must not mutate tree selection"
         );
+    }
+
+    #[test]
+    fn context_menu_open_directory_handles_files_dirs_multi_select_and_missing() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use crate::tree_list::test_support::{find_text_center, pointer_button_input};
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("a.rs"), "a").unwrap();
+        std::fs::write(src_dir.join("b.rs"), "b").unwrap();
+
+        let req = GitDiffRequest::status(dir.path().to_path_buf());
+        let mut tab = GitVcsTab::new(&ctx, 12, req, &GitVcsSettings::default());
+        tab.cancel_in_flight_scan();
+        tab.entries = vec![
+            make_entry(dir.path(), "deleted_dir/old.rs", GitStatusKind::Deleted),
+            make_entry(dir.path(), "src/a.rs", GitStatusKind::Modified),
+            make_entry(dir.path(), "src/b.rs", GitStatusKind::Modified),
+            make_entry(dir.path(), "gone.rs", GitStatusKind::Deleted),
+        ];
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
+        collect_initial_expanded_dirs(&tab.tree, &mut tab.expanded);
+        tab.rebuild_flat();
+
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let mut prefs = GitVcsSettings::default();
+        let pump = |tab: &mut GitVcsTab, prefs: &mut GitVcsSettings, input: egui::RawInput| {
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tab.show(ui, prefs, &palette, 13.0, &ext, true);
+                });
+            })
+        };
+        let click = |tab: &mut GitVcsTab,
+                     prefs: &mut GitVcsSettings,
+                     pos: egui::Pos2,
+                     button: egui::PointerButton| {
+            let _ = pump(tab, prefs, pointer_button_input(pos, button, true));
+            pump(tab, prefs, pointer_button_input(pos, button, false))
+        };
+
+        let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+        let opened_rec = Rc::clone(&opened);
+        let _guard = crate::external_editor::install_system_default_test_hook(move |p| {
+            opened_rec.borrow_mut().push(p.to_path_buf());
+            Ok(())
+        });
+
+        // 1. Directory row `src/` opens `repo_root/src`.
+        let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let src_pos = find_text_center(&frame.shapes, &|t| t == "src/").unwrap();
+        let _ = click(&mut tab, &mut prefs, src_pos, egui::PointerButton::Secondary);
+        let menu_out = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let item_pos = find_text_center(&menu_out.shapes, &|t| t == "Open Directory")
+            .expect("directory row should show Open Directory");
+        let _ = click(&mut tab, &mut prefs, item_pos, egui::PointerButton::Primary);
+        assert_eq!(*opened.borrow(), vec![src_dir.clone()]);
+        assert_eq!(
+            tab.status_message.as_deref(),
+            Some(format!("Opened directory: {}", src_dir.display()).as_str())
+        );
+
+        // 2. File row `src/a.rs` opens containing directory `repo_root/src`.
+        opened.borrow_mut().clear();
+        let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let a_pos = find_text_center(&frame.shapes, &|t| t == "a.rs").unwrap();
+        let _ = click(&mut tab, &mut prefs, a_pos, egui::PointerButton::Secondary);
+        let menu_out = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let item_pos = find_text_center(&menu_out.shapes, &|t| t == "Open Directory").unwrap();
+        let _ = click(&mut tab, &mut prefs, item_pos, egui::PointerButton::Primary);
+        assert_eq!(*opened.borrow(), vec![src_dir.clone()]);
+
+        // 3. Top-level deleted file `gone.rs` opens `repo_root` even though the file is gone.
+        opened.borrow_mut().clear();
+        let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let gone_pos = find_text_center(&frame.shapes, &|t| t == "gone.rs").unwrap();
+        let _ = click(&mut tab, &mut prefs, gone_pos, egui::PointerButton::Secondary);
+        let menu_out = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let item_pos = find_text_center(&menu_out.shapes, &|t| t == "Open Directory").unwrap();
+        let _ = click(&mut tab, &mut prefs, item_pos, egui::PointerButton::Primary);
+        assert_eq!(*opened.borrow(), vec![dir.path().to_path_buf()]);
+
+        // 4. Missing directory row `deleted_dir/` has disabled Open Directory (clicking opens nothing).
+        opened.borrow_mut().clear();
+        let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let del_dir_pos = find_text_center(&frame.shapes, &|t| t == "deleted_dir/").unwrap();
+        let _ = click(&mut tab, &mut prefs, del_dir_pos, egui::PointerButton::Secondary);
+        let menu_out = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let item_pos = find_text_center(&menu_out.shapes, &|t| t == "Open Directory")
+            .expect("disabled Open Directory should still be rendered");
+        let _ = click(&mut tab, &mut prefs, item_pos, egui::PointerButton::Primary);
+        assert!(opened.borrow().is_empty());
+        let _ = pump(
+            &mut tab,
+            &mut prefs,
+            crate::tree_list::test_support::key_input(Key::Escape, Modifiers::NONE),
+        );
+        assert!(!tab.list.is_context_menu_open());
+
+        // 5. Multi-select two files in the same folder (`src/a.rs` + `src/b.rs`):
+        // deduplicates to singular "Open Directory" and opens `src/` once.
+        let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let a_pos = find_text_center(&frame.shapes, &|t| t == "a.rs").unwrap();
+        let b_pos = find_text_center(&frame.shapes, &|t| t == "b.rs").unwrap();
+        let _ = click(&mut tab, &mut prefs, a_pos, egui::PointerButton::Primary);
+        let _ = pump(
+            &mut tab,
+            &mut prefs,
+            crate::tree_list::test_support::pointer_button_input_with_mods(
+                b_pos,
+                egui::PointerButton::Primary,
+                true,
+                Modifiers::SHIFT,
+            ),
+        );
+        let _ = pump(
+            &mut tab,
+            &mut prefs,
+            crate::tree_list::test_support::pointer_button_input_with_mods(
+                b_pos,
+                egui::PointerButton::Primary,
+                false,
+                Modifiers::SHIFT,
+            ),
+        );
+        assert_eq!(tab.list.selected_file_count(), 2);
+
+        let _ = click(&mut tab, &mut prefs, b_pos, egui::PointerButton::Secondary);
+        let menu_out = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let item_pos = find_text_center(&menu_out.shapes, &|t| t == "Open Directory")
+            .expect("multi-select in one folder should show singular Open Directory");
+        let _ = click(&mut tab, &mut prefs, item_pos, egui::PointerButton::Primary);
+        assert_eq!(*opened.borrow(), vec![src_dir.clone()]);
+
+        // 6. Multi-select all files (Ctrl+A): spans `src/` and `repo_root` (skipping missing `deleted_dir/`).
+        opened.borrow_mut().clear();
+        let _ = pump(
+            &mut tab,
+            &mut prefs,
+            crate::tree_list::test_support::key_input(Key::A, Modifiers::COMMAND),
+        );
+        let _ = click(&mut tab, &mut prefs, b_pos, egui::PointerButton::Secondary);
+        let menu_out = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let item_pos = find_text_center(&menu_out.shapes, &|t| t == "Open Directories (2)")
+            .expect("multi-select across two existing folders should show Open Directories (2)");
+        let _ = click(&mut tab, &mut prefs, item_pos, egui::PointerButton::Primary);
+        assert_eq!(*opened.borrow(), vec![src_dir, dir.path().to_path_buf()]);
+        assert_eq!(tab.status_message.as_deref(), Some("Opened 2 directories."));
+
+        // 7. Multi-select where all selected files have missing directories disables Open Directory.
+        opened.borrow_mut().clear();
+        let missing_req = GitDiffRequest::status(dir.path().to_path_buf());
+        let mut missing_tab = GitVcsTab::new(&ctx, 13, missing_req, &GitVcsSettings::default());
+        missing_tab.cancel_in_flight_scan();
+        missing_tab.entries = vec![
+            make_entry(dir.path(), "missing_a/one.rs", GitStatusKind::Deleted),
+            make_entry(dir.path(), "missing_b/two.rs", GitStatusKind::Deleted),
+        ];
+        missing_tab.tree = crate::git_vcs::build_git_tree(&missing_tab.entries);
+        collect_initial_expanded_dirs(&missing_tab.tree, &mut missing_tab.expanded);
+        missing_tab.rebuild_flat();
+        let _ = pump(
+            &mut missing_tab,
+            &mut prefs,
+            crate::tree_list::test_support::key_input(Key::A, Modifiers::COMMAND),
+        );
+        let frame = pump(&mut missing_tab, &mut prefs, egui::RawInput::default());
+        let one_pos = find_text_center(&frame.shapes, &|t| t == "one.rs").unwrap();
+        let _ = click(&mut missing_tab, &mut prefs, one_pos, egui::PointerButton::Secondary);
+        let menu_out = pump(&mut missing_tab, &mut prefs, egui::RawInput::default());
+        let item_pos = find_text_center(&menu_out.shapes, &|t| t == "Open Directory")
+            .expect("disabled Open Directory should render when all selected dirs are missing");
+        let _ = click(&mut missing_tab, &mut prefs, item_pos, egui::PointerButton::Primary);
+        assert!(opened.borrow().is_empty());
+        let _ = pump(
+            &mut missing_tab,
+            &mut prefs,
+            crate::tree_list::test_support::key_input(Key::Escape, Modifiers::NONE),
+        );
+
+        // 8. AllSubmodules mode resolves both submodule directory rows and file rows under superproject root.
+        opened.borrow_mut().clear();
+        let sub_dir = dir.path().join("deps").join("submod");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("lib.rs"), "pub fn f() {}").unwrap();
+        let sub_req = GitDiffRequest {
+            repo_root: dir.path().to_path_buf(),
+            left: GitSide::Tree {
+                rev: "HEAD".into(),
+                label: "HEAD".into(),
+            },
+            right: GitSide::Worktree,
+            mode: GitDiffMode::AllSubmodules {
+                no_rename_detection: false,
+            },
+        };
+        let mut sub_tab = GitVcsTab::new(&ctx, 14, sub_req, &GitVcsSettings::default());
+        sub_tab.cancel_in_flight_scan();
+        sub_tab.entries = vec![GitEntry {
+            repo_root: sub_dir.clone(),
+            tree_path: std::path::Path::new("deps").join("submod").join("lib.rs"),
+            rel_path: PathBuf::from("lib.rs"),
+            orig_path: None,
+            status_code: "M".into(),
+            similarity: None,
+            kind: GitStatusKind::Modified,
+            left_present: true,
+            right_present: true,
+            right_is_symlink: false,
+        }];
+        sub_tab.tree = crate::git_vcs::build_git_tree(&sub_tab.entries);
+        collect_initial_expanded_dirs(&sub_tab.tree, &mut sub_tab.expanded);
+        sub_tab.rebuild_flat();
+
+        for target_label in ["submod/", "lib.rs"] {
+            opened.borrow_mut().clear();
+            let frame = pump(&mut sub_tab, &mut prefs, egui::RawInput::default());
+            let pos = find_text_center(&frame.shapes, &|t| t == target_label).unwrap();
+            let _ = click(&mut sub_tab, &mut prefs, pos, egui::PointerButton::Secondary);
+            let menu_out = pump(&mut sub_tab, &mut prefs, egui::RawInput::default());
+            let item_pos = find_text_center(&menu_out.shapes, &|t| t == "Open Directory").unwrap();
+            let _ = click(&mut sub_tab, &mut prefs, item_pos, egui::PointerButton::Primary);
+            assert_eq!(*opened.borrow(), vec![sub_dir.clone()]);
+        }
     }
 }

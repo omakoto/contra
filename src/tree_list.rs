@@ -89,6 +89,136 @@ pub fn format_file_count_label(base: &str, count: usize) -> String {
     }
 }
 
+/// Formats a directory-opening context menu label, showing a count only when
+/// multiple unique directories will be opened (`"<singular>"` vs `"<plural> (N)"`).
+pub fn format_dir_count_label(singular: &str, plural: &str, count: usize) -> String {
+    if count > 1 {
+        format!("{plural} ({count})")
+    } else {
+        singular.to_owned()
+    }
+}
+
+fn clean_dir_path_with_cwd(dir: PathBuf, cwd: Option<&Path>) -> PathBuf {
+    let base = if dir.is_relative() {
+        match cwd {
+            Some(base_dir) => base_dir.join(&dir),
+            None => dir,
+        }
+    } else {
+        dir
+    };
+    // Strip only `.` components so relative paths become clean absolute paths
+    // without collapsing `symlink/..` lexically or emitting Windows `\\?\` prefixes.
+    let cleaned: PathBuf = base
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    if cleaned.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        cleaned
+    }
+}
+
+fn target_dir_for_row_with_cwd(
+    root: &Path,
+    rel_path: &Path,
+    is_dir: bool,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let child = crate::dir_diff::checked_child_path(root, rel_path).ok()?;
+    let raw_dir = if is_dir {
+        child
+    } else {
+        match child.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    };
+    Some(clean_dir_path_with_cwd(raw_dir, cwd))
+}
+
+/// Resolves the target directory on disk for a single tree row under `root`:
+/// directory rows map to themselves (`root/rel_path`) and file rows map to their
+/// containing directory. Returns `None` if `rel_path` is unsafe or the directory
+/// does not exist on disk.
+pub fn existing_dir_for_row(root: &Path, rel_path: &Path, is_dir: bool) -> Option<PathBuf> {
+    let cwd = root
+        .is_relative()
+        .then(|| std::env::current_dir().ok())
+        .flatten();
+    target_dir_for_row_with_cwd(root, rel_path, is_dir, cwd.as_deref()).filter(|dir| dir.is_dir())
+}
+
+/// Collects unique existing directories (preserving first-seen order) for `rows`
+/// under `root`, mapping directory rows to themselves and file rows to their
+/// containing directory. Deduplicates candidate paths before checking `is_dir()`.
+pub fn unique_existing_dirs_for_rows<'a>(
+    root: &Path,
+    rows: impl IntoIterator<Item = (&'a Path, bool)>,
+) -> Vec<PathBuf> {
+    let cwd = root
+        .is_relative()
+        .then(|| std::env::current_dir().ok())
+        .flatten();
+    let mut seen = HashSet::new();
+    let mut dirs = Vec::new();
+    for (rel_path, is_dir) in rows {
+        if let Some(dir) = target_dir_for_row_with_cwd(root, rel_path, is_dir, cwd.as_deref()) {
+            if seen.insert(dir.clone()) && dir.is_dir() {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+/// Opens each existing directory in `dirs` using the operating system's default
+/// application and returns a user-facing status message summarizing the outcome.
+pub fn open_directories_with_system_default(dirs: &[PathBuf], none_exist_msg: &str) -> String {
+    let mut opened: Vec<&Path> = Vec::new();
+    let mut missing = 0usize;
+    let mut errors = Vec::new();
+    for dir in dirs {
+        if !dir.is_dir() {
+            missing += 1;
+            continue;
+        }
+        match crate::external_editor::open_with_system_default(dir) {
+            Ok(()) => opened.push(dir.as_path()),
+            Err(err) => errors.push(err),
+        }
+    }
+    let noun = if opened.len() == 1 {
+        "directory"
+    } else {
+        "directories"
+    };
+    if !errors.is_empty() {
+        if !opened.is_empty() {
+            format!(
+                "Opened {} {noun}; errors: {}",
+                opened.len(),
+                errors.join("; ")
+            )
+        } else {
+            errors.join("; ")
+        }
+    } else if opened.is_empty() {
+        none_exist_msg.to_owned()
+    } else if opened.len() == 1 && missing == 0 {
+        format!("Opened directory: {}", opened[0].display())
+    } else if missing > 0 {
+        format!(
+            "Opened {} {noun} (skipped {missing} missing from disk).",
+            opened.len()
+        )
+    } else {
+        format!("Opened {} directories.", opened.len())
+    }
+}
+
 /// Renders a bounded preview list of paths inside a confirmation dialog.
 pub fn show_modal_path_preview<I, S>(ui: &mut Ui, paths: I, total: usize, palette: &crate::theme::Palette)
 where
@@ -1042,5 +1172,164 @@ mod tests {
             format_file_count_label("Open in External Editor", 3),
             "Open in External Editor (3 files)"
         );
+    }
+
+    #[test]
+    fn open_directory_helpers_resolve_deduplicate_and_report_status() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        assert_eq!(
+            format_dir_count_label("Open Directory", "Open Directories", 0),
+            "Open Directory"
+        );
+        assert_eq!(
+            format_dir_count_label("Open Directory", "Open Directories", 1),
+            "Open Directory"
+        );
+        assert_eq!(
+            format_dir_count_label("Open Directory", "Open Directories", 3),
+            "Open Directories (3)"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let sub_a = root.path().join("sub_a");
+        let sub_b = root.path().join("sub_b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::write(sub_a.join("file1.rs"), "1").unwrap();
+
+        // Directory rows map to themselves; file rows map to their parent directory.
+        assert_eq!(
+            existing_dir_for_row(root.path(), Path::new("sub_a"), true),
+            Some(sub_a.clone())
+        );
+        assert_eq!(
+            existing_dir_for_row(root.path(), Path::new("sub_a/file1.rs"), false),
+            Some(sub_a.clone())
+        );
+        // Deleted files whose parent dir still exists still resolve to that parent dir.
+        assert_eq!(
+            existing_dir_for_row(root.path(), Path::new("sub_a/deleted.rs"), false),
+            Some(sub_a.clone())
+        );
+        assert_eq!(
+            existing_dir_for_row(root.path(), Path::new("top.rs"), false),
+            Some(root.path().to_path_buf())
+        );
+        // Missing dirs, regular files treated as dirs, and unsafe relative paths resolve to None.
+        assert_eq!(
+            existing_dir_for_row(root.path(), Path::new("missing_dir"), true),
+            None
+        );
+        assert_eq!(
+            existing_dir_for_row(root.path(), Path::new("sub_a/file1.rs"), true),
+            None
+        );
+        assert_eq!(
+            existing_dir_for_row(root.path(), Path::new("missing_dir/a.rs"), false),
+            None
+        );
+        assert_eq!(
+            existing_dir_for_row(root.path(), Path::new("../escape"), false),
+            None
+        );
+        assert_eq!(
+            existing_dir_for_row(root.path(), Path::new(""), true),
+            None
+        );
+
+        // Relative roots and trailing slashes clean `.` components without losing symlink-safety.
+        let fake_cwd = Path::new("/workspace");
+        assert_eq!(
+            target_dir_for_row_with_cwd(Path::new("."), Path::new("top.rs"), false, Some(fake_cwd)),
+            Some(PathBuf::from("/workspace"))
+        );
+        assert_eq!(
+            target_dir_for_row_with_cwd(
+                Path::new("./sub_a/"),
+                Path::new("file1.rs"),
+                false,
+                Some(fake_cwd)
+            ),
+            Some(PathBuf::from("/workspace/sub_a"))
+        );
+        let root_with_trailing_slash = PathBuf::from(format!("{}/", root.path().display()));
+        assert_eq!(
+            existing_dir_for_row(&root_with_trailing_slash, Path::new("sub_a"), true),
+            Some(sub_a.clone())
+        );
+
+        // Deduplicates in first-seen order while skipping missing directories.
+        let unique = unique_existing_dirs_for_rows(
+            root.path(),
+            [
+                (Path::new("sub_a/file1.rs"), false),
+                (Path::new("sub_a/file2.rs"), false),
+                (Path::new("missing/gone.rs"), false),
+                (Path::new("sub_b"), true),
+                (Path::new("top.rs"), false),
+                (Path::new("sub_a"), true),
+            ],
+        );
+        assert_eq!(unique, vec![sub_a.clone(), sub_b.clone(), root.path().to_path_buf()]);
+
+        // Hooked system-default opener records calls and formats single/multi/missing/error status.
+        let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+        let opened_rec = Rc::clone(&opened);
+        let _guard = crate::external_editor::install_system_default_test_hook(move |p| {
+            opened_rec.borrow_mut().push(p.to_path_buf());
+            Ok(())
+        });
+
+        let msg_single = open_directories_with_system_default(
+            std::slice::from_ref(&sub_a),
+            "none",
+        );
+        assert_eq!(msg_single, format!("Opened directory: {}", sub_a.display()));
+        assert_eq!(*opened.borrow(), vec![sub_a.clone()]);
+
+        opened.borrow_mut().clear();
+        let msg_multi = open_directories_with_system_default(
+            &[sub_a.clone(), sub_b.clone()],
+            "none",
+        );
+        assert_eq!(msg_multi, "Opened 2 directories.");
+        assert_eq!(*opened.borrow(), vec![sub_a.clone(), sub_b.clone()]);
+
+        opened.borrow_mut().clear();
+        let missing = root.path().join("missing_dir");
+        let msg_partial = open_directories_with_system_default(
+            &[sub_a.clone(), missing.clone()],
+            "none",
+        );
+        assert_eq!(
+            msg_partial,
+            "Opened 1 directory (skipped 1 missing from disk)."
+        );
+        assert_eq!(*opened.borrow(), vec![sub_a.clone()]);
+
+        let msg_none = open_directories_with_system_default(&[missing], "Nothing exists.");
+        assert_eq!(msg_none, "Nothing exists.");
+        drop(_guard);
+
+        let _err_guard = crate::external_editor::install_system_default_test_hook(|p| {
+            Err(format!("launch failed for {}", p.display()))
+        });
+        let msg_err = open_directories_with_system_default(std::slice::from_ref(&sub_a), "none");
+        assert!(msg_err.contains("launch failed"));
+        drop(_err_guard);
+
+        let fail_target = sub_b.clone();
+        let _partial_err_guard = crate::external_editor::install_system_default_test_hook(move |p| {
+            if p == fail_target {
+                Err("boom".into())
+            } else {
+                Ok(())
+            }
+        });
+        let msg_partial_err =
+            open_directories_with_system_default(&[sub_a, sub_b], "none");
+        assert_eq!(msg_partial_err, "Opened 1 directory; errors: boom");
     }
 }

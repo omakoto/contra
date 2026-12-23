@@ -15,38 +15,56 @@ enum LaunchPlan {
     Command(OsString, Vec<OsString>),
 }
 
+/// Opens `path` (a file or directory) with the operating system's default
+/// application (`xdg-open` on Linux/other Unix, `open` on macOS, `ShellExecuteW`
+/// on Windows).
+pub fn open_with_system_default(path: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        test_hook::try_intercept(path).unwrap_or_else(|| {
+            panic!(
+                "open_with_system_default({}) called in test without install_system_default_test_hook",
+                path.display()
+            )
+        })
+    }
+    #[cfg(all(not(test), target_os = "windows"))]
+    {
+        open_with_shell_execute(path)
+    }
+    #[cfg(all(not(test), not(target_os = "windows")))]
+    {
+        let (program, args) = system_default_command(path);
+        spawn_detached_launcher(&program, &args)
+    }
+}
+
+fn spawn_detached_launcher(program: &OsString, args: &[OsString]) -> Result<(), String> {
+    let mut cmd = Command::new(program);
+    crate::clear_inherited_gl_fallback(&mut cmd);
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("Failed to launch '{}': {err}", program.to_string_lossy()))?;
+    // Reap the spawned process in a background thread so short-lived launchers
+    // (such as xdg-open or code) do not remain as defunct zombie processes.
+    let _ = std::thread::Builder::new()
+        .name("external-launcher-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 impl ExternalEditorConfig {
     pub fn open_file(&self, path: &Path, line_one_based: usize) -> Result<(), String> {
-        let (program, args) = match self.resolve_plan(path, line_one_based)? {
-            LaunchPlan::SystemDefault => {
-                #[cfg(target_os = "windows")]
-                {
-                    return open_with_shell_execute(path);
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    system_default_command(path)
-                }
-            }
-            LaunchPlan::Command(program, args) => (program, args),
-        };
-        let mut cmd = Command::new(&program);
-        crate::clear_inherited_gl_fallback(&mut cmd);
-        let mut child = cmd
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| format!("Failed to launch '{}': {err}", program.to_string_lossy()))?;
-        // Reap the spawned process in a background thread so short-lived launchers
-        // (such as xdg-open or code) do not remain as defunct zombie processes.
-        let _ = std::thread::Builder::new()
-            .name("external-editor-reaper".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-        Ok(())
+        match self.resolve_plan(path, line_one_based)? {
+            LaunchPlan::SystemDefault => open_with_system_default(path),
+            LaunchPlan::Command(program, args) => spawn_detached_launcher(&program, &args),
+        }
     }
 
     fn resolve_plan(&self, path: &Path, line_one_based: usize) -> Result<LaunchPlan, String> {
@@ -163,20 +181,16 @@ fn is_terminal_only_command(program: &OsString, args: &[OsString]) -> bool {
 
 #[cfg(unix)]
 fn safe_unix_path_arg(path: &Path) -> OsString {
+    use std::os::unix::ffi::OsStrExt;
     // Prefix relative paths starting with '-' with "./" so launchers like
     // `xdg-open` or `open` cannot interpret the filename as a CLI flag.
-    if path.is_relative()
-        && path
-            .as_os_str()
-            .to_str()
-            .is_some_and(|s| s.starts_with('-'))
-    {
+    if path.is_relative() && path.as_os_str().as_bytes().starts_with(b"-") {
         return Path::new(".").join(path).into_os_string();
     }
     path.as_os_str().to_os_string()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(not(test), target_os = "windows"))]
 fn open_with_shell_execute(path: &Path) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -220,7 +234,7 @@ fn open_with_shell_execute(path: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "Failed to open '{}' with system default editor (ShellExecuteW error {rc})",
+            "Failed to open '{}' with system default application (ShellExecuteW error {rc})",
             path.display()
         ))
     }
@@ -346,6 +360,52 @@ fn split_command_line(input: &str) -> Result<Vec<String>, String> {
 }
 
 #[cfg(test)]
+mod test_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type HookFn = Box<dyn FnMut(&Path) -> Result<(), String>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<HookFn>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn try_intercept(path: &Path) -> Option<Result<(), String>> {
+        HOOK.with(|cell| cell.borrow_mut().as_mut().map(|f| f(path)))
+    }
+
+    /// Thread-local guard that intercepts `open_with_system_default` calls during
+    /// tests and restores any previous hook on drop.
+    pub struct SystemDefaultHookGuard {
+        prev: Option<HookFn>,
+    }
+
+    impl Drop for SystemDefaultHookGuard {
+        fn drop(&mut self) {
+            HOOK.with(|cell| {
+                *cell.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+
+    pub fn install<F>(hook: F) -> SystemDefaultHookGuard
+    where
+        F: FnMut(&Path) -> Result<(), String> + 'static,
+    {
+        let prev = HOOK.with(|cell| cell.borrow_mut().replace(Box::new(hook)));
+        SystemDefaultHookGuard { prev }
+    }
+}
+
+#[cfg(test)]
+pub fn install_system_default_test_hook<F>(hook: F) -> test_hook::SystemDefaultHookGuard
+where
+    F: FnMut(&Path) -> Result<(), String> + 'static,
+{
+    test_hook::install(hook)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -392,10 +452,51 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn system_default_prefixes_leading_dash_relative_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
         let (_, args) = system_default_command(Path::new("-notes.txt"));
         assert_eq!(args, vec![OsString::from("./-notes.txt")]);
         let (_, abs_args) = system_default_command(Path::new("/tmp/-notes.txt"));
         assert_eq!(abs_args, vec![OsString::from("/tmp/-notes.txt")]);
+
+        // Non-UTF-8 relative paths starting with '-' also receive the "./" prefix.
+        let non_utf8 = Path::new(OsStr::from_bytes(b"-dir-\xff"));
+        let (_, non_utf8_args) = system_default_command(non_utf8);
+        assert_eq!(
+            non_utf8_args,
+            vec![OsStr::from_bytes(b"./-dir-\xff").to_os_string()]
+        );
+    }
+
+    #[test]
+    fn system_default_test_hook_restores_outer_hook_and_fails_closed_when_uninstalled() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let unhooked = std::panic::catch_unwind(|| open_with_system_default(Path::new("/tmp")));
+        assert!(
+            unhooked.is_err(),
+            "unhooked open_with_system_default must panic in test builds rather than spawning an OS app"
+        );
+
+        let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let outer_log = Rc::clone(&log);
+        let _outer = install_system_default_test_hook(move |_| {
+            outer_log.borrow_mut().push("outer");
+            Ok(())
+        });
+        open_with_system_default(Path::new("/tmp/a")).unwrap();
+        {
+            let inner_log = Rc::clone(&log);
+            let _inner = install_system_default_test_hook(move |_| {
+                inner_log.borrow_mut().push("inner");
+                Ok(())
+            });
+            open_with_system_default(Path::new("/tmp/b")).unwrap();
+        }
+        open_with_system_default(Path::new("/tmp/c")).unwrap();
+        assert_eq!(*log.borrow(), vec!["outer", "inner", "outer"]);
     }
 
     #[test]

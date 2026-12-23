@@ -22,8 +22,9 @@ use crate::fonts::{tree_arrow_width, tree_font_metrics, TreeFontMetrics};
 use crate::settings::DirDiffSettings;
 use crate::theme::Palette;
 use crate::tree_list::{
-    format_file_count_label, pointer_click_modifiers, show_modal_path_preview, TreeListState,
-    TreeOpenBatch, TreeRowClick,
+    existing_dir_for_row, format_dir_count_label, format_file_count_label,
+    open_directories_with_system_default, pointer_click_modifiers, show_modal_path_preview,
+    unique_existing_dirs_for_rows, TreeListState, TreeOpenBatch, TreeRowClick,
 };
 
 pub struct DirOpenAction {
@@ -88,6 +89,10 @@ enum DirRowAction {
     OpenDiff(usize),
     OpenBackground(Vec<usize>),
     OpenExternal(Vec<usize>),
+    OpenDirectories {
+        dirs: Vec<PathBuf>,
+        missing_msg: &'static str,
+    },
     CopyText { label: String, text: String },
     CopyToLeft(Vec<usize>),
     CopyToRight(Vec<usize>),
@@ -1529,6 +1534,7 @@ impl DirDiffTab {
             DirRowAction::OpenExternal(selected_rows.clone()),
             row_action,
         );
+        self.add_open_side_dir_menu_items(menu, &selected_rows, true, row_action);
 
         menu.separator();
         let left_paths: Vec<String> = selected_rows
@@ -1774,6 +1780,7 @@ impl DirDiffTab {
                 row_action,
             );
         }
+        self.add_open_side_dir_menu_items(menu, &[row_pos], false, row_action);
 
         menu.separator();
         add_dir_menu_item(
@@ -1883,6 +1890,70 @@ impl DirDiffTab {
         );
     }
 
+    fn add_open_side_dir_menu_items(
+        &self,
+        menu: &mut crate::context_menu::ContextMenuUi<'_>,
+        rows: &[usize],
+        multi: bool,
+        row_action: &mut Option<DirRowAction>,
+    ) {
+        let sides = [
+            (
+                &self.left_root,
+                "Open Left Directory",
+                "Open Left Directories",
+                "Directory does not exist on the left side",
+                "Directory does not exist on the left side.",
+                "None of the selected directories exist on the left side",
+                "None of the selected directories exist on the left side.",
+            ),
+            (
+                &self.right_root,
+                "Open Right Directory",
+                "Open Right Directories",
+                "Directory does not exist on the right side",
+                "Directory does not exist on the right side.",
+                "None of the selected directories exist on the right side",
+                "None of the selected directories exist on the right side.",
+            ),
+        ];
+        for (root, singular, plural, single_tip, single_msg, multi_tip, multi_msg) in sides {
+            let dirs = if multi {
+                unique_existing_dirs_for_rows(
+                    root,
+                    rows.iter()
+                        .map(|&i| (self.flat_rows[i].rel_path.as_path(), self.flat_rows[i].is_dir)),
+                )
+            } else {
+                let row = &self.flat_rows[rows[0]];
+                existing_dir_for_row(root, &row.rel_path, row.is_dir)
+                    .into_iter()
+                    .collect()
+            };
+            let label = if multi {
+                format_dir_count_label(singular, plural, dirs.len())
+            } else {
+                singular.to_owned()
+            };
+            let disabled_tip = if multi { multi_tip } else { single_tip };
+            let missing_msg = if multi && dirs.len() > 1 {
+                multi_msg
+            } else {
+                single_msg
+            };
+            add_dir_menu_item(
+                menu,
+                !dirs.is_empty(),
+                &label,
+                None,
+                None,
+                Some(disabled_tip),
+                DirRowAction::OpenDirectories { dirs, missing_msg },
+                row_action,
+            );
+        }
+    }
+
     fn apply_row_action(
         &mut self,
         ctx: &egui::Context,
@@ -1916,6 +1987,10 @@ impl DirDiffTab {
             Some(DirRowAction::OpenBackground(indices)) => self.open_rows_background(&indices),
             Some(DirRowAction::OpenExternal(indices)) => {
                 self.open_rows_external(&indices, external_editor);
+                None
+            }
+            Some(DirRowAction::OpenDirectories { dirs, missing_msg }) => {
+                self.status_message = Some(open_directories_with_system_default(&dirs, missing_msg));
                 None
             }
             Some(DirRowAction::CopyText { label, text }) => {
@@ -3540,8 +3615,9 @@ mod tests {
         assert!(!tab.list.is_context_menu_open());
 
         // F10 on LeftOnly row z_other.txt: enabled items are
-        // [0: Open Diff, 1: Open in Background, 2: Open in External Editor, 3: Copy Filename,
-        //  4: Copy Relative Path, 5: Copy Left Full Path, 6: Copy ->, 7: Delete...]
+        // [0: Open Diff, 1: Open in Background, 2: Open in External Editor,
+        //  3: Open Left Directory, 4: Open Right Directory, 5: Copy Filename,
+        //  6: Copy Relative Path, 7: Copy Left Full Path, 8: Copy ->, 9: Delete...]
         // (Copy Right Full Path & Copy <- disabled).
         let z_idx = tab
             .flat_rows
@@ -3566,7 +3642,7 @@ mod tests {
             key_input(Key::F10, Modifiers::NONE),
         );
         assert!(tab.list.is_context_menu_open());
-        for _ in 0..5 {
+        for _ in 0..7 {
             let _ = pump_dir_tab(
                 &ctx,
                 &mut tab,
@@ -3814,6 +3890,8 @@ mod tests {
         for expected in [
             "Open in Background (4 files)",
             "Open in External Editor (4 files)",
+            "Open Left Directories (2)",
+            "Open Right Directories (2)",
             "Copy Filenames (4)",
             "Copy Relative Paths (4)",
             "Copy Left Full Paths (4)",
@@ -4056,5 +4134,359 @@ mod tests {
             find_text_center(&del_out.shapes, &|t| t.contains("mismatch (directory)")).is_some(),
             "batch delete preview must annotate directory entries"
         );
+    }
+
+    #[test]
+    fn context_menu_open_left_and_right_directory_handles_files_dirs_and_multi_select() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use crate::tree_list::test_support::{find_text_center, key_input};
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let left_shared = left.path().join("shared");
+        let right_shared = right.path().join("shared");
+        let left_only_dir = left.path().join("left_only");
+        fs::create_dir_all(&left_shared).unwrap();
+        fs::create_dir_all(&right_shared).unwrap();
+        fs::create_dir_all(&left_only_dir).unwrap();
+        fs::write(left_shared.join("a.txt"), "la").unwrap();
+        fs::write(right_shared.join("a.txt"), "ra").unwrap();
+        fs::write(left_shared.join("b.txt"), "lb").unwrap();
+        fs::write(right_shared.join("b.txt"), "rb").unwrap();
+        fs::write(left_only_dir.join("x.txt"), "lx").unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let mut prefs = DirDiffSettings::default();
+        let mut file_filters = Vec::new();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            103,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &prefs,
+            &file_filters,
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        // Expand `left_only` so both the one-sided directory and its child file are visible.
+        let left_only_rel = PathBuf::from("left_only");
+        populate_one_side_children(
+            &mut tab.nodes,
+            &left_only_rel,
+            &tab.left_root,
+            &tab.right_root,
+            &tab.options.file_filters,
+        );
+        tab.expanded.insert(left_only_rel);
+        tab.rebuild_flat();
+
+        let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+        let opened_rec = Rc::clone(&opened);
+        let _guard = crate::external_editor::install_system_default_test_hook(move |p| {
+            opened_rec.borrow_mut().push(p.to_path_buf());
+            Ok(())
+        });
+
+        // 1. Directory row `shared/` opens left/shared or right/shared.
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let shared_pos = find_text_center(&frame.shapes, &|t| t == "shared/").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            shared_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let open_left = find_text_center(&menu_out.shapes, &|t| t == "Open Left Directory")
+            .expect("directory row should show Open Left Directory");
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            open_left,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(*opened.borrow(), vec![left_shared.clone()]);
+
+        opened.borrow_mut().clear();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            shared_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let open_right = find_text_center(&menu_out.shapes, &|t| t == "Open Right Directory")
+            .expect("directory row should show Open Right Directory");
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            open_right,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(*opened.borrow(), vec![right_shared.clone()]);
+
+        // 2. One-sided directory `left_only/`: Open Left Directory works, Open Right Directory is disabled.
+        opened.borrow_mut().clear();
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let left_only_pos = find_text_center(&frame.shapes, &|t| t == "left_only/").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            left_only_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let open_right = find_text_center(&menu_out.shapes, &|t| t == "Open Right Directory")
+            .expect("disabled Open Right Directory should be rendered");
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            open_right,
+            egui::PointerButton::Primary,
+        );
+        assert!(opened.borrow().is_empty());
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::Escape, Modifiers::NONE),
+        );
+        assert!(!tab.list.is_context_menu_open());
+
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            left_only_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let open_left = find_text_center(&menu_out.shapes, &|t| t == "Open Left Directory").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            open_left,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(*opened.borrow(), vec![left_only_dir.clone()]);
+
+        // 3. File row `left_only/x.txt`: Open Left Directory opens `left/left_only`, Open Right Directory is disabled.
+        opened.borrow_mut().clear();
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let x_pos = find_text_center(&frame.shapes, &|t| t == "x.txt").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            x_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let open_right = find_text_center(&menu_out.shapes, &|t| t == "Open Right Directory")
+            .expect("disabled Open Right Directory should be rendered for one-sided file");
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            open_right,
+            egui::PointerButton::Primary,
+        );
+        assert!(opened.borrow().is_empty());
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::Escape, Modifiers::NONE),
+        );
+        assert!(!tab.list.is_context_menu_open());
+
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            x_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let open_left = find_text_center(&menu_out.shapes, &|t| t == "Open Left Directory").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            open_left,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(*opened.borrow(), vec![left_only_dir.clone()]);
+
+        // 4. Multi-select all 3 files (`left_only/x.txt`, `shared/a.txt`, `shared/b.txt`):
+        // Left has 2 unique existing dirs (`left_only`, `shared`); Right has 1 (`shared`).
+        opened.borrow_mut().clear();
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            key_input(Key::A, Modifiers::COMMAND),
+        );
+        assert_eq!(tab.list.selected_file_count(), 3);
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let a_pos = find_text_center(&frame.shapes, &|t| t == "a.txt").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            a_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let open_left_multi =
+            find_text_center(&menu_out.shapes, &|t| t == "Open Left Directories (2)")
+                .expect("multi-select should show Open Left Directories (2)");
+        assert!(
+            find_text_center(&menu_out.shapes, &|t| t == "Open Right Directory").is_some(),
+            "multi-select with 1 existing right dir should show singular Open Right Directory"
+        );
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            open_left_multi,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(*opened.borrow(), vec![left_only_dir, left_shared]);
+
+        opened.borrow_mut().clear();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            a_pos,
+            egui::PointerButton::Secondary,
+        );
+        let (menu_out, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let open_right_single =
+            find_text_center(&menu_out.shapes, &|t| t == "Open Right Directory").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            open_right_single,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(*opened.borrow(), vec![right_shared]);
     }
 }
