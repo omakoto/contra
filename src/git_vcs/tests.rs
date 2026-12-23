@@ -1402,3 +1402,419 @@ fn strip_windows_verbatim_str_normalizes_safe_paths_only() {
     let long_path = format!(r"\\?\C:\{}", "a".repeat(260));
     assert_eq!(strip_windows_verbatim_str(&long_path), None);
 }
+
+#[test]
+fn parse_diff_numstat_z_handles_normal_binary_renames_tabs_and_unmerged_duplicates() {
+    let raw = concat!(
+        "10\t20\tsrc/main.rs\x00",
+        "-\t-\timg.png\x00",
+        "3\t1\t\x00old.rs\x00new.rs\x00",
+        "2\t0\ta\tb.txt\x00",
+        "0\t0\tconf.rs\x00",
+        "7\t2\tconf.rs\x00",
+        "5\t4\tconf2.rs\x00",
+        "0\t0\tconf2.rs\x00",
+    )
+    .as_bytes();
+    let parsed = parse_diff_numstat_z(raw);
+    assert_eq!(
+        parsed.get(Path::new("src/main.rs")),
+        Some(&FileLineDelta::Lines {
+            added: 10,
+            removed: 20,
+        })
+    );
+    assert_eq!(
+        parsed.get(Path::new("img.png")),
+        Some(&FileLineDelta::Binary)
+    );
+    assert_eq!(
+        parsed.get(Path::new("new.rs")),
+        Some(&FileLineDelta::Lines {
+            added: 3,
+            removed: 1,
+        })
+    );
+    assert_eq!(
+        parsed.get(Path::new("a\tb.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 2,
+            removed: 0,
+        })
+    );
+    assert_eq!(
+        parsed.get(Path::new("conf.rs")),
+        Some(&FileLineDelta::Lines {
+            added: 7,
+            removed: 2,
+        })
+    );
+    assert_eq!(
+        parsed.get(Path::new("conf2.rs")),
+        Some(&FileLineDelta::Lines {
+            added: 5,
+            removed: 4,
+        })
+    );
+}
+
+#[test]
+fn spawn_git_line_deltas_computes_status_diff_untracked_binary_and_unborn() {
+    let collect_deltas = |req: GitDiffRequest, entries: Vec<GitEntry>| {
+        let ctx = egui::Context::default();
+        let handle = spawn_git_line_deltas(ctx, req, entries);
+        let mut map = HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "timed out waiting for git line deltas");
+            match handle.rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(LineDeltaMsg::Batch(items)) => {
+                    for (k, v) in items {
+                        map.insert(k, v);
+                    }
+                }
+                Ok(LineDeltaMsg::Finished) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        map
+    };
+
+    let dir = init_temp_repo();
+    // 1. Unborn HEAD with staged text file and untracked file.
+    fs::write(dir.path().join("unborn.txt"), "u1\nu2\n").unwrap();
+    run_git(dir.path(), &["add", "unborn.txt"]);
+    fs::write(dir.path().join("untracked.txt"), "x\ny\nz\n").unwrap();
+    let unborn_req = GitDiffRequest::status(dir.path().to_path_buf());
+    let unborn_entries = run_git_scan(&unborn_req).unwrap();
+    let unborn_deltas = collect_deltas(unborn_req, unborn_entries);
+    assert_eq!(
+        unborn_deltas.get(Path::new("unborn.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 2,
+            removed: 0,
+        })
+    );
+    assert_eq!(
+        unborn_deltas.get(Path::new("untracked.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 3,
+            removed: 0,
+        })
+    );
+
+    // 2. Normal repo with modified, deleted, renamed+edited, binary, and untracked files.
+    fs::write(dir.path().join("mod.txt"), "a\nb\nc\n").unwrap();
+    fs::write(dir.path().join("del.txt"), "d1\nd2\n").unwrap();
+    fs::write(dir.path().join("ren.txt"), "r1\nr2\nr3\nr4\n").unwrap();
+    fs::write(dir.path().join("bin.dat"), b"\x00\x01\x02").unwrap();
+    fs::remove_file(dir.path().join("untracked.txt")).unwrap();
+    run_git(dir.path(), &["add", "."]);
+    run_git(dir.path(), &["commit", "-qm", "init"]);
+
+    fs::write(dir.path().join("mod.txt"), "a\nb_new\nc\nd\n").unwrap();
+    fs::remove_file(dir.path().join("del.txt")).unwrap();
+    fs::remove_file(dir.path().join("ren.txt")).unwrap();
+    fs::write(dir.path().join("ren_moved.txt"), "r1\nr2\nr3\nr4\nr5\n").unwrap();
+    run_git(dir.path(), &["add", "ren.txt", "ren_moved.txt"]);
+    fs::write(dir.path().join("bin.dat"), b"\x00\x09\x08").unwrap();
+    fs::write(dir.path().join("new_text.txt"), "n1\nn2").unwrap();
+    fs::write(dir.path().join("new_bin.dat"), b"HDR\x00\xff").unwrap();
+
+    let status_req = GitDiffRequest::status(dir.path().to_path_buf());
+    let status_entries = run_git_scan(&status_req).unwrap();
+    let status_deltas = collect_deltas(status_req, status_entries);
+    assert_eq!(
+        status_deltas.get(Path::new("mod.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 2,
+            removed: 1,
+        })
+    );
+    assert_eq!(
+        status_deltas.get(Path::new("del.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 0,
+            removed: 2,
+        })
+    );
+    assert_eq!(
+        status_deltas.get(Path::new("ren_moved.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 1,
+            removed: 0,
+        })
+    );
+    assert_eq!(
+        status_deltas.get(Path::new("bin.dat")),
+        Some(&FileLineDelta::Binary)
+    );
+    assert_eq!(
+        status_deltas.get(Path::new("new_text.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 2,
+            removed: 0,
+        })
+    );
+    assert_eq!(
+        status_deltas.get(Path::new("new_bin.dat")),
+        Some(&FileLineDelta::Binary)
+    );
+
+    // 3. Diff mode (`HEAD` + `--include-untracked`).
+    let diff_req = GitDiffRequest::from_diff_cli(
+        dir.path().to_path_buf(),
+        vec![OsString::from("HEAD")],
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    let diff_entries = run_git_scan(&diff_req).unwrap();
+    let diff_deltas = collect_deltas(diff_req, diff_entries);
+    assert_eq!(
+        diff_deltas.get(Path::new("mod.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 2,
+            removed: 1,
+        })
+    );
+    assert_eq!(
+        diff_deltas.get(Path::new("new_text.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 2,
+            removed: 0,
+        })
+    );
+    assert_eq!(
+        diff_deltas.get(Path::new("new_bin.dat")),
+        Some(&FileLineDelta::Binary)
+    );
+
+    // 4. Diff mode with `--cached`, `--no-renames`, and pathspec scoping.
+    let cached_req = GitDiffRequest::from_diff_cli(
+        dir.path().to_path_buf(),
+        vec![OsString::from("--cached"), OsString::from("--no-renames")],
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    let cached_entries = run_git_scan(&cached_req).unwrap();
+    let cached_deltas = collect_deltas(cached_req, cached_entries);
+    assert_eq!(
+        cached_deltas.get(Path::new("ren.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 0,
+            removed: 4,
+        })
+    );
+    assert_eq!(
+        cached_deltas.get(Path::new("ren_moved.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 5,
+            removed: 0,
+        })
+    );
+
+    let scoped_req = GitDiffRequest::from_diff_cli(
+        dir.path().to_path_buf(),
+        vec![
+            OsString::from("HEAD"),
+            OsString::from("--"),
+            OsString::from("mod.txt"),
+        ],
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    let scoped_entries = run_git_scan(&scoped_req).unwrap();
+    let scoped_deltas = collect_deltas(scoped_req, scoped_entries);
+    assert_eq!(scoped_deltas.len(), 1);
+    assert_eq!(
+        scoped_deltas.get(Path::new("mod.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 2,
+            removed: 1,
+        })
+    );
+}
+
+#[test]
+fn spawn_git_line_deltas_handles_rd_ad_mm_conflicts_and_all_submodules() {
+    let collect_deltas = |req: GitDiffRequest, entries: Vec<GitEntry>| {
+        let ctx = egui::Context::default();
+        let handle = spawn_git_line_deltas(ctx, req, entries);
+        let mut map = HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "timed out waiting for git line deltas");
+            match handle.rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(LineDeltaMsg::Batch(items)) => {
+                    for (k, v) in items {
+                        map.insert(k, v);
+                    }
+                }
+                Ok(LineDeltaMsg::Finished) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        map
+    };
+
+    // 1. Status edge cases: RD (staged rename then delete), AD (staged add then delete),
+    // MM (staged edit reverted in worktree), and UU merge conflict.
+    let dir = init_temp_repo();
+    fs::write(dir.path().join("orig_rd.txt"), "r1\nr2\nr3\n").unwrap();
+    fs::write(dir.path().join("mm.txt"), "same\n").unwrap();
+    fs::write(dir.path().join("conf.txt"), "base\n").unwrap();
+    fs::write(
+        dir.path().join("sim_old.txt"),
+        "line1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    run_git(dir.path(), &["add", "."]);
+    run_git(dir.path(), &["commit", "-qm", "base"]);
+
+    run_git(dir.path(), &["checkout", "-qb", "side"]);
+    fs::write(dir.path().join("conf.txt"), "side1\nside2\n").unwrap();
+    run_git(dir.path(), &["commit", "-qam", "side"]);
+    run_git(dir.path(), &["checkout", "-q", "-"]);
+    fs::write(dir.path().join("conf.txt"), "main1\n").unwrap();
+    run_git(dir.path(), &["commit", "-qam", "main"]);
+    let merge_st = Command::new("git")
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["merge", "side"])
+        .status()
+        .unwrap();
+    assert!(!merge_st.success(), "merge should produce a conflict");
+
+    // RD: git mv orig_rd.txt moved_rd.txt, then delete moved_rd.txt from worktree.
+    run_git(dir.path(), &["mv", "orig_rd.txt", "moved_rd.txt"]);
+    fs::remove_file(dir.path().join("moved_rd.txt")).unwrap();
+    // AD: staged new file then deleted from worktree.
+    fs::write(dir.path().join("ad.txt"), "temp\n").unwrap();
+    run_git(dir.path(), &["add", "ad.txt"]);
+    fs::remove_file(dir.path().join("ad.txt")).unwrap();
+    // MM canceling out: stage a change, then restore HEAD content in worktree.
+    fs::write(dir.path().join("mm.txt"), "edited\n").unwrap();
+    run_git(dir.path(), &["add", "mm.txt"]);
+    fs::write(dir.path().join("mm.txt"), "same\n").unwrap();
+    // Unstaged delete + separate staged add with identical content: git diff HEAD pairs
+    // them under `sim_new.txt`, leaving `sim_old.txt` absent from numstat.
+    fs::remove_file(dir.path().join("sim_old.txt")).unwrap();
+    fs::write(
+        dir.path().join("sim_new.txt"),
+        "line1\nline2\nline3\nline4\nline5\nline6\n",
+    )
+    .unwrap();
+    run_git(dir.path(), &["add", "sim_new.txt"]);
+
+    let status_req = GitDiffRequest::status(dir.path().to_path_buf());
+    let status_entries = run_git_scan(&status_req).unwrap();
+    let status_deltas = collect_deltas(status_req, status_entries);
+    assert_eq!(
+        status_deltas.get(Path::new("moved_rd.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 0,
+            removed: 3,
+        }),
+        "RD entry should inherit deletion line count from its orig_path"
+    );
+    assert_eq!(
+        status_deltas.get(Path::new("ad.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 0,
+            removed: 0,
+        })
+    );
+    assert_eq!(
+        status_deltas.get(Path::new("mm.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 0,
+            removed: 0,
+        })
+    );
+    assert!(
+        matches!(
+            status_deltas.get(Path::new("conf.txt")),
+            Some(FileLineDelta::Lines { added, .. }) if *added > 0
+        ),
+        "conflicted UU file should report its delta against HEAD: {:?}",
+        status_deltas.get(Path::new("conf.txt"))
+    );
+    assert_eq!(
+        status_deltas.get(Path::new("sim_old.txt")),
+        None,
+        "deleted file paired into a separate staged add must not fabricate (+0, -0)"
+    );
+
+    // 2. AllSubmodules mode: superproject + nested submodule tracked and untracked deltas.
+    let sub_origin = init_temp_repo();
+    fs::write(sub_origin.path().join("lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    run_git(sub_origin.path(), &["add", "."]);
+    run_git(sub_origin.path(), &["commit", "-qm", "sub init"]);
+
+    let super_dir = init_temp_repo();
+    fs::write(super_dir.path().join("root.txt"), "r1\n").unwrap();
+    run_git(super_dir.path(), &["add", "."]);
+    run_git(super_dir.path(), &["commit", "-qm", "super init"]);
+    run_git(
+        super_dir.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub_origin.path().to_str().unwrap(),
+            "deps/submod",
+        ],
+    );
+    run_git(super_dir.path(), &["commit", "-qam", "add submodule"]);
+
+    fs::write(super_dir.path().join("root.txt"), "r1\nr2\n").unwrap();
+    fs::write(
+        super_dir.path().join("deps/submod/lib.rs"),
+        "fn a() {}\nfn b2() {}\nfn c() {}\n",
+    )
+    .unwrap();
+    fs::write(super_dir.path().join("deps/submod/extra.rs"), "e1\ne2\n").unwrap();
+
+    let all_sub_req = GitDiffRequest::from_diff_cli(
+        super_dir.path().to_path_buf(),
+        Vec::new(),
+        false,
+        true,
+        false,
+    )
+    .unwrap();
+    let all_sub_entries = run_git_scan(&all_sub_req).unwrap();
+    let all_sub_deltas = collect_deltas(all_sub_req, all_sub_entries);
+    assert_eq!(
+        all_sub_deltas.get(Path::new("root.txt")),
+        Some(&FileLineDelta::Lines {
+            added: 1,
+            removed: 0,
+        })
+    );
+    assert_eq!(
+        all_sub_deltas.get(&Path::new("deps").join("submod").join("lib.rs")),
+        Some(&FileLineDelta::Lines {
+            added: 2,
+            removed: 1,
+        })
+    );
+    assert_eq!(
+        all_sub_deltas.get(&Path::new("deps").join("submod").join("extra.rs")),
+        Some(&FileLineDelta::Lines {
+            added: 2,
+            removed: 0,
+        })
+    );
+}

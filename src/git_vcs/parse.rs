@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::tree_list::FileLineDelta;
+
 use super::{bytes_to_path_buf, GitEntry, GitStatusKind};
 
 pub fn parse_porcelain_z(repo_root: &Path, raw: &[u8]) -> Vec<GitEntry> {
@@ -195,6 +197,80 @@ pub(super) fn parse_diff_raw_z_checked(
         }
     }
     Ok(entries)
+}
+
+fn insert_numstat_delta(
+    out: &mut HashMap<PathBuf, FileLineDelta>,
+    rel_path: PathBuf,
+    delta: FileLineDelta,
+) {
+    // `git diff --numstat` can emit both an unmerged `0\t0` record and a real
+    // working-tree delta record for the same conflicted path; prefer non-zero
+    // or binary deltas regardless of order.
+    let is_zero = matches!(
+        delta,
+        FileLineDelta::Lines {
+            added: 0,
+            removed: 0
+        }
+    );
+    if is_zero && out.contains_key(&rel_path) {
+        return;
+    }
+    out.insert(rel_path, delta);
+}
+
+/// Parses `git diff -z --numstat` output into a map keyed by destination
+/// repository-relative path. Handles binary records (`-\t-`), rename/copy
+/// records (`<add>\t<del>\t\0<old>\0<new>\0`), paths containing tabs, and
+/// non-UTF-8 Unix path bytes.
+pub(super) fn parse_diff_numstat_z(raw: &[u8]) -> HashMap<PathBuf, FileLineDelta> {
+    let mut out: HashMap<PathBuf, FileLineDelta> = HashMap::new();
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(record) = parts.next() {
+        if record.is_empty() {
+            continue;
+        }
+        let mut fields = record.splitn(3, |&b| b == b'\t');
+        let (Some(add_bytes), Some(del_bytes), Some(path_bytes)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        // Consume the two following NUL-delimited path tokens for renames/copies
+        // before validating counts so malformed counts cannot desync the stream.
+        let rel_path = if path_bytes.is_empty() {
+            let Some(_old_path) = parts.next() else {
+                break;
+            };
+            let Some(new_path) = parts.next() else {
+                break;
+            };
+            if new_path.is_empty() {
+                continue;
+            }
+            bytes_to_path_buf(new_path)
+        } else {
+            bytes_to_path_buf(path_bytes)
+        };
+        let delta = if add_bytes == b"-" && del_bytes == b"-" {
+            FileLineDelta::Binary
+        } else {
+            let (Ok(add_str), Ok(del_str)) = (
+                std::str::from_utf8(add_bytes),
+                std::str::from_utf8(del_bytes),
+            ) else {
+                continue;
+            };
+            let (Ok(added), Ok(removed)) = (add_str.parse::<usize>(), del_str.parse::<usize>())
+            else {
+                continue;
+            };
+            FileLineDelta::Lines { added, removed }
+        };
+        insert_numstat_delta(&mut out, rel_path, delta);
+    }
+    out
 }
 
 fn classify_codes(x: char, y: char) -> GitStatusKind {

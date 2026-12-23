@@ -13,8 +13,10 @@ use std::time::Instant;
 use eframe::egui;
 use rayon::prelude::*;
 
+use crate::diff_engine::{count_single_file_delta, diff_file_pair_delta};
 use crate::filters::{default_file_filters, CompiledFileFilters};
 use crate::text_buf::read_chunk_full;
+use crate::tree_list::{run_bounded_par_for_each, LineDeltaBatcher, LineDeltaMsg};
 
 const COMPARE_BUF_BYTES: usize = 64 * 1024;
 const AUTO_EXPAND_LIMIT: usize = 200;
@@ -1217,6 +1219,137 @@ fn copy_entry_inner(src: &Path, dst: &Path, src_meta: &Metadata) -> Result<(), S
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirDeltaKind {
+    Modified,
+    LeftOnly,
+    RightOnly,
+}
+
+#[derive(Clone, Debug)]
+pub struct DirDeltaTask {
+    pub rel_path: PathBuf,
+    pub kind: DirDeltaKind,
+}
+
+pub struct DirLineDeltaHandle {
+    pub rx: Receiver<LineDeltaMsg>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl DirLineDeltaHandle {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for DirLineDeltaHandle {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Walks `nodes` in tree order and collects line-delta tasks for changed file
+/// nodes (`Modified`, `LeftOnly`, `RightOnly`) not yet present in `already_scheduled`.
+pub fn collect_dir_delta_tasks(
+    nodes: &[DirNode],
+    already_scheduled: &mut HashSet<PathBuf>,
+) -> Vec<DirDeltaTask> {
+    let mut tasks = Vec::new();
+    collect_dir_delta_tasks_rec(nodes, already_scheduled, &mut tasks);
+    tasks
+}
+
+fn collect_dir_delta_tasks_rec(
+    nodes: &[DirNode],
+    already_scheduled: &mut HashSet<PathBuf>,
+    out: &mut Vec<DirDeltaTask>,
+) {
+    for node in nodes {
+        if node.is_dir {
+            collect_dir_delta_tasks_rec(&node.children, already_scheduled, out);
+            continue;
+        }
+        let kind = match node.status {
+            EntryStatus::Modified => DirDeltaKind::Modified,
+            EntryStatus::LeftOnly => DirDeltaKind::LeftOnly,
+            EntryStatus::RightOnly => DirDeltaKind::RightOnly,
+            EntryStatus::Same | EntryStatus::TypeMismatch | EntryStatus::Error(_) => continue,
+        };
+        if already_scheduled.insert(node.rel_path.clone()) {
+            out.push(DirDeltaTask {
+                rel_path: node.rel_path.clone(),
+                kind,
+            });
+        }
+    }
+}
+
+/// Spawns a cancellable background worker that computes per-file line deltas
+/// (`+added, -removed` or `Binary`) for changed directory comparison files and
+/// streams updates asynchronously via `LineDeltaMsg`.
+pub fn spawn_dir_line_deltas(
+    ctx: egui::Context,
+    left_root: PathBuf,
+    right_root: PathBuf,
+    tasks: Vec<DirDeltaTask>,
+) -> DirLineDeltaHandle {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    if tasks.is_empty() {
+        let _ = tx.send(LineDeltaMsg::Finished);
+        return DirLineDeltaHandle { rx, cancel };
+    }
+
+    let _ = thread::Builder::new()
+        .name("contra-dir-line-deltas".into())
+        .spawn(move || {
+            let batcher = LineDeltaBatcher::new(tx, ctx);
+            let run_one = |task: &DirDeltaTask| {
+                if cancel_worker.load(Ordering::Relaxed) {
+                    return;
+                }
+                let is_cancelled = || cancel_worker.load(Ordering::Relaxed);
+                let delta = match task.kind {
+                    DirDeltaKind::Modified => {
+                        let (Ok(left), Ok(right)) = (
+                            checked_child_path(&left_root, &task.rel_path),
+                            checked_child_path(&right_root, &task.rel_path),
+                        ) else {
+                            return;
+                        };
+                        diff_file_pair_delta(&left, &right, &is_cancelled)
+                    }
+                    DirDeltaKind::RightOnly => {
+                        let Ok(right) = checked_child_path(&right_root, &task.rel_path) else {
+                            return;
+                        };
+                        count_single_file_delta(&right, true, true, &is_cancelled)
+                    }
+                    DirDeltaKind::LeftOnly => {
+                        let Ok(left) = checked_child_path(&left_root, &task.rel_path) else {
+                            return;
+                        };
+                        count_single_file_delta(&left, false, true, &is_cancelled)
+                    }
+                };
+                if let Some(delta) = delta {
+                    if !batcher.push(task.rel_path.clone(), delta) {
+                        cancel_worker.store(true, Ordering::Relaxed);
+                    }
+                }
+            };
+
+            run_bounded_par_for_each(&tasks, "contra-dir-delta", run_one);
+            if !cancel_worker.load(Ordering::Relaxed) {
+                batcher.finish();
+            }
+        });
+
+    DirLineDeltaHandle { rx, cancel }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1630,5 +1763,91 @@ mod tests {
 
         cleanup_staged_temp(&staged);
         assert!(!staged.exists(), "cleanup_staged_temp must remove 0o500 subdirs");
+    }
+
+    #[test]
+    fn spawn_dir_line_deltas_streams_modified_one_sided_and_binary_deltas() {
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        fs::write(left.path().join("same.txt"), "same\n").unwrap();
+        fs::write(right.path().join("same.txt"), "same\n").unwrap();
+        fs::write(left.path().join("mod.txt"), "a\nb\nc\n").unwrap();
+        fs::write(right.path().join("mod.txt"), "a\nb2\nb3\nc\n").unwrap();
+        fs::write(left.path().join("bin.dat"), b"\x00\x01").unwrap();
+        fs::write(right.path().join("bin.dat"), b"\x00\x02").unwrap();
+        fs::write(left.path().join("left_only.txt"), "l1\nl2\n").unwrap();
+        fs::write(right.path().join("right_only.txt"), "r1\nr2\nr3").unwrap();
+        fs::create_dir_all(left.path().join("lazy_dir")).unwrap();
+        fs::write(left.path().join("lazy_dir/deep.txt"), "d1\n").unwrap();
+
+        let mut nodes = compare_dirs_sync(left.path(), right.path(), DirCompareOptions::default());
+        let mut scheduled = HashSet::new();
+        let tasks = collect_dir_delta_tasks(&nodes, &mut scheduled);
+        assert!(
+            !tasks.iter().any(|t| t.rel_path == Path::new("same.txt")),
+            "Same files must not be scheduled for line deltas"
+        );
+        assert!(
+            !tasks
+                .iter()
+                .any(|t| t.rel_path == Path::new("lazy_dir/deep.txt")),
+            "Unexpanded lazy one-sided dir children are scheduled only upon expansion"
+        );
+
+        let ctx = egui::Context::default();
+        let handle = spawn_dir_line_deltas(
+            ctx,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            tasks,
+        );
+        let mut deltas = HashMap::new();
+        while let LineDeltaMsg::Batch(items) = handle
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+        {
+            for (k, v) in items {
+                deltas.insert(k, v);
+            }
+        }
+        assert_eq!(
+            deltas.get(Path::new("mod.txt")),
+            Some(&crate::tree_list::FileLineDelta::Lines {
+                added: 2,
+                removed: 1,
+            })
+        );
+        assert_eq!(
+            deltas.get(Path::new("bin.dat")),
+            Some(&crate::tree_list::FileLineDelta::Binary)
+        );
+        assert_eq!(
+            deltas.get(Path::new("left_only.txt")),
+            Some(&crate::tree_list::FileLineDelta::Lines {
+                added: 0,
+                removed: 2,
+            })
+        );
+        assert_eq!(
+            deltas.get(Path::new("right_only.txt")),
+            Some(&crate::tree_list::FileLineDelta::Lines {
+                added: 3,
+                removed: 0,
+            })
+        );
+
+        // Expanding lazy one-sided dir schedules only its newly populated file.
+        populate_one_side_children(
+            &mut nodes,
+            Path::new("lazy_dir"),
+            left.path(),
+            right.path(),
+            &DirCompareOptions::default().file_filters,
+        );
+        let extra_tasks = collect_dir_delta_tasks(&nodes, &mut scheduled);
+        assert_eq!(extra_tasks.len(), 1);
+        assert_eq!(extra_tasks[0].rel_path, PathBuf::from("lazy_dir/deep.txt"));
+        assert_eq!(extra_tasks[0].kind, DirDeltaKind::LeftOnly);
     }
 }

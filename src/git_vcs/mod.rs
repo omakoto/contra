@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,8 @@ use std::thread;
 use std::time::Instant;
 
 use eframe::egui;
+
+use crate::tree_list::{run_bounded_par_for_each, FileLineDelta, LineDeltaBatcher, LineDeltaMsg};
 
 mod actions;
 mod cli;
@@ -32,7 +34,7 @@ pub use lfs::{
     fetch_local_lfs_object, find_local_lfs_object, format_byte_size, parse_lfs_pointer,
     LfsCancelToken, LfsFetchError, LfsPointer, MAX_LFS_POINTER_BYTES,
 };
-use parse::parse_diff_raw_z_checked;
+use parse::{parse_diff_numstat_z, parse_diff_raw_z_checked};
 #[cfg(test)]
 pub use parse::parse_diff_raw_z;
 pub use parse::parse_porcelain_z;
@@ -710,14 +712,12 @@ fn collect_mode_160000_records(raw: &[u8], out: &mut HashSet<PathBuf>) {
     }
 }
 
-fn run_git_diff_raw(
-    repo_root: &Path,
+fn build_git_diff_command(
     work_dir: &Path,
-    tree_prefix: &Path,
+    mode_args: &[&str],
     raw_diff_args: &[OsString],
     no_rename_detection: bool,
-    cancel: &LfsCancelToken,
-) -> Result<Option<Vec<GitEntry>>, String> {
+) -> Result<Command, String> {
     validate_git_diff_args(raw_diff_args)?;
 
     // Pin `diff.relative=false` and place `--no-color`, `--no-ext-diff`, and
@@ -725,12 +725,9 @@ fn run_git_diff_raw(
     // while `diff.relative` / `diff.external` config is neutralized (`validate_git_diff_args`
     // already rejects `--relative` and `--ext-diff` in `raw_diff_args`).
     let mut cmd = git_command(work_dir);
+    cmd.args(["-c", "diff.relative=false", "diff", "-z"]);
+    cmd.args(mode_args);
     cmd.args([
-        "-c",
-        "diff.relative=false",
-        "diff",
-        "-z",
-        "--raw",
         "--no-color",
         "--no-ext-diff",
         "--no-relative",
@@ -756,7 +753,18 @@ fn run_git_diff_raw(
         }
         cmd.arg(arg);
     }
+    Ok(cmd)
+}
 
+fn run_git_diff_raw(
+    repo_root: &Path,
+    work_dir: &Path,
+    tree_prefix: &Path,
+    raw_diff_args: &[OsString],
+    no_rename_detection: bool,
+    cancel: &LfsCancelToken,
+) -> Result<Option<Vec<GitEntry>>, String> {
+    let mut cmd = build_git_diff_command(work_dir, &["--raw"], raw_diff_args, no_rename_detection)?;
     let Some(output) = run_cancellable_output(&mut cmd, cancel)
         .map_err(|err| format!("Failed to invoke git diff: {err}"))?
     else {
@@ -1034,6 +1042,250 @@ pub fn read_git_blob_probed(
         "git cat-file blob {} failed: {trimmed}",
         spec.to_string_lossy()
     ))
+}
+
+pub struct GitLineDeltaHandle {
+    pub rx: Receiver<LineDeltaMsg>,
+    cancel: Arc<LfsCancelToken>,
+}
+
+impl GitLineDeltaHandle {
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Drop for GitLineDeltaHandle {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn run_git_diff_numstat(
+    work_dir: &Path,
+    raw_diff_args: &[OsString],
+    no_rename_detection: bool,
+    cancel: &LfsCancelToken,
+) -> Option<HashMap<PathBuf, FileLineDelta>> {
+    let mut cmd = build_git_diff_command(
+        work_dir,
+        &["--numstat", "--no-textconv"],
+        raw_diff_args,
+        no_rename_detection,
+    )
+    .ok()?;
+    let output = run_cancellable_output(&mut cmd, cancel).ok()??;
+    if !output.status.success() {
+        return None;
+    }
+    Some(parse_diff_numstat_z(&output.stdout))
+}
+
+fn run_status_numstat(
+    repo_root: &Path,
+    no_rename_detection: bool,
+    cancel: &LfsCancelToken,
+) -> Option<HashMap<PathBuf, FileLineDelta>> {
+    let base = if has_head_commit(repo_root) {
+        "HEAD"
+    } else {
+        EMPTY_TREE_SHA
+    };
+    let args = [OsString::from(base), OsString::from("--")];
+    run_git_diff_numstat(repo_root, &args, no_rename_detection, cancel)
+}
+
+fn partition_tracked_untracked(entries: &[GitEntry]) -> (Vec<&GitEntry>, Vec<&GitEntry>) {
+    let mut tracked = Vec::new();
+    let mut untracked = Vec::new();
+    for entry in entries {
+        if entry.kind == GitStatusKind::Untracked {
+            untracked.push(entry);
+        } else {
+            tracked.push(entry);
+        }
+    }
+    (tracked, untracked)
+}
+
+fn map_tracked_numstat(
+    tracked: &[&GitEntry],
+    numstat: &HashMap<PathBuf, FileLineDelta>,
+    fill_unchanged_zero: bool,
+) -> Vec<(PathBuf, FileLineDelta)> {
+    let mut batch = Vec::with_capacity(tracked.len());
+    for entry in tracked {
+        let matched = numstat.get(&entry.rel_path).copied().or_else(|| {
+            // For `RD` (staged rename followed by worktree deletion), `git diff HEAD --numstat`
+            // reports deletion under the original `HEAD` path rather than the renamed target.
+            if !entry.right_present && entry.kind == GitStatusKind::Renamed {
+                entry
+                    .orig_path
+                    .as_deref()
+                    .and_then(|orig| numstat.get(orig).copied())
+            } else {
+                None
+            }
+        });
+        if let Some(delta) = matched {
+            batch.push((entry.tree_path.clone(), delta));
+        } else if (fill_unchanged_zero && entry.left_present == entry.right_present)
+            || (!entry.left_present && !entry.right_present)
+        {
+            // Only synthesize `(+0, -0)` when both sides are present or both are absent
+            // (e.g. `MM` edits that cancel out, `AD`, `DD`); a missing one-sided path can
+            // happen when `git diff` pairs a delete with a separate staged add.
+            batch.push((
+                entry.tree_path.clone(),
+                FileLineDelta::Lines {
+                    added: 0,
+                    removed: 0,
+                },
+            ));
+        }
+    }
+    batch
+}
+
+fn stream_untracked_line_deltas(
+    untracked: &[&GitEntry],
+    batcher: &LineDeltaBatcher,
+    cancel: &LfsCancelToken,
+) {
+    if untracked.is_empty() || cancel.is_cancelled() {
+        return;
+    }
+    run_bounded_par_for_each(untracked, "contra-git-delta", |entry| {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let path = entry.abs_worktree_path();
+        if let Some(delta) = crate::diff_engine::count_single_file_delta(
+            &path,
+            true,
+            false,
+            &|| cancel.is_cancelled(),
+        ) {
+            if !batcher.push(entry.tree_path.clone(), delta) {
+                cancel.cancel();
+            }
+        }
+    });
+}
+
+fn stream_all_submodules_line_deltas(
+    entries: &[GitEntry],
+    no_rename_detection: bool,
+    batcher: &LineDeltaBatcher,
+    cancel: &LfsCancelToken,
+) {
+    let mut groups: Vec<(PathBuf, Vec<&GitEntry>)> = Vec::new();
+    let mut group_idx: HashMap<PathBuf, usize> = HashMap::new();
+    let mut untracked = Vec::new();
+    for entry in entries {
+        if entry.kind == GitStatusKind::Untracked {
+            untracked.push(entry);
+        } else if let Some(&idx) = group_idx.get(&entry.repo_root) {
+            groups[idx].1.push(entry);
+        } else {
+            let idx = groups.len();
+            group_idx.insert(entry.repo_root.clone(), idx);
+            groups.push((entry.repo_root.clone(), vec![entry]));
+        }
+    }
+    run_bounded_par_for_each(&groups, "contra-git-subdelta", |(sub_root, sub_entries)| {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if let Some(numstat) = run_status_numstat(sub_root, no_rename_detection, cancel) {
+            let batch = map_tracked_numstat(sub_entries, &numstat, false);
+            if !batcher.push_many(batch) {
+                cancel.cancel();
+            }
+        }
+    });
+    stream_untracked_line_deltas(&untracked, batcher, cancel);
+}
+
+/// Spawns a cancellable background worker that computes per-file line deltas
+/// (`+added, -removed` or `Binary`) for `entries` and streams updates back to
+/// `GitVcsTab` asynchronously via `LineDeltaMsg`.
+pub fn spawn_git_line_deltas(
+    ctx: egui::Context,
+    request: GitDiffRequest,
+    entries: Vec<GitEntry>,
+) -> GitLineDeltaHandle {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(LfsCancelToken::new());
+    let cancel_worker = Arc::clone(&cancel);
+    if entries.is_empty() {
+        let _ = tx.send(LineDeltaMsg::Finished);
+        return GitLineDeltaHandle { rx, cancel };
+    }
+
+    let _ = thread::Builder::new()
+        .name("contra-git-line-deltas".into())
+        .spawn(move || {
+            let batcher = LineDeltaBatcher::new(tx, ctx);
+            match &request.mode {
+                GitDiffMode::Status => {
+                    let (tracked, untracked) = partition_tracked_untracked(&entries);
+                    if !tracked.is_empty() && !cancel_worker.is_cancelled() {
+                        if let Some(numstat) =
+                            run_status_numstat(&request.repo_root, false, &cancel_worker)
+                        {
+                            let batch = map_tracked_numstat(&tracked, &numstat, true);
+                            if !batcher.push_many(batch) {
+                                cancel_worker.cancel();
+                                return;
+                            }
+                        }
+                    }
+                    stream_untracked_line_deltas(&untracked, &batcher, &cancel_worker);
+                }
+                GitDiffMode::Diff {
+                    work_dir,
+                    raw_diff_args,
+                    include_untracked,
+                    no_rename_detection,
+                    ..
+                } => {
+                    let (tracked, untracked) = partition_tracked_untracked(&entries);
+                    if !tracked.is_empty() && !cancel_worker.is_cancelled() {
+                        if let Some(numstat) = run_git_diff_numstat(
+                            work_dir,
+                            raw_diff_args,
+                            *no_rename_detection,
+                            &cancel_worker,
+                        ) {
+                            let batch = map_tracked_numstat(&tracked, &numstat, false);
+                            if !batcher.push_many(batch) {
+                                cancel_worker.cancel();
+                                return;
+                            }
+                        }
+                    }
+                    if *include_untracked && request.right.is_worktree() {
+                        stream_untracked_line_deltas(&untracked, &batcher, &cancel_worker);
+                    }
+                }
+                GitDiffMode::AllSubmodules {
+                    no_rename_detection,
+                } => {
+                    stream_all_submodules_line_deltas(
+                        &entries,
+                        *no_rename_detection,
+                        &batcher,
+                        &cancel_worker,
+                    );
+                }
+            }
+            if !cancel_worker.is_cancelled() {
+                batcher.finish();
+            }
+        });
+
+    GitLineDeltaHandle { rx, cancel }
 }
 
 /// Reads the raw bytes of a Git blob specification (e.g. `HEAD:src/main.rs` or

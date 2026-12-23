@@ -1,7 +1,10 @@
 use std::any::Any;
 use std::borrow::Cow;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -16,10 +19,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::filters::{CompiledTextFilters, TextFilterRule};
 use crate::move_detect::{detect_moves, move_effective_whitespace_mode};
-use crate::text_buf::{diff_line_count_of_rope, rope_slice_stripped, strip_eol};
+use crate::text_buf::{diff_line_count_of_rope, read_chunk_full, rope_slice_stripped, strip_eol};
+use crate::tree_list::FileLineDelta;
 
 const MAX_INLINE_CHUNK_LINES: usize = 64;
 const MAX_INLINE_CHUNK_BYTES: usize = 16 * 1024;
+const LINE_DELTA_BINARY_PROBE_BYTES: usize = 8 * 1024;
+const LINE_DELTA_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_DIFF_DELTA_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_COUNT_DELTA_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1207,6 +1215,288 @@ fn worker_loop(
     }
 }
 
+struct ByteLineIter<'a>(&'a [u8]);
+
+impl<'a> Iterator for ByteLineIter<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
+        }
+        match self.0.iter().position(|&b| b == b'\n') {
+            Some(pos) => {
+                let (line, rest) = self.0.split_at(pos + 1);
+                self.0 = rest;
+                Some(line)
+            }
+            None => {
+                let line = self.0;
+                self.0 = &[];
+                Some(line)
+            }
+        }
+    }
+}
+
+struct ByteLines<'a>(&'a [u8]);
+
+impl<'a> TokenSource for ByteLines<'a> {
+    type Token = &'a [u8];
+    type Tokenizer = ByteLineIter<'a>;
+
+    fn tokenize(&self) -> Self::Tokenizer {
+        ByteLineIter(self.0)
+    }
+
+    fn estimate_tokens(&self) -> u32 {
+        (self.0.len() / 32).min(u32::MAX as usize) as u32
+    }
+}
+
+fn is_binary_probe(bytes: &[u8]) -> bool {
+    let probe_len = bytes.len().min(LINE_DELTA_BINARY_PROBE_BYTES);
+    bytes[..probe_len].contains(&0)
+}
+
+fn count_bytes_lines(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+/// Computes `(added, removed)` line counts (or `Binary`) between two raw byte
+/// buffers using `imara_diff`'s Histogram algorithm on raw `\n`-delimited lines.
+pub fn compute_bytes_line_delta(left: &[u8], right: &[u8]) -> FileLineDelta {
+    if is_binary_probe(left) || is_binary_probe(right) {
+        return FileLineDelta::Binary;
+    }
+    if left == right {
+        return FileLineDelta::Lines {
+            added: 0,
+            removed: 0,
+        };
+    }
+    if left.is_empty() {
+        return FileLineDelta::Lines {
+            added: count_bytes_lines(right),
+            removed: 0,
+        };
+    }
+    if right.is_empty() {
+        return FileLineDelta::Lines {
+            added: 0,
+            removed: count_bytes_lines(left),
+        };
+    }
+    let input = InternedInput::new(ByteLines(left), ByteLines(right));
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    diff(
+        Algorithm::Histogram,
+        &input,
+        |before: Range<u32>, after: Range<u32>| {
+            removed += (before.end - before.start) as usize;
+            added += (after.end - after.start) as usize;
+        },
+    );
+    FileLineDelta::Lines { added, removed }
+}
+
+fn read_bounded_remainder(
+    file: &mut File,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    is_cancelled: &impl Fn() -> bool,
+) -> Option<()> {
+    let mut chunk = [0u8; LINE_DELTA_STREAM_CHUNK_BYTES];
+    loop {
+        if is_cancelled() {
+            return None;
+        }
+        match file.read(&mut chunk) {
+            Ok(0) => return Some(()),
+            Ok(n) => {
+                if buf.len().saturating_add(n) > max_bytes {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Computes the line delta for a one-sided (added/untracked or deleted/left-only)
+/// file by probing the first 8 KiB for NUL bytes and then streaming `\n` counts
+/// in 64 KiB chunks. Returns `None` if cancelled, inaccessible, non-regular, or
+/// larger than the non-binary streaming cap.
+pub fn count_single_file_delta(
+    path: &Path,
+    is_added: bool,
+    follow_symlinks: bool,
+    is_cancelled: &impl Fn() -> bool,
+) -> Option<FileLineDelta> {
+    if is_cancelled() {
+        return None;
+    }
+    if follow_symlinks {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+    } else {
+        let sym_meta = fs::symlink_metadata(path).ok()?;
+        if sym_meta.file_type().is_symlink() {
+            // Git tracks symlinks as single-line blobs containing the link target.
+            let _ = fs::read_link(path).ok()?;
+            return Some(if is_added {
+                FileLineDelta::Lines {
+                    added: 1,
+                    removed: 0,
+                }
+            } else {
+                FileLineDelta::Lines {
+                    added: 0,
+                    removed: 1,
+                }
+            });
+        }
+        if !sym_meta.file_type().is_file() {
+            return None;
+        }
+    }
+
+    let mut file = File::open(path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.file_type().is_file() {
+        return None;
+    }
+
+    let mut probe = [0u8; LINE_DELTA_BINARY_PROBE_BYTES];
+    let probe_len = read_chunk_full(&mut file, &mut probe).ok()?;
+    if probe[..probe_len].contains(&0) {
+        return Some(FileLineDelta::Binary);
+    }
+    if fd_meta.len() > MAX_COUNT_DELTA_BYTES {
+        return None;
+    }
+
+    let mut total_bytes = probe_len as u64;
+    let mut newlines = probe[..probe_len].iter().filter(|&&b| b == b'\n').count();
+    let mut last_byte = if probe_len > 0 {
+        probe[probe_len - 1]
+    } else {
+        0
+    };
+
+    if probe_len == LINE_DELTA_BINARY_PROBE_BYTES {
+        let mut chunk = [0u8; LINE_DELTA_STREAM_CHUNK_BYTES];
+        loop {
+            if is_cancelled() {
+                return None;
+            }
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                    if total_bytes > MAX_COUNT_DELTA_BYTES {
+                        return None;
+                    }
+                    newlines += chunk[..n].iter().filter(|&&b| b == b'\n').count();
+                    last_byte = chunk[n - 1];
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    let lines = if total_bytes == 0 {
+        0
+    } else if last_byte == b'\n' {
+        newlines
+    } else {
+        newlines + 1
+    };
+    Some(if is_added {
+        FileLineDelta::Lines {
+            added: lines,
+            removed: 0,
+        }
+    } else {
+        FileLineDelta::Lines {
+            added: 0,
+            removed: lines,
+        }
+    })
+}
+
+/// Computes the line delta between a pair of regular files (`left` -> `right`).
+/// Probes the first 8 KiB of both files first so large binary files return
+/// `Binary` immediately without reading the full contents, and skips non-binary
+/// files exceeding the per-file diff size cap.
+pub fn diff_file_pair_delta(
+    left: &Path,
+    right: &Path,
+    is_cancelled: &impl Fn() -> bool,
+) -> Option<FileLineDelta> {
+    if is_cancelled() {
+        return None;
+    }
+    if !fs::metadata(left).ok()?.file_type().is_file()
+        || !fs::metadata(right).ok()?.file_type().is_file()
+    {
+        return None;
+    }
+    let mut left_file = File::open(left).ok()?;
+    let mut right_file = File::open(right).ok()?;
+    let left_meta = left_file.metadata().ok()?;
+    let right_meta = right_file.metadata().ok()?;
+    if !left_meta.file_type().is_file() || !right_meta.file_type().is_file() {
+        return None;
+    }
+
+    let mut left_probe = [0u8; LINE_DELTA_BINARY_PROBE_BYTES];
+    let left_probe_len = read_chunk_full(&mut left_file, &mut left_probe).ok()?;
+    if left_probe[..left_probe_len].contains(&0) {
+        return Some(FileLineDelta::Binary);
+    }
+    let mut right_probe = [0u8; LINE_DELTA_BINARY_PROBE_BYTES];
+    let right_probe_len = read_chunk_full(&mut right_file, &mut right_probe).ok()?;
+    if right_probe[..right_probe_len].contains(&0) {
+        return Some(FileLineDelta::Binary);
+    }
+    if left_meta.len() > MAX_DIFF_DELTA_BYTES || right_meta.len() > MAX_DIFF_DELTA_BYTES {
+        return None;
+    }
+
+    let max_bytes = MAX_DIFF_DELTA_BYTES as usize;
+    let mut left_buf = Vec::with_capacity((left_meta.len() as usize).min(max_bytes));
+    left_buf.extend_from_slice(&left_probe[..left_probe_len]);
+    if left_probe_len == LINE_DELTA_BINARY_PROBE_BYTES {
+        read_bounded_remainder(&mut left_file, &mut left_buf, max_bytes, is_cancelled)?;
+    }
+
+    let mut right_buf = Vec::with_capacity((right_meta.len() as usize).min(max_bytes));
+    right_buf.extend_from_slice(&right_probe[..right_probe_len]);
+    if right_probe_len == LINE_DELTA_BINARY_PROBE_BYTES {
+        read_bounded_remainder(&mut right_file, &mut right_buf, max_bytes, is_cancelled)?;
+    }
+
+    if is_cancelled() {
+        return None;
+    }
+    Some(compute_bytes_line_delta(&left_buf, &right_buf))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1759,5 +2049,125 @@ mod tests {
         // Line 1 should highlight only `1` vs `2`, not `comment */` vs `text */`.
         assert_eq!(inline.left_lines[1], vec![11..12]);
         assert_eq!(inline.right_lines[1], vec![8..9]);
+    }
+
+    #[test]
+    fn line_delta_helpers_handle_text_empty_crlf_binary_and_cancel() {
+        assert_eq!(
+            compute_bytes_line_delta(b"a\nb\nc\n", b"a\nB1\nB2\nc\n"),
+            FileLineDelta::Lines {
+                added: 2,
+                removed: 1,
+            }
+        );
+        assert_eq!(
+            compute_bytes_line_delta(b"same\n", b"same\n"),
+            FileLineDelta::Lines {
+                added: 0,
+                removed: 0,
+            }
+        );
+        assert_eq!(
+            compute_bytes_line_delta(b"", b"one\ntwo"),
+            FileLineDelta::Lines {
+                added: 2,
+                removed: 0,
+            }
+        );
+        assert_eq!(
+            compute_bytes_line_delta(b"x\r\ny\r\n", b""),
+            FileLineDelta::Lines {
+                added: 0,
+                removed: 2,
+            }
+        );
+        assert_eq!(
+            compute_bytes_line_delta(b"a\nb\n", b"a\nb"),
+            FileLineDelta::Lines {
+                added: 1,
+                removed: 1,
+            }
+        );
+        assert_eq!(
+            compute_bytes_line_delta(b"ok\n", b"\x00bin"),
+            FileLineDelta::Binary
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let left_txt = dir.path().join("left.txt");
+        let right_txt = dir.path().join("right.txt");
+        let empty_txt = dir.path().join("empty.txt");
+        let bin_file = dir.path().join("bin.dat");
+        fs::write(&left_txt, "one\ntwo\nthree\n").unwrap();
+        fs::write(&right_txt, "one\ntwo_mod\nextra\nthree").unwrap();
+        fs::write(&empty_txt, "").unwrap();
+        fs::write(&bin_file, b"PNG\x00\x01\x02").unwrap();
+
+        assert_eq!(
+            count_single_file_delta(&left_txt, true, true, &|| false),
+            Some(FileLineDelta::Lines {
+                added: 3,
+                removed: 0,
+            })
+        );
+        assert_eq!(
+            count_single_file_delta(&right_txt, false, true, &|| false),
+            Some(FileLineDelta::Lines {
+                added: 0,
+                removed: 4,
+            })
+        );
+        assert_eq!(
+            count_single_file_delta(&empty_txt, true, true, &|| false),
+            Some(FileLineDelta::Lines {
+                added: 0,
+                removed: 0,
+            })
+        );
+        assert_eq!(
+            count_single_file_delta(&bin_file, true, true, &|| false),
+            Some(FileLineDelta::Binary)
+        );
+        assert_eq!(
+            count_single_file_delta(dir.path(), true, true, &|| false),
+            None
+        );
+        assert_eq!(
+            count_single_file_delta(&left_txt, true, true, &|| true),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link_to_dir");
+            std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+            assert_eq!(
+                count_single_file_delta(&link, true, false, &|| false),
+                Some(FileLineDelta::Lines {
+                    added: 1,
+                    removed: 0,
+                })
+            );
+            assert_eq!(
+                count_single_file_delta(&link, true, true, &|| false),
+                None
+            );
+        }
+
+        assert_eq!(
+            diff_file_pair_delta(&left_txt, &right_txt, &|| false),
+            Some(FileLineDelta::Lines {
+                added: 3,
+                removed: 2,
+            })
+        );
+        assert_eq!(
+            diff_file_pair_delta(&left_txt, &bin_file, &|| false),
+            Some(FileLineDelta::Binary)
+        );
+        assert_eq!(
+            diff_file_pair_delta(&left_txt, &right_txt, &|| true),
+            None
+        );
     }
 }

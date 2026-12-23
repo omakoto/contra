@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -12,9 +12,10 @@ use eframe::egui::{
 };
 
 use crate::dir_diff::{
-    checked_child_path, collect_all_dir_paths, collect_changed_dir_paths, copy_entry, delete_entry,
-    flatten_tree, populate_one_side_children, spawn_dir_scan, DirCompareOptions, DirCounts,
-    DirFilter, DirNode, DirScanHandle, EntryStatus, FlatDirRow,
+    checked_child_path, collect_all_dir_paths, collect_changed_dir_paths, collect_dir_delta_tasks,
+    copy_entry, delete_entry, flatten_tree, populate_one_side_children, spawn_dir_line_deltas,
+    spawn_dir_scan, DirCompareOptions, DirCounts, DirFilter, DirLineDeltaHandle, DirNode,
+    DirScanHandle, EntryStatus, FlatDirRow,
 };
 use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledFileFilters, FileFilterRule};
@@ -23,8 +24,9 @@ use crate::settings::DirDiffSettings;
 use crate::theme::Palette;
 use crate::tree_list::{
     existing_dir_for_row, format_dir_count_label, format_file_count_label,
-    open_directories_with_system_default, pointer_click_modifiers, show_modal_path_preview,
-    unique_existing_dirs_for_rows, TreeListState, TreeOpenBatch, TreeRowClick,
+    open_directories_with_system_default, pointer_click_modifiers, render_file_name_with_delta,
+    show_modal_path_preview, unique_existing_dirs_for_rows, FileLineDelta, LineDeltaMsg,
+    TreeListState, TreeOpenBatch, TreeRowClick,
 };
 
 pub struct DirOpenAction {
@@ -119,6 +121,9 @@ pub struct DirDiffTab {
     flat_rows: Vec<FlatDirRow>,
     list: TreeListState,
     scan: Option<DirScanHandle>,
+    delta_scans: Vec<DirLineDeltaHandle>,
+    line_deltas: HashMap<PathBuf, FileLineDelta>,
+    delta_scheduled: HashSet<PathBuf>,
     action_rx: Option<(&'static str, Receiver<DirActionOutcome>)>,
     pending_rescan: bool,
     scan_error: Option<String>,
@@ -181,6 +186,9 @@ impl DirDiffTab {
             flat_rows: Vec::new(),
             list: TreeListState::new(),
             scan: Some(scan),
+            delta_scans: Vec::new(),
+            line_deltas: HashMap::new(),
+            delta_scheduled: HashSet::new(),
             action_rx: None,
             pending_rescan: false,
             scan_error: None,
@@ -235,6 +243,8 @@ impl DirDiffTab {
                     self.status_message = Some(outcome.status_message);
                     if outcome.rescan || std::mem::take(&mut self.pending_rescan) {
                         self.restart_scan(ctx);
+                    } else {
+                        self.schedule_missing_line_deltas(ctx);
                     }
                     ctx.request_repaint();
                 }
@@ -268,6 +278,7 @@ impl DirDiffTab {
         // stale left/right orientation while the rescan is in flight.
         self.nodes.clear();
         self.flat_rows.clear();
+        self.reset_line_deltas();
         self.list.clear_selection();
         self.pending_confirm = None;
         self.status_message = Some("Swapped left and right directories.".into());
@@ -444,6 +455,7 @@ impl DirDiffTab {
                 if let Some(prev) = self.scan.take() {
                     prev.cancel.store(true, Ordering::Relaxed);
                 }
+                self.cancel_delta_scans();
                 self.action_rx = Some(("Copying...", rx));
             }
             Err(err) => {
@@ -980,6 +992,7 @@ impl DirDiffTab {
                 if let Some(prev) = self.scan.take() {
                     prev.cancel.store(true, Ordering::Relaxed);
                 }
+                self.cancel_delta_scans();
                 self.action_rx = Some(("Deleting...", rx));
             }
             Err(err) => {
@@ -1046,6 +1059,7 @@ impl DirDiffTab {
         if let Some(prev) = self.scan.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
+        self.cancel_delta_scans();
         self.cancelled = false;
         self.scan = Some(spawn_dir_scan(
             ctx.clone(),
@@ -1062,8 +1076,52 @@ impl DirDiffTab {
             .restore_selection(rows.len(), |i| (rows[i].rel_path.as_path(), rows[i].is_dir));
     }
 
+    fn cancel_delta_scans(&mut self) {
+        for handle in self.delta_scans.drain(..) {
+            handle.cancel();
+        }
+        // Retain only already-computed paths in `delta_scheduled` so entries
+        // cancelled mid-flight can be rescheduled if a scan/action cancels or fails.
+        self.delta_scheduled
+            .retain(|p| self.line_deltas.contains_key(p));
+    }
+
+    fn reset_line_deltas(&mut self) {
+        self.cancel_delta_scans();
+        self.line_deltas.clear();
+        self.delta_scheduled.clear();
+    }
+
+    fn schedule_missing_line_deltas(&mut self, ctx: &egui::Context) {
+        let tasks = collect_dir_delta_tasks(&self.nodes, &mut self.delta_scheduled);
+        if !tasks.is_empty() {
+            self.delta_scans.push(spawn_dir_line_deltas(
+                ctx.clone(),
+                self.left_root.clone(),
+                self.right_root.clone(),
+                tasks,
+            ));
+        }
+    }
+
+    fn poll_line_deltas(&mut self) {
+        let line_deltas = &mut self.line_deltas;
+        self.delta_scans.retain(|handle| loop {
+            match handle.rx.try_recv() {
+                Ok(LineDeltaMsg::Batch(items)) => {
+                    for (rel_path, delta) in items {
+                        line_deltas.insert(rel_path, delta);
+                    }
+                }
+                Ok(LineDeltaMsg::Finished) | Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => return true,
+            }
+        });
+    }
+
     fn poll_scan(&mut self, ctx: &egui::Context) {
         self.poll_action(ctx);
+        self.poll_line_deltas();
         let Some(handle) = &self.scan else {
             return;
         };
@@ -1074,7 +1132,9 @@ impl DirDiffTab {
                 self.cancelled = result.cancelled;
                 if result.cancelled {
                     // Preserve any previously completed tree, counts, and expanded
-                    // folder state when a scan is cancelled mid-flight.
+                    // folder state when a scan is cancelled mid-flight, and resume
+                    // any paused line-delta computation for the preserved tree.
+                    self.schedule_missing_line_deltas(ctx);
                     return;
                 }
                 self.scan_error = None;
@@ -1104,12 +1164,15 @@ impl DirDiffTab {
                     self.expanded.retain(|p| existing_dirs.contains(p));
                 }
                 self.rebuild_flat();
+                self.reset_line_deltas();
+                self.schedule_missing_line_deltas(ctx);
             }
             Err(TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
             }
             Err(TryRecvError::Disconnected) => {
                 self.scan = None;
+                self.cancel_delta_scans();
                 self.scan_error = Some("Directory scan thread terminated unexpectedly.".into());
             }
         }
@@ -1433,14 +1496,8 @@ impl DirDiffTab {
                 );
             } else {
                 ui.allocate_space(vec2(arrow_w, row_h));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&row.name)
-                            .font(tree_font.primary.clone())
-                            .color(color),
-                    )
-                    .truncate(),
-                );
+                let delta = self.line_deltas.get(&row.rel_path).copied();
+                render_file_name_with_delta(ui, &row.name, color, delta, palette, tree_font);
             }
         });
 
@@ -1963,7 +2020,7 @@ impl DirDiffTab {
         match action {
             Some(DirRowAction::ToggleDir(rel)) => {
                 if !self.expanded.remove(&rel) {
-                    populate_one_side_children(
+                    let populated = populate_one_side_children(
                         &mut self.nodes,
                         &rel,
                         &self.left_root,
@@ -1971,6 +2028,9 @@ impl DirDiffTab {
                         &self.options.file_filters,
                     );
                     self.expanded.insert(rel);
+                    if populated {
+                        self.schedule_missing_line_deltas(ctx);
+                    }
                 }
                 self.rebuild_flat();
                 None
@@ -2252,6 +2312,7 @@ impl Drop for DirDiffTab {
         if let Some(handle) = &self.scan {
             handle.cancel.store(true, Ordering::Relaxed);
         }
+        self.cancel_delta_scans();
     }
 }
 
@@ -4488,5 +4549,155 @@ mod tests {
             egui::PointerButton::Primary,
         );
         assert_eq!(*opened.borrow(), vec![right_shared]);
+    }
+
+    #[test]
+    fn async_line_deltas_render_inline_and_update_on_lazy_expand_and_swap() {
+        use crate::tree_list::test_support::{find_text_center, find_text_rect};
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::write(left.path().join("same.txt"), "same\n").unwrap();
+        fs::write(right.path().join("same.txt"), "same\n").unwrap();
+        fs::write(left.path().join("mod.txt"), "a\nb\nc\n").unwrap();
+        fs::write(right.path().join("mod.txt"), "a\nb1\nb2\nc\n").unwrap();
+        fs::write(left.path().join("bin.dat"), b"\x00\x01").unwrap();
+        fs::write(right.path().join("bin.dat"), b"\x00\x02").unwrap();
+        fs::create_dir_all(left.path().join("only_left")).unwrap();
+        fs::write(left.path().join("only_left/item.txt"), "l1\nl2\n").unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let mut prefs = DirDiffSettings {
+            show_same: true,
+            ..DirDiffSettings::default()
+        };
+        let mut file_filters = Vec::new();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            104,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &prefs,
+            &file_filters,
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        let wait_deltas = |tab: &mut DirDiffTab,
+                           prefs: &mut DirDiffSettings,
+                           filters: &mut Vec<FileFilterRule>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !tab.delta_scans.is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for dir line deltas"
+                );
+                let _ = pump_dir_tab(&ctx, tab, prefs, filters, true, egui::RawInput::default());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        wait_deltas(&mut tab, &mut prefs, &mut file_filters);
+
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let mod_rect = find_text_rect(&frame.shapes, &|t| t == "mod.txt")
+            .expect("mod.txt label should be rendered");
+        let delta_rect = find_text_rect(&frame.shapes, &|t| t == "(+2, -1)")
+            .expect("inline (+2, -1) delta should be rendered");
+        assert!(
+            delta_rect.min.x >= mod_rect.max.x && (delta_rect.center().y - mod_rect.center().y).abs() < 4.0,
+            "delta {delta_rect:?} should appear inline to the right of filename {mod_rect:?}"
+        );
+        assert!(
+            find_text_center(&frame.shapes, &|t| t == "(binary)").is_some(),
+            "binary file should display (binary) inline"
+        );
+        assert!(
+            !tab.line_deltas.contains_key(std::path::Path::new("same.txt")),
+            "Same file must not have a line delta"
+        );
+
+        // Verify green added and red removed colors in the painted delta galley.
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let mut saw_colored_delta = false;
+        for clipped in &frame.shapes {
+            if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                if ts.galley.text() == "(+2, -1)" {
+                    let plus = ts
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .find(|s| &ts.galley.text()[s.byte_range.clone()] == "+2")
+                        .unwrap();
+                    let minus = ts
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .find(|s| &ts.galley.text()[s.byte_range.clone()] == "-1")
+                        .unwrap();
+                    assert_eq!(plus.format.color, palette.status_added);
+                    assert_eq!(minus.format.color, palette.status_deleted);
+                    saw_colored_delta = true;
+                }
+            }
+        }
+        assert!(saw_colored_delta);
+
+        // Expanding lazy one-sided dir triggers async line delta for `only_left/item.txt`.
+        let only_left_pos = find_text_center(&frame.shapes, &|t| t == "only_left/").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            only_left_pos,
+            egui::PointerButton::Primary,
+        );
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            crate::tree_list::test_support::key_input(Key::Enter, Modifiers::NONE),
+        );
+        wait_deltas(&mut tab, &mut prefs, &mut file_filters);
+        let (expanded_frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        assert!(
+            find_text_center(&expanded_frame.shapes, &|t| t == "(+0, -2)").is_some(),
+            "expanded LeftOnly file should show (+0, -2)"
+        );
+
+        // Swapping roots reverses (+2, -1) into (+1, -2).
+        tab.swap_roots(&ctx);
+        wait_for_scan(&ctx, &mut tab);
+        wait_deltas(&mut tab, &mut prefs, &mut file_filters);
+        let (swapped_frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut file_filters,
+            true,
+            egui::RawInput::default(),
+        );
+        assert!(
+            find_text_center(&swapped_frame.shapes, &|t| t == "(+1, -2)").is_some(),
+            "swapping left and right roots should recompute delta as (+1, -2)"
+        );
     }
 }

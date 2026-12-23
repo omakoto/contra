@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -13,15 +13,17 @@ use crate::fonts::{tree_arrow_width, tree_font_metrics, TreeFontMetrics};
 use crate::git_vcs::{
     any_matching_dir_entry, collect_all_git_dir_paths, collect_initial_expanded_dirs,
     collect_matching_dir_entries, delete_worktree_entries, flatten_git_tree, revert_entries,
-    spawn_deferred_git_diff_scan, spawn_git_scan, FlatGitRow, GitDiffCliSpec, GitDiffMode,
-    GitDiffRequest, GitEntry, GitScanHandle, GitSide, GitStatusKind, GitTreeFilter, GitTreeNode,
+    spawn_deferred_git_diff_scan, spawn_git_line_deltas, spawn_git_scan, FlatGitRow,
+    GitDiffCliSpec, GitDiffMode, GitDiffRequest, GitEntry, GitLineDeltaHandle, GitScanHandle,
+    GitSide, GitStatusKind, GitTreeFilter, GitTreeNode,
 };
 use crate::settings::GitVcsSettings;
 use crate::theme::Palette;
 use crate::tree_list::{
     existing_dir_for_row, format_dir_count_label, format_file_count_label,
-    open_directories_with_system_default, pointer_click_modifiers, show_modal_path_preview,
-    unique_existing_dirs_for_rows, TreeListState, TreeOpenBatch, TreeRowClick,
+    open_directories_with_system_default, pointer_click_modifiers, render_file_name_with_delta,
+    show_modal_path_preview, unique_existing_dirs_for_rows, FileLineDelta, LineDeltaMsg,
+    TreeListState, TreeOpenBatch, TreeRowClick,
 };
 
 pub struct GitOpenAction {
@@ -93,6 +95,8 @@ pub struct GitVcsTab {
     status_message: Option<String>,
     elapsed_ms: f32,
     scan: Option<GitScanHandle>,
+    delta_scan: Option<GitLineDeltaHandle>,
+    line_deltas: HashMap<PathBuf, FileLineDelta>,
     action_rx: Option<(GitConfirmKind, Receiver<GitActionOutcome>)>,
     show_modified: bool,
     show_added: bool,
@@ -141,6 +145,8 @@ impl GitVcsTab {
             status_message: None,
             elapsed_ms: 0.0,
             scan: Some(scan),
+            delta_scan: None,
+            line_deltas: HashMap::new(),
             action_rx: None,
             show_modified: prefs.show_modified,
             show_added: prefs.show_added,
@@ -196,9 +202,39 @@ impl GitVcsTab {
         }
     }
 
+    fn cancel_delta_scan(&mut self) {
+        if let Some(prev) = self.delta_scan.take() {
+            prev.cancel();
+        }
+    }
+
     fn cancel_in_flight_scan(&mut self) {
         if let Some(prev) = self.scan.take() {
             prev.cancel();
+        }
+        self.cancel_delta_scan();
+    }
+
+    fn poll_line_deltas(&mut self) {
+        let mut finished = false;
+        if let Some(handle) = &self.delta_scan {
+            loop {
+                match handle.rx.try_recv() {
+                    Ok(LineDeltaMsg::Batch(items)) => {
+                        for (path, delta) in items {
+                            self.line_deltas.insert(path, delta);
+                        }
+                    }
+                    Ok(LineDeltaMsg::Finished) | Err(TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if finished {
+            self.delta_scan = None;
         }
     }
 
@@ -611,6 +647,7 @@ impl GitVcsTab {
 
     fn poll_scan(&mut self, ctx: &egui::Context) {
         self.poll_action(ctx);
+        self.poll_line_deltas();
 
         let Some(handle) = &self.scan else {
             return;
@@ -619,6 +656,16 @@ impl GitVcsTab {
             Ok(result) => {
                 self.scan = None;
                 if result.cancelled {
+                    if !self.entries.is_empty()
+                        && self.line_deltas.len() < self.entries.len()
+                        && self.delta_scan.is_none()
+                    {
+                        self.delta_scan = Some(spawn_git_line_deltas(
+                            ctx.clone(),
+                            self.request.clone(),
+                            self.entries.clone(),
+                        ));
+                    }
                     return;
                 }
                 if let Some(resolved) = result.resolved_request {
@@ -643,18 +690,31 @@ impl GitVcsTab {
                             self.expanded.retain(|p| existing.contains(p));
                         }
                         self.rebuild_flat();
+                        self.cancel_delta_scan();
+                        self.line_deltas.clear();
+                        if !self.entries.is_empty() {
+                            self.delta_scan = Some(spawn_git_line_deltas(
+                                ctx.clone(),
+                                self.request.clone(),
+                                self.entries.clone(),
+                            ));
+                        }
                     }
                     Err(err) => {
                         self.error = Some(err);
                         self.entries.clear();
                         self.tree.clear();
                         self.flat_rows.clear();
+                        self.cancel_delta_scan();
+                        self.line_deltas.clear();
                     }
                 }
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.scan = None;
+                self.cancel_delta_scan();
+                self.line_deltas.clear();
                 self.error = Some("Git scan thread terminated unexpectedly.".into());
             }
         }
@@ -981,13 +1041,14 @@ impl GitVcsTab {
                         .color(color),
                 );
                 ui.add_space(8.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(e.tree_leaf_label(&row.name))
-                            .font(tree_font.primary.clone())
-                            .color(color),
-                    )
-                    .truncate(),
+                let delta = self.line_deltas.get(&row.tree_path).copied();
+                render_file_name_with_delta(
+                    ui,
+                    &e.tree_leaf_label(&row.name),
+                    color,
+                    delta,
+                    palette,
+                    tree_font,
                 );
             }
         });
@@ -2678,5 +2739,128 @@ mod tests {
             let _ = click(&mut sub_tab, &mut prefs, item_pos, egui::PointerButton::Primary);
             assert_eq!(*opened.borrow(), vec![sub_dir.clone()]);
         }
+    }
+
+    #[test]
+    fn async_line_deltas_render_inline_with_green_plus_red_minus_and_binary() {
+        use std::process::Command;
+        use crate::tree_list::test_support::{find_text_center, find_text_rect};
+
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .env("LC_ALL", "C")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/mod.txt"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"\x00\x01").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+
+        std::fs::write(dir.path().join("sub/mod.txt"), "a\nb1\nb2\nc\n").unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"\x00\x09").unwrap();
+        std::fs::write(dir.path().join("new.txt"), "n1\nn2\nn3\n").unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let mut prefs = GitVcsSettings::default();
+        let mut tab = GitVcsTab::new(
+            &ctx,
+            15,
+            GitDiffRequest::status(dir.path().to_path_buf()),
+            &prefs,
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut last_out = None;
+        while tab.scan.is_some() || tab.delta_scan.is_some() || last_out.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for git scan and async line deltas"
+            );
+            last_out = Some(ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tab.show(ui, &mut prefs, &palette, 13.0, &ext, true);
+                });
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Pump one final frame after the last delta batch was ingested.
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &mut prefs, &palette, 13.0, &ext, true);
+            });
+        });
+
+        let mod_rect = find_text_rect(&frame.shapes, &|t| t == "mod.txt")
+            .expect("mod.txt label should be rendered");
+        let delta_rect = find_text_rect(&frame.shapes, &|t| t == "(+2, -1)")
+            .expect("(+2, -1) inline delta should be rendered");
+        assert!(
+            delta_rect.min.x >= mod_rect.max.x && (delta_rect.center().y - mod_rect.center().y).abs() < 4.0,
+            "delta {delta_rect:?} should be inline after mod.txt {mod_rect:?}"
+        );
+        assert!(
+            find_text_center(&frame.shapes, &|t| t == "(+3, -0)").is_some(),
+            "untracked file should display (+3, -0)"
+        );
+        assert!(
+            find_text_center(&frame.shapes, &|t| t == "(binary)").is_some(),
+            "binary file should display (binary)"
+        );
+
+        // Verify directory row `sub/` has no delta on its line.
+        let sub_rect = find_text_rect(&frame.shapes, &|t| t == "sub/").unwrap();
+        let any_delta_on_dir_row = frame.shapes.iter().any(|clipped| {
+            if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                let text = ts.galley.text();
+                (text.starts_with("(+") || text == "(binary)")
+                    && (ts.pos.y - sub_rect.min.y).abs() < 6.0
+            } else {
+                false
+            }
+        });
+        assert!(!any_delta_on_dir_row, "directory rows must not show line deltas");
+
+        // Verify green added and red removed colors in the painted delta galley.
+        let mut saw_colored = false;
+        for clipped in &frame.shapes {
+            if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                if ts.galley.text() == "(+2, -1)" {
+                    let plus = ts
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .find(|s| &ts.galley.text()[s.byte_range.clone()] == "+2")
+                        .unwrap();
+                    let minus = ts
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .find(|s| &ts.galley.text()[s.byte_range.clone()] == "-1")
+                        .unwrap();
+                    assert_eq!(plus.format.color, palette.status_added);
+                    assert_eq!(minus.format.color, palette.status_deleted);
+                    saw_colored = true;
+                }
+            }
+        }
+        assert!(saw_colored);
     }
 }

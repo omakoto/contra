@@ -1,7 +1,258 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, Modifiers, Ui};
+use rayon::prelude::*;
+
+/// Runs `f` over every item in `items` on a bounded Rayon worker pool (sized to
+/// leave CPU headroom for the UI thread and software OpenGL), executing inline
+/// when `items.len() <= 1` and falling back sequentially if pool creation fails.
+pub fn run_bounded_par_for_each<T, F>(items: &[T], thread_prefix: &'static str, f: F)
+where
+    T: Sync,
+    F: Fn(&T) + Sync,
+{
+    if items.is_empty() {
+        return;
+    }
+    if items.len() == 1 {
+        f(&items[0]);
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| (n.get() / 2).clamp(2, 16))
+        .min(items.len());
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(move |idx| format!("{thread_prefix}-{idx}"))
+        .build()
+    {
+        Ok(pool) => pool.install(|| {
+            items.par_iter().for_each(&f);
+        }),
+        Err(_) => {
+            for item in items {
+                f(item);
+            }
+        }
+    }
+}
+
+/// Per-file line change summary shown inline on tree view rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileLineDelta {
+    /// Text file line counts (`added` lines inserted, `removed` lines deleted).
+    Lines { added: usize, removed: usize },
+    /// Binary file (NUL byte / non-text content reported by git or binary probe).
+    Binary,
+}
+
+/// Batched message emitted by background tree line-delta scanners.
+#[derive(Debug)]
+pub enum LineDeltaMsg {
+    Batch(Vec<(PathBuf, FileLineDelta)>),
+    Finished,
+}
+
+const DELTA_BATCH_LIMIT: usize = 64;
+const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(60);
+
+struct DeltaBatchState {
+    pending: Vec<(PathBuf, FileLineDelta)>,
+    sent_first: bool,
+    last_flush: Instant,
+}
+
+/// Thread-safe batching and repaint-throttling sender for async tree line deltas.
+pub struct LineDeltaBatcher {
+    tx: Sender<LineDeltaMsg>,
+    ctx: egui::Context,
+    flush_interval: Duration,
+    state: Mutex<DeltaBatchState>,
+}
+
+impl LineDeltaBatcher {
+    pub fn new(tx: Sender<LineDeltaMsg>, ctx: egui::Context) -> Self {
+        Self::with_flush_interval(tx, ctx, DELTA_FLUSH_INTERVAL)
+    }
+
+    fn with_flush_interval(
+        tx: Sender<LineDeltaMsg>,
+        ctx: egui::Context,
+        flush_interval: Duration,
+    ) -> Self {
+        Self {
+            tx,
+            ctx,
+            flush_interval,
+            state: Mutex::new(DeltaBatchState {
+                pending: Vec::with_capacity(DELTA_BATCH_LIMIT),
+                sent_first: false,
+                last_flush: Instant::now(),
+            }),
+        }
+    }
+
+    /// Enqueues a single file delta, flushing immediately on the first update or
+    /// once the batch limit / repaint throttle interval is reached. Returns `false`
+    /// if the UI receiver has been dropped.
+    pub fn push(&self, key: PathBuf, delta: FileLineDelta) -> bool {
+        let to_send = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending.push((key, delta));
+            let should_flush = !st.sent_first
+                || st.pending.len() >= DELTA_BATCH_LIMIT
+                || st.last_flush.elapsed() >= self.flush_interval;
+            if should_flush {
+                st.sent_first = true;
+                st.last_flush = Instant::now();
+                Some(std::mem::replace(
+                    &mut st.pending,
+                    Vec::with_capacity(DELTA_BATCH_LIMIT),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(batch) = to_send {
+            if self.tx.send(LineDeltaMsg::Batch(batch)).is_err() {
+                return false;
+            }
+            self.ctx.request_repaint();
+        }
+        true
+    }
+
+    /// Flushes a bulk set of deltas immediately (e.g. from a single `git diff --numstat`).
+    /// Returns `false` if the UI receiver has been dropped.
+    pub fn push_many(&self, mut items: Vec<(PathBuf, FileLineDelta)>) -> bool {
+        if items.is_empty() {
+            return true;
+        }
+        let batch = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.sent_first = true;
+            st.last_flush = Instant::now();
+            if st.pending.is_empty() {
+                items
+            } else {
+                let mut combined = std::mem::replace(
+                    &mut st.pending,
+                    Vec::with_capacity(DELTA_BATCH_LIMIT),
+                );
+                combined.append(&mut items);
+                combined
+            }
+        };
+        if self.tx.send(LineDeltaMsg::Batch(batch)).is_err() {
+            return false;
+        }
+        self.ctx.request_repaint();
+        true
+    }
+
+    /// Flushes any remaining pending deltas and notifies the UI that scanning finished.
+    pub fn finish(&self) {
+        let remaining = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut st.pending)
+        };
+        if !remaining.is_empty() {
+            let _ = self.tx.send(LineDeltaMsg::Batch(remaining));
+        }
+        let _ = self.tx.send(LineDeltaMsg::Finished);
+        self.ctx.request_repaint();
+    }
+}
+
+/// Builds the multi-colored `LayoutJob` for an inline file change delta:
+/// `(+added, -removed)` with green added and red removed counts, or muted `(binary)`.
+pub fn build_line_delta_layout_job(
+    delta: FileLineDelta,
+    palette: &crate::theme::Palette,
+    font: &egui::FontId,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let append = |job: &mut egui::text::LayoutJob, text: &str, color: egui::Color32| {
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color,
+                ..Default::default()
+            },
+        );
+    };
+    match delta {
+        FileLineDelta::Lines { added, removed } => {
+            append(&mut job, "(", palette.muted);
+            append(&mut job, &format!("+{added}"), palette.status_added);
+            append(&mut job, ", ", palette.muted);
+            append(&mut job, &format!("-{removed}"), palette.status_deleted);
+            append(&mut job, ")", palette.muted);
+        }
+        FileLineDelta::Binary => {
+            append(&mut job, "(binary)", palette.muted);
+        }
+    }
+    job
+}
+
+/// Renders a tree file's display name with an optional inline change delta
+/// immediately after it. When `delta` is present, reserves its measured width
+/// first so long filenames truncate with an ellipsis instead of pushing the
+/// delta past the right-aligned columns.
+pub fn render_file_name_with_delta(
+    ui: &mut Ui,
+    name: &str,
+    name_color: egui::Color32,
+    delta: Option<FileLineDelta>,
+    palette: &crate::theme::Palette,
+    tree_font: &crate::fonts::TreeFontMetrics,
+) {
+    let add_truncated_name = |ui: &mut Ui| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(name)
+                    .font(tree_font.primary.clone())
+                    .color(name_color),
+            )
+            .truncate(),
+        );
+    };
+    let Some(delta) = delta else {
+        add_truncated_name(ui);
+        return;
+    };
+
+    let delta_galley =
+        ui.fonts(|f| f.layout_job(build_line_delta_layout_job(delta, palette, &tree_font.secondary)));
+    let available_w = ui.available_width().max(0.0);
+    let spacing = ui.spacing().item_spacing.x;
+    let delta_reserve = delta_galley.size().x + spacing;
+    let min_name_w = (tree_font.primary.size * 1.5).max(16.0);
+    if available_w <= delta_reserve + min_name_w {
+        add_truncated_name(ui);
+        return;
+    }
+
+    let mut name_job = egui::text::LayoutJob::single_section(
+        name.to_owned(),
+        egui::TextFormat {
+            font_id: tree_font.primary.clone(),
+            color: name_color,
+            ..Default::default()
+        },
+    );
+    name_job.wrap = egui::text::TextWrapping::truncate_at_width((available_w - delta_reserve).max(0.0));
+    let name_galley = ui.fonts(|f| f.layout_job(name_job));
+    ui.add(egui::Label::new(name_galley));
+    ui.add(egui::Label::new(delta_galley));
+}
 
 /// Joins `root` and `rel_path` and lexically normalizes the result against the
 /// current working directory when relative, producing a clean full path string
@@ -1331,5 +1582,125 @@ mod tests {
         let msg_partial_err =
             open_directories_with_system_default(&[sub_a, sub_b], "none");
         assert_eq!(msg_partial_err, "Opened 1 directory; errors: boom");
+    }
+
+    #[test]
+    fn line_delta_layout_job_colors_and_batcher_streaming() {
+        let palette = crate::theme::Palette::for_theme(crate::theme::ThemeId::Dark);
+        let font = egui::FontId::proportional(11.0);
+
+        let job = build_line_delta_layout_job(
+            FileLineDelta::Lines {
+                added: 10,
+                removed: 20,
+            },
+            &palette,
+            &font,
+        );
+        assert_eq!(job.text, "(+10, -20)");
+        let plus_sec = job
+            .sections
+            .iter()
+            .find(|s| &job.text[s.byte_range.clone()] == "+10")
+            .expect("+10 section");
+        let minus_sec = job
+            .sections
+            .iter()
+            .find(|s| &job.text[s.byte_range.clone()] == "-20")
+            .expect("-20 section");
+        assert_eq!(plus_sec.format.color, palette.status_added);
+        assert_eq!(minus_sec.format.color, palette.status_deleted);
+
+        let bin_job = build_line_delta_layout_job(FileLineDelta::Binary, &palette, &font);
+        assert_eq!(bin_job.text, "(binary)");
+        assert_eq!(bin_job.sections[0].format.color, palette.muted);
+
+        // Batcher flushes the first item immediately, buffers subsequent items until
+        // push_many/finish() (using a large flush interval so preemption cannot flake),
+        // and returns false after receiver drop.
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let batcher = LineDeltaBatcher::with_flush_interval(tx, ctx.clone(), Duration::from_secs(60));
+        assert!(batcher.push(
+            PathBuf::from("a.rs"),
+            FileLineDelta::Lines {
+                added: 1,
+                removed: 0,
+            }
+        ));
+        match rx.try_recv().unwrap() {
+            LineDeltaMsg::Batch(items) => assert_eq!(items.len(), 1),
+            other => panic!("expected immediate first batch, got {other:?}"),
+        }
+        assert!(batcher.push(PathBuf::from("b.rs"), FileLineDelta::Binary));
+        assert!(rx.try_recv().is_err(), "second item should stay buffered before flush interval");
+        assert!(batcher.push_many(vec![(
+            PathBuf::from("c.rs"),
+            FileLineDelta::Lines {
+                added: 0,
+                removed: 4,
+            }
+        )]));
+        match rx.try_recv().unwrap() {
+            LineDeltaMsg::Batch(items) => assert_eq!(items.len(), 2),
+            other => panic!("expected combined batch on push_many, got {other:?}"),
+        }
+        batcher.finish();
+        assert!(matches!(rx.try_recv().unwrap(), LineDeltaMsg::Finished));
+        drop(rx);
+        assert!(!batcher.push_many(vec![(PathBuf::from("d.rs"), FileLineDelta::Binary)]));
+
+        // Long filenames truncate cleanly before the inline delta without exceeding row width,
+        // while extremely narrow viewports hide the delta to preserve the filename.
+        crate::fonts::FontState::default().install(&ctx);
+        let long_name = "very_long_directory_and_filename_that_must_truncate_cleanly.rs";
+        let delta = FileLineDelta::Lines {
+            added: 123,
+            removed: 45,
+        };
+        let render_at_width = |width: f32| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 60.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let tree_font = crate::fonts::tree_font_metrics(ui, 13.0);
+                        ui.horizontal(|ui| {
+                            render_file_name_with_delta(
+                                ui,
+                                long_name,
+                                palette.editor_text,
+                                Some(delta),
+                                &palette,
+                                &tree_font,
+                            );
+                        });
+                    });
+                },
+            )
+        };
+        let medium = render_at_width(240.0);
+        let delta_rect = test_support::find_text_rect(&medium.shapes, &|t| t == "(+123, -45)")
+            .expect("inline delta must remain visible alongside truncated long filename");
+        assert!(
+            delta_rect.max.x <= 240.0,
+            "inline delta {delta_rect:?} must stay within the 240px row width"
+        );
+        assert!(
+            test_support::find_text_rect(&medium.shapes, &|t| t.contains('…') || t.starts_with("very_long"))
+                .is_some(),
+            "truncated filename should be painted"
+        );
+
+        let tiny = render_at_width(70.0);
+        assert!(
+            test_support::find_text_rect(&tiny.shapes, &|t| t == "(+123, -45)").is_none(),
+            "extremely narrow viewport should omit delta to prioritize filename"
+        );
     }
 }
