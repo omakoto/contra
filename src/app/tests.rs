@@ -4544,3 +4544,152 @@ fn repo_top_tab_opens_git_log_foreground_and_deferred_background_tabs() {
         _ => panic!("expected DeferredGitLog to materialize into GitLogTab"),
     }
 }
+
+#[test]
+fn cli_auto_detects_android_repo_when_dir_is_not_a_git_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let android_top = tmp.path().join("android_tree");
+    let intermediate = android_top.join("frameworks");
+    let git_proj = intermediate.join("base");
+    let git_proj_sub = git_proj.join("core");
+    std::fs::create_dir_all(android_top.join(".repo")).unwrap();
+    std::fs::create_dir_all(&git_proj_sub).unwrap();
+    let st = std::process::Command::new("git")
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(&git_proj)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let canon_top = android_top.canonicalize().unwrap();
+    let canon_proj = git_proj.canonicalize().unwrap();
+
+    // 0 args at Android repo root or non-git subdirectory opens RepoTop automatically.
+    for cwd in [&android_top, &intermediate] {
+        match LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(cwd)).unwrap() {
+            LaunchTarget::RepoTop { repo_top } => assert_eq!(repo_top, canon_top),
+            other => panic!("expected RepoTop for cwd {}, got {other:?}", cwd.display()),
+        }
+    }
+
+    // 0 args inside a Git project within the Android repo still opens GitLog (not RepoTop).
+    for cwd in [&git_proj, &git_proj_sub] {
+        match LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(cwd)).unwrap() {
+            LaunchTarget::GitLog { repo_root, subdir } => {
+                assert_eq!(repo_root, canon_proj);
+                assert_eq!(subdir, None);
+            }
+            other => panic!("expected GitLog for cwd {}, got {other:?}", cwd.display()),
+        }
+    }
+
+    // 1 directory arg for Android repo root or non-git subdir opens RepoTop automatically.
+    for dir in [&android_top, &intermediate] {
+        match LaunchTarget::from_cli_with_cwd(vec![dir.clone()], vec![], None, None).unwrap() {
+            LaunchTarget::RepoTop { repo_top } => assert_eq!(repo_top, canon_top),
+            other => panic!("expected RepoTop for dir {}, got {other:?}", dir.display()),
+        }
+    }
+
+    // 1 directory arg for a Git project (or its subdir) inside the Android repo opens GitLog.
+    match LaunchTarget::from_cli_with_cwd(vec![git_proj_sub.clone()], vec![], None, None).unwrap() {
+        LaunchTarget::GitLog { repo_root, subdir } => {
+            assert_eq!(repo_root, canon_proj);
+            assert_eq!(subdir, Some(PathBuf::from("core")));
+        }
+        other => panic!("expected scoped GitLog for git_proj_sub, got {other:?}"),
+    }
+
+    // Inside `.git` metadata of a Git project inside an Android repo falls back to Empty,
+    // including through a symlink whose path does not literally contain `.git`.
+    assert!(matches!(
+        LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(&git_proj.join(".git")))
+            .unwrap(),
+        LaunchTarget::Empty
+    ));
+    #[cfg(unix)]
+    {
+        let dot_git_link = tmp.path().join("link_to_git_meta");
+        std::os::unix::fs::symlink(git_proj.join(".git"), &dot_git_link).unwrap();
+        assert!(matches!(
+            LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(&dot_git_link)).unwrap(),
+            LaunchTarget::Empty
+        ));
+        assert!(LaunchTarget::from_cli_with_cwd(vec![dot_git_link], vec![], None, None).is_err());
+    }
+
+    // Same-directory `.git` + `.repo`: prefers GitLog (target IS a git repo).
+    let both_dir = tmp.path().join("both_git_and_repo");
+    std::fs::create_dir_all(both_dir.join(".repo")).unwrap();
+    let st = std::process::Command::new("git")
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(&both_dir)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let canon_both = both_dir.canonicalize().unwrap();
+    match LaunchTarget::from_cli_with_cwd(vec![both_dir.clone()], vec![], None, None).unwrap() {
+        LaunchTarget::GitLog { repo_root, subdir } => {
+            assert_eq!(repo_root, canon_both);
+            assert_eq!(subdir, None);
+        }
+        other => panic!("expected GitLog when both .git and .repo live in same dir, got {other:?}"),
+    }
+
+    // 3-level nesting: outer `.git` -> middle `.repo` -> inner `.git`.
+    // Non-git dirs inside the Android tree pick `.repo`, while the inner Git project picks inner `.git`.
+    let outer = tmp.path().join("outer_git");
+    let nested_android = outer.join("android");
+    let nested_sub = nested_android.join("packages");
+    let inner_git = nested_sub.join("app");
+    let inner_git_sub = inner_git.join("src");
+    std::fs::create_dir_all(nested_android.join(".repo")).unwrap();
+    std::fs::create_dir_all(&inner_git_sub).unwrap();
+    for g in [&outer, &inner_git] {
+        let st = std::process::Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(g)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let canon_nested = nested_android.canonicalize().unwrap();
+    let canon_inner_git = inner_git.canonicalize().unwrap();
+    match LaunchTarget::from_cli_with_cwd(vec![], vec![], None, Some(&nested_sub)).unwrap() {
+        LaunchTarget::RepoTop { repo_top } => assert_eq!(repo_top, canon_nested),
+        other => panic!("expected closer RepoTop over outer .git, got {other:?}"),
+    }
+    match LaunchTarget::from_cli_with_cwd(vec![nested_android.clone()], vec![], None, None).unwrap()
+    {
+        LaunchTarget::RepoTop { repo_top } => assert_eq!(repo_top, canon_nested),
+        other => panic!("expected closer RepoTop for 1-arg nested dir, got {other:?}"),
+    }
+    match LaunchTarget::from_cli_with_cwd(vec![inner_git_sub.clone()], vec![], None, None).unwrap()
+    {
+        LaunchTarget::GitLog { repo_root, subdir } => {
+            assert_eq!(repo_root, canon_inner_git);
+            assert_eq!(subdir, Some(PathBuf::from("src")));
+        }
+        other => panic!("expected inner GitLog over middle .repo and outer .git, got {other:?}"),
+    }
+
+    // Launcher `git_or_repo_for_dir` with `scope_git_subdir = false` (empty Repo path)
+    // opens unscoped GitLog inside a Git subdir and RepoTop inside an Android repo subdir.
+    match LaunchTarget::git_or_repo_for_dir(&git_proj_sub, false).unwrap() {
+        LaunchTarget::GitLog { repo_root, subdir } => {
+            assert_eq!(repo_root, canon_proj);
+            assert_eq!(subdir, None);
+        }
+        other => panic!("expected unscoped GitLog, got {other:?}"),
+    }
+    match LaunchTarget::git_or_repo_for_dir(&intermediate, false).unwrap() {
+        LaunchTarget::RepoTop { repo_top } => assert_eq!(repo_top, canon_top),
+        other => panic!("expected RepoTop, got {other:?}"),
+    }
+}

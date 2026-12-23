@@ -15,6 +15,7 @@ use crate::git_vcs::{
 #[cfg(test)]
 use crate::git_vcs::spawn_git_scan_with_notifier;
 use crate::normalize_path;
+use crate::repo_top::find_android_repo_top;
 #[cfg(test)]
 use crate::repo_top::RepoScanHandle;
 use crate::settings::Settings;
@@ -217,9 +218,7 @@ impl LaunchTarget {
         Self::from_cli_with_cwd(paths, labels, output, cwd.as_deref())
     }
 
-    /// Opens the Git commit log for an existing directory inside a Git repository,
-    /// scoping commits to the directory when it is a subdirectory of the repo root.
-    pub(super) fn git_log_for_dir(dir: &Path) -> Result<Self, String> {
+    fn validate_existing_dir(dir: &Path) -> Result<(), String> {
         if dir.as_os_str().is_empty() {
             return Err("Repository path must not be empty.".into());
         }
@@ -228,16 +227,92 @@ impl LaunchTarget {
         }
         if !dir.is_dir() {
             return Err(format!(
-                "Git log requires a Git repository directory: {}",
+                "Expected a Git repository or Android repo directory: {}",
                 dir.display()
             ));
         }
+        Ok(())
+    }
+
+    /// Opens the Git commit log for an existing directory inside a Git repository,
+    /// scoping commits to the directory when it is a subdirectory of the repo root.
+    #[cfg(test)]
+    pub(super) fn git_log_for_dir(dir: &Path) -> Result<Self, String> {
+        Self::validate_existing_dir(dir)?;
         let repo_root = find_repo_root(dir)?;
-        let canon_target = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        let subdir = repo_relative_path(&repo_root, &canon_target)
-            .ok()
-            .filter(|rel| !rel.as_os_str().is_empty() && rel != Path::new("."));
-        Ok(Self::GitLog { repo_root, subdir })
+        Ok(Self::git_log_target(repo_root, dir, true))
+    }
+
+    fn git_log_target(repo_root: PathBuf, dir: &Path, scope_subdir: bool) -> Self {
+        let subdir = if scope_subdir {
+            let canon_target = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            repo_relative_path(&repo_root, &canon_target)
+                .ok()
+                .filter(|rel| !rel.as_os_str().is_empty() && rel != Path::new("."))
+        } else {
+            None
+        };
+        Self::GitLog { repo_root, subdir }
+    }
+
+    fn has_git_metadata_component(path: &Path) -> bool {
+        path.components()
+            .any(|c| matches!(c, Component::Normal(name) if name == ".git"))
+    }
+
+    /// Detects whether an existing directory targets a Git repository (`GitLog`)
+    /// or an enclosing Android `repo` workspace (`RepoTop`). When both exist
+    /// (such as a Git project inside an Android repo, or an Android repo nested
+    /// inside an outer Git repo), prefers whichever root is closer (preferring
+    /// `GitLog` when both live in the same directory).
+    fn detect_git_or_repo_dir(dir: &Path, scope_git_subdir: bool) -> Option<Self> {
+        if !dir.is_dir() {
+            return None;
+        }
+        // Check both raw and canonicalized paths so relative paths inside `.git`
+        // (e.g. `contra .` inside `.git/objects`) and symlinks into `.git` are
+        // treated as outside any working tree.
+        let canon_dir = dir.canonicalize().ok();
+        if Self::has_git_metadata_component(dir)
+            || canon_dir
+                .as_deref()
+                .is_some_and(Self::has_git_metadata_component)
+        {
+            return None;
+        }
+        let git_root = try_find_repo_root(dir);
+        let repo_top = find_android_repo_top(dir).ok();
+        match (git_root, repo_top) {
+            (Some(git_root), Some(repo_top)) => {
+                let canon_git = git_root.canonicalize().unwrap_or_else(|_| git_root.clone());
+                let canon_repo = repo_top.canonicalize().unwrap_or_else(|_| repo_top.clone());
+                if canon_repo != canon_git && canon_repo.starts_with(&canon_git) {
+                    Some(Self::RepoTop { repo_top })
+                } else {
+                    Some(Self::git_log_target(git_root, dir, scope_git_subdir))
+                }
+            }
+            (Some(git_root), None) => Some(Self::git_log_target(git_root, dir, scope_git_subdir)),
+            (None, Some(repo_top)) => Some(Self::RepoTop { repo_top }),
+            (None, None) => None,
+        }
+    }
+
+    /// Opens the Git commit log (if `dir` is inside a Git repository) or the
+    /// Android `repo` workspace overview (if `dir` is not a Git repository but
+    /// has `.repo/` at or above it).
+    pub(super) fn git_or_repo_for_dir(dir: &Path, scope_git_subdir: bool) -> Result<Self, String> {
+        Self::validate_existing_dir(dir)?;
+        if let Some(target) = Self::detect_git_or_repo_dir(dir, scope_git_subdir) {
+            return Ok(target);
+        }
+        match find_repo_root(dir) {
+            Ok(repo_root) => Ok(Self::git_log_target(repo_root, dir, scope_git_subdir)),
+            Err(git_err) => Err(format!(
+                "{git_err} (and no Android .repo directory found at or above {})",
+                dir.display()
+            )),
+        }
     }
 
     pub(super) fn reject_file_diff_options(labels: &[String], output: Option<&PathBuf>) -> Result<(), String> {
@@ -270,8 +345,8 @@ impl LaunchTarget {
     }
 
     /// Resolves CLI paths into a `LaunchTarget`, using `cwd` to detect whether a
-    /// zero-argument invocation should open the Git commit log for the enclosing
-    /// repository root or fall back to the empty launcher.
+    /// zero-argument invocation should open the Git commit log, an Android `repo`
+    /// workspace overview, or fall back to the empty launcher.
     pub fn from_cli_with_cwd(
         paths: Vec<PathBuf>,
         labels: Vec<String>,
@@ -284,11 +359,9 @@ impl LaunchTarget {
         match paths.len() {
             0 => {
                 Self::reject_file_diff_options(&labels, output.as_ref())?;
-                if let Some(repo_root) = cwd.and_then(try_find_repo_root) {
-                    Ok(Self::GitLog {
-                        repo_root,
-                        subdir: None,
-                    })
+                if let Some(target) = cwd.and_then(|dir| Self::detect_git_or_repo_dir(dir, false))
+                {
+                    Ok(target)
                 } else {
                     Ok(Self::Empty)
                 }
@@ -300,7 +373,7 @@ impl LaunchTarget {
                 }
                 if p.is_dir() {
                     Self::reject_file_diff_options(&labels, output.as_ref())?;
-                    Self::git_log_for_dir(&p)
+                    Self::git_or_repo_for_dir(&p, true)
                 } else {
                     if output.is_some() {
                         return Err(

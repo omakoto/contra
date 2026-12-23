@@ -407,7 +407,7 @@ struct Cli {
     #[arg(long = "update", exclusive = true)]
     update: bool,
 
-    /// Zero paths (Git log in a repo, else launcher), 1 dir (Git log), 1 file (Git diff vs. HEAD), 2 files/folders, or 3 files.
+    /// Zero paths (Git log or Android repo in cwd, else launcher), 1 dir (Git log or Android repo), 1 file (Git diff vs. HEAD), 2 files/folders, or 3 files.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
 }

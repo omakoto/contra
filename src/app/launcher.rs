@@ -2,8 +2,6 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Key, RichText, ScrollArea, TextEdit, Ui};
 
-use crate::git_vcs::find_repo_root;
-
 use super::LaunchTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,14 +128,9 @@ pub(super) fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter:
                         }
                         LauncherMode::GitRepo => {
                             if state.path_a.trim().is_empty() {
-                                find_repo_root(Path::new(".")).map(|repo_root| {
-                                    LaunchTarget::GitLog {
-                                        repo_root,
-                                        subdir: None,
-                                    }
-                                })
+                                LaunchTarget::git_or_repo_for_dir(Path::new("."), false)
                             } else {
-                                LaunchTarget::git_log_for_dir(&trimmed(&state.path_a))
+                                LaunchTarget::git_or_repo_for_dir(&trimmed(&state.path_a), true)
                             }
                         }
                     };
