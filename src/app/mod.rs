@@ -51,9 +51,20 @@ struct TabEntry {
     fixed_window_title: bool,
 }
 
+enum DeferredFileSource {
+    Dir(DirOpenAction),
+    Git(GitOpenAction),
+}
+
+struct DeferredFileDiff {
+    title: String,
+    source: DeferredFileSource,
+}
+
 enum Tab {
     Launcher(LauncherState),
     FileDiff(Box<FileDiffTab>),
+    DeferredFileDiff(DeferredFileDiff),
     DirDiff(Box<DirDiffTab>),
     GitVcs(Box<GitVcsTab>),
     GitLog(Box<GitLogTab>),
@@ -64,6 +75,7 @@ impl Tab {
         match self {
             Self::Launcher(_) => "New Comparison".into(),
             Self::FileDiff(tab) => tab.title(),
+            Self::DeferredFileDiff(tab) => tab.title.clone(),
             Self::DirDiff(tab) => tab.title().to_owned(),
             Self::GitVcs(tab) => tab.title().to_owned(),
             Self::GitLog(tab) => tab.title().to_owned(),
@@ -525,13 +537,61 @@ impl ContraApp {
     }
 
     fn push_tab(&mut self, id: u64, kind: Tab, window_title: String, fixed_window_title: bool) {
+        self.push_tab_with_activation(id, kind, window_title, fixed_window_title, true);
+    }
+
+    fn push_tab_with_activation(
+        &mut self,
+        id: u64,
+        kind: Tab,
+        window_title: String,
+        fixed_window_title: bool,
+        activate: bool,
+    ) {
         self.tabs.push(TabEntry {
             id,
             kind,
             window_title,
             fixed_window_title,
         });
-        self.active = self.tabs.len() - 1;
+        if activate {
+            self.active = self.tabs.len() - 1;
+        }
+    }
+
+    /// Converts a deferred background `FileDiff` tab into a live `FileDiffTab`
+    /// the first time it becomes active, deferring all file/metadata I/O, diff
+    /// worker thread creation, and syntax highlighting until activation.
+    fn materialize_active_tab(&mut self, ctx: &egui::Context) {
+        let is_deferred = matches!(
+            self.tabs.get(self.active).map(|e| &e.kind),
+            Some(Tab::DeferredFileDiff(_))
+        );
+        if !is_deferred {
+            return;
+        }
+        let id = self.tabs[self.active].id;
+        let deferred = match std::mem::replace(
+            &mut self.tabs[self.active].kind,
+            Tab::Launcher(LauncherState::default()),
+        ) {
+            Tab::DeferredFileDiff(deferred) => deferred,
+            _ => unreachable!(),
+        };
+        let specs = match deferred.source {
+            DeferredFileSource::Dir(action) => dir_action_pane_specs(&action),
+            DeferredFileSource::Git(action) => {
+                git_entry_specs(&action.left, &action.right, &action.entry)
+            }
+        };
+        let tab = self.new_file_diff_tab(ctx, id, deferred.title, specs);
+        self.tabs[self.active].kind = Tab::FileDiff(Box::new(tab));
+        ctx.request_repaint();
+    }
+
+    fn activate_current_tab(&mut self, ctx: &egui::Context) {
+        self.materialize_active_tab(ctx);
+        self.focus_active_file_tab();
     }
 
     fn push_launcher_tab(&mut self) {
@@ -566,7 +626,7 @@ impl ContraApp {
             Tab::DirDiff(dir_tab) => dir_tab.has_modal_open(),
             Tab::GitVcs(vcs_tab) => vcs_tab.has_modal_open(),
             Tab::GitLog(log_tab) => log_tab.has_modal_open(),
-            Tab::Launcher(_) => false,
+            Tab::Launcher(_) | Tab::DeferredFileDiff(_) => false,
         });
         self.pending_close_id.is_some() || self.pending_quit || tab_modal
     }
@@ -717,7 +777,17 @@ impl ContraApp {
         }
     }
 
+    #[cfg(test)]
     fn open_dir_action(&mut self, ctx: &egui::Context, action: DirOpenAction) {
+        self.open_dir_action_with_activation(ctx, action, true);
+    }
+
+    fn open_dir_action_with_activation(
+        &mut self,
+        ctx: &egui::Context,
+        action: DirOpenAction,
+        activate: bool,
+    ) {
         let id = self.alloc_id();
         let present_paths: Vec<PathBuf> = action
             .left
@@ -726,41 +796,55 @@ impl ContraApp {
             .cloned()
             .collect();
         let window_title = window_title_for_files(&present_paths);
-        let rel = action.rel_path.display().to_string();
-        let make_spec = |opt: Option<PathBuf>, side_tag: &str| -> PaneSpec {
-            match opt {
-                Some(path) => PaneSpec {
-                    label: format!("{side_tag}: {rel}"),
-                    path: Some(path.clone()),
-                    save_path: Some(path.clone()),
-                    source: PaneSource::File(path),
-                    reload_source: None,
-                },
-                None => PaneSpec {
-                    label: format!("{side_tag}: {rel} (absent)"),
-                    path: None,
-                    save_path: None,
-                    source: PaneSource::Empty {
-                        notice: Some("File only exists on the other side.".into()),
-                        read_only: true,
-                    },
-                    reload_source: None,
-                },
-            }
+        let title = action.rel_path.display().to_string();
+        let kind = if activate {
+            let specs = dir_action_pane_specs(&action);
+            let tab = self.new_file_diff_tab(ctx, id, title, specs);
+            Tab::FileDiff(Box::new(tab))
+        } else {
+            Tab::DeferredFileDiff(DeferredFileDiff {
+                title,
+                source: DeferredFileSource::Dir(action),
+            })
         };
-        let specs = vec![make_spec(action.left, "L"), make_spec(action.right, "R")];
-        let tab = self.new_file_diff_tab(ctx, id, rel, specs);
-        self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, false);
+        self.push_tab_with_activation(id, kind, window_title, false, activate);
+        // `show_tab_bar` already ran earlier in this frame, so schedule a repaint
+        // to display newly appended background tabs immediately.
+        if !activate {
+            ctx.request_repaint();
+        }
     }
 
+    #[cfg(test)]
     fn open_git_action(&mut self, ctx: &egui::Context, action: GitOpenAction) {
+        self.open_git_action_with_activation(ctx, action, true);
+    }
+
+    fn open_git_action_with_activation(
+        &mut self,
+        ctx: &egui::Context,
+        action: GitOpenAction,
+        activate: bool,
+    ) {
         let id = self.alloc_id();
-        let GitOpenAction { left, right, entry } = action;
-        let window_title = window_title_for_dir(&entry.repo_root);
-        let title = entry.tree_path.display().to_string();
-        let specs = git_entry_specs(&left, &right, &entry);
-        let tab = self.new_file_diff_tab(ctx, id, title, specs);
-        self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, true);
+        let window_title = window_title_for_dir(&action.entry.repo_root);
+        let title = action.entry.tree_path.display().to_string();
+        let kind = if activate {
+            let specs = git_entry_specs(&action.left, &action.right, &action.entry);
+            let tab = self.new_file_diff_tab(ctx, id, title, specs);
+            Tab::FileDiff(Box::new(tab))
+        } else {
+            // Defer `git_entry_specs` until first activation so working-tree
+            // existence checks and blob loading run lazily with fresh disk state.
+            Tab::DeferredFileDiff(DeferredFileDiff {
+                title,
+                source: DeferredFileSource::Git(action),
+            })
+        };
+        self.push_tab_with_activation(id, kind, window_title, true, activate);
+        if !activate {
+            ctx.request_repaint();
+        }
     }
 
     fn open_git_log_diff(&mut self, ctx: &egui::Context, action: GitLogOpenDiff) {
@@ -840,7 +924,7 @@ impl ContraApp {
         if next != self.active {
             crate::context_menu::close_any(ctx);
             self.active = next;
-            self.focus_active_file_tab();
+            self.activate_current_tab(ctx);
         }
     }
 
@@ -948,7 +1032,7 @@ impl ContraApp {
             Some(WinAction::SelectTab(idx)) if idx < self.tabs.len() && idx != self.active => {
                 crate::context_menu::close_any(ctx);
                 self.active = idx;
-                self.focus_active_file_tab();
+                self.activate_current_tab(ctx);
             }
             None if !self.settings_dialog.open && ctrl_tab_delta != 0 => {
                 self.step_active_tab(ctx, ctrl_tab_delta, true);
@@ -1019,7 +1103,7 @@ impl ContraApp {
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
-        self.focus_active_file_tab();
+        self.activate_current_tab(ctx);
     }
 
     fn is_fullscreen(&self, ctx: &egui::Context) -> bool {
@@ -1387,7 +1471,7 @@ impl ContraApp {
             return;
         };
         match &mut entry.kind {
-            Tab::Launcher(_) => {}
+            Tab::Launcher(_) | Tab::DeferredFileDiff(_) => {}
             Tab::FileDiff(file_tab) => {
                 file_tab.show_loading_chrome(ui, &self.settings.diff_pane_splits, palette);
             }
@@ -1465,7 +1549,7 @@ impl ContraApp {
                 }
             }
             if switched_tab {
-                self.focus_active_file_tab();
+                self.activate_current_tab(ctx);
             }
             if let Some(idx) = close_idx {
                 crate::context_menu::close_any(ctx);
@@ -1694,6 +1778,8 @@ impl ContraApp {
             None
         };
         self.show_tab_bar(ctx);
+        // Materialize a deferred background tab if `self.active` landed on one.
+        self.materialize_active_tab(ctx);
         // Re-evaluate after the tab bar so clicking a dirty tab's close button hides
         // the Settings dialog in the same frame the confirmation window opens.
         let modal_open = self.has_modal_open();
@@ -1736,6 +1822,7 @@ impl ContraApp {
                         Tab::Launcher(state) => {
                             launched = show_launcher(ui, state, tab_shortcuts_enabled)
                         }
+                        Tab::DeferredFileDiff(_) => {}
                         Tab::FileDiff(file_tab) => {
                             let mut appearance = DiffAppearance {
                                 theme: &mut self.settings.theme,
@@ -1931,11 +2018,17 @@ impl ContraApp {
                     self.active = self.tabs.len() - 1;
                 }
             }
-            if let Some(action) = dir_action {
-                self.open_dir_action(ctx, action);
+            if let Some(batch) = dir_action {
+                let activate = !batch.background && batch.items.len() == 1;
+                for action in batch.items {
+                    self.open_dir_action_with_activation(ctx, action, activate);
+                }
             }
-            if let Some(action) = git_action {
-                self.open_git_action(ctx, action);
+            if let Some(batch) = git_action {
+                let activate = !batch.background && batch.items.len() == 1;
+                for action in batch.items {
+                    self.open_git_action_with_activation(ctx, action, activate);
+                }
             }
             if let Some(action) = git_log_action {
                 self.open_git_log_diff(ctx, action);
@@ -1966,7 +2059,7 @@ impl ContraApp {
                             entry.window_title = window_title_for_dir(log_tab.repo_root());
                         }
                     }
-                    Tab::Launcher(_) => {}
+                    Tab::Launcher(_) | Tab::DeferredFileDiff(_) => {}
                 }
             }
         }
@@ -2423,6 +2516,32 @@ fn drain_ctrl_tab_delta(events: &mut Vec<egui::Event>) -> isize {
         true
     });
     delta
+}
+
+fn dir_action_pane_specs(action: &DirOpenAction) -> Vec<PaneSpec> {
+    let rel = action.rel_path.display().to_string();
+    let make_spec = |opt: &Option<PathBuf>, side_tag: &str| -> PaneSpec {
+        match opt {
+            Some(path) => PaneSpec {
+                label: format!("{side_tag}: {rel}"),
+                path: Some(path.clone()),
+                save_path: Some(path.clone()),
+                source: PaneSource::File(path.clone()),
+                reload_source: None,
+            },
+            None => PaneSpec {
+                label: format!("{side_tag}: {rel} (absent)"),
+                path: None,
+                save_path: None,
+                source: PaneSource::Empty {
+                    notice: Some("File only exists on the other side.".into()),
+                    read_only: true,
+                },
+                reload_source: None,
+            },
+        }
+    };
+    vec![make_spec(&action.left, "L"), make_spec(&action.right, "R")]
 }
 
 fn surrender_focus_and_popups(ctx: &egui::Context) {

@@ -245,12 +245,28 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Navigate rows",
             },
             ShortcutEntry {
+                keys: "Shift+Click / Ctrl+Click / Shift+Arrows",
+                action: "Multi-select files (directories excluded)",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Up/Down + Ctrl+Space",
+                action: "Move focus without clearing selection and toggle file",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+A",
+                action: "Select all visible files (directories excluded)",
+            },
+            ShortcutEntry {
                 keys: "Left / Right (Directory)",
-                action: "Collapse / expand selected directory",
+                action: "Collapse / expand focused directory",
             },
             ShortcutEntry {
                 keys: "Enter",
-                action: "Toggle directory or open selected file diff",
+                action: "Toggle directory, open file diff, or open multiple selected files in background",
+            },
+            ShortcutEntry {
+                keys: "Shift+Enter",
+                action: "Open selected file diff(s) in background tab(s)",
             },
             ShortcutEntry {
                 keys: "Alt+Up / Ctrl+E",
@@ -2274,6 +2290,7 @@ mod tests {
         assert!(all_keys.contains(&"F11"));
         assert!(all_keys.contains(&"Ctrl+Tab"));
         assert!(all_keys.contains(&"Shift+Ctrl+Tab"));
+        assert!(all_keys.contains(&"Shift+Enter"));
         assert!(all_keys.contains(&"Ctrl+F"));
         assert!(all_keys.contains(&"Ctrl+0"));
 

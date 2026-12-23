@@ -1,6 +1,7 @@
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Ui};
+use eframe::egui::{self, Key, Modifiers, Ui};
 
 /// Joins `root` and `rel_path` and lexically normalizes the result against the
 /// current working directory when relative, producing a clean full path string
@@ -73,15 +74,116 @@ pub fn show_filter_text_edit(
     }
 }
 
+/// Maximum number of paths shown inline in batch confirmation dialogs before
+/// summarizing the remainder as `...and N more`.
+pub const MAX_MODAL_PREVIEW_PATHS: usize = 8;
+
+/// Renders a bounded preview list of paths inside a confirmation dialog.
+pub fn show_modal_path_preview<I, S>(ui: &mut Ui, paths: I, total: usize, palette: &crate::theme::Palette)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    ui.add_space(4.0);
+    for line in paths.into_iter().take(MAX_MODAL_PREVIEW_PATHS) {
+        ui.label(
+            egui::RichText::new(format!("  {}", line.as_ref()))
+                .small()
+                .color(palette.muted),
+        );
+    }
+    if total > MAX_MODAL_PREVIEW_PATHS {
+        ui.label(
+            egui::RichText::new(format!("  ...and {} more", total - MAX_MODAL_PREVIEW_PATHS))
+                .small()
+                .color(palette.muted),
+        );
+    }
+}
+
+/// Returns the modifier state attached to the most recent pointer-button event
+/// for `button` in this frame, falling back to `InputState::modifiers`.
+pub fn pointer_click_modifiers(ui: &Ui, button: egui::PointerButton) -> Modifiers {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|event| match *event {
+                egui::Event::PointerButton {
+                    button: ev_btn,
+                    modifiers,
+                    ..
+                } if ev_btn == button => Some(modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    })
+}
+
+/// Batch of diff tabs requested by a tree view, either activating a single
+/// opened tab (`background == false`) or creating deferred background tabs
+/// without leaving the tree view (`background == true`).
+pub struct TreeOpenBatch<T> {
+    pub items: Vec<T>,
+    pub background: bool,
+}
+
+/// Pointer click on a tree row captured during `ScrollArea::show_rows`.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeRowClick {
+    pub row: usize,
+    pub secondary: bool,
+    pub modifiers: Modifiers,
+}
+
+/// Paints selection fill and/or keyboard focus outline for a tree row.
+/// Selected file rows fill with `palette.selection_bg`; a focused row that is
+/// not selected (a directory row or an unselected file reached via `Ctrl+Arrow`
+/// or `Ctrl+Click`) gets a subtle tint and crisp 1px focus border so
+/// directories never appear selected while keyboard focus stays clearly visible.
+pub fn paint_row_background(
+    ui: &Ui,
+    rect: egui::Rect,
+    is_selected: bool,
+    is_focused: bool,
+    has_multi_selection: bool,
+    hovered: bool,
+    palette: &crate::theme::Palette,
+) {
+    if is_selected {
+        ui.painter().rect_filled(rect, 0.0, palette.selection_bg);
+        if is_focused && has_multi_selection {
+            let stroke = egui::Stroke::new(1.0_f32, ui.visuals().selection.stroke.color);
+            ui.painter()
+                .rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
+        }
+    } else if is_focused {
+        ui.painter().rect_filled(rect, 0.0, palette.active_line_tint);
+        let stroke = egui::Stroke::new(1.0_f32, ui.visuals().selection.stroke.color);
+        ui.painter()
+            .rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
+    } else if hovered {
+        ui.painter().rect_filled(rect, 0.0, palette.active_line_tint);
+    }
+}
+
 /// Stable selection key distinguishing files from directories that share the same
 /// tree-relative path (e.g. a symlink or type-changed entry in a Git diff).
 pub type TreeRowKey = (PathBuf, bool);
 
-/// Shared selection, scroll, and keyboard-navigation state for virtualized tree
-/// views (`DirDiffTab` and `GitVcsTab`).
+/// Shared focus, file-only multi-selection, scroll, and keyboard-navigation
+/// state for virtualized tree views (`DirDiffTab` and `GitVcsTab`).
 pub struct TreeListState {
+    /// Focused/caret row index in the current flat row list (may be a file or directory).
     pub selected_row: Option<usize>,
+    /// Stable key of `selected_row` across filter and rescan rebuilds.
     pub selected_key: Option<TreeRowKey>,
+    anchor_row: Option<usize>,
+    anchor_key: Option<TreeRowKey>,
+    /// Currently visible selected file row indices (strictly `!is_dir`, in display order).
+    selected_rows: BTreeSet<usize>,
+    /// Stable paths of selected file rows across filter and rescan rebuilds.
+    selected_keys: HashSet<PathBuf>,
     pub scroll_y: f32,
     pub viewport_h: f32,
     pub last_row_stride: Option<f32>,
@@ -100,6 +202,10 @@ impl TreeListState {
         Self {
             selected_row: None,
             selected_key: None,
+            anchor_row: None,
+            anchor_key: None,
+            selected_rows: BTreeSet::new(),
+            selected_keys: HashSet::new(),
             scroll_y: 0.0,
             viewport_h: 400.0,
             last_row_stride: None,
@@ -112,16 +218,56 @@ impl TreeListState {
         self.open_context_menu_id.is_some()
     }
 
+    pub fn selected_files(&self) -> &BTreeSet<usize> {
+        &self.selected_rows
+    }
+
+    #[cfg(test)]
+    pub fn selected_file_count(&self) -> usize {
+        self.selected_rows.len()
+    }
+
+    pub fn has_multi_selection(&self) -> bool {
+        self.selected_rows.len() > 1
+    }
+
+    pub fn is_file_selected(&self, row: usize) -> bool {
+        self.selected_rows.contains(&row)
+    }
+
+    pub fn is_focused(&self, row: usize) -> bool {
+        self.selected_row == Some(row)
+    }
+
+    /// Returns `true` when a context menu opened on `row` should act on the
+    /// multi-file selection rather than on `row` alone.
+    pub fn is_multi_context_menu(&self, row: usize) -> bool {
+        self.selected_rows.len() > 1 && self.selected_rows.contains(&row)
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected_row = None;
         self.selected_key = None;
+        self.anchor_row = None;
+        self.anchor_key = None;
+        self.selected_rows.clear();
+        self.selected_keys.clear();
         self.pending_keyboard_menu.clear();
     }
 
-    /// Queues a keyboard-triggered (`F10`) context menu for the currently selected
-    /// row and returns any scroll offset needed to bring that row into view.
+    /// Queues a keyboard-triggered (`F10`) context menu for the focused row
+    /// (falling back to the first selected file if focus moved off the
+    /// multi-selection via `Ctrl+Arrow`) and returns any scroll offset needed
+    /// to bring that row into view.
     pub fn request_keyboard_context_menu(&mut self, len: usize, row_stride: f32) -> Option<f32> {
-        let idx = self.selected_row.filter(|&i| i < len)?;
+        let focused = self.selected_row.filter(|&i| i < len);
+        let idx = if self.selected_rows.is_empty() {
+            focused?
+        } else if let Some(f) = focused.filter(|i| self.selected_rows.contains(i)) {
+            f
+        } else {
+            *self.selected_rows.iter().find(|&&i| i < len)?
+        };
         self.pending_keyboard_menu.request(idx);
         crate::scroll_row_into_view(idx, self.scroll_y, self.viewport_h, row_stride)
     }
@@ -137,17 +283,192 @@ impl TreeListState {
         len: usize,
         key_of: impl FnOnce(usize) -> TreeRowKey,
     ) {
-        self.selected_row = row.filter(|&i| i < len);
-        self.selected_key = self.selected_row.map(key_of);
+        match row.filter(|&i| i < len) {
+            Some(idx) => {
+                let key = key_of(idx);
+                self.set_single_selection_key(idx, key);
+            }
+            None => self.clear_selection(),
+        }
+    }
+
+    fn set_single_selection_key(&mut self, idx: usize, key: TreeRowKey) {
+        self.selected_rows.clear();
+        self.selected_keys.clear();
+        self.selected_row = Some(idx);
+        self.selected_key = Some(key.clone());
+        self.anchor_row = Some(idx);
+        self.anchor_key = Some(key.clone());
+        if !key.1 {
+            self.selected_rows.insert(idx);
+            self.selected_keys.insert(key.0);
+        }
         self.pending_keyboard_menu.clear();
     }
 
-    /// Re-resolves `selected_row` from `selected_key` after the flat row list is rebuilt.
-    pub fn restore_selection(&mut self, len: usize, key_matches: impl Fn(usize, &TreeRowKey) -> bool) {
-        self.selected_row = self
-            .selected_key
-            .as_ref()
-            .and_then(|target| (0..len).find(|&idx| key_matches(idx, target)));
+    fn select_single_row<'a>(
+        &mut self,
+        idx: usize,
+        row_info: &impl Fn(usize) -> (&'a Path, bool),
+    ) {
+        let (path, is_dir) = row_info(idx);
+        self.set_single_selection_key(idx, (path.to_path_buf(), is_dir));
+    }
+
+    /// Toggles membership of file row `idx` in the multi-selection set and
+    /// updates focus/anchor to it. Directories are ignored.
+    fn toggle_file_row(&mut self, idx: usize, path: &Path, is_dir: bool) {
+        if is_dir {
+            return;
+        }
+        if !self.selected_rows.remove(&idx) {
+            self.selected_rows.insert(idx);
+            self.selected_keys.insert(path.to_path_buf());
+        } else {
+            self.selected_keys.remove(path);
+        }
+        let key = (path.to_path_buf(), false);
+        self.selected_row = Some(idx);
+        self.selected_key = Some(key.clone());
+        self.anchor_row = Some(idx);
+        self.anchor_key = Some(key);
+        self.pending_keyboard_menu.clear();
+    }
+
+    fn select_file_range<'a>(
+        &mut self,
+        target: usize,
+        len: usize,
+        preserve_existing: bool,
+        row_info: &impl Fn(usize) -> (&'a Path, bool),
+    ) {
+        let start = self
+            .anchor_row
+            .or(self.selected_row)
+            .unwrap_or(target)
+            .min(len - 1);
+        if self.anchor_row.is_none() {
+            let (apath, ais_dir) = row_info(start);
+            self.anchor_row = Some(start);
+            self.anchor_key = Some((apath.to_path_buf(), ais_dir));
+        }
+        if !preserve_existing {
+            self.selected_rows.clear();
+            self.selected_keys.clear();
+        }
+        for idx in start.min(target)..=start.max(target) {
+            let (path, is_dir) = row_info(idx);
+            if !is_dir {
+                self.selected_rows.insert(idx);
+                self.selected_keys.insert(path.to_path_buf());
+            }
+        }
+        let (tpath, tis_dir) = row_info(target);
+        self.selected_row = Some(target);
+        self.selected_key = Some((tpath.to_path_buf(), tis_dir));
+        self.pending_keyboard_menu.clear();
+    }
+
+    /// Applies Windows ListView-style primary and secondary row clicks while
+    /// excluding directories from multi-selection.
+    pub fn handle_click<'a>(
+        &mut self,
+        click: TreeRowClick,
+        len: usize,
+        row_info: impl Fn(usize) -> (&'a Path, bool),
+    ) {
+        if click.row >= len {
+            return;
+        }
+        self.pending_keyboard_menu.clear();
+        if click.secondary {
+            if self.selected_rows.contains(&click.row) {
+                let (path, is_dir) = row_info(click.row);
+                self.selected_row = Some(click.row);
+                self.selected_key = Some((path.to_path_buf(), is_dir));
+            } else {
+                self.select_single_row(click.row, &row_info);
+            }
+            return;
+        }
+
+        let ctrl = click.modifiers.ctrl || click.modifiers.command;
+        let shift = click.modifiers.shift;
+        if shift {
+            self.select_file_range(click.row, len, ctrl, &row_info);
+        } else if ctrl {
+            let (path, is_dir) = row_info(click.row);
+            self.toggle_file_row(click.row, path, is_dir);
+        } else {
+            self.select_single_row(click.row, &row_info);
+        }
+    }
+
+    /// Selects every visible file row in `0..len`, excluding directories.
+    pub fn select_all_files<'a>(
+        &mut self,
+        len: usize,
+        row_info: impl Fn(usize) -> (&'a Path, bool),
+    ) {
+        self.selected_rows.clear();
+        self.selected_keys.clear();
+        self.pending_keyboard_menu.clear();
+        let mut first_file = None;
+        for idx in 0..len {
+            let (path, is_dir) = row_info(idx);
+            if !is_dir {
+                if first_file.is_none() {
+                    first_file = Some(idx);
+                }
+                self.selected_rows.insert(idx);
+                self.selected_keys.insert(path.to_path_buf());
+            }
+        }
+        if let Some(first) = first_file {
+            let keep_focus = self
+                .selected_row
+                .is_some_and(|i| i < len && self.selected_rows.contains(&i));
+            if !keep_focus {
+                let (fpath, _) = row_info(first);
+                self.selected_row = Some(first);
+                self.selected_key = Some((fpath.to_path_buf(), false));
+            }
+            if self.anchor_row.is_none_or(|i| i >= len) {
+                let (fpath, _) = row_info(first);
+                self.anchor_row = Some(first);
+                self.anchor_key = Some((fpath.to_path_buf(), false));
+            }
+        }
+    }
+
+    /// Re-resolves focused row, anchor row, and visible multi-selected file rows
+    /// after the flat row list is rebuilt.
+    pub fn restore_selection<'a>(
+        &mut self,
+        len: usize,
+        row_info: impl Fn(usize) -> (&'a Path, bool),
+    ) {
+        self.selected_row = self.selected_key.as_ref().and_then(|target| {
+            (0..len).find(|&idx| {
+                let (p, is_dir) = row_info(idx);
+                p == target.0.as_path() && is_dir == target.1
+            })
+        });
+        self.anchor_row = self.anchor_key.as_ref().and_then(|target| {
+            (0..len).find(|&idx| {
+                let (p, is_dir) = row_info(idx);
+                p == target.0.as_path() && is_dir == target.1
+            })
+        });
+        self.selected_rows.clear();
+        if !self.selected_keys.is_empty() {
+            for idx in 0..len {
+                let (path, is_dir) = row_info(idx);
+                if !is_dir && self.selected_keys.contains(path) {
+                    self.selected_rows.insert(idx);
+                }
+            }
+        }
         self.pending_keyboard_menu.clear();
     }
 
@@ -190,29 +511,94 @@ impl TreeListState {
         )
     }
 
-    pub fn handle_keyboard_nav(
+    /// Handles Windows ListView-style keyboard navigation and multi-selection:
+    /// - `Ctrl+A`: select all visible files (skipping directories)
+    /// - `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`: move focus and single-select
+    /// - `Shift` + navigation: extend contiguous file-only selection from anchor
+    /// - `Ctrl` + `Up`/`Down`/`Home`/`End`: move focus caret without changing selection
+    /// - `Ctrl+Shift` + `Up`/`Down`/`Home`/`End`: add range into existing selection
+    /// - `Ctrl+Space` / `Space`: toggle or select the focused file row
+    pub fn handle_keyboard_nav<'a>(
         &mut self,
         ui: &Ui,
         filter_focused: bool,
         len: usize,
         row_stride: f32,
-        key_of: impl FnOnce(usize) -> TreeRowKey,
+        row_info: impl Fn(usize) -> (&'a Path, bool),
     ) -> Option<f32> {
-        let prev_selected = self.selected_row;
-        let scroll_to = crate::handle_list_keyboard_nav(
-            ui,
-            filter_focused,
-            &mut self.selected_row,
-            len,
-            self.scroll_y,
-            self.viewport_h,
-            row_stride,
-        );
-        if self.selected_row != prev_selected {
-            self.selected_key = self.selected_row.map(key_of);
-            self.pending_keyboard_menu.clear();
+        if len == 0 || filter_focused || !ui.is_enabled() {
+            return None;
         }
-        scroll_to
+
+        const SELECT_ALL: &[(Modifiers, Key, ())] = &[(Modifiers::COMMAND, Key::A, ())];
+        if ui.input_mut(|i| crate::consume_exact_binding(i, SELECT_ALL).is_some()) {
+            self.select_all_files(len, &row_info);
+            return None;
+        }
+
+        const SPACE_BINDINGS: &[(Modifiers, Key, bool)] = &[
+            (Modifiers::COMMAND, Key::Space, true),
+            (Modifiers::CTRL, Key::Space, true),
+            (Modifiers::NONE, Key::Space, false),
+        ];
+        if let Some(toggle) = ui.input_mut(|i| crate::consume_exact_binding(i, SPACE_BINDINGS)) {
+            if let Some(idx) = self.selected_row.filter(|&i| i < len) {
+                let (path, is_dir) = row_info(idx);
+                if toggle {
+                    self.toggle_file_row(idx, path, is_dir);
+                } else if !is_dir && !self.selected_rows.contains(&idx) {
+                    self.select_single_row(idx, &row_info);
+                }
+            }
+            return None;
+        }
+
+        let page = (self.viewport_h / row_stride).floor().max(1.0) as usize;
+        let last = len - 1;
+        let cur = self.selected_row;
+        // Inspect each `Event::Key`'s own modifiers rather than frame-level `i.modifiers`
+        // so modifier changes within the same frame cannot degrade Shift/Ctrl navigation.
+        let nav = ui.input(|i| {
+            i.events.iter().find_map(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = *event
+                else {
+                    return None;
+                };
+                if modifiers.alt {
+                    return None;
+                }
+                let ctrl = modifiers.ctrl || modifiers.command;
+                let shift = modifiers.shift;
+                let next = match key {
+                    Key::ArrowDown => cur.map_or(0, |c| (c + 1).min(last)),
+                    Key::ArrowUp => cur.map_or(last, |c| c.saturating_sub(1)),
+                    Key::PageDown if !ctrl => cur.map_or(page.min(last), |c| (c + page).min(last)),
+                    Key::PageUp if !ctrl => cur.map_or(0, |c| c.saturating_sub(page)),
+                    Key::Home => 0,
+                    Key::End => last,
+                    _ => return None,
+                };
+                Some((next, ctrl, shift))
+            })
+        })?;
+
+        let (next, ctrl, shift) = nav;
+        if shift {
+            self.select_file_range(next, len, ctrl, &row_info);
+        } else if ctrl {
+            let (path, is_dir) = row_info(next);
+            self.selected_row = Some(next);
+            self.selected_key = Some((path.to_path_buf(), is_dir));
+            self.pending_keyboard_menu.clear();
+        } else {
+            self.select_single_row(next, &row_info);
+        }
+        crate::scroll_row_into_view(next, self.scroll_y, self.viewport_h, row_stride)
     }
 
     pub fn sync_viewport(&mut self, offset_y: f32, inner_height: f32, min_viewport_h: f32) {
@@ -262,23 +648,33 @@ pub(crate) mod test_support {
             .collect()
     }
 
-    pub(crate) fn pointer_button_input(
+    pub(crate) fn pointer_button_input_with_mods(
         pos: Pos2,
         button: PointerButton,
         pressed: bool,
+        modifiers: Modifiers,
     ) -> RawInput {
         RawInput {
+            modifiers,
             events: vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
                     pos,
                     button,
                     pressed,
-                    modifiers: Modifiers::NONE,
+                    modifiers,
                 },
             ],
             ..Default::default()
         }
+    }
+
+    pub(crate) fn pointer_button_input(
+        pos: Pos2,
+        button: PointerButton,
+        pressed: bool,
+    ) -> RawInput {
+        pointer_button_input_with_mods(pos, button, pressed, Modifiers::NONE)
     }
 
     pub(crate) fn key_input(key: egui::Key, modifiers: Modifiers) -> RawInput {
@@ -336,8 +732,10 @@ mod tests {
             (PathBuf::from("foo"), false),
             (PathBuf::from("foo"), true),
         ];
-        state.restore_selection(reversed.len(), |i, target| reversed[i] == *target);
+        state.restore_selection(reversed.len(), |i| (reversed[i].0.as_path(), reversed[i].1));
         assert_eq!(state.selected_row, Some(0));
+        assert!(state.is_file_selected(0));
+        assert!(!state.is_file_selected(1));
     }
 
     #[test]
@@ -368,22 +766,26 @@ mod tests {
         let mut state = TreeListState::new();
         state.set_selected_row(Some(1), rows.len(), |i| rows[i].clone());
         // Simulate hiding row 1 via a filter: selected_row becomes None while selected_key stays set.
-        state.restore_selection(1, |i, target| rows[i] == *target);
+        state.restore_selection(1, |i| (rows[i].0.as_path(), rows[i].1));
         assert_eq!(state.selected_row, None);
         assert_eq!(state.selected_key, Some((PathBuf::from("b.rs"), false)));
+        assert!(state.selected_files().is_empty());
 
         // An idle frame with no navigation keys must not wipe selected_key.
         let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
             eframe::egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = state.handle_keyboard_nav(ui, false, 1, 20.0, |i| rows[i].clone());
+                let _ = state.handle_keyboard_nav(ui, false, 1, 20.0, |i| {
+                    (rows[i].0.as_path(), rows[i].1)
+                });
             });
         });
         assert_eq!(state.selected_row, None);
         assert_eq!(state.selected_key, Some((PathBuf::from("b.rs"), false)));
 
         // Unfiltering restores selection to row 1.
-        state.restore_selection(rows.len(), |i, target| rows[i] == *target);
+        state.restore_selection(rows.len(), |i| (rows[i].0.as_path(), rows[i].1));
         assert_eq!(state.selected_row, Some(1));
+        assert!(state.is_file_selected(1));
     }
 
     #[test]
@@ -403,5 +805,219 @@ mod tests {
             .display()
             .to_string();
         assert_eq!(rel, expected_rel);
+    }
+
+    #[test]
+    fn multi_select_windows_listview_clicks_and_excludes_dirs() {
+        let rows = [
+            (PathBuf::from("dir_a"), true),
+            (PathBuf::from("dir_a/a.rs"), false),
+            (PathBuf::from("dir_a/b.rs"), false),
+            (PathBuf::from("dir_b"), true),
+            (PathBuf::from("dir_b/c.rs"), false),
+            (PathBuf::from("d.rs"), false),
+        ];
+        let info = |i: usize| (rows[i].0.as_path(), rows[i].1);
+        let mut state = TreeListState::new();
+
+        // Plain click on a file selects it; plain click on a dir focuses it without selecting.
+        state.handle_click(
+            TreeRowClick {
+                row: 1,
+                secondary: false,
+                modifiers: Modifiers::NONE,
+            },
+            rows.len(),
+            info,
+        );
+        assert_eq!(state.selected_row, Some(1));
+        assert_eq!(state.selected_files().iter().copied().collect::<Vec<_>>(), vec![1]);
+
+        state.handle_click(
+            TreeRowClick {
+                row: 0,
+                secondary: false,
+                modifiers: Modifiers::NONE,
+            },
+            rows.len(),
+            info,
+        );
+        assert_eq!(state.selected_row, Some(0));
+        assert!(state.selected_files().is_empty());
+
+        // Shift+Click from a directory to a file selects only file rows in the range.
+        state.handle_click(
+            TreeRowClick {
+                row: 4,
+                secondary: false,
+                modifiers: Modifiers::SHIFT,
+            },
+            rows.len(),
+            info,
+        );
+        assert_eq!(state.selected_row, Some(4));
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+
+        // Ctrl+Click toggles individual files and ignores directories without clearing selection.
+        state.handle_click(
+            TreeRowClick {
+                row: 3,
+                secondary: false,
+                modifiers: Modifiers::COMMAND,
+            },
+            rows.len(),
+            info,
+        );
+        assert_eq!(state.selected_row, Some(4));
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+        state.handle_click(
+            TreeRowClick {
+                row: 2,
+                secondary: false,
+                modifiers: Modifiers::COMMAND,
+            },
+            rows.len(),
+            info,
+        );
+        assert_eq!(state.selected_row, Some(2));
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 4]
+        );
+
+        // Ctrl+Shift+Click adds a range into the existing disjoint selection, skipping dirs.
+        state.handle_click(
+            TreeRowClick {
+                row: 5,
+                secondary: false,
+                modifiers: Modifiers::COMMAND.plus(Modifiers::SHIFT),
+            },
+            rows.len(),
+            info,
+        );
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 2, 4, 5]
+        );
+
+        // Right-clicking an already-selected file preserves multi-selection; right-clicking
+        // a directory replaces selection with directory focus.
+        state.handle_click(
+            TreeRowClick {
+                row: 4,
+                secondary: true,
+                modifiers: Modifiers::NONE,
+            },
+            rows.len(),
+            info,
+        );
+        assert_eq!(state.selected_row, Some(4));
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 2, 4, 5]
+        );
+        assert!(state.is_multi_context_menu(4));
+
+        state.handle_click(
+            TreeRowClick {
+                row: 3,
+                secondary: true,
+                modifiers: Modifiers::NONE,
+            },
+            rows.len(),
+            info,
+        );
+        assert_eq!(state.selected_row, Some(3));
+        assert!(state.selected_files().is_empty());
+        assert!(!state.is_multi_context_menu(3));
+    }
+
+    #[test]
+    fn multi_select_keyboard_nav_ctrl_a_shift_ctrl_space_and_restore() {
+        let ctx = eframe::egui::Context::default();
+        let rows = [
+            (PathBuf::from("dir"), true),
+            (PathBuf::from("dir/a.rs"), false),
+            (PathBuf::from("dir/b.rs"), false),
+            (PathBuf::from("c.rs"), false),
+        ];
+        let info = |i: usize| (rows[i].0.as_path(), rows[i].1);
+        let mut state = TreeListState::new();
+
+        let send_key = |state: &mut TreeListState, key: Key, modifiers: Modifiers| {
+            let input = test_support::key_input(key, modifiers);
+            let _ = ctx.run(input, |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = state.handle_keyboard_nav(ui, false, rows.len(), 20.0, info);
+                });
+            });
+        };
+
+        // Ctrl+A selects all files (excluding directory) and focuses the first file.
+        send_key(&mut state, Key::A, Modifiers::COMMAND);
+        assert_eq!(state.selected_row, Some(1));
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // Plain ArrowDown replaces selection with row 2.
+        send_key(&mut state, Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(state.selected_row, Some(2));
+        assert_eq!(state.selected_files().iter().copied().collect::<Vec<_>>(), vec![2]);
+
+        // Shift+ArrowUp extends from anchor 2 up to dir 0 -> selects files {1, 2} only.
+        send_key(&mut state, Key::ArrowUp, Modifiers::SHIFT);
+        send_key(&mut state, Key::ArrowUp, Modifiers::SHIFT);
+        assert_eq!(state.selected_row, Some(0));
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // Ctrl+End moves focus caret to row 3 without changing selection; Ctrl+Space toggles it on.
+        send_key(&mut state, Key::End, Modifiers::COMMAND);
+        assert_eq!(state.selected_row, Some(3));
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        send_key(&mut state, Key::Space, Modifiers::COMMAND);
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // Ctrl+Home moves caret to dir 0; Ctrl+Space on dir does not select it.
+        send_key(&mut state, Key::Home, Modifiers::COMMAND);
+        assert_eq!(state.selected_row, Some(0));
+        send_key(&mut state, Key::Space, Modifiers::COMMAND);
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // Filtering out `dir/b.rs` drops it from visible selected_files(), and unfiltering restores it.
+        let filtered = [
+            (PathBuf::from("dir"), true),
+            (PathBuf::from("dir/a.rs"), false),
+            (PathBuf::from("c.rs"), false),
+        ];
+        state.restore_selection(filtered.len(), |i| (filtered[i].0.as_path(), filtered[i].1));
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        state.restore_selection(rows.len(), info);
+        assert_eq!(
+            state.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
     }
 }

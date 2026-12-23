@@ -4179,3 +4179,246 @@ fn ctrl_tab_raw_input_hook_avoids_egui_focus_cycling_and_respects_blockers() {
     run_eframe(&ctx, &mut app, vec![]);
     assert_eq!(app.active, 1);
 }
+
+#[test]
+fn tree_background_tabs_stay_deferred_until_first_activation() {
+    use eframe::App as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let left_dir = dir.path().join("left");
+    let right_dir = dir.path().join("right");
+    std::fs::create_dir_all(&left_dir).unwrap();
+    std::fs::create_dir_all(&right_dir).unwrap();
+    std::fs::write(left_dir.join("a.txt"), "left a\n").unwrap();
+    std::fs::write(right_dir.join("a.txt"), "right a\n").unwrap();
+    std::fs::write(left_dir.join("b.txt"), "initial left b\n").unwrap();
+    std::fs::write(right_dir.join("b.txt"), "initial right b\n").unwrap();
+    std::fs::write(left_dir.join("c.txt"), "left c\n").unwrap();
+    std::fs::write(right_dir.join("c.txt"), "right c\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Dirs {
+            left: left_dir.clone(),
+            right: right_dir.clone(),
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+
+    let run_eframe = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        app.raw_input_hook(ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| app.update_ui(ctx));
+    };
+
+    // Wait for directory scan to populate rows.
+    for _ in 0..80 {
+        run_eframe(&ctx, &mut app, vec![]);
+        run_eframe(
+            &ctx,
+            &mut app,
+            vec![key_press_event(Key::A, Modifiers::COMMAND)],
+        );
+        if matches!(&app.tabs[0].kind, Tab::DirDiff(tab) if tab.list_selected_for_test().is_some())
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Pressing Enter with all 3 files selected opens 3 deferred background tabs while
+    // keeping the directory tree tab active.
+    let tree_window_title = app.active_window_title().to_owned();
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Enter, Modifiers::NONE)],
+    );
+    assert_eq!(app.tabs.len(), 4);
+    assert_eq!(app.active, 0);
+    assert_eq!(app.active_window_title(), tree_window_title);
+    for (idx, tab) in app.tabs.iter().enumerate().skip(1) {
+        assert!(
+            matches!(tab.kind, Tab::DeferredFileDiff(_)),
+            "background tab {idx} must stay deferred before activation"
+        );
+    }
+
+    // Modify `b.txt` on disk while its background tab is still deferred: activating it
+    // later must load the post-edit content, proving the file was never read upfront.
+    std::fs::write(right_dir.join("b.txt"), "updated after background open\n").unwrap();
+
+    // Closing an unopened deferred tab removes it directly without materializing it.
+    app.request_close_tab(&ctx, 3);
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.active, 0);
+    assert!(!app.has_modal_open());
+
+    // Ctrl+Tab activates tab 1 (`a.txt`), materializing ONLY tab 1 while tab 2 remains deferred.
+    let ctrl = Modifiers::CTRL.plus(Modifiers::COMMAND);
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl)]);
+    assert_eq!(app.active, 1);
+    assert!(matches!(app.tabs[1].kind, Tab::FileDiff(_)));
+    assert!(
+        matches!(app.tabs[2].kind, Tab::DeferredFileDiff(_)),
+        "unactivated tab 2 must remain deferred after activating tab 1"
+    );
+
+    // Ctrl+Tab activates tab 2 (`b.txt`), materializing it now and reading the updated disk content.
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl)]);
+    assert_eq!(app.active, 2);
+    assert!(matches!(app.tabs[2].kind, Tab::FileDiff(_)));
+    let mut loaded_updated = false;
+    for _ in 0..80 {
+        run_eframe(&ctx, &mut app, vec![]);
+        if let Tab::FileDiff(file_tab) = &app.tabs[2].kind {
+            if !file_tab.is_loading() {
+                loaded_updated = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(loaded_updated, "activated deferred tab should finish loading");
+    // Verify the materialized tab loaded the updated file (not pre-open content).
+    if let Tab::FileDiff(file_tab) = &app.tabs[2].kind {
+        assert_eq!(file_tab.title(), "b.txt");
+        assert_eq!(
+            file_tab.pane_text_for_test(1).as_deref(),
+            Some("updated after background open\n")
+        );
+    }
+
+    // Closing the active tree tab when the next tab is deferred materializes the landed-on tab.
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl)]);
+    assert_eq!(app.active, 0);
+    // Open `c.txt` via Shift+Enter (single file background) after selecting it.
+    app.open_dir_action_with_activation(
+        &ctx,
+        DirOpenAction {
+            left: Some(left_dir.join("c.txt")),
+            right: Some(right_dir.join("c.txt")),
+            rel_path: PathBuf::from("c.txt"),
+        },
+        false,
+    );
+    assert_eq!(app.tabs.len(), 4);
+    assert_eq!(app.active, 0);
+    assert!(matches!(app.tabs[3].kind, Tab::DeferredFileDiff(_)));
+    // Close tabs 1 and 2, then close active tab 0 -> active shifts to deferred tab `c.txt` and materializes it.
+    app.force_close_tab(&ctx, 2);
+    app.force_close_tab(&ctx, 1);
+    assert_eq!(app.tabs.len(), 2);
+    assert!(matches!(app.tabs[1].kind, Tab::DeferredFileDiff(_)));
+    app.force_close_tab(&ctx, 0);
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.active, 0);
+    assert!(
+        matches!(app.tabs[0].kind, Tab::FileDiff(_)),
+        "closing active tab onto a deferred tab must materialize the newly active tab"
+    );
+}
+
+#[test]
+fn git_deferred_background_tabs_evaluate_worktree_lazily_and_honor_alt_select_and_settings() {
+    use eframe::App as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_root = dir.path().to_path_buf();
+    let file_rel = PathBuf::from("lazy.txt");
+    let file_abs = repo_root.join(&file_rel);
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+
+    let run_eframe = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        app.raw_input_hook(ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| app.update_ui(ctx));
+    };
+
+    // Open a Git background tab for a file that does NOT exist in the worktree yet.
+    let entry = GitEntry {
+        repo_root: repo_root.clone(),
+        tree_path: file_rel.clone(),
+        rel_path: file_rel.clone(),
+        orig_path: None,
+        status_code: "M".into(),
+        similarity: None,
+        kind: GitStatusKind::Modified,
+        left_present: false,
+        right_present: true,
+        right_is_symlink: false,
+    };
+    app.open_git_action_with_activation(
+        &ctx,
+        GitOpenAction {
+            left: GitSide::Tree {
+                rev: "HEAD".into(),
+                label: "HEAD".into(),
+            },
+            right: GitSide::Worktree,
+            entry,
+        },
+        false,
+    );
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active, 0);
+    assert!(matches!(app.tabs[1].kind, Tab::DeferredFileDiff(_)));
+
+    // Create the worktree file AFTER the background tab was opened, and change a
+    // FileDiff setting before activating the tab via Alt+2.
+    std::fs::write(&file_abs, "created before first activation\n").unwrap();
+    app.settings.file_diff.ignore_whitespace = crate::diff_engine::WhitespaceMode::All;
+
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Num2, Modifiers::ALT)],
+    );
+    assert_eq!(app.active, 1);
+    assert!(matches!(app.tabs[1].kind, Tab::FileDiff(_)));
+
+    let mut loaded = false;
+    for _ in 0..80 {
+        run_eframe(&ctx, &mut app, vec![]);
+        if let Tab::FileDiff(file_tab) = &app.tabs[1].kind {
+            if !file_tab.is_loading() {
+                loaded = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(loaded, "materialized Git tab should finish loading");
+    if let Tab::FileDiff(file_tab) = &app.tabs[1].kind {
+        assert_eq!(
+            file_tab.pane_text_for_test(1).as_deref(),
+            Some("created before first activation\n"),
+            "deferred Git background tab must check worktree existence lazily on activation"
+        );
+        assert_eq!(
+            file_tab.whitespace_mode_for_test(),
+            crate::diff_engine::WhitespaceMode::All,
+            "deferred tab must pick up settings changed prior to first activation"
+        );
+    }
+}

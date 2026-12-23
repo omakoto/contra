@@ -2010,6 +2010,16 @@ impl FileDiffTab {
             .map(EditorPane::last_rendered_syntax_highlight)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pane_text_for_test(&self, idx: usize) -> Option<String> {
+        self.panes.get(idx).map(|p| p.buf.rope().to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn whitespace_mode_for_test(&self) -> WhitespaceMode {
+        self.options.whitespace_mode
+    }
+
     pub fn is_ui_toolbar_open(&self) -> bool {
         self.ui_toolbar_open
     }
