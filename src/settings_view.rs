@@ -351,6 +351,35 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             },
         ],
     },
+    ShortcutSection {
+        title: "Android Repo Workspace",
+        entries: &[
+            ShortcutEntry {
+                keys: "Up / Down / PageUp / PageDown / Home / End",
+                action: "Navigate Git projects",
+            },
+            ShortcutEntry {
+                keys: "Enter",
+                action: "Open Git commit log for selected project in a new tab",
+            },
+            ShortcutEntry {
+                keys: "Shift+Enter",
+                action: "Open Git commit log for selected project in a background tab",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+F",
+                action: "Focus project filter box",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+R / F5",
+                action: "Rescan Android repo projects",
+            },
+            ShortcutEntry {
+                keys: "Escape",
+                action: "Cancel running scan, clear status message, or clear filter",
+            },
+        ],
+    },
 ];
 
 struct FontSlotSpec {

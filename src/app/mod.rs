@@ -13,7 +13,8 @@ use crate::filters::{
 };
 use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState, StartupFontEvent};
 use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
-use crate::git_vcs::spawn_deferred_git_diff_scan;
+use crate::git_vcs::{spawn_deferred_git_diff_scan, GitDiffRequest};
+use crate::repo_view::{RepoTopOpenAction, RepoTopTab};
 use crate::settings::{
     sanitize_ui_zoom, DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings,
     DEFAULT_UI_ZOOM, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
@@ -61,6 +62,11 @@ struct DeferredFileDiff {
     source: DeferredFileSource,
 }
 
+struct DeferredGitLog {
+    title: String,
+    repo_root: PathBuf,
+}
+
 enum Tab {
     Launcher(LauncherState),
     FileDiff(Box<FileDiffTab>),
@@ -68,6 +74,8 @@ enum Tab {
     DirDiff(Box<DirDiffTab>),
     GitVcs(Box<GitVcsTab>),
     GitLog(Box<GitLogTab>),
+    DeferredGitLog(DeferredGitLog),
+    RepoTop(Box<RepoTopTab>),
 }
 
 impl Tab {
@@ -79,6 +87,8 @@ impl Tab {
             Self::DirDiff(tab) => tab.title().to_owned(),
             Self::GitVcs(tab) => tab.title().to_owned(),
             Self::GitLog(tab) => tab.title().to_owned(),
+            Self::DeferredGitLog(tab) => tab.title.clone(),
+            Self::RepoTop(tab) => tab.title().to_owned(),
         }
     }
 
@@ -559,33 +569,40 @@ impl ContraApp {
         }
     }
 
-    /// Converts a deferred background `FileDiff` tab into a live `FileDiffTab`
-    /// the first time it becomes active, deferring all file/metadata I/O, diff
-    /// worker thread creation, and syntax highlighting until activation.
+    /// Converts a deferred background tab (`FileDiff` or `GitLog`) into its live
+    /// tab the first time it becomes active, deferring all file/Git I/O and worker
+    /// thread creation until activation.
     fn materialize_active_tab(&mut self, ctx: &egui::Context) {
         let is_deferred = matches!(
             self.tabs.get(self.active).map(|e| &e.kind),
-            Some(Tab::DeferredFileDiff(_))
+            Some(Tab::DeferredFileDiff(_) | Tab::DeferredGitLog(_))
         );
         if !is_deferred {
             return;
         }
         let id = self.tabs[self.active].id;
-        let deferred = match std::mem::replace(
+        let prev = std::mem::replace(
             &mut self.tabs[self.active].kind,
             Tab::Launcher(LauncherState::default()),
-        ) {
-            Tab::DeferredFileDiff(deferred) => deferred,
+        );
+        self.tabs[self.active].kind = match prev {
+            Tab::DeferredFileDiff(deferred) => {
+                let specs = match deferred.source {
+                    DeferredFileSource::Dir(action) => dir_action_pane_specs(&action),
+                    DeferredFileSource::Git(action) => {
+                        git_entry_specs(&action.left, &action.right, &action.entry)
+                    }
+                };
+                let tab = self.new_file_diff_tab(ctx, id, deferred.title, specs);
+                Tab::FileDiff(Box::new(tab))
+            }
+            Tab::DeferredGitLog(deferred) => {
+                let tab = GitLogTab::new(ctx, id, deferred.repo_root, None)
+                    .with_custom_title(deferred.title);
+                Tab::GitLog(Box::new(tab))
+            }
             _ => unreachable!(),
         };
-        let specs = match deferred.source {
-            DeferredFileSource::Dir(action) => dir_action_pane_specs(&action),
-            DeferredFileSource::Git(action) => {
-                git_entry_specs(&action.left, &action.right, &action.entry)
-            }
-        };
-        let tab = self.new_file_diff_tab(ctx, id, deferred.title, specs);
-        self.tabs[self.active].kind = Tab::FileDiff(Box::new(tab));
         ctx.request_repaint();
     }
 
@@ -626,7 +643,10 @@ impl ContraApp {
             Tab::DirDiff(dir_tab) => dir_tab.has_modal_open(),
             Tab::GitVcs(vcs_tab) => vcs_tab.has_modal_open(),
             Tab::GitLog(log_tab) => log_tab.has_modal_open(),
-            Tab::Launcher(_) | Tab::DeferredFileDiff(_) => false,
+            Tab::Launcher(_)
+            | Tab::DeferredFileDiff(_)
+            | Tab::DeferredGitLog(_)
+            | Tab::RepoTop(_) => false,
         });
         self.pending_close_id.is_some() || self.pending_quit || tab_modal
     }
@@ -704,6 +724,13 @@ impl ContraApp {
                 let tab = GitLogTab::new_with_stream(id, repo_root, subdir, handle);
                 self.push_tab(id, Tab::GitLog(Box::new(tab)), window_title, true);
             }
+            (
+                _,
+                PrefetchedTargetWork::RepoTop { repo_top, handle },
+            ) => {
+                let tab = RepoTopTab::new_with_scan(id, repo_top, handle);
+                self.push_tab(id, Tab::RepoTop(Box::new(tab)), window_title, true);
+            }
             (LaunchTarget::Empty, _) => {
                 self.push_tab(id, Tab::Launcher(LauncherState::default()), window_title, true)
             }
@@ -733,6 +760,10 @@ impl ContraApp {
             (LaunchTarget::GitLog { repo_root, subdir }, _) => {
                 let tab = GitLogTab::new(ctx, id, repo_root, subdir);
                 self.push_tab(id, Tab::GitLog(Box::new(tab)), window_title, true);
+            }
+            (LaunchTarget::RepoTop { repo_top }, _) => {
+                let tab = RepoTopTab::new(ctx, id, repo_top);
+                self.push_tab(id, Tab::RepoTop(Box::new(tab)), window_title, true);
             }
             #[cfg(test)]
             (LaunchTarget::GitDiff(request), _) => {
@@ -852,6 +883,46 @@ impl ContraApp {
         let window_title = window_title_for_dir(&action.request.repo_root);
         let tab = GitVcsTab::new(ctx, id, action.request, &self.settings.git_vcs);
         self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+    }
+
+    fn open_repo_top_action(&mut self, ctx: &egui::Context, action: RepoTopOpenAction) {
+        match action {
+            RepoTopOpenAction::GitLog {
+                rel_path,
+                repo_root,
+                background,
+            } => {
+                let id = self.alloc_id();
+                let window_title = window_title_for_dir(&repo_root);
+                let title = format!("log: {}", rel_path.display());
+                let kind = if background {
+                    Tab::DeferredGitLog(DeferredGitLog { title, repo_root })
+                } else {
+                    let tab = GitLogTab::new(ctx, id, repo_root, None).with_custom_title(title);
+                    Tab::GitLog(Box::new(tab))
+                };
+                self.push_tab_with_activation(id, kind, window_title, true, !background);
+                if background {
+                    ctx.request_repaint();
+                }
+            }
+            RepoTopOpenAction::LocalDiff {
+                rel_path,
+                repo_root,
+            } => {
+                let id = self.alloc_id();
+                let window_title = window_title_for_dir(&repo_root);
+                let title = format!("git: {}", rel_path.display());
+                let tab = GitVcsTab::new(
+                    ctx,
+                    id,
+                    GitDiffRequest::status(repo_root),
+                    &self.settings.git_vcs,
+                )
+                .with_custom_title(title);
+                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+            }
+        }
     }
 
     fn sync_external_amend_files(&mut self) {
@@ -1471,7 +1542,7 @@ impl ContraApp {
             return;
         };
         match &mut entry.kind {
-            Tab::Launcher(_) | Tab::DeferredFileDiff(_) => {}
+            Tab::Launcher(_) | Tab::DeferredFileDiff(_) | Tab::DeferredGitLog(_) => {}
             Tab::FileDiff(file_tab) => {
                 file_tab.show_loading_chrome(ui, &self.settings.diff_pane_splits, palette);
             }
@@ -1485,6 +1556,9 @@ impl ContraApp {
             }
             Tab::GitLog(log_tab) => {
                 log_tab.show_loading_chrome(ui, palette, self.settings.git_log_preview_height);
+            }
+            Tab::RepoTop(repo_tab) => {
+                repo_tab.show_loading_chrome(ui, palette, self.settings.git_log_preview_height);
             }
         }
     }
@@ -1797,6 +1871,7 @@ impl ContraApp {
         let mut dir_action = None;
         let mut git_action = None;
         let mut git_log_action = None;
+        let mut repo_top_action = None;
         let mut launched = None;
 
         // Defer syntect highlighting on Frame 0 so the initial top-level window
@@ -1822,7 +1897,7 @@ impl ContraApp {
                         Tab::Launcher(state) => {
                             launched = show_launcher(ui, state, tab_shortcuts_enabled)
                         }
-                        Tab::DeferredFileDiff(_) => {}
+                        Tab::DeferredFileDiff(_) | Tab::DeferredGitLog(_) => {}
                         Tab::FileDiff(file_tab) => {
                             let mut appearance = DiffAppearance {
                                 theme: &mut self.settings.theme,
@@ -1887,6 +1962,16 @@ impl ContraApp {
                             if log_tab.take_repo_changed() {
                                 entry.window_title = window_title_for_dir(log_tab.repo_root());
                             }
+                        }
+                        Tab::RepoTop(repo_tab) => {
+                            repo_top_action = repo_tab.show(
+                                ui,
+                                &palette,
+                                self.settings.tree_font_size,
+                                self.font_generation,
+                                &mut self.settings.git_log_preview_height,
+                                tab_shortcuts_enabled,
+                            );
                         }
                     }
                 }
@@ -2033,6 +2118,9 @@ impl ContraApp {
             if let Some(action) = git_log_action {
                 self.open_git_log_diff(ctx, action);
             }
+            if let Some(action) = repo_top_action {
+                self.open_repo_top_action(ctx, action);
+            }
         }
 
         if self.pending_close_id.is_none() && !self.pending_quit {
@@ -2059,7 +2147,10 @@ impl ContraApp {
                             entry.window_title = window_title_for_dir(log_tab.repo_root());
                         }
                     }
-                    Tab::Launcher(_) | Tab::DeferredFileDiff(_) => {}
+                    Tab::Launcher(_)
+                    | Tab::DeferredFileDiff(_)
+                    | Tab::DeferredGitLog(_)
+                    | Tab::RepoTop(_) => {}
                 }
             }
         }

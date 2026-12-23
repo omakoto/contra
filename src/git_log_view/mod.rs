@@ -27,7 +27,8 @@ mod modals;
 #[cfg(test)]
 mod tests;
 
-use ansi::{cached_preview_galley, paint_log_row, PreviewGalleyCache, RowPaintState};
+pub(crate) use ansi::{cached_preview_galley, PreviewGalleyCache};
+use ansi::{paint_log_row, RowPaintState};
 pub use modals::AmendEditorConfig;
 use modals::{
     AmendModalState, InjectModalState, MutationModalState, MutationStatus, SubmodulePickerState,
@@ -186,6 +187,11 @@ impl GitLogTab {
 
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    pub fn with_custom_title(mut self, title: String) -> Self {
+        self.title = title;
+        self
     }
 
     pub fn repo_root(&self) -> &Path {

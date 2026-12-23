@@ -23,11 +23,11 @@ pub use actions::{delete_worktree_entries, revert_entries};
 pub(crate) use cli::git_diff_arg_consumes_next;
 use cli::validate_git_diff_args;
 pub use cli::{GitDiffCliSpec, GitDiffMode, GitDiffRequest, GitSide};
-pub(crate) use lfs::configure_isolated_process_group;
-use lfs::{
-    finish_stderr, spawn_stderr_collector, trim_trailing_newlines, wait_cancellable_child,
+pub(crate) use lfs::{
+    configure_isolated_process_group, finish_stderr, spawn_stderr_collector,
     SUBPROCESS_STDERR_CAP, SUBPROCESS_STDERR_DRAIN_WAIT,
 };
+use lfs::{trim_trailing_newlines, wait_cancellable_child};
 pub use lfs::{
     fetch_local_lfs_object, find_local_lfs_object, format_byte_size, parse_lfs_pointer,
     LfsCancelToken, LfsFetchError, LfsPointer, MAX_LFS_POINTER_BYTES,
@@ -66,7 +66,7 @@ pub fn git_blob_spec(prefix: &str, rel_path: &Path) -> OsString {
     }
 }
 
-pub(super) fn bytes_to_path_buf(bytes: &[u8]) -> PathBuf {
+pub(crate) fn bytes_to_path_buf(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -78,12 +78,11 @@ pub(super) fn bytes_to_path_buf(bytes: &[u8]) -> PathBuf {
     }
 }
 
-/// Creates a `git` command pinned to the C locale and isolated from inherited
-/// repo-pinning variables (`GIT_DIR`, `GIT_WORK_TREE`, etc.) so `-C <dir>`
-/// always targets the intended repository even when launched from hooks or aliases.
-pub(crate) fn git_command(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    crate::clear_inherited_gl_fallback(&mut cmd);
+/// Isolates a subprocess (`git` or tools like `repo` that invoke `git`) from
+/// inherited repo-pinning variables (`GIT_DIR`, `GIT_WORK_TREE`, etc.), locale
+/// overrides, and forced software GL fallback.
+pub(crate) fn sanitize_git_env(cmd: &mut Command) {
+    crate::clear_inherited_gl_fallback(cmd);
     cmd.env("LC_ALL", "C")
         .env_remove("LANGUAGE")
         .env_remove("GIT_DIR")
@@ -93,9 +92,16 @@ pub(crate) fn git_command(dir: &Path) -> Command {
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_PREFIX")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(dir);
+        .env("GIT_OPTIONAL_LOCKS", "0");
+}
+
+/// Creates a `git` command pinned to the C locale and isolated from inherited
+/// repo-pinning variables (`GIT_DIR`, `GIT_WORK_TREE`, etc.) so `-C <dir>`
+/// always targets the intended repository even when launched from hooks or aliases.
+pub(crate) fn git_command(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    sanitize_git_env(&mut cmd);
+    cmd.arg("-C").arg(dir);
     cmd
 }
 
@@ -239,7 +245,7 @@ fn strip_windows_verbatim_str(raw: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+pub(crate) fn normalize_canonical_path(path: PathBuf) -> PathBuf {
     path.to_str()
         .and_then(strip_windows_verbatim_str)
         .map(PathBuf::from)
@@ -247,7 +253,7 @@ fn normalize_canonical_path(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+pub(crate) fn normalize_canonical_path(path: PathBuf) -> PathBuf {
     path
 }
 
@@ -470,7 +476,7 @@ pub fn spawn_deferred_git_diff_scan(
     GitScanHandle { rx, cancel }
 }
 
-fn run_cancellable_output(
+pub(crate) fn run_cancellable_output(
     cmd: &mut Command,
     cancel: &LfsCancelToken,
 ) -> io::Result<Option<std::process::Output>> {

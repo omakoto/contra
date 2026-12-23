@@ -4422,3 +4422,125 @@ fn git_deferred_background_tabs_evaluate_worktree_lazily_and_honor_alt_select_an
         );
     }
 }
+
+#[test]
+fn repo_top_tab_opens_git_log_foreground_and_deferred_background_tabs() {
+    use crate::repo_top::{RepoProjectStatus, RepoScanEvent, RepoScanHandle};
+    use eframe::App as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_top = tmp.path().join("android_ws");
+    let proj_dir = repo_top.join("frameworks/base");
+    std::fs::create_dir_all(repo_top.join(".repo")).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    // Verify window title formatting for LaunchTarget::RepoTop.
+    let target = LaunchTarget::RepoTop {
+        repo_top: repo_top.clone(),
+    };
+    assert_eq!(
+        target.window_title_with_env(None, Some(tmp.path())),
+        "contra [~/android_ws]"
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(RepoScanEvent::ProjectsListed {
+        paths: vec![PathBuf::from("frameworks/base")],
+    })
+    .unwrap();
+    tx.send(RepoScanEvent::Batch {
+        updates: vec![(
+            0,
+            RepoProjectStatus {
+                rel_path: PathBuf::from("frameworks/base"),
+                abs_path: proj_dir.clone(),
+                branch: Some("main".into()),
+                dirty_files: 1,
+                head_not_remote: false,
+                local_commits: 0,
+                error: None,
+                scanned: true,
+            },
+        )],
+    })
+    .unwrap();
+    tx.send(RepoScanEvent::Finished { elapsed_ms: 12.0 }).unwrap();
+
+    let ctx = egui::Context::default();
+    let prefetch = StartupPrefetch {
+        notifier: crate::RepaintNotifier::new(),
+        dpi: crate::dpi::PrefetchedScale::default(),
+        fonts: None,
+        work: PrefetchedTargetWork::RepoTop {
+            repo_top: repo_top.clone(),
+            handle: RepoScanHandle::from_rx(rx),
+        },
+    };
+    let mut app = ContraApp::new_with_prefetch(
+        &ctx,
+        target,
+        test_loaded_settings(),
+        1.0,
+        prefetch,
+    );
+
+    let run_eframe = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        app.raw_input_hook(ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| app.update_ui(ctx));
+    };
+
+    // Initial frame polls scan events and selects `frameworks/base`.
+    run_eframe(&ctx, &mut app, vec![]);
+    assert_eq!(app.tabs.len(), 1);
+    assert!(matches!(app.tabs[0].kind, Tab::RepoTop(_)));
+    assert_eq!(app.tabs[0].kind.title(), "repo: android_ws");
+
+    // Shift+Enter opens GitLog in the background (deferred) while staying on RepoTopTab.
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Enter, Modifiers::SHIFT)],
+    );
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active, 0);
+    assert!(matches!(app.tabs[0].kind, Tab::RepoTop(_)));
+    assert!(matches!(app.tabs[1].kind, Tab::DeferredGitLog(_)));
+    assert_eq!(app.tabs[1].kind.title(), "log: frameworks/base");
+
+    // Enter opens GitLog in the foreground in a new tab while keeping RepoTopTab open.
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Enter, Modifiers::NONE)],
+    );
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.active, 2);
+    assert!(matches!(app.tabs[0].kind, Tab::RepoTop(_)));
+    assert!(matches!(app.tabs[1].kind, Tab::DeferredGitLog(_)));
+    assert!(matches!(app.tabs[2].kind, Tab::GitLog(_)));
+    assert_eq!(app.tabs[2].kind.title(), "log: frameworks/base");
+
+    // Switching to tab 1 via Alt+2 materializes the deferred GitLog tab.
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Num2, Modifiers::ALT)],
+    );
+    assert_eq!(app.active, 1);
+    match &app.tabs[1].kind {
+        Tab::GitLog(log_tab) => {
+            assert_eq!(log_tab.repo_root(), proj_dir.as_path());
+            assert_eq!(log_tab.title(), "log: frameworks/base");
+        }
+        _ => panic!("expected DeferredGitLog to materialize into GitLogTab"),
+    }
+}

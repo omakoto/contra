@@ -153,6 +153,11 @@ impl GitVcsTab {
         &self.title
     }
 
+    pub fn with_custom_title(mut self, title: String) -> Self {
+        self.title = title;
+        self
+    }
+
     pub fn repo_root(&self) -> &std::path::Path {
         &self.request.repo_root
     }

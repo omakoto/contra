@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use super::{bytes_to_path_buf, git_command};
 
 const CANCEL_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
-pub(super) const SUBPROCESS_STDERR_CAP: usize = 64 * 1024;
-pub(super) const SUBPROCESS_STDERR_DRAIN_WAIT: Duration = Duration::from_millis(250);
+pub(crate) const SUBPROCESS_STDERR_CAP: usize = 64 * 1024;
+pub(crate) const SUBPROCESS_STDERR_DRAIN_WAIT: Duration = Duration::from_millis(250);
 
 /// Waits for a registered child process while keeping cancellation atomic with
 /// `active_pids` cleanup so PIDs are never killed after being reaped.
@@ -699,12 +699,12 @@ fn append_tail_capped(kept: &mut Vec<u8>, data: &[u8], cap: usize) {
     }
 }
 
-pub(super) struct SharedStderr {
+pub(crate) struct SharedStderr {
     buf: Arc<Mutex<Vec<u8>>>,
     done_rx: Receiver<()>,
 }
 
-pub(super) fn spawn_stderr_collector(
+pub(crate) fn spawn_stderr_collector(
     mut stream: impl Read + Send + 'static,
     cap: usize,
 ) -> Option<SharedStderr> {
@@ -735,7 +735,7 @@ pub(super) fn spawn_stderr_collector(
     })
 }
 
-pub(super) fn finish_stderr(collector: Option<SharedStderr>, cap: usize, wait_limit: Duration) -> Vec<u8> {
+pub(crate) fn finish_stderr(collector: Option<SharedStderr>, cap: usize, wait_limit: Duration) -> Vec<u8> {
     let Some(collector) = collector else {
         return Vec::new();
     };

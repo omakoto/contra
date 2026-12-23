@@ -34,9 +34,9 @@ fn row_widget_id(ui: &Ui, row: &GitLogRow) -> egui::Id {
 }
 
 type PreviewGalleyKey = (u64, u64, ThemeId, u32, u32, u32, u32);
-pub(super) type PreviewGalleyCache = Option<(PreviewGalleyKey, Arc<Galley>)>;
+pub(crate) type PreviewGalleyCache = Option<(PreviewGalleyKey, Arc<Galley>)>;
 
-pub(super) fn cached_preview_galley(
+pub(crate) fn cached_preview_galley(
     ui: &Ui,
     cache: &mut PreviewGalleyCache,
     generation: u64,

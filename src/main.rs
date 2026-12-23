@@ -15,6 +15,8 @@ mod git_log_view;
 mod git_vcs;
 mod icon;
 mod move_detect;
+mod repo_top;
+mod repo_view;
 mod self_update;
 mod settings;
 mod settings_view;
@@ -389,6 +391,15 @@ struct Cli {
     #[arg(short = 'C', long = "repo", value_name = "DIR")]
     repo: Option<PathBuf>,
 
+    /// Open an Android `repo` workspace overview (defaults to the current working directory).
+    #[arg(
+        long = "repo-top",
+        value_name = "DIR",
+        num_args = 0..=1,
+        default_missing_value = "."
+    )]
+    repo_top: Option<PathBuf>,
+
     /// Stay attached to the terminal until the window closes (default detaches after startup).
     #[arg(long = "wait")]
     wait: bool,
@@ -508,6 +519,9 @@ fn parse_git_diff_cli_args(args: &[OsString]) -> Result<ParsedGitDiffCli, String
         }
         if arg == "--update" {
             return Err("--update cannot be used with --git-diff.".into());
+        }
+        if arg == "--repo-top" || strip_os_prefix(arg, "--repo-top=").is_some() {
+            return Err("--repo-top cannot be used with --git-diff.".into());
         }
         if arg == "--git-diff" {
             saw_git_diff = true;
@@ -929,6 +943,21 @@ fn parse_cli(raw_args: &[OsString], is_detached_child: bool) -> CliOutcome {
             return CliOutcome::Error {
                 code: 2,
                 message: "--include-untracked, --all-submodules, --no-rename-detection, and -C/--repo require --git-diff.".into(),
+            };
+        }
+        if let Some(dir) = cli.repo_top {
+            if !cli.paths.is_empty() || !cli.labels.is_empty() || cli.output.is_some() {
+                return CliOutcome::Error {
+                    code: 2,
+                    message: "--repo-top cannot be combined with positional paths, -L/--label, or -o/--output.".into(),
+                };
+            }
+            return match repo_top::find_android_repo_top(&dir) {
+                Ok(repo_top) => CliOutcome::Launch {
+                    target: LaunchTarget::RepoTop { repo_top },
+                    wait: cli.wait,
+                },
+                Err(message) => CliOutcome::Error { code: 2, message },
             };
         }
         match LaunchTarget::from_cli(cli.paths, cli.labels, cli.output) {
@@ -1844,6 +1873,189 @@ mod tests {
         assert_eq!(
             pathspec_update.spec.raw_diff_args,
             vec![OsString::from("--"), OsString::from("--update")]
+        );
+    }
+
+    #[test]
+    fn cli_repo_top_flag_parses_resolves_and_validates_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("android_tree");
+        let subdir = ws.join("frameworks/base");
+        std::fs::create_dir_all(ws.join(".repo")).unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+        let expected_top = ws.canonicalize().unwrap();
+
+        // Bare `--repo-top` defaults DIR to `.`, including alongside `--wait`.
+        let bare = Cli::try_parse_from(["contra", "--repo-top"]).unwrap();
+        assert_eq!(bare.repo_top, Some(PathBuf::from(".")));
+        assert!(!bare.wait);
+        let bare_wait = Cli::try_parse_from(["contra", "--repo-top", "--wait"]).unwrap();
+        assert_eq!(bare_wait.repo_top, Some(PathBuf::from(".")));
+        assert!(bare_wait.wait);
+
+        // `--repo-top <DIR>` and `--repo-top=<SUBDIR>` both resolve the enclosing `.repo` root.
+        let root_args: Vec<OsString> = vec![
+            "contra".into(),
+            "--repo-top".into(),
+            ws.as_os_str().to_os_string(),
+        ];
+        match parse_cli(&root_args, false) {
+            CliOutcome::Launch {
+                target: LaunchTarget::RepoTop { repo_top },
+                wait,
+            } => {
+                assert_eq!(repo_top, expected_top);
+                assert!(!wait);
+            }
+            _ => panic!("expected LaunchTarget::RepoTop"),
+        }
+
+        let mut eq_arg = OsString::from("--repo-top=");
+        eq_arg.push(subdir.as_os_str());
+        let sub_args: Vec<OsString> = vec!["contra".into(), eq_arg, "--wait".into()];
+        match parse_cli(&sub_args, false) {
+            CliOutcome::Launch {
+                target: LaunchTarget::RepoTop { repo_top },
+                wait,
+            } => {
+                assert_eq!(repo_top, expected_top);
+                assert!(wait);
+            }
+            _ => panic!("expected LaunchTarget::RepoTop with --wait"),
+        }
+
+        // Non-repo directory fails synchronously with exit code 2.
+        let plain = tmp.path().join("not_a_repo");
+        std::fs::create_dir_all(&plain).unwrap();
+        let plain_args: Vec<OsString> = vec![
+            "contra".into(),
+            "--repo-top".into(),
+            plain.as_os_str().to_os_string(),
+        ];
+        assert!(matches!(
+            parse_cli(&plain_args, false),
+            CliOutcome::Error { code: 2, .. }
+        ));
+
+        // Empty `--repo-top` values fail at clap parse time with exit code 2.
+        for empty_val in [
+            vec![OsString::from("contra"), OsString::from("--repo-top=")],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--repo-top"),
+                OsString::from(""),
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&empty_val).is_err(),
+                "expected clap error for {empty_val:?}"
+            );
+            assert!(
+                matches!(parse_cli(&empty_val, true), CliOutcome::Error { code: 2, .. }),
+                "expected detached error for {empty_val:?}"
+            );
+        }
+
+        // Rejects conflicting paths, `-L`, `-o`, `--include-untracked`, and `--git-diff`.
+        for conflicting in [
+            vec![
+                OsString::from("contra"),
+                OsString::from("foo"),
+                OsString::from("--repo-top"),
+                ws.as_os_str().to_os_string(),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--repo-top"),
+                ws.as_os_str().to_os_string(),
+                OsString::from("-C"),
+                ws.as_os_str().to_os_string(),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--repo-top"),
+                ws.as_os_str().to_os_string(),
+                OsString::from("extra"),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--repo-top"),
+                ws.as_os_str().to_os_string(),
+                OsString::from("-L"),
+                OsString::from("lbl"),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--repo-top"),
+                ws.as_os_str().to_os_string(),
+                OsString::from("-o"),
+                OsString::from("out.txt"),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--repo-top"),
+                ws.as_os_str().to_os_string(),
+                OsString::from("--include-untracked"),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--repo-top"),
+                ws.as_os_str().to_os_string(),
+                OsString::from("--git-diff"),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--git-diff"),
+                OsString::from("--repo-top"),
+            ],
+        ] {
+            assert!(
+                matches!(parse_cli(&conflicting, false), CliOutcome::Error { code: 2, .. }),
+                "expected error for {conflicting:?}"
+            );
+        }
+
+        // `--update` conflicts with `--repo-top`.
+        assert!(Cli::try_parse_from(["contra", "--update", "--repo-top"]).is_err());
+
+        // `--repo-top` still passes through in `--git-diff` as a pickaxe value or after `--`.
+        let git_repo = tmp.path().join("git_repo");
+        std::fs::create_dir_all(&git_repo).unwrap();
+        let st = Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(&git_repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let pickaxe = parse_git_diff_cli_args(&[
+            "contra".into(),
+            "-C".into(),
+            git_repo.as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "-S".into(),
+            "--repo-top".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            pickaxe.spec.raw_diff_args,
+            vec![OsString::from("-S"), OsString::from("--repo-top")]
+        );
+
+        let pathspec = parse_git_diff_cli_args(&[
+            "contra".into(),
+            "-C".into(),
+            git_repo.as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "--".into(),
+            "--repo-top".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            pathspec.spec.raw_diff_args,
+            vec![OsString::from("--"), OsString::from("--repo-top")]
         );
     }
 }

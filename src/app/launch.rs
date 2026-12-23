@@ -15,6 +15,7 @@ use crate::git_vcs::{
 #[cfg(test)]
 use crate::git_vcs::spawn_git_scan_with_notifier;
 use crate::normalize_path;
+use crate::repo_top::{spawn_repo_scan, RepoScanHandle};
 use crate::settings::Settings;
 
 use super::BASE_WINDOW_TITLE;
@@ -34,6 +35,9 @@ pub enum LaunchTarget {
     GitLog {
         repo_root: PathBuf,
         subdir: Option<PathBuf>,
+    },
+    RepoTop {
+        repo_top: PathBuf,
     },
     #[cfg(test)]
     GitDiff(GitDiffRequest),
@@ -78,6 +82,10 @@ pub(super) enum PrefetchedTargetWork {
         repo_root: PathBuf,
         subdir: Option<PathBuf>,
         handle: GitLogStreamHandle,
+    },
+    RepoTop {
+        repo_top: PathBuf,
+        handle: RepoScanHandle,
     },
 }
 
@@ -160,6 +168,13 @@ impl StartupPrefetch {
                 PrefetchedTargetWork::GitLog {
                     repo_root: repo_root.clone(),
                     subdir: subdir.clone(),
+                    handle,
+                }
+            }
+            LaunchTarget::RepoTop { repo_top } => {
+                let handle = spawn_repo_scan(notifier.clone(), repo_top.clone());
+                PrefetchedTargetWork::RepoTop {
+                    repo_top: repo_top.clone(),
                     handle,
                 }
             }
@@ -371,7 +386,8 @@ impl LaunchTarget {
             }
             | Self::GitFile {
                 repo_root: root, ..
-            } => Some(normalize_path(root, cwd)),
+            }
+            | Self::RepoTop { repo_top: root } => Some(normalize_path(root, cwd)),
             #[cfg(test)]
             Self::GitDiff(req) => Some(normalize_path(&req.repo_root, cwd)),
             Self::GitDiffDeferred(spec) => Some(normalize_path(&spec.initial_repo_root(), cwd)),
