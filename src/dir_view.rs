@@ -22,7 +22,8 @@ use crate::fonts::{tree_arrow_width, tree_font_metrics, TreeFontMetrics};
 use crate::settings::DirDiffSettings;
 use crate::theme::Palette;
 use crate::tree_list::{
-    pointer_click_modifiers, show_modal_path_preview, TreeListState, TreeOpenBatch, TreeRowClick,
+    format_file_count_label, pointer_click_modifiers, show_modal_path_preview, TreeListState,
+    TreeOpenBatch, TreeRowClick,
 };
 
 pub struct DirOpenAction {
@@ -514,23 +515,30 @@ impl DirDiffTab {
         if row_indices.is_empty() {
             return;
         }
-        let mut targets = Vec::new();
+        let mut row_targets: Vec<Vec<PathBuf>> = Vec::new();
+        let mut missing_rows = 0usize;
         for &row_idx in row_indices {
             let Some(row) = self.flat_rows.get(row_idx) else {
                 continue;
             };
+            let mut paths = Vec::new();
             if let Ok(lp) = checked_child_path(&self.left_root, &row.rel_path) {
                 if lp.exists() {
-                    targets.push(lp);
+                    paths.push(lp);
                 }
             }
             if let Ok(rp) = checked_child_path(&self.right_root, &row.rel_path) {
                 if rp.exists() {
-                    targets.push(rp);
+                    paths.push(rp);
                 }
             }
+            if paths.is_empty() {
+                missing_rows += 1;
+            } else {
+                row_targets.push(paths);
+            }
         }
-        if targets.is_empty() {
+        if row_targets.is_empty() {
             self.status_message = Some(if row_indices.len() > 1 {
                 "None of the selected files exist on disk (or they are dangling symlinks).".into()
             } else {
@@ -538,12 +546,22 @@ impl DirDiffTab {
             });
             return;
         }
-        let mut opened = 0usize;
+        let mut opened_sides = 0usize;
+        let mut opened_files = 0usize;
         let mut errors = Vec::new();
-        for path in targets {
-            match external_editor.open_file(&path, 1) {
-                Ok(()) => opened += 1,
-                Err(err) => errors.push(err),
+        for paths in row_targets {
+            let mut row_opened = false;
+            for path in paths {
+                match external_editor.open_file(&path, 1) {
+                    Ok(()) => {
+                        opened_sides += 1;
+                        row_opened = true;
+                    }
+                    Err(err) => errors.push(err),
+                }
+            }
+            if row_opened {
+                opened_files += 1;
             }
         }
         if !errors.is_empty() {
@@ -551,14 +569,17 @@ impl DirDiffTab {
         } else if row_indices.len() == 1 {
             if let Some(row) = self.flat_rows.get(row_indices[0]) {
                 self.status_message = Some(format!(
-                    "Opened {} ({opened} side(s)) in external editor.",
+                    "Opened {} ({opened_sides} side(s)) in external editor.",
                     row.rel_path.display()
                 ));
             }
+        } else if missing_rows > 0 {
+            self.status_message = Some(format!(
+                "Opened {opened_files} file(s) ({opened_sides} side(s)) in external editor (skipped {missing_rows} missing from disk)."
+            ));
         } else {
             self.status_message = Some(format!(
-                "Opened {} file(s) ({opened} side(s)) in external editor.",
-                row_indices.len()
+                "Opened {opened_files} file(s) ({opened_sides} side(s)) in external editor."
             ));
         }
     }
@@ -1233,6 +1254,7 @@ impl DirDiffTab {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut drew_right = false;
                 if self.action_rx.is_none() && self.scan.is_none() {
                     let prefix = if self.cancelled { "Cancelled: " } else { "" };
                     let err_part = if self.counts.errors > 0 {
@@ -1249,9 +1271,22 @@ impl DirDiffTab {
                         self.elapsed_ms
                     );
                     ui.label(RichText::new(summary).color(palette.muted));
+                    drew_right = true;
+                }
+                if self.list.has_multi_selection() {
+                    if drew_right {
+                        ui.separator();
+                    }
+                    ui.label(
+                        RichText::new(format!("{} selected", self.list.selected_files().len()))
+                            .color(palette.muted),
+                    );
+                    drew_right = true;
                 }
                 if let Some(msg) = &self.status_message {
-                    ui.separator();
+                    if drew_right {
+                        ui.separator();
+                    }
                     ui.label(RichText::new(msg).color(palette.status_modified));
                 }
             });
@@ -1458,32 +1493,36 @@ impl DirDiffTab {
         let busy = self.action_rx.is_some();
         let selected_rows = self.selected_file_row_indices();
         let count = selected_rows.len();
-        let can_open_any = selected_rows
+        let openable_count = selected_rows
             .iter()
-            .any(|&i| self.row_can_open_diff(&self.flat_rows[i]));
+            .filter(|&&i| self.row_can_open_diff(&self.flat_rows[i]))
+            .count();
         add_dir_menu_item(
             menu,
-            can_open_any,
-            &format!("Open in Background ({count} files)"),
+            openable_count > 0,
+            &format_file_count_label("Open in Background", openable_count),
             Some("Enter"),
             None,
             Some("Only matching regular files can be opened in file diff"),
             DirRowAction::OpenBackground(selected_rows.clone()),
             row_action,
         );
-        let any_exists = selected_rows.iter().any(|&i| {
-            let rel = &self.flat_rows[i].rel_path;
-            checked_child_path(&self.left_root, rel)
-                .ok()
-                .is_some_and(|p| p.exists())
-                || checked_child_path(&self.right_root, rel)
+        let external_count = selected_rows
+            .iter()
+            .filter(|&&i| {
+                let rel = &self.flat_rows[i].rel_path;
+                checked_child_path(&self.left_root, rel)
                     .ok()
                     .is_some_and(|p| p.exists())
-        });
+                    || checked_child_path(&self.right_root, rel)
+                        .ok()
+                        .is_some_and(|p| p.exists())
+            })
+            .count();
         add_dir_menu_item(
             menu,
-            any_exists,
-            "Open in External Editor",
+            external_count > 0,
+            &format_file_count_label("Open in External Editor", external_count),
             Some("Shift+Ctrl+O"),
             None,
             Some("Selected files do not exist on disk"),
@@ -1507,10 +1546,20 @@ impl DirDiffTab {
             })
             .collect();
         let has_any_real = !left_paths.is_empty() || !right_paths.is_empty();
+        let copy_names_label = if has_any_real {
+            format!("Copy Filenames ({count})")
+        } else {
+            "Copy Filenames".to_owned()
+        };
+        let copy_rel_label = if has_any_real {
+            format!("Copy Relative Paths ({count})")
+        } else {
+            "Copy Relative Paths".to_owned()
+        };
         add_dir_menu_item(
             menu,
             has_any_real,
-            &format!("Copy Filenames ({count})"),
+            &copy_names_label,
             None,
             None,
             None,
@@ -1527,7 +1576,7 @@ impl DirDiffTab {
         add_dir_menu_item(
             menu,
             has_any_real,
-            &format!("Copy Relative Paths ({count})"),
+            &copy_rel_label,
             None,
             None,
             None,
@@ -1541,42 +1590,85 @@ impl DirDiffTab {
             },
             row_action,
         );
+        let left_copy_label = match left_paths.len() {
+            0 => "Copy Left Full Paths".to_owned(),
+            1 => "Copy Left Full Path (1)".to_owned(),
+            n => format!("Copy Left Full Paths ({n})"),
+        };
+        let left_status_label = if left_paths.len() == 1 {
+            "left full path".to_owned()
+        } else {
+            format!("{} left full paths", left_paths.len())
+        };
         add_dir_menu_item(
             menu,
             !left_paths.is_empty(),
-            "Copy Left Full Paths",
+            &left_copy_label,
             None,
             None,
             Some("None of the selected files exist on the left side"),
             DirRowAction::CopyText {
-                label: format!("{} left full path(s)", left_paths.len()),
+                label: left_status_label,
                 text: left_paths.join("\n"),
             },
             row_action,
         );
+        let right_copy_label = match right_paths.len() {
+            0 => "Copy Right Full Paths".to_owned(),
+            1 => "Copy Right Full Path (1)".to_owned(),
+            n => format!("Copy Right Full Paths ({n})"),
+        };
+        let right_status_label = if right_paths.len() == 1 {
+            "right full path".to_owned()
+        } else {
+            format!("{} right full paths", right_paths.len())
+        };
         add_dir_menu_item(
             menu,
             !right_paths.is_empty(),
-            "Copy Right Full Paths",
+            &right_copy_label,
             None,
             None,
             Some("None of the selected files exist on the right side"),
             DirRowAction::CopyText {
-                label: format!("{} right full path(s)", right_paths.len()),
+                label: right_status_label,
                 text: right_paths.join("\n"),
             },
             row_action,
         );
 
         menu.separator();
-        let can_copy_left = !busy && selected_rows.iter().any(|&i| row_can_copy_left(&self.flat_rows[i]));
-        let can_copy_right =
-            !busy && selected_rows.iter().any(|&i| row_can_copy_right(&self.flat_rows[i]));
-        let can_delete = !busy && selected_rows.iter().any(|&i| row_can_delete(&self.flat_rows[i]));
+        let copy_left_count = selected_rows
+            .iter()
+            .filter(|&&i| row_can_copy_left(&self.flat_rows[i]))
+            .count();
+        let copy_right_count = selected_rows
+            .iter()
+            .filter(|&&i| row_can_copy_right(&self.flat_rows[i]))
+            .count();
+        let delete_count = selected_rows
+            .iter()
+            .filter(|&&i| row_can_delete(&self.flat_rows[i]))
+            .count();
+        let copy_left_label = if copy_left_count > 0 {
+            format!("Copy <- ({copy_left_count})")
+        } else {
+            "Copy <-".to_owned()
+        };
+        let copy_right_label = if copy_right_count > 0 {
+            format!("Copy -> ({copy_right_count})")
+        } else {
+            "Copy ->".to_owned()
+        };
+        let delete_label = if delete_count > 0 {
+            format!("Delete ({delete_count})...")
+        } else {
+            "Delete...".to_owned()
+        };
         add_dir_menu_item(
             menu,
-            can_copy_left,
-            &format!("Copy <- ({count})"),
+            !busy && copy_left_count > 0,
+            &copy_left_label,
             Some("Alt+Left"),
             Some("Copy selected files from right to left (Alt+Left)"),
             Some(if busy {
@@ -1589,8 +1681,8 @@ impl DirDiffTab {
         );
         add_dir_menu_item(
             menu,
-            can_copy_right,
-            &format!("Copy -> ({count})"),
+            !busy && copy_right_count > 0,
+            &copy_right_label,
             Some("Alt+Right"),
             Some("Copy selected files from left to right (Alt+Right)"),
             Some(if busy {
@@ -1603,8 +1695,8 @@ impl DirDiffTab {
         );
         add_dir_menu_item(
             menu,
-            can_delete,
-            &format!("Delete ({count})..."),
+            !busy && delete_count > 0,
+            &delete_label,
             Some("Delete"),
             Some("Delete selected files from disk (Delete)"),
             Some(if busy {
@@ -3687,7 +3779,8 @@ mod tests {
         assert!(all_batch.background);
         assert_eq!(all_batch.items.len(), 4);
 
-        // Right-clicking a selected file preserves multi-selection and copies all filenames.
+        // Right-clicking a selected file preserves multi-selection, shows eligible counts on
+        // every multi-select item (4 on left, 2 on right), and copies all filenames.
         let (frame, _) = pump_dir_tab(
             &ctx,
             &mut tab,
@@ -3695,6 +3788,10 @@ mod tests {
             &mut file_filters,
             true,
             egui::RawInput::default(),
+        );
+        assert!(
+            find_text_center(&frame.shapes, &|t| t == "4 selected").is_some(),
+            "toolbar should display multi-selection count"
         );
         let d_pos = find_text_center(&frame.shapes, &|t| t == "d_mod.txt").unwrap();
         let _ = click_dir_tab(
@@ -3714,6 +3811,22 @@ mod tests {
             true,
             egui::RawInput::default(),
         );
+        for expected in [
+            "Open in Background (4 files)",
+            "Open in External Editor (4 files)",
+            "Copy Filenames (4)",
+            "Copy Relative Paths (4)",
+            "Copy Left Full Paths (4)",
+            "Copy Right Full Paths (2)",
+            "Copy <- (2)",
+            "Copy -> (4)",
+            "Delete (4)...",
+        ] {
+            assert!(
+                find_text_center(&menu_out.shapes, &|t| t == expected).is_some(),
+                "expected multi-select dir menu item {expected:?}"
+            );
+        }
         let copy_names_pos = find_text_center(&menu_out.shapes, &|t| t == "Copy Filenames (4)")
             .expect("Copy Filenames (4) should be visible");
         let (copy_out, _) = click_dir_tab(

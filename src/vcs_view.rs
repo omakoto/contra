@@ -19,7 +19,8 @@ use crate::git_vcs::{
 use crate::settings::GitVcsSettings;
 use crate::theme::Palette;
 use crate::tree_list::{
-    pointer_click_modifiers, show_modal_path_preview, TreeListState, TreeOpenBatch, TreeRowClick,
+    format_file_count_label, pointer_click_modifiers, show_modal_path_preview, TreeListState,
+    TreeOpenBatch, TreeRowClick,
 };
 
 pub struct GitOpenAction {
@@ -757,6 +758,7 @@ impl GitVcsTab {
             out.filter_focused = filter_input.focused;
             out.refilter |= filter_input.changed;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut drew_right = false;
                 if self.action_rx.is_none() && self.scan.is_none() && self.error.is_none() {
                     let visible_files = self.flat_rows.iter().filter(|r| !r.is_dir).count();
                     ui.label(
@@ -767,9 +769,22 @@ impl GitVcsTab {
                         ))
                         .color(palette.muted),
                     );
+                    drew_right = true;
+                }
+                if self.list.has_multi_selection() {
+                    if drew_right {
+                        ui.separator();
+                    }
+                    ui.label(
+                        RichText::new(format!("{} selected", self.list.selected_files().len()))
+                            .color(palette.muted),
+                    );
+                    drew_right = true;
                 }
                 if let Some(msg) = &self.status_message {
-                    ui.separator();
+                    if drew_right {
+                        ui.separator();
+                    }
                     ui.label(RichText::new(msg).color(palette.status_modified));
                 }
             });
@@ -1028,22 +1043,33 @@ impl GitVcsTab {
         let entry_indices = self.entry_indices_for_rows(&selected_rows);
         if menu.add_button(
             !entry_indices.is_empty(),
-            Button::new(format!("Open in Background ({count} files)")).shortcut_text("Enter"),
+            Button::new(format_file_count_label(
+                "Open in Background",
+                entry_indices.len(),
+            ))
+            .shortcut_text("Enter"),
             None,
             None,
         ) {
             *row_action = Some(RowAction::OpenBackground(entry_indices.clone()));
         }
-        let any_worktree_exists = entry_indices.iter().any(|&idx| {
-            self.entries
-                .get(idx)
-                .is_some_and(|e| e.abs_worktree_path().exists())
-        });
+        let external_count = entry_indices
+            .iter()
+            .filter(|&&idx| {
+                self.entries
+                    .get(idx)
+                    .is_some_and(|e| e.abs_worktree_path().exists())
+            })
+            .count();
         if menu.add_button(
-            any_worktree_exists,
-            Button::new("Open in External Editor").shortcut_text("Shift+Ctrl+O"),
+            external_count > 0,
+            Button::new(format_file_count_label(
+                "Open in External Editor",
+                external_count,
+            ))
+            .shortcut_text("Shift+Ctrl+O"),
             None,
-            None,
+            Some("None of the selected files exist in the working tree"),
         ) {
             *row_action = Some(RowAction::OpenExternal(entry_indices.clone()));
         }
@@ -1087,51 +1113,51 @@ impl GitVcsTab {
             });
         }
         menu.separator();
-        let revertible_count = entry_indices
-            .iter()
-            .filter(|&&idx| {
-                self.entries
-                    .get(idx)
-                    .is_some_and(|e| e.can_revert(&self.request.left))
-            })
-            .count();
-        let revert_label = if revertible_count == 1 {
-            format!("Revert 1 File to {left_label}...")
+        let revertible_count = if right_is_worktree {
+            entry_indices
+                .iter()
+                .filter(|&&idx| {
+                    self.entries
+                        .get(idx)
+                        .is_some_and(|e| e.can_revert(&self.request.left))
+                })
+                .count()
         } else {
-            let n = if revertible_count > 0 {
-                revertible_count
-            } else {
-                count
-            };
-            format!("Revert {n} Files to {left_label}...")
+            0
+        };
+        let revert_label = match revertible_count {
+            0 => format!("Revert to {left_label}..."),
+            1 => format!("Revert 1 File to {left_label}..."),
+            n => format!("Revert {n} Files to {left_label}..."),
         };
         if worktree_context_button(
             menu,
             self.rows_can_revert(&selected_rows),
             right_is_worktree,
             &revert_label,
+            Some("Alt+Right"),
         ) {
             *row_action = Some(RowAction::RevertRows(selected_rows.clone()));
         }
-        let deletable_count = entry_indices
-            .iter()
-            .filter(|&&idx| self.entries.get(idx).is_some_and(GitEntry::can_delete))
-            .count();
-        let delete_label = if deletable_count == 1 {
-            "Delete 1 File from Working Tree...".to_owned()
+        let deletable_count = if right_is_worktree {
+            entry_indices
+                .iter()
+                .filter(|&&idx| self.entries.get(idx).is_some_and(GitEntry::can_delete))
+                .count()
         } else {
-            let n = if deletable_count > 0 {
-                deletable_count
-            } else {
-                count
-            };
-            format!("Delete {n} Files from Working Tree...")
+            0
+        };
+        let delete_label = match deletable_count {
+            0 => "Delete from Working Tree...".to_owned(),
+            1 => "Delete 1 File from Working Tree...".to_owned(),
+            n => format!("Delete {n} Files from Working Tree..."),
         };
         if worktree_context_button(
             menu,
             self.rows_can_delete(&selected_rows),
             right_is_worktree,
             &delete_label,
+            Some("Delete"),
         ) {
             *row_action = Some(RowAction::DeleteRows(selected_rows));
         }
@@ -1203,8 +1229,13 @@ impl GitVcsTab {
         } else {
             format!("Revert to {left_label}...")
         };
-        if worktree_context_button(menu, self.row_can_revert(row_pos), right_is_worktree, &revert_label)
-        {
+        if worktree_context_button(
+            menu,
+            self.row_can_revert(row_pos),
+            right_is_worktree,
+            &revert_label,
+            Some("Alt+Right"),
+        ) {
             *row_action = Some(RowAction::RevertRows(vec![row_pos]));
         }
 
@@ -1213,8 +1244,13 @@ impl GitVcsTab {
         } else {
             "Delete from Working Tree..."
         };
-        if worktree_context_button(menu, self.row_can_delete(row_pos), right_is_worktree, delete_label)
-        {
+        if worktree_context_button(
+            menu,
+            self.row_can_delete(row_pos),
+            right_is_worktree,
+            delete_label,
+            Some("Delete"),
+        ) {
             *row_action = Some(RowAction::DeleteRows(vec![row_pos]));
         }
     }
@@ -1561,10 +1597,15 @@ fn worktree_context_button(
     enabled: bool,
     right_is_worktree: bool,
     label: &str,
+    shortcut: Option<&str>,
 ) -> bool {
     let disabled_tip =
         (!right_is_worktree).then_some("Only available when comparing against the working tree");
-    menu.add_button(enabled, Button::new(label), None, disabled_tip)
+    let mut btn = Button::new(label);
+    if let Some(sc) = shortcut {
+        btn = btn.shortcut_text(sc);
+    }
+    menu.add_button(enabled, btn, None, disabled_tip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2169,6 +2210,9 @@ mod tests {
         let ctx = egui::Context::default();
         crate::fonts::FontState::default().install(&ctx);
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "a").unwrap();
+        std::fs::write(dir.path().join("src/b.rs"), "b").unwrap();
         let req = GitDiffRequest::status(dir.path().to_path_buf());
         let mut tab = GitVcsTab::new(&ctx, 11, req, &GitVcsSettings::default());
         tab.cancel_in_flight_scan();
@@ -2254,15 +2298,34 @@ mod tests {
             ]
         );
 
-        // Right-clicking a selected file preserves multi-selection and copies all relative paths.
+        // Right-clicking a selected file preserves multi-selection, shows eligible counts on
+        // every multi-select menu item (2 of 3 exist on disk; 2 of 3 are revertible), and
+        // copies all relative paths.
         let (frame, _) = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        assert!(
+            find_text_center(&frame.shapes, &|t| t == "3 selected").is_some(),
+            "toolbar should display multi-selection count"
+        );
         let b_pos = find_text_center(&frame.shapes, &|t| t == "b.rs").unwrap();
         let _ = click(&mut tab, &mut prefs, b_pos, egui::PointerButton::Secondary);
         assert_eq!(tab.list.selected_file_count(), 3);
         let (menu_out, _) = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        for expected in [
+            "Open in Background (3 files)",
+            "Open in External Editor (2 files)",
+            "Copy Filenames (3)",
+            "Copy Relative Paths (3)",
+            "Copy Full Paths (3)",
+            "Revert 2 Files to HEAD...",
+            "Delete 3 Files from Working Tree...",
+        ] {
+            assert!(
+                find_text_center(&menu_out.shapes, &|t| t == expected).is_some(),
+                "expected multi-select menu item {expected:?}"
+            );
+        }
         let copy_rel_pos =
-            find_text_center(&menu_out.shapes, &|t| t == "Copy Relative Paths (3)")
-                .expect("multi-file Copy Relative Paths item should be visible");
+            find_text_center(&menu_out.shapes, &|t| t == "Copy Relative Paths (3)").unwrap();
         let (copy_out, _) = click(&mut tab, &mut prefs, copy_rel_pos, egui::PointerButton::Primary);
         assert_eq!(copied_texts(&copy_out), vec!["src/a.rs\nsrc/b.rs\nc.rs".to_owned()]);
 

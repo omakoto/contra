@@ -78,6 +78,17 @@ pub fn show_filter_text_edit(
 /// summarizing the remainder as `...and N more`.
 pub const MAX_MODAL_PREVIEW_PATHS: usize = 8;
 
+/// Formats a multi-select menu label with an eligible file count suffix
+/// (`"<base> (1 file)"` / `"<base> (N files)"`), omitting the count when
+/// `count == 0` so disabled items stay clean.
+pub fn format_file_count_label(base: &str, count: usize) -> String {
+    match count {
+        0 => base.to_owned(),
+        1 => format!("{base} (1 file)"),
+        n => format!("{base} ({n} files)"),
+    }
+}
+
 /// Renders a bounded preview list of paths inside a confirmation dialog.
 pub fn show_modal_path_preview<I, S>(ui: &mut Ui, paths: I, total: usize, palette: &crate::theme::Palette)
 where
@@ -1018,6 +1029,18 @@ mod tests {
         assert_eq!(
             state.selected_files().iter().copied().collect::<Vec<_>>(),
             vec![1, 2, 3]
+        );
+        assert_eq!(
+            format_file_count_label("Open in External Editor", 0),
+            "Open in External Editor"
+        );
+        assert_eq!(
+            format_file_count_label("Open in External Editor", 1),
+            "Open in External Editor (1 file)"
+        );
+        assert_eq!(
+            format_file_count_label("Open in External Editor", 3),
+            "Open in External Editor (3 files)"
         );
     }
 }
