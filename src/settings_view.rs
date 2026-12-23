@@ -66,6 +66,14 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ShortcutEntry { keys: "F11", action: "Toggle fullscreen" },
             ShortcutEntry { keys: "Alt+X", action: "Toggle maximize" },
             ShortcutEntry {
+                keys: "Ctrl+Tab",
+                action: "Switch to next tab (wraps around)",
+            },
+            ShortcutEntry {
+                keys: "Shift+Ctrl+Tab",
+                action: "Switch to previous tab (wraps around)",
+            },
+            ShortcutEntry {
                 keys: "Ctrl+Alt+PageUp / Ctrl+PageUp",
                 action: "Switch to previous tab",
             },
@@ -2264,6 +2272,8 @@ mod tests {
         }
         assert!(all_keys.contains(&"Alt+X"));
         assert!(all_keys.contains(&"F11"));
+        assert!(all_keys.contains(&"Ctrl+Tab"));
+        assert!(all_keys.contains(&"Shift+Ctrl+Tab"));
         assert!(all_keys.contains(&"Ctrl+F"));
         assert!(all_keys.contains(&"Ctrl+0"));
 

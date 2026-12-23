@@ -3913,4 +3913,269 @@ fn settings_shortcut_and_tab_switch_close_open_context_menu() {
         matches!(&app.tabs[0].kind, Tab::DirDiff(tab) if !tab.is_context_menu_open_for_test()),
         "switching tabs must close the previous tab's context menu so it does not reopen on return"
     );
+
+    // Ctrl+Tab also closes an open context menu and wraps back to tab 0.
+    use eframe::App as _;
+    let run_with_hook = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        app.raw_input_hook(ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| app.update_ui(ctx));
+    };
+    run_frame(&ctx, &mut app, vec![key(Key::F10, Modifiers::NONE)]);
+    assert!(matches!(&app.tabs[0].kind, Tab::DirDiff(tab) if tab.is_context_menu_open_for_test()));
+    let ctrl = Modifiers::CTRL.plus(Modifiers::COMMAND);
+    run_with_hook(&ctx, &mut app, vec![key(Key::Tab, ctrl)]);
+    assert_eq!(app.active, 1);
+    run_with_hook(&ctx, &mut app, vec![key(Key::Tab, ctrl)]);
+    assert_eq!(app.active, 0);
+    assert!(
+        matches!(&app.tabs[0].kind, Tab::DirDiff(tab) if !tab.is_context_menu_open_for_test()),
+        "Ctrl+Tab must close the previous tab's context menu so it does not reopen on return"
+    );
+}
+
+#[test]
+fn ctrl_tab_wraps_tabs_while_page_up_down_clamps_and_rejects_other_modifiers() {
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    app.push_launcher_tab();
+    app.push_launcher_tab();
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.active, 2);
+
+    let send = |ctx: &egui::Context, app: &mut ContraApp, modifiers: Modifiers, key: Key| {
+        let input = egui::RawInput {
+            events: vec![key_press_event(key, modifiers)],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.handle_window_shortcuts(ctx);
+        });
+    };
+
+    // Ctrl+PageDown clamps at the last tab; Ctrl+PageUp clamps at the first tab.
+    send(&ctx, &mut app, Modifiers::COMMAND, Key::PageDown);
+    assert_eq!(app.active, 2);
+    app.active = 0;
+    send(&ctx, &mut app, Modifiers::COMMAND, Key::PageUp);
+    assert_eq!(app.active, 0);
+
+    // Ctrl+Tab steps right and wraps from the last tab to the first (both Linux/Win
+    // CTRL|COMMAND and macOS-style CTRL-only modifiers).
+    let linux_ctrl = Modifiers::CTRL.plus(Modifiers::COMMAND);
+    let linux_ctrl_shift = linux_ctrl.plus(Modifiers::SHIFT);
+    send(&ctx, &mut app, linux_ctrl, Key::Tab);
+    assert_eq!(app.active, 1);
+    send(&ctx, &mut app, Modifiers::CTRL, Key::Tab);
+    assert_eq!(app.active, 2);
+    send(&ctx, &mut app, Modifiers::COMMAND, Key::Tab);
+    assert_eq!(app.active, 0);
+
+    // Shift+Ctrl+Tab steps left and wraps from the first tab to the last.
+    send(&ctx, &mut app, linux_ctrl_shift, Key::Tab);
+    assert_eq!(app.active, 2);
+    send(&ctx, &mut app, Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Tab);
+    assert_eq!(app.active, 1);
+    send(
+        &ctx,
+        &mut app,
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        Key::Tab,
+    );
+    assert_eq!(app.active, 0);
+
+    // Multiple Ctrl+Tab events in one frame accumulate cleanly; opposite steps cancel out;
+    // held key-repeats step tabs; key-release events are ignored.
+    let send_events = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.handle_window_shortcuts(ctx);
+        });
+    };
+    send_events(
+        &ctx,
+        &mut app,
+        vec![
+            key_press_event(Key::Tab, linux_ctrl),
+            key_press_event(Key::Tab, linux_ctrl),
+        ],
+    );
+    assert_eq!(app.active, 2);
+    send_events(
+        &ctx,
+        &mut app,
+        vec![
+            key_press_event(Key::Tab, linux_ctrl),
+            key_press_event(Key::Tab, linux_ctrl_shift),
+        ],
+    );
+    assert_eq!(app.active, 2);
+    send_events(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: true,
+            modifiers: linux_ctrl,
+        }],
+    );
+    assert_eq!(app.active, 0);
+    send_events(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: linux_ctrl,
+        }],
+    );
+    assert_eq!(app.active, 0);
+
+    // Unmodified Tab, Shift+Tab, Alt+Tab, Ctrl+Alt+Tab, Shift+Ctrl+Alt+Tab,
+    // macOS Cmd+Tab / Shift+Cmd+Tab, and Ctrl+MacCmd+Tab must not switch tabs.
+    let mac_cmd = Modifiers::MAC_CMD.plus(Modifiers::COMMAND);
+    for ignored in [
+        Modifiers::NONE,
+        Modifiers::SHIFT,
+        Modifiers::ALT,
+        Modifiers::ALT.plus(Modifiers::SHIFT),
+        linux_ctrl.plus(Modifiers::ALT),
+        linux_ctrl_shift.plus(Modifiers::ALT),
+        mac_cmd,
+        mac_cmd.plus(Modifiers::SHIFT),
+        Modifiers::CTRL.plus(Modifiers::MAC_CMD).plus(Modifiers::COMMAND),
+    ] {
+        send(&ctx, &mut app, ignored, Key::Tab);
+        assert_eq!(app.active, 0, "modifiers {ignored:?} should not switch tabs");
+    }
+
+    // Single-tab window is a safe no-op for both directions.
+    let mut single = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    send(&ctx, &mut single, linux_ctrl, Key::Tab);
+    assert_eq!(single.active, 0);
+    send(&ctx, &mut single, linux_ctrl_shift, Key::Tab);
+    assert_eq!(single.active, 0);
+}
+
+#[test]
+fn ctrl_tab_raw_input_hook_avoids_egui_focus_cycling_and_respects_blockers() {
+    use eframe::App as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.txt");
+    let right_path = dir.path().join("right.txt");
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![left_path, right_path],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    app.push_launcher_tab();
+    app.push_launcher_tab();
+    // Tab 0 = FileDiff (editable), Tab 1 = Launcher, Tab 2 = Launcher.
+    app.active = 1;
+
+    let run_eframe = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        app.raw_input_hook(ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| app.update_ui(ctx));
+    };
+
+    let ctrl = Modifiers::CTRL.plus(Modifiers::COMMAND);
+    let ctrl_shift = ctrl.plus(Modifiers::SHIFT);
+
+    // Initial frames settle with no focused widget on the Launcher tab.
+    run_eframe(&ctx, &mut app, vec![]);
+    assert_eq!(ctx.memory(|m| m.focused()), None);
+
+    // Ctrl+Tab switches 1 -> 2 without egui Focus::begin_pass focusing a tab-bar button.
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl)]);
+    assert_eq!(app.active, 2);
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        None,
+        "Ctrl+Tab must not trigger egui Tab focus cycling onto tab-bar controls"
+    );
+
+    // Shift+Ctrl+Tab switches 2 -> 1 without moving focus either.
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl_shift)]);
+    assert_eq!(app.active, 1);
+    assert_eq!(ctx.memory(|m| m.focused()), None);
+
+    // Plain Tab still cycles focus onto the first focusable widget.
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, Modifiers::NONE)]);
+    assert_eq!(app.active, 1);
+    assert!(
+        ctx.memory(|m| m.focused()).is_some(),
+        "plain Tab must still cycle widget focus normally"
+    );
+
+    // Switching onto Tab 0 (editable FileDiff) and pressing macOS-style Ctrl+Tab
+    // (where `command == false`) steps right to Tab 1 without inserting indentation
+    // into the focused editor buffer.
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl_shift)]);
+    assert_eq!(app.active, 0);
+    run_eframe(&ctx, &mut app, vec![]);
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, Modifiers::CTRL)]);
+    assert_eq!(app.active, 1);
+    assert!(!app.tabs[0].kind.has_unsaved());
+
+    // While Settings is open, Ctrl+Tab is ignored and does not replay once Settings closes.
+    app.settings_dialog.open();
+    run_eframe(&ctx, &mut app, vec![]);
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl)]);
+    assert_eq!(app.active, 1);
+    app.settings_dialog.open = false;
+    run_eframe(&ctx, &mut app, vec![]);
+    assert_eq!(app.active, 1);
+
+    // While a modal dialog is open, Ctrl+Tab is ignored and does not replay after dismissal.
+    app.pending_quit = true;
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl)]);
+    assert_eq!(app.active, 1);
+    app.pending_quit = false;
+    run_eframe(&ctx, &mut app, vec![]);
+    assert_eq!(app.active, 1);
+
+    // While an IME preedit is active, Ctrl+Tab is ignored and does not replay afterwards.
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit("nihon".into())),
+            key_press_event(Key::Tab, ctrl),
+        ],
+    );
+    assert_eq!(app.active, 1);
+    run_eframe(&ctx, &mut app, vec![]);
+    assert_eq!(app.active, 1);
 }

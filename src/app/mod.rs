@@ -174,6 +174,7 @@ pub struct ContraApp {
     is_maximized: bool,
     custom_titlebar: bool,
     alt_drag: AltDragState,
+    pending_ctrl_tab_delta: isize,
     last_window_title: String,
     has_presented_first_frame: bool,
 }
@@ -262,6 +263,7 @@ impl ContraApp {
             is_maximized: false,
             custom_titlebar: false,
             alt_drag: AltDragState::default(),
+            pending_ctrl_tab_delta: 0,
             last_window_title: String::new(),
             has_presented_first_frame: false,
         };
@@ -823,7 +825,35 @@ impl ContraApp {
         }
     }
 
+    fn step_active_tab(&mut self, ctx: &egui::Context, delta: isize, wrap: bool) {
+        let len = self.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let next = if wrap {
+            let len_i = len as isize;
+            (self.active as isize + delta.rem_euclid(len_i)).rem_euclid(len_i) as usize
+        } else {
+            let max_idx = (len - 1) as isize;
+            (self.active as isize).saturating_add(delta).clamp(0, max_idx) as usize
+        };
+        if next != self.active {
+            crate::context_menu::close_any(ctx);
+            self.active = next;
+            self.focus_active_file_tab();
+        }
+    }
+
     fn handle_window_shortcuts(&mut self, ctx: &egui::Context) {
+        let mut ctrl_tab_delta = std::mem::take(&mut self.pending_ctrl_tab_delta);
+        if !self.settings_dialog.open {
+            // Also consume Ctrl+Tab / Shift+Ctrl+Tab directly from InputState for
+            // callers that invoke `handle_window_shortcuts` without `raw_input_hook`.
+            ctx.input_mut(|i| {
+                ctrl_tab_delta = ctrl_tab_delta.saturating_add(drain_ctrl_tab_delta(&mut i.events));
+            });
+        }
+
         #[derive(Clone, Copy)]
         enum WinAction {
             Quit,
@@ -905,15 +935,7 @@ impl ContraApp {
                 self.font_catalog.retry_if_failed(ctx);
                 self.settings_dialog.open_shortcuts();
             }
-            Some(WinAction::StepTab(delta)) if !self.tabs.is_empty() => {
-                let max_idx = self.tabs.len().saturating_sub(1) as isize;
-                let next = (self.active as isize + delta).clamp(0, max_idx) as usize;
-                if next != self.active {
-                    crate::context_menu::close_any(ctx);
-                    self.active = next;
-                    self.focus_active_file_tab();
-                }
-            }
+            Some(WinAction::StepTab(delta)) => self.step_active_tab(ctx, delta, false),
             Some(WinAction::MoveTab(delta)) if self.tabs.len() > 1 => {
                 let max_idx = self.tabs.len().saturating_sub(1) as isize;
                 let target = (self.active as isize + delta).clamp(0, max_idx) as usize;
@@ -927,6 +949,9 @@ impl ContraApp {
                 crate::context_menu::close_any(ctx);
                 self.active = idx;
                 self.focus_active_file_tab();
+            }
+            None if !self.settings_dialog.open && ctrl_tab_delta != 0 => {
+                self.step_active_tab(ctx, ctrl_tab_delta, true);
             }
             _ => {}
         }
@@ -1200,20 +1225,29 @@ impl ContraApp {
         controls_rect
     }
 
-    /// Intercepts `Alt + Primary` (window move) and `Alt + Secondary` (3x3-grid
-    /// window resize) before `egui`'s `PointerState::begin_pass` runs so widgets
-    /// never see the click/context-menu and `PointerState` cannot stay stuck with
-    /// a held button if the Wayland compositor grabs the pointer without sending
-    /// a matching release event.
+    /// Pre-filters root-viewport input before `egui`'s `begin_pass`:
+    /// - Captures `Ctrl+Tab` / `Shift+Ctrl+Tab` before `egui::Memory::Focus::begin_pass`
+    ///   sees `Key::Tab` (which ignores `Ctrl` and would otherwise cycle widget focus
+    ///   onto tab-bar buttons or sibling controls).
+    /// - Intercepts `Alt + Primary` (window move) and `Alt + Secondary` (3x3-grid
+    ///   window resize) before `PointerState::begin_pass` runs so widgets never see
+    ///   the click/context-menu and `PointerState` cannot stay stuck with a held
+    ///   button if the Wayland compositor grabs the pointer without sending a
+    ///   matching release event.
     pub(super) fn preprocess_raw_input(
         &mut self,
         ctx: &egui::Context,
         raw_input: &mut egui::RawInput,
     ) {
-        if !self.alt_drag.enabled
-            || self.allow_close
-            || raw_input.viewport_id != egui::ViewportId::ROOT
-        {
+        if raw_input.viewport_id != egui::ViewportId::ROOT {
+            return;
+        }
+        self.pending_ctrl_tab_delta = 0;
+        if self.allow_close {
+            return;
+        }
+        self.pending_ctrl_tab_delta = drain_ctrl_tab_delta(&mut raw_input.events);
+        if !self.alt_drag.enabled {
             return;
         }
         let is_fullscreen = raw_input
@@ -1638,6 +1672,7 @@ impl ContraApp {
             .with_diff_color_strength(self.settings.diff_color_strength);
 
         if self.is_waiting_for_startup_fonts() {
+            self.pending_ctrl_tab_delta = 0;
             self.show_startup_loading_frame(ctx, &palette);
             return;
         }
@@ -1646,6 +1681,8 @@ impl ContraApp {
             self.has_active_ime_preedit() || crate::editor_pane::ctx_has_ime_activity(ctx);
         if !self.has_modal_open() && !self.allow_close && !ime_active_before {
             self.handle_window_shortcuts(ctx);
+        } else {
+            self.pending_ctrl_tab_delta = 0;
         }
 
         let prefs_before = self.prefs_snapshot();
@@ -2354,6 +2391,38 @@ impl PointerButtonsDown {
             .enumerate()
             .any(|(idx, down)| idx != skip && down)
     }
+}
+
+/// Returns `Some(1)` for `Ctrl+Tab` (right tab) and `Some(-1)` for
+/// `Shift+Ctrl+Tab` (left tab), rejecting `Alt`, macOS `Cmd`, and
+/// unmodified `Tab`/`Shift+Tab`.
+fn ctrl_tab_step_delta(modifiers: Modifiers) -> Option<isize> {
+    if modifiers.alt || modifiers.mac_cmd || !(modifiers.ctrl || modifiers.command) {
+        return None;
+    }
+    Some(if modifiers.shift { -1 } else { 1 })
+}
+
+/// Removes `Ctrl+Tab` / `Shift+Ctrl+Tab` key-press events from `events` and
+/// returns their cumulative signed tab-step delta.
+fn drain_ctrl_tab_delta(events: &mut Vec<egui::Event>) -> isize {
+    let mut delta = 0isize;
+    events.retain(|event| {
+        if let egui::Event::Key {
+            key: Key::Tab,
+            pressed: true,
+            modifiers,
+            ..
+        } = *event
+        {
+            if let Some(step) = ctrl_tab_step_delta(modifiers) {
+                delta = delta.saturating_add(step);
+                return false;
+            }
+        }
+        true
+    });
+    delta
 }
 
 fn surrender_focus_and_popups(ctx: &egui::Context) {
