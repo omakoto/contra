@@ -244,6 +244,38 @@ pub fn escape_shortcut_pressed(input: &mut egui::InputState) -> bool {
     consume_exact_binding(input, ESC).is_some()
 }
 
+/// Returns `Some(1)` for `Ctrl+Tab` (next tab) and `Some(-1)` for
+/// `Shift+Ctrl+Tab` (previous tab), rejecting `Alt`, macOS `Cmd`, and
+/// unmodified `Tab`/`Shift+Tab`.
+pub(crate) fn ctrl_tab_step_delta(modifiers: egui::Modifiers) -> Option<isize> {
+    if modifiers.alt || modifiers.mac_cmd || !(modifiers.ctrl || modifiers.command) {
+        return None;
+    }
+    Some(if modifiers.shift { -1 } else { 1 })
+}
+
+/// Removes `Ctrl+Tab` / `Shift+Ctrl+Tab` key-press events from `events` and
+/// returns their cumulative signed tab-step delta.
+pub(crate) fn drain_ctrl_tab_delta(events: &mut Vec<egui::Event>) -> isize {
+    let mut delta = 0isize;
+    events.retain(|event| {
+        if let egui::Event::Key {
+            key: egui::Key::Tab,
+            pressed: true,
+            modifiers,
+            ..
+        } = *event
+        {
+            if let Some(step) = ctrl_tab_step_delta(modifiers) {
+                delta = delta.saturating_add(step);
+                return false;
+            }
+        }
+        true
+    });
+    delta
+}
+
 /// Consumes a bare `F10` key press (no modifiers) to open or toggle a context menu.
 pub fn context_menu_shortcut_pressed(input: &mut egui::InputState) -> bool {
     const F10: &[(egui::Modifiers, egui::Key, ())] = &[(egui::Modifiers::NONE, egui::Key::F10, ())];

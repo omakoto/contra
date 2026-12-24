@@ -4149,12 +4149,21 @@ fn ctrl_tab_raw_input_hook_avoids_egui_focus_cycling_and_respects_blockers() {
     assert_eq!(app.active, 1);
     assert!(!app.tabs[0].kind.has_unsaved());
 
-    // While Settings is open, Ctrl+Tab is ignored and does not replay once Settings closes.
+    // While Settings is open, Ctrl+Tab / Shift+Ctrl+Tab switches Settings tabs without
+    // changing the main window's active tab or replaying once Settings closes.
     app.settings_dialog.open();
     run_eframe(&ctx, &mut app, vec![]);
+    assert_eq!(app.settings_dialog.active_tab(), crate::settings_view::SettingsTab::Ui);
     run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl)]);
     assert_eq!(app.active, 1);
-    app.settings_dialog.open = false;
+    assert_eq!(app.settings_dialog.active_tab(), crate::settings_view::SettingsTab::Editor);
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl_shift)]);
+    assert_eq!(app.active, 1);
+    assert_eq!(app.settings_dialog.active_tab(), crate::settings_view::SettingsTab::Ui);
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl_shift)]);
+    assert_eq!(app.active, 1);
+    assert_eq!(app.settings_dialog.active_tab(), crate::settings_view::SettingsTab::About);
+    app.settings_dialog.close();
     run_eframe(&ctx, &mut app, vec![]);
     assert_eq!(app.active, 1);
 
@@ -4692,4 +4701,257 @@ fn cli_auto_detects_android_repo_when_dir_is_not_a_git_repo() {
         LaunchTarget::RepoTop { repo_top } => assert_eq!(repo_top, canon_top),
         other => panic!("expected RepoTop, got {other:?}"),
     }
+}
+
+#[test]
+fn alt_s_toggles_settings_without_leaking_text_and_respects_blockers() {
+    use eframe::App as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.txt");
+    let right_path = dir.path().join("right.txt");
+    std::fs::write(&left_path, "hello\n").unwrap();
+    std::fs::write(&right_path, "world\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![left_path, right_path],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+
+    let run_eframe = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        app.raw_input_hook(ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| app.update_ui(ctx));
+    };
+
+    // Settle initial frames so the editable FileDiff pane has focus.
+    run_eframe(&ctx, &mut app, vec![]);
+    run_eframe(&ctx, &mut app, vec![]);
+    assert!(!app.settings_dialog.open);
+    assert!(ctx.memory(|m| m.focused()).is_some());
+
+    // Shift+Alt+S and Ctrl+Alt+S must not open Settings.
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::S, Modifiers::ALT.plus(Modifiers::SHIFT))],
+    );
+    assert!(!app.settings_dialog.open);
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::S, Modifiers::ALT.plus(Modifiers::COMMAND))],
+    );
+    assert!(!app.settings_dialog.open);
+
+    // Alt+S (with companion Text("s") as emitted by egui-winit) opens Settings without
+    // inserting text into the focused editor pane and surrenders editor focus.
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![
+            key_press_event(Key::S, Modifiers::ALT),
+            egui::Event::Text("s".into()),
+        ],
+    );
+    assert!(app.settings_dialog.open);
+    assert!(!app.tabs[0].kind.has_unsaved());
+    assert_eq!(ctx.memory(|m| m.focused()), None);
+
+    // Alt+S again closes Settings and restores focus to the active FileDiff pane.
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![
+            key_press_event(Key::S, Modifiers::ALT),
+            egui::Event::Text("s".into()),
+        ],
+    );
+    assert!(!app.settings_dialog.open);
+    assert!(!app.tabs[0].kind.has_unsaved());
+    run_eframe(&ctx, &mut app, vec![]);
+    assert!(ctx.memory(|m| m.focused()).is_some());
+
+    // Alt+S is blocked behind modals and active IME preedit.
+    app.pending_quit = true;
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::S, Modifiers::ALT)]);
+    assert!(!app.settings_dialog.open);
+    app.pending_quit = false;
+
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit("s".into())),
+            key_press_event(Key::S, Modifiers::ALT),
+        ],
+    );
+    assert!(!app.settings_dialog.open);
+}
+
+#[test]
+fn settings_dialog_traps_tab_and_shift_tab_focus_within_dialog_over_main_window() {
+    use eframe::App as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.txt");
+    let right_path = dir.path().join("right.txt");
+    std::fs::write(&left_path, "alpha\n").unwrap();
+    std::fs::write(&right_path, "beta\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![left_path, right_path],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    )
+    .with_custom_titlebar(true);
+    app.push_launcher_tab();
+    app.active = 1;
+
+    let run_eframe = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        app.raw_input_hook(ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| app.update_ui(ctx));
+    };
+
+    run_eframe(&ctx, &mut app, vec![]);
+    // Open Settings via Alt+S.
+    run_eframe(&ctx, &mut app, vec![key_press_event(Key::S, Modifiers::ALT)]);
+    assert!(app.settings_dialog.open);
+
+    // Cycle Ctrl+Tab across all 7 Settings tabs and wrap back to Ui without changing app.active.
+    let ctrl = Modifiers::CTRL.plus(Modifiers::COMMAND);
+    let expected_tabs = [
+        crate::settings_view::SettingsTab::Editor,
+        crate::settings_view::SettingsTab::FileFilters,
+        crate::settings_view::SettingsTab::TextFilters,
+        crate::settings_view::SettingsTab::SupportedFiletypes,
+        crate::settings_view::SettingsTab::Shortcuts,
+        crate::settings_view::SettingsTab::About,
+        crate::settings_view::SettingsTab::Ui,
+    ];
+    for expected in expected_tabs {
+        run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, ctrl)]);
+        assert_eq!(app.settings_dialog.active_tab(), expected);
+        assert_eq!(app.active, 1, "Ctrl+Tab in Settings must not switch main window tabs");
+    }
+
+    // Walk forward with Tab across the entire UI tab (including Font size Slider + DragValue)
+    // and confirm it wraps cleanly back to the ActiveTab without ever hitting background controls.
+    let active_tab_id = ctx.memory(|m| m.focused()).expect("Ctrl+Tab should focus ActiveTab");
+    let mut forward_ring = vec![active_tab_id];
+    for _ in 0..30 {
+        run_eframe(&ctx, &mut app, vec![key_press_event(Key::Tab, Modifiers::NONE)]);
+        let id = ctx
+            .memory(|m| m.focused())
+            .expect("Tab inside Settings must keep focus inside Settings");
+        if id == active_tab_id {
+            break;
+        }
+        forward_ring.push(id);
+    }
+    assert!(
+        forward_ring.len() >= 10 && forward_ring.len() < 25,
+        "unexpected Settings UI focus ring size: {}",
+        forward_ring.len()
+    );
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(active_tab_id),
+        "Tab past Close must wrap directly back to ActiveTab"
+    );
+
+    // Walk backward with Shift+Tab from ActiveTab: first Shift+Tab wraps directly to Close,
+    // and walking the full ring returns to ActiveTab in reverse order.
+    let mut backward_ring = Vec::new();
+    for _ in 0..forward_ring.len() {
+        run_eframe(
+            &ctx,
+            &mut app,
+            vec![key_press_event(Key::Tab, Modifiers::SHIFT)],
+        );
+        let id = ctx
+            .memory(|m| m.focused())
+            .expect("Shift+Tab inside Settings must keep focus inside Settings");
+        backward_ring.push(id);
+    }
+    assert_eq!(
+        backward_ring.first().copied(),
+        forward_ring.last().copied(),
+        "Shift+Tab from ActiveTab must wrap directly to Close"
+    );
+    assert_eq!(
+        backward_ring.last().copied(),
+        Some(active_tab_id),
+        "Shift+Tab must walk back to ActiveTab without escaping to main window"
+    );
+    let mut expected_reverse = forward_ring.clone();
+    expected_reverse.reverse();
+    assert_eq!(
+        backward_ring, expected_reverse,
+        "Shift+Tab order must be the exact reverse of Tab order"
+    );
+    // Main window active tab must never have changed during Tab/Shift+Tab cycling.
+    assert_eq!(app.active, 1);
+
+    // Cardinal arrow keys and modified Alt+Tab on buttons / sliders inside Settings
+    // must never escape focus to the window title-bar 'x' or main-window controls.
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Tab, Modifiers::SHIFT)],
+    );
+    let close_id = ctx.memory(|m| m.focused()).unwrap();
+    for (mods, key) in [
+        (Modifiers::NONE, Key::ArrowLeft),
+        (Modifiers::NONE, Key::ArrowRight),
+        (Modifiers::NONE, Key::ArrowUp),
+        (Modifiers::NONE, Key::ArrowDown),
+        (Modifiers::ALT, Key::Tab),
+    ] {
+        run_eframe(&ctx, &mut app, vec![key_press_event(key, mods)]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(close_id),
+            "key {key:?} ({mods:?}) on Close button must not escape Settings focus"
+        );
+    }
+
+    // Pressing Space on Close closes Settings and surrenders Close button focus.
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Space, Modifiers::NONE)],
+    );
+    assert!(!app.settings_dialog.open);
+    assert_eq!(ctx.memory(|m| m.focused()), None);
 }

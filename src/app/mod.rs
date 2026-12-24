@@ -1000,15 +1000,26 @@ impl ContraApp {
         }
     }
 
+    fn toggle_settings_dialog(&mut self, ctx: &egui::Context) {
+        if self.settings_dialog.open {
+            surrender_focus_and_popups(ctx);
+            self.settings_dialog.close();
+            self.activate_current_tab(ctx);
+        } else {
+            surrender_focus_and_popups(ctx);
+            self.font_catalog.retry_if_failed(ctx);
+            self.settings_dialog.open();
+        }
+    }
+
     fn handle_window_shortcuts(&mut self, ctx: &egui::Context) {
         let mut ctrl_tab_delta = std::mem::take(&mut self.pending_ctrl_tab_delta);
-        if !self.settings_dialog.open {
-            // Also consume Ctrl+Tab / Shift+Ctrl+Tab directly from InputState for
-            // callers that invoke `handle_window_shortcuts` without `raw_input_hook`.
-            ctx.input_mut(|i| {
-                ctrl_tab_delta = ctrl_tab_delta.saturating_add(drain_ctrl_tab_delta(&mut i.events));
-            });
-        }
+        // Also consume Ctrl+Tab / Shift+Ctrl+Tab directly from InputState for
+        // callers that invoke `handle_window_shortcuts` without `raw_input_hook`.
+        ctx.input_mut(|i| {
+            ctrl_tab_delta =
+                ctrl_tab_delta.saturating_add(crate::drain_ctrl_tab_delta(&mut i.events));
+        });
 
         #[derive(Clone, Copy)]
         enum WinAction {
@@ -1017,6 +1028,7 @@ impl ContraApp {
             CloseTab,
             ToggleFullscreen,
             ToggleMaximize,
+            ToggleSettings,
             OpenShortcuts,
             StepTab(isize),
             MoveTab(isize),
@@ -1036,6 +1048,7 @@ impl ContraApp {
             (CMD, Key::W, WinAction::CloseTab),
             (NONE, Key::F11, WinAction::ToggleFullscreen),
             (ALT, Key::X, WinAction::ToggleMaximize),
+            (ALT, Key::S, WinAction::ToggleSettings),
             (CMD_SHIFT, Key::Slash, WinAction::OpenShortcuts),
             (CMD_SHIFT, Key::Questionmark, WinAction::OpenShortcuts),
             (CMD, Key::Questionmark, WinAction::OpenShortcuts),
@@ -1061,6 +1074,7 @@ impl ContraApp {
         const SETTINGS_OPEN_BINDINGS: &[(Modifiers, Key, WinAction)] = &[
             (CMD, Key::Q, WinAction::Quit),
             (NONE, Key::F11, WinAction::ToggleFullscreen),
+            (ALT, Key::S, WinAction::ToggleSettings),
             (CMD_SHIFT, Key::Slash, WinAction::OpenShortcuts),
             (CMD_SHIFT, Key::Questionmark, WinAction::OpenShortcuts),
             (CMD, Key::Questionmark, WinAction::OpenShortcuts),
@@ -1086,6 +1100,7 @@ impl ContraApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
             }
             Some(WinAction::ToggleMaximize) => self.toggle_maximize(ctx),
+            Some(WinAction::ToggleSettings) => self.toggle_settings_dialog(ctx),
             Some(WinAction::OpenShortcuts) => {
                 surrender_focus_and_popups(ctx);
                 self.font_catalog.retry_if_failed(ctx);
@@ -1106,8 +1121,12 @@ impl ContraApp {
                 self.active = idx;
                 self.activate_current_tab(ctx);
             }
-            None if !self.settings_dialog.open && ctrl_tab_delta != 0 => {
-                self.step_active_tab(ctx, ctrl_tab_delta, true);
+            None if ctrl_tab_delta != 0 => {
+                if self.settings_dialog.open {
+                    self.settings_dialog.step_tab(ctx, ctrl_tab_delta);
+                } else {
+                    self.step_active_tab(ctx, ctrl_tab_delta, true);
+                }
             }
             _ => {}
         }
@@ -1402,7 +1421,24 @@ impl ContraApp {
         if self.allow_close {
             return;
         }
-        self.pending_ctrl_tab_delta = drain_ctrl_tab_delta(&mut raw_input.events);
+        self.pending_ctrl_tab_delta = crate::drain_ctrl_tab_delta(&mut raw_input.events);
+        if self.settings_dialog.open
+            && !self.has_modal_open()
+            && !self.has_active_ime_preedit()
+            && !crate::editor_pane::ctx_has_ime_activity(ctx)
+        {
+            let has_ime_preedit = raw_input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Ime(egui::ImeEvent::Preedit(s)) if !s.is_empty()
+                )
+            });
+            if !has_ime_preedit && self.pending_ctrl_tab_delta != 0 {
+                let delta = std::mem::take(&mut self.pending_ctrl_tab_delta);
+                self.settings_dialog.step_tab(ctx, delta);
+            }
+            self.settings_dialog.preprocess_raw_input(ctx, raw_input);
+        }
         if !self.alt_drag.enabled {
             return;
         }
@@ -1594,7 +1630,7 @@ impl ContraApp {
                         if ui
                             .selectable_label(self.settings_dialog.open, "Settings")
                             .on_hover_text(
-                                "Open or close application settings (theme, fonts, editor, filters, shortcuts)",
+                                "Open or close application settings (Alt+S)",
                             )
                             .clicked()
                         {
@@ -1614,14 +1650,8 @@ impl ContraApp {
                 switched_tab = true;
             }
             if toggle_settings {
-                if self.settings_dialog.open {
-                    self.settings_dialog.open = false;
-                    switched_tab = true;
-                } else {
-                    surrender_focus_and_popups(ctx);
-                    self.font_catalog.retry_if_failed(ctx);
-                    self.settings_dialog.open();
-                }
+                self.toggle_settings_dialog(ctx);
+                switched_tab = false;
             }
             if switched_tab {
                 self.activate_current_tab(ctx);
@@ -2576,38 +2606,6 @@ impl PointerButtonsDown {
             .enumerate()
             .any(|(idx, down)| idx != skip && down)
     }
-}
-
-/// Returns `Some(1)` for `Ctrl+Tab` (right tab) and `Some(-1)` for
-/// `Shift+Ctrl+Tab` (left tab), rejecting `Alt`, macOS `Cmd`, and
-/// unmodified `Tab`/`Shift+Tab`.
-fn ctrl_tab_step_delta(modifiers: Modifiers) -> Option<isize> {
-    if modifiers.alt || modifiers.mac_cmd || !(modifiers.ctrl || modifiers.command) {
-        return None;
-    }
-    Some(if modifiers.shift { -1 } else { 1 })
-}
-
-/// Removes `Ctrl+Tab` / `Shift+Ctrl+Tab` key-press events from `events` and
-/// returns their cumulative signed tab-step delta.
-fn drain_ctrl_tab_delta(events: &mut Vec<egui::Event>) -> isize {
-    let mut delta = 0isize;
-    events.retain(|event| {
-        if let egui::Event::Key {
-            key: Key::Tab,
-            pressed: true,
-            modifiers,
-            ..
-        } = *event
-        {
-            if let Some(step) = ctrl_tab_step_delta(modifiers) {
-                delta = delta.saturating_add(step);
-                return false;
-            }
-        }
-        true
-    });
-    delta
 }
 
 fn dir_action_pane_specs(action: &DirOpenAction) -> Vec<PaneSpec> {

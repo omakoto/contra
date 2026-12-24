@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use eframe::egui::{
-    self, vec2, Align, Button, ComboBox, FontId, Id, Layout, RichText, ScrollArea, Slider, Stroke,
-    StrokeKind, TextEdit, TextStyle, Ui, Window,
+    self, vec2, Align, Button, ComboBox, EventFilter, FontId, Id, Key, Layout, Modifiers,
+    RichText, ScrollArea, Slider, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Window,
 };
 
 use crate::diff_engine::WhitespaceMode;
@@ -25,8 +25,8 @@ use crate::syntax::{
 };
 use crate::theme::{ChunkVisual, DiffColorStrength, Palette, ThemeId};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum SettingsTab {
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum SettingsTab {
     #[default]
     Ui,
     Editor,
@@ -36,6 +36,58 @@ enum SettingsTab {
     Shortcuts,
     About,
 }
+
+impl SettingsTab {
+    const ALL: &'static [Self] = &[
+        Self::Ui,
+        Self::Editor,
+        Self::FileFilters,
+        Self::TextFilters,
+        Self::SupportedFiletypes,
+        Self::Shortcuts,
+        Self::About,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ui => "UI",
+            Self::Editor => "Editor",
+            Self::FileFilters => "File Filters",
+            Self::TextFilters => "Text Filters",
+            Self::SupportedFiletypes => "Supported filetypes",
+            Self::Shortcuts => "Shortcuts",
+            Self::About => "About",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|&t| t == self).unwrap_or(0)
+    }
+
+    fn step(self, delta: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        let next = (self.index() as isize + delta.rem_euclid(len)).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+}
+
+const SETTINGS_ACTIVE_TAB_ID: &str = "contra_settings_active_tab";
+const SETTINGS_CLOSE_BTN_ID: &str = "contra_settings_close_btn";
+const SETTINGS_COMBO_STATE_ID: &str = "contra_settings_combo_kb_state";
+
+const COMBO_POPUP_LOCK_FILTER: EventFilter = EventFilter {
+    tab: true,
+    vertical_arrows: true,
+    horizontal_arrows: true,
+    escape: true,
+};
+
+const ALL_ARROWS_LOCK_FILTER: EventFilter = EventFilter {
+    tab: false,
+    vertical_arrows: true,
+    horizontal_arrows: true,
+    escape: false,
+};
 
 const ABOUT_CREDITS: &[(&str, &str)] = &[
     ("eframe / egui", "Immediate-mode Rust desktop GUI"),
@@ -66,13 +118,14 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ShortcutEntry { keys: "Ctrl+Q", action: "Quit application" },
             ShortcutEntry { keys: "F11", action: "Toggle fullscreen" },
             ShortcutEntry { keys: "Alt+X", action: "Toggle maximize" },
+            ShortcutEntry { keys: "Alt+S", action: "Open or close Settings dialog" },
             ShortcutEntry {
                 keys: "Ctrl+Tab",
-                action: "Switch to next tab (wraps around)",
+                action: "Switch to next tab or Settings tab (wraps around)",
             },
             ShortcutEntry {
                 keys: "Shift+Ctrl+Tab",
-                action: "Switch to previous tab (wraps around)",
+                action: "Switch to previous tab or Settings tab (wraps around)",
             },
             ShortcutEntry {
                 keys: "Ctrl+Alt+PageUp / Ctrl+PageUp",
@@ -105,6 +158,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ShortcutEntry {
                 keys: "F10",
                 action: "Open context menu for focused pane or selected row",
+            },
+            ShortcutEntry {
+                keys: "Tab / Shift+Tab (Settings)",
+                action: "Move keyboard focus forward / backward inside Settings",
             },
             ShortcutEntry {
                 keys: "Escape",
@@ -428,6 +485,7 @@ pub struct SettingsDialogStatus {
 struct SectionInteraction {
     escape_blocked: bool,
     editing_settings: bool,
+    owns_vertical_arrows: bool,
 }
 
 impl SectionInteraction {
@@ -435,8 +493,50 @@ impl SectionInteraction {
         Self {
             escape_blocked: self.escape_blocked || other.escape_blocked,
             editing_settings: self.editing_settings || other.editing_settings,
+            owns_vertical_arrows: self.owns_vertical_arrows || other.owns_vertical_arrows,
         }
     }
+}
+
+#[derive(Default)]
+struct FocusTracker {
+    focus_order: Vec<Id>,
+    just_focused: Option<Id>,
+}
+
+impl FocusTracker {
+    fn new(just_focused: Option<Id>) -> Self {
+        Self {
+            focus_order: Vec::new(),
+            just_focused,
+        }
+    }
+
+    fn is_newly_focused(&self, resp: &egui::Response) -> bool {
+        resp.gained_focus() || (resp.has_focus() && self.just_focused == Some(resp.id))
+    }
+
+    fn track(&mut self, resp: &egui::Response) {
+        if resp.enabled() {
+            self.focus_order.push(resp.id);
+        }
+        if self.is_newly_focused(resp) {
+            resp.scroll_to_me(None);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingFocus {
+    ActiveTab,
+    CloseButton,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BodyScrollMetrics {
+    offset_y: f32,
+    viewport_h: f32,
+    content_h: f32,
 }
 
 pub struct SettingsDialog {
@@ -445,14 +545,25 @@ pub struct SettingsDialog {
     font_tab: FontSlot,
     font_errors: [Option<String>; 3],
     font_queries: [String; 3],
+    font_cursors: [usize; 3],
+    theme_swatch_cursor: usize,
     filetype_query: String,
     shortcut_query: String,
     selected_file_filter: Option<usize>,
     selected_text_filter: Option<usize>,
     selected_filetype_mapping: Option<usize>,
+    scroll_file_filter_selection: bool,
+    scroll_text_filter_selection: bool,
+    scroll_filetype_mapping_selection: bool,
     text_regex_validation_cache: HashMap<String, Option<String>>,
     editor_env_hint: String,
     config_path_label: String,
+    focus_order: Vec<Id>,
+    close_btn_id: Option<Id>,
+    pending_focus: Option<PendingFocus>,
+    just_focused_id: Option<Id>,
+    body_scroll_metrics: [BodyScrollMetrics; SettingsTab::ALL.len()],
+    pending_body_scroll: Option<f32>,
 }
 
 impl Default for SettingsDialog {
@@ -477,14 +588,25 @@ impl Default for SettingsDialog {
             font_tab: FontSlot::Editor,
             font_errors: [None, None, None],
             font_queries: [String::new(), String::new(), String::new()],
+            font_cursors: [0, 0, 0],
+            theme_swatch_cursor: 0,
             filetype_query: String::new(),
             shortcut_query: String::new(),
             selected_file_filter: Some(0),
             selected_text_filter: Some(0),
             selected_filetype_mapping: None,
+            scroll_file_filter_selection: false,
+            scroll_text_filter_selection: false,
+            scroll_filetype_mapping_selection: false,
             text_regex_validation_cache: HashMap::new(),
             editor_env_hint,
             config_path_label,
+            focus_order: Vec::new(),
+            close_btn_id: None,
+            pending_focus: None,
+            just_focused_id: None,
+            body_scroll_metrics: [BodyScrollMetrics::default(); SettingsTab::ALL.len()],
+            pending_body_scroll: None,
         }
     }
 }
@@ -492,16 +614,156 @@ impl Default for SettingsDialog {
 impl SettingsDialog {
     pub fn open(&mut self) {
         self.open = true;
+        self.focus_order.clear();
+        self.pending_focus = None;
+        self.just_focused_id = None;
+        self.pending_body_scroll = None;
     }
 
     pub fn open_shortcuts(&mut self) {
         self.open = true;
         self.active_tab = SettingsTab::Shortcuts;
+        self.focus_order.clear();
+        self.pending_focus = None;
+        self.just_focused_id = None;
+        self.pending_body_scroll = None;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.focus_order.clear();
+        self.pending_focus = None;
+        self.just_focused_id = None;
+        self.pending_body_scroll = None;
+    }
+
+    /// Cycles the active Settings tab by `delta` (wrapping around), closing any
+    /// open dropdown popup and moving keyboard focus onto the active tab header.
+    pub fn step_tab(&mut self, ctx: &egui::Context, delta: isize) {
+        if !self.open || delta == 0 {
+            return;
+        }
+        let next = self.active_tab.step(delta);
+        if next != self.active_tab {
+            self.active_tab = next;
+            self.focus_order.clear();
+            self.pending_body_scroll = None;
+        }
+        clear_combo_kb_state(ctx);
+        let active_tab_id = Id::new(SETTINGS_ACTIVE_TAB_ID);
+        let prev_focused = ctx.memory(|m| m.focused());
+        cleanup_widget_focus_transition(ctx, prev_focused, active_tab_id);
+        ctx.memory_mut(|m| {
+            m.close_popup();
+            m.request_focus(active_tab_id);
+        });
+        self.just_focused_id = Some(active_tab_id);
+        self.pending_focus = Some(PendingFocus::ActiveTab);
+        ctx.request_repaint();
+    }
+
+    /// Handles `Ctrl+Tab`/`Shift+Ctrl+Tab` and `Tab`/`Shift+Tab` synchronously
+    /// before `egui`'s `Focus::begin_pass` runs, keeping focus strictly inside
+    /// the Settings dialog's enabled control ring and avoiding egui's one-frame
+    /// focus lag.
+    pub fn preprocess_raw_input(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if !self.open {
+            return;
+        }
+        let has_ime_preedit = raw_input.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Ime(egui::ImeEvent::Preedit(s)) if !s.is_empty()
+            )
+        });
+        if has_ime_preedit {
+            return;
+        }
+
+        // Also drain Ctrl+Tab / Shift+Ctrl+Tab when driven standalone without ContraApp.
+        let ctrl_tab_delta = crate::drain_ctrl_tab_delta(&mut raw_input.events);
+        if ctrl_tab_delta != 0 {
+            self.step_tab(ctx, ctrl_tab_delta);
+        }
+
+        if ctx.memory(|m| m.any_popup_open()) {
+            return;
+        }
+
+        let mut tab_delta = 0isize;
+        raw_input.events.retain(|event| {
+            if let egui::Event::Key {
+                key: Key::Tab,
+                pressed: true,
+                modifiers,
+                ..
+            } = *event
+            {
+                if modifiers.matches_exact(Modifiers::NONE) {
+                    tab_delta = tab_delta.saturating_add(1);
+                    return false;
+                } else if modifiers.matches_exact(Modifiers::SHIFT) {
+                    tab_delta = tab_delta.saturating_sub(1);
+                    return false;
+                }
+                // Drop modified Tab variants (e.g. Alt+Tab / Ctrl+Alt+Tab) so
+                // egui's Focus::begin_pass cannot cycle focus out of Settings.
+                return false;
+            }
+            true
+        });
+
+        if tab_delta == 0 {
+            return;
+        }
+
+        let focused = ctx.memory(|m| m.focused());
+        let first_id = Id::new(SETTINGS_ACTIVE_TAB_ID);
+        if self.focus_order.is_empty() {
+            if tab_delta > 0 {
+                cleanup_widget_focus_transition(ctx, focused, first_id);
+                self.pending_focus = Some(PendingFocus::ActiveTab);
+                self.just_focused_id = Some(first_id);
+                ctx.memory_mut(|m| m.request_focus(first_id));
+            } else {
+                self.pending_focus = Some(PendingFocus::CloseButton);
+                if let Some(id) = self.close_btn_id {
+                    cleanup_widget_focus_transition(ctx, focused, id);
+                    self.just_focused_id = Some(id);
+                    ctx.memory_mut(|m| m.request_focus(id));
+                } else if let Some(id) = focused {
+                    cleanup_widget_focus_transition(ctx, Some(id), first_id);
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+            }
+            return;
+        }
+
+        let len = self.focus_order.len() as isize;
+        let target_idx = match focused.and_then(|id| self.focus_order.iter().position(|&x| x == id))
+        {
+            Some(cur) => (cur as isize + tab_delta.rem_euclid(len)).rem_euclid(len) as usize,
+            None if tab_delta > 0 => ((tab_delta - 1).rem_euclid(len)) as usize,
+            None => (len - 1 + (tab_delta + 1).rem_euclid(len)).rem_euclid(len) as usize,
+        };
+        let target_id = self.focus_order[target_idx];
+        // Request focus before `begin_pass` so `had_focus_last_frame(target_id)`
+        // becomes true immediately on this pass and `set_focus_lock_filter` takes
+        // effect without a one-frame delay; `just_focused_id` preserves newly-focused
+        // side effects (row selection, cursor sync, scroll-into-view).
+        cleanup_widget_focus_transition(ctx, focused, target_id);
+        self.just_focused_id = Some(target_id);
+        ctx.memory_mut(|m| m.request_focus(target_id));
     }
 
     #[cfg(test)]
     pub(crate) fn is_shortcuts_tab_active(&self) -> bool {
         self.active_tab == SettingsTab::Shortcuts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_tab(&self) -> SettingsTab {
+        self.active_tab
     }
 
     pub fn font_error(&self, slot: FontSlot) -> Option<&str> {
@@ -525,6 +787,13 @@ impl SettingsDialog {
         if !self.open {
             return SettingsDialogStatus::default();
         }
+        // Handle Ctrl+Tab / Shift+Ctrl+Tab directly when SettingsDialog::show is
+        // driven standalone without ContraApp::raw_input_hook.
+        let standalone_ctrl_tab = ctx.input_mut(|i| crate::drain_ctrl_tab_delta(&mut i.events));
+        if standalone_ctrl_tab != 0 {
+            self.step_tab(ctx, standalone_ctrl_tab);
+        }
+
         let popup_was_open = ctx.memory(|m| m.any_popup_open());
         let body_pt = ctx
             .style()
@@ -536,6 +805,9 @@ impl SettingsDialog {
         let max_win_w = (ctx.screen_rect().width() - 40.0).max(360.0);
         let mut keep_open = true;
         let mut interaction = SectionInteraction::default();
+        let mut focus_tracker = FocusTracker::new(self.just_focused_id.take());
+        let pending_focus = self.pending_focus.take();
+        let pending_body_scroll = self.pending_body_scroll.take();
 
         Window::new("Settings")
             .id(Id::new("contra_settings_window"))
@@ -546,95 +818,133 @@ impl SettingsDialog {
             .open(&mut keep_open)
             .show(ctx, |ui| {
                 ui.set_min_width(540.0f32.min(max_win_w - 20.0));
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.active_tab, SettingsTab::Ui, "UI");
-                    ui.selectable_value(&mut self.active_tab, SettingsTab::Editor, "Editor");
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        SettingsTab::FileFilters,
-                        "File Filters",
-                    );
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        SettingsTab::TextFilters,
-                        "Text Filters",
-                    );
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        SettingsTab::SupportedFiletypes,
-                        "Supported filetypes",
-                    );
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        SettingsTab::Shortcuts,
-                        "Shortcuts",
-                    );
-                    ui.selectable_value(&mut self.active_tab, SettingsTab::About, "About");
-                });
+                if show_settings_tab_strip(
+                    ui,
+                    &mut self.active_tab,
+                    pending_focus == Some(PendingFocus::ActiveTab),
+                    palette,
+                    &mut focus_tracker,
+                ) {
+                    clear_combo_kb_state(ctx);
+                    ctx.memory_mut(|m| m.close_popup());
+                }
                 ui.separator();
                 ui.add_space(4.0);
 
-                ScrollArea::vertical()
+                let tab_idx = self.active_tab.index();
+                let mut scroll_area = ScrollArea::vertical()
                     .id_salt(("settings_dialog_body", self.active_tab as u8))
-                    .max_height(max_body_h)
-                    .show(ui, |ui| match self.active_tab {
-                        SettingsTab::Ui => {
-                            show_theme_picker(ui, &mut settings.theme);
-                            ui.add_space(8.0);
-                            show_diff_color_strength_picker(
-                                ui,
-                                &mut settings.diff_color_strength,
-                                palette,
-                            );
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-                            interaction = self.show_font_section(ui, settings, palette, font_catalog);
-                        }
-                        SettingsTab::Editor => {
-                            interaction =
-                                show_editor_tab(ui, settings, &self.editor_env_hint, palette);
-                        }
-                        SettingsTab::FileFilters => {
-                            interaction = show_file_filters_tab(
-                                ui,
-                                &mut settings.file_filters,
-                                &mut self.selected_file_filter,
-                                palette,
-                            );
-                        }
-                        SettingsTab::TextFilters => {
-                            interaction = show_text_filters_tab(
-                                ui,
-                                settings,
-                                &mut self.selected_text_filter,
-                                &mut self.text_regex_validation_cache,
-                                palette,
-                            );
-                        }
-                        SettingsTab::SupportedFiletypes => {
-                            interaction = show_supported_filetypes_tab(
-                                ui,
-                                &mut settings.filetype_mappings,
-                                &mut self.selected_filetype_mapping,
-                                &mut self.filetype_query,
-                                palette,
-                            );
-                        }
-                        SettingsTab::Shortcuts => {
-                            interaction =
-                                show_shortcuts_tab(ui, &mut self.shortcut_query, palette);
-                        }
-                        SettingsTab::About => {
-                            show_about_tab(ui, &self.config_path_label, palette);
-                        }
-                    });
+                    .max_height(max_body_h);
+                if let Some(offset_y) = pending_body_scroll {
+                    scroll_area = scroll_area.vertical_scroll_offset(offset_y);
+                }
+                let scroll_out = scroll_area.show(ui, |ui| match self.active_tab {
+                    SettingsTab::Ui => {
+                        interaction = interaction.merge(show_theme_picker(
+                            ui,
+                            &mut settings.theme,
+                            &mut self.theme_swatch_cursor,
+                            palette,
+                            &mut focus_tracker,
+                        ));
+                        ui.add_space(8.0);
+                        show_diff_color_strength_picker(
+                            ui,
+                            &mut settings.diff_color_strength,
+                            palette,
+                            &mut focus_tracker,
+                        );
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        interaction = interaction.merge(self.show_font_section(
+                            ui,
+                            settings,
+                            palette,
+                            font_catalog,
+                            &mut focus_tracker,
+                        ));
+                    }
+                    SettingsTab::Editor => {
+                        interaction = show_editor_tab(
+                            ui,
+                            settings,
+                            &self.editor_env_hint,
+                            palette,
+                            &mut focus_tracker,
+                        );
+                    }
+                    SettingsTab::FileFilters => {
+                        interaction = show_file_filters_tab(
+                            ui,
+                            &mut settings.file_filters,
+                            &mut self.selected_file_filter,
+                            &mut self.scroll_file_filter_selection,
+                            palette,
+                            &mut focus_tracker,
+                        );
+                    }
+                    SettingsTab::TextFilters => {
+                        interaction = show_text_filters_tab(
+                            ui,
+                            settings,
+                            &mut self.selected_text_filter,
+                            &mut self.scroll_text_filter_selection,
+                            &mut self.text_regex_validation_cache,
+                            palette,
+                            &mut focus_tracker,
+                        );
+                    }
+                    SettingsTab::SupportedFiletypes => {
+                        interaction = show_supported_filetypes_tab(
+                            ui,
+                            &mut settings.filetype_mappings,
+                            &mut self.selected_filetype_mapping,
+                            &mut self.scroll_filetype_mapping_selection,
+                            &mut self.filetype_query,
+                            palette,
+                            &mut focus_tracker,
+                        );
+                    }
+                    SettingsTab::Shortcuts => {
+                        interaction = show_shortcuts_tab(
+                            ui,
+                            &mut self.shortcut_query,
+                            palette,
+                            &mut focus_tracker,
+                        );
+                    }
+                    SettingsTab::About => {
+                        show_about_tab_tracked(
+                            ui,
+                            &self.config_path_label,
+                            palette,
+                            Some(&mut focus_tracker),
+                        );
+                    }
+                });
+                self.body_scroll_metrics[tab_idx] = BodyScrollMetrics {
+                    offset_y: scroll_out.state.offset.y,
+                    viewport_h: scroll_out.inner_rect.height(),
+                    content_h: scroll_out.content_size.y,
+                };
 
                 ui.add_space(8.0);
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
+                        let close_resp = ui
+                            .scope_builder(
+                                egui::UiBuilder::new().id_salt(SETTINGS_CLOSE_BTN_ID),
+                                |ui| ui.button("Close"),
+                            )
+                            .inner;
+                        self.close_btn_id = Some(close_resp.id);
+                        if pending_focus == Some(PendingFocus::CloseButton) {
+                            close_resp.request_focus();
+                        }
+                        focus_tracker.track(&close_resp);
+                        if close_resp.clicked() {
                             self.open = false;
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -652,14 +962,45 @@ impl SettingsDialog {
                 });
             });
 
+        let popup_is_open = ctx.memory(|m| m.any_popup_open());
+        self.focus_order = focus_tracker.focus_order;
+        let current_focused = ctx.memory(|m| m.focused());
+        if !popup_was_open && !popup_is_open && !interaction.owns_vertical_arrows {
+            if let Some(target_y) =
+                poll_body_keyboard_scroll(ctx, self.body_scroll_metrics[self.active_tab.index()])
+            {
+                self.pending_body_scroll = Some(target_y);
+                ctx.request_repaint();
+            }
+        }
+
+        // Lock all cardinal arrows on every focused Settings control whenever no
+        // popup is open so egui's spatial arrow navigation can never jump focus
+        // onto the window title-bar close button or background panels.
+        if !popup_is_open {
+            if let Some(id) = current_focused {
+                if self.focus_order.contains(&id) {
+                    ctx.memory_mut(|m| m.set_focus_lock_filter(id, ALL_ARROWS_LOCK_FILTER));
+                }
+            }
+        }
+
         let close_via_esc = !popup_was_open
             && !interaction.escape_blocked
-            && ctx.memory(|m| m.focused()).is_none()
+            && current_focused.is_none()
             && ctx.input_mut(crate::escape_shortcut_pressed);
         if !keep_open || close_via_esc {
-            self.open = false;
+            self.close();
         }
         if !self.open {
+            clear_combo_kb_state(ctx);
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+                m.close_popup();
+            });
+            self.close();
             return SettingsDialogStatus::default();
         }
         SettingsDialogStatus {
@@ -679,12 +1020,18 @@ impl SettingsDialog {
         settings: &mut Settings,
         palette: &Palette,
         font_catalog: &FontCatalogState,
+        focus_tracker: &mut FocusTracker,
     ) -> SectionInteraction {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Fonts").strong());
-            ui.selectable_value(&mut self.font_tab, FontSlot::Editor, "Editor");
-            ui.selectable_value(&mut self.font_tab, FontSlot::Tree, "Tree view");
-            ui.selectable_value(&mut self.font_tab, FontSlot::Ui, "UI");
+            for (slot, label) in [
+                (FontSlot::Editor, "Editor"),
+                (FontSlot::Tree, "Tree view"),
+                (FontSlot::Ui, "UI"),
+            ] {
+                let resp = ui.selectable_value(&mut self.font_tab, slot, label);
+                focus_tracker.track(&resp);
+            }
         });
         ui.add_space(6.0);
 
@@ -698,6 +1045,7 @@ impl SettingsDialog {
             font_error: self.font_errors[idx].as_deref(),
         };
         let query = &mut self.font_queries[idx];
+        let cursor = &mut self.font_cursors[idx];
         let font_size = match slot {
             FontSlot::Editor => &mut settings.font_size,
             FontSlot::Tree => &mut settings.tree_font_size,
@@ -710,9 +1058,18 @@ impl SettingsDialog {
         };
 
         ui.push_id(slot, |ui| {
-            let filter_active = show_font_picker(ui, &spec, family, query, &list_state, palette);
+            let picker = show_font_picker(
+                ui,
+                &spec,
+                family,
+                query,
+                cursor,
+                &list_state,
+                palette,
+                focus_tracker,
+            );
             ui.add_space(8.0);
-            let slider = show_font_size_row(ui, font_size, spec.default_size);
+            let slider = show_font_size_row(ui, font_size, spec.default_size, focus_tracker);
             ui.add_space(10.0);
             match slot {
                 FontSlot::Editor => show_editor_preview(
@@ -727,10 +1084,7 @@ impl SettingsDialog {
                 FontSlot::Tree => show_tree_preview(ui, *font_size, palette),
                 FontSlot::Ui => show_ui_preview(ui, palette),
             }
-            SectionInteraction {
-                escape_blocked: filter_active || slider.escape_blocked,
-                editing_settings: slider.editing_settings,
-            }
+            picker.merge(slider)
         })
         .inner
     }
@@ -741,36 +1095,51 @@ fn show_editor_tab(
     settings: &mut Settings,
     editor_env_hint: &str,
     palette: &Palette,
+    focus_tracker: &mut FocusTracker,
 ) -> SectionInteraction {
     let mut interaction = SectionInteraction::default();
 
     ui.label(RichText::new("Display & Wrapping").strong());
     ui.add_space(4.0);
-    ui.checkbox(&mut settings.show_line_numbers, "Show line numbers");
-    ui.checkbox(&mut settings.highlight_current_line, "Highlight current line");
-    ui.checkbox(&mut settings.syntax_highlight, "Syntax highlighting");
-    ui.checkbox(&mut settings.show_whitespace, "Show whitespace");
+    focus_tracker.track(&ui.checkbox(&mut settings.show_line_numbers, "Show line numbers"));
+    focus_tracker.track(&ui.checkbox(
+        &mut settings.highlight_current_line,
+        "Highlight current line",
+    ));
+    focus_tracker.track(&ui.checkbox(&mut settings.syntax_highlight, "Syntax highlighting"));
+    focus_tracker.track(&ui.checkbox(&mut settings.show_whitespace, "Show whitespace"));
+    let mut wrap_checkbox_id = None;
     ui.horizontal(|ui| {
-        ui.checkbox(&mut settings.wrap_lines, "Wrap lines");
+        let wrap_cb = ui.checkbox(&mut settings.wrap_lines, "Wrap lines");
+        wrap_checkbox_id = Some(wrap_cb.id);
+        focus_tracker.track(&wrap_cb);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add_enabled(
-                    settings.wrap_lines
-                        && !settings.wrap_to_window
-                        && settings.wrap_width != DEFAULT_WRAP_WIDTH,
-                    Button::new("Reset"),
-                )
-                .clicked()
-            {
+            let reset_resp = ui.add_enabled(
+                settings.wrap_lines
+                    && !settings.wrap_to_window
+                    && settings.wrap_width != DEFAULT_WRAP_WIDTH,
+                Button::new("Reset"),
+            );
+            focus_tracker.track(&reset_resp);
+            if reset_resp.clicked() {
+                let was_focused = reset_resp.has_focus();
                 settings.wrap_width = DEFAULT_WRAP_WIDTH;
+                if was_focused {
+                    if let Some(id) = wrap_checkbox_id {
+                        ui.memory_mut(|m| m.request_focus(id));
+                        ui.ctx().request_repaint();
+                    }
+                }
             }
         });
     });
     ui.add_enabled_ui(settings.wrap_lines, |ui| {
         ui.horizontal(|ui| {
             ui.add_space(18.0);
-            ui.checkbox(&mut settings.wrap_to_window, "Wrap at window width")
+            let resp = ui
+                .checkbox(&mut settings.wrap_to_window, "Wrap at window width")
                 .on_hover_text("Dynamically wrap lines to fit each diff pane's visible width");
+            focus_tracker.track(&resp);
         });
     });
     let wrap_slider = ui
@@ -779,14 +1148,16 @@ fn show_editor_tab(
                 ui.add_space(18.0);
                 ui.label("Wrap width");
                 ui.spacing_mut().slider_width = (ui.available_width() - 104.0).clamp(120.0, 260.0);
-                let resp = ui.add(
-                    Slider::new(&mut settings.wrap_width, MIN_WRAP_WIDTH..=MAX_WRAP_WIDTH)
-                        .suffix(" cols"),
-                );
-                SectionInteraction {
-                    escape_blocked: resp.has_focus() || resp.lost_focus(),
-                    editing_settings: resp.dragged() || resp.has_focus(),
-                }
+                show_slider_with_drag_value(
+                    ui,
+                    &mut settings.wrap_width,
+                    MIN_WRAP_WIDTH..=MAX_WRAP_WIDTH,
+                    None,
+                    " cols",
+                    false,
+                    focus_tracker,
+                )
+                .1
             })
             .inner
         })
@@ -802,27 +1173,34 @@ fn show_editor_tab(
     ui.horizontal(|ui| {
         ui.label("Tab width");
         ui.spacing_mut().slider_width = (ui.available_width() - 160.0).clamp(120.0, 240.0);
-        let resp = ui.add(Slider::new(
+        let (tab_slider_id, tab_slider) = show_slider_with_drag_value(
+            ui,
             &mut settings.tab_width,
             MIN_TAB_WIDTH..=MAX_TAB_WIDTH,
-        ));
-        interaction = interaction.merge(SectionInteraction {
-            escape_blocked: resp.has_focus() || resp.lost_focus(),
-            editing_settings: resp.dragged() || resp.has_focus(),
-        });
+            None,
+            "",
+            false,
+            focus_tracker,
+        );
+        interaction = interaction.merge(tab_slider);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add_enabled(settings.tab_width != DEFAULT_TAB_WIDTH, Button::new("Reset"))
-                .clicked()
-            {
+            let reset_resp =
+                ui.add_enabled(settings.tab_width != DEFAULT_TAB_WIDTH, Button::new("Reset"));
+            focus_tracker.track(&reset_resp);
+            if reset_resp.clicked() {
+                let was_focused = reset_resp.has_focus();
                 settings.tab_width = DEFAULT_TAB_WIDTH;
+                if was_focused {
+                    ui.memory_mut(|m| m.request_focus(tab_slider_id));
+                    ui.ctx().request_repaint();
+                }
             }
         });
     });
-    ui.checkbox(
+    focus_tracker.track(&ui.checkbox(
         &mut settings.insert_spaces_for_tabs,
         "Insert spaces instead of tabs",
-    );
+    ));
 
     ui.add_space(10.0);
     ui.separator();
@@ -830,10 +1208,10 @@ fn show_editor_tab(
 
     ui.label(RichText::new("External Editor").strong());
     ui.add_space(4.0);
-    ui.checkbox(
+    focus_tracker.track(&ui.checkbox(
         &mut settings.use_default_system_editor,
         "Use default system editor",
-    );
+    ));
     let cmd_interaction = ui
         .add_enabled_ui(!settings.use_default_system_editor, |ui| {
             ui.horizontal(|ui| {
@@ -843,9 +1221,11 @@ fn show_editor_tab(
                         .desired_width(f32::INFINITY)
                         .hint_text(editor_env_hint),
                 );
+                focus_tracker.track(&resp);
                 SectionInteraction {
                     escape_blocked: resp.has_focus() || resp.lost_focus(),
                     editing_settings: resp.has_focus(),
+                    owns_vertical_arrows: resp.has_focus(),
                 }
             })
             .inner
@@ -866,7 +1246,9 @@ fn show_file_filters_tab(
     ui: &mut Ui,
     rules: &mut Vec<FileFilterRule>,
     selected: &mut Option<usize>,
+    scroll_to_selected: &mut bool,
     palette: &Palette,
+    focus_tracker: &mut FocusTracker,
 ) -> SectionInteraction {
     ui.label(RichText::new("Filename filters").strong());
     ui.label(
@@ -878,15 +1260,24 @@ fn show_file_filters_tab(
     );
     ui.add_space(6.0);
 
+    let scroll_now = std::mem::take(scroll_to_selected);
     let mut rows: Vec<(&mut bool, &mut String, &mut String, Option<String>)> = rules
         .iter_mut()
         .map(|r| (&mut r.active, &mut r.name, &mut r.pattern, None))
         .collect();
-    let interaction = show_filter_table(ui, "file_filters", &mut rows, selected, palette);
+    let interaction = show_filter_table(
+        ui,
+        "file_filters",
+        &mut rows,
+        selected,
+        scroll_now,
+        palette,
+        focus_tracker,
+    );
 
     ui.add_space(6.0);
     let mut reset = false;
-    show_filter_list_controls(
+    if show_filter_list_controls(
         ui,
         rules,
         selected,
@@ -896,10 +1287,14 @@ fn show_file_filters_tab(
             pattern: String::new(),
         },
         &mut reset,
-    );
+        focus_tracker,
+    ) {
+        *scroll_to_selected = true;
+    }
     if reset {
         *rules = default_file_filters();
         *selected = (!rules.is_empty()).then_some(0);
+        *scroll_to_selected = true;
     }
 
     interaction
@@ -909,26 +1304,42 @@ fn show_text_filters_tab(
     ui: &mut Ui,
     settings: &mut Settings,
     selected: &mut Option<usize>,
+    scroll_to_selected: &mut bool,
     validation_cache: &mut HashMap<String, Option<String>>,
     palette: &Palette,
+    focus_tracker: &mut FocusTracker,
 ) -> SectionInteraction {
+    let mut interaction = SectionInteraction::default();
     ui.label(RichText::new("Whitespace").strong());
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label("Ignore whitespace");
-        ComboBox::from_id_salt("settings_whitespace_combo")
-            .selected_text(settings.file_diff.ignore_whitespace.label())
-            .width(260.0)
-            .show_ui(ui, |ui| {
-                for mode in WhitespaceMode::ALL {
-                    ui.selectable_value(
-                        &mut settings.file_diff.ignore_whitespace,
-                        mode,
-                        mode.label(),
-                    )
-                    .on_hover_text(mode.description());
-                }
-            });
+        let items: Vec<ComboItem<'_>> = WhitespaceMode::ALL
+            .iter()
+            .map(|mode| ComboItem {
+                label: mode.label(),
+                hover_text: Some(mode.description()),
+                separator_after: false,
+            })
+            .collect();
+        let current_idx = WhitespaceMode::ALL
+            .iter()
+            .position(|&m| m == settings.file_diff.ignore_whitespace);
+        let combo = show_keyboard_combo_box(
+            ui,
+            "settings_whitespace_combo",
+            settings.file_diff.ignore_whitespace.label(),
+            current_idx,
+            &items,
+            260.0,
+            None,
+            false,
+            focus_tracker,
+        );
+        if let Some(chosen) = combo.chosen {
+            settings.file_diff.ignore_whitespace = WhitespaceMode::ALL[chosen];
+        }
+        interaction = interaction.merge(combo.interaction);
     });
 
     ui.add_space(8.0);
@@ -937,10 +1348,10 @@ fn show_text_filters_tab(
 
     ui.label(RichText::new("Change trimming").strong());
     ui.add_space(2.0);
-    ui.checkbox(
+    focus_tracker.track(&ui.checkbox(
         &mut settings.trim_blank_lines,
         "Trim blank line differences from the start and end of changes",
-    );
+    ));
 
     ui.add_space(8.0);
     ui.separator();
@@ -974,17 +1385,26 @@ fn show_text_filters_tab(
             .collect();
         validation_cache.retain(|k, _| active_keys.contains(k.as_str()));
     }
+    let scroll_now = std::mem::take(scroll_to_selected);
     let mut rows: Vec<(&mut bool, &mut String, &mut String, Option<String>)> = settings
         .text_filters
         .iter_mut()
         .zip(errors)
         .map(|(r, err)| (&mut r.active, &mut r.name, &mut r.pattern, err))
         .collect();
-    let interaction = show_filter_table(ui, "text_filters", &mut rows, selected, palette);
+    interaction = interaction.merge(show_filter_table(
+        ui,
+        "text_filters",
+        &mut rows,
+        selected,
+        scroll_now,
+        palette,
+        focus_tracker,
+    ));
 
     ui.add_space(6.0);
     let mut reset = false;
-    show_filter_list_controls(
+    if show_filter_list_controls(
         ui,
         &mut settings.text_filters,
         selected,
@@ -994,10 +1414,14 @@ fn show_text_filters_tab(
             pattern: String::new(),
         },
         &mut reset,
-    );
+        focus_tracker,
+    ) {
+        *scroll_to_selected = true;
+    }
     if reset {
         settings.text_filters = default_text_filters();
         *selected = (!settings.text_filters.is_empty()).then_some(0);
+        *scroll_to_selected = true;
     }
 
     interaction
@@ -1096,11 +1520,13 @@ fn show_custom_filetype_mapping_row(
     idx: usize,
     rule: &mut FiletypeMappingRule,
     selected: &mut Option<usize>,
+    scroll_to_selected: bool,
     active_w: f32,
     pattern_w: f32,
     syntax_w: f32,
     row_h: f32,
     palette: &Palette,
+    focus_tracker: &mut FocusTracker,
 ) -> SectionInteraction {
     let mut interaction = SectionInteraction::default();
     let is_selected = *selected == Some(idx);
@@ -1119,7 +1545,9 @@ fn show_custom_filetype_mapping_row(
                         vec2(active_w, row_h),
                         Layout::centered_and_justified(egui::Direction::LeftToRight),
                         |ui| {
-                            if ui.checkbox(&mut rule.active, "").clicked() {
+                            let cb_resp = ui.checkbox(&mut rule.active, "");
+                            focus_tracker.track(&cb_resp);
+                            if focus_tracker.is_newly_focused(&cb_resp) || cb_resp.clicked() {
                                 *selected = Some(idx);
                             }
                         },
@@ -1129,11 +1557,13 @@ fn show_custom_filetype_mapping_row(
                             .desired_width(pattern_w)
                             .hint_text("*.bp BUILD"),
                     );
-                    if pat_resp.gained_focus() || pat_resp.clicked() {
+                    focus_tracker.track(&pat_resp);
+                    if focus_tracker.is_newly_focused(&pat_resp) || pat_resp.clicked() {
                         *selected = Some(idx);
                     }
                     interaction.escape_blocked |= pat_resp.has_focus() || pat_resp.lost_focus();
                     interaction.editing_settings |= pat_resp.has_focus();
+                    interaction.owns_vertical_arrows |= pat_resp.has_focus();
 
                     let selected_label = if rule.syntax.trim().is_empty() {
                         "Select syntax..."
@@ -1144,42 +1574,59 @@ fn show_custom_filetype_mapping_row(
                     if syntax_err.is_some() {
                         selected_rich = selected_rich.color(palette.status_error);
                     }
-                    let combo_resp = ComboBox::from_id_salt(("filetype_mapping_syntax", idx))
-                        .selected_text(selected_rich)
-                        .width(syntax_w)
-                        .height(260.0)
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            let is_plain = is_plain_text_name(&rule.syntax);
-                            if ui
-                                .selectable_label(is_plain, PLAIN_TEXT_SYNTAX_NAME)
-                                .clicked()
-                            {
-                                rule.syntax = PLAIN_TEXT_SYNTAX_NAME.into();
-                                *selected = Some(idx);
-                            }
-                            ui.separator();
-                            for info in selectable_syntaxes() {
-                                let chosen = rule.syntax.trim().eq_ignore_ascii_case(info.name);
-                                if ui.selectable_label(chosen, info.name).clicked() {
-                                    rule.syntax = info.name.into();
-                                    *selected = Some(idx);
-                                }
-                            }
-                        })
-                        .response;
-                    if combo_resp.clicked() {
+                    let syntaxes = selectable_syntaxes();
+                    let mut items = Vec::with_capacity(syntaxes.len() + 1);
+                    items.push(ComboItem {
+                        label: PLAIN_TEXT_SYNTAX_NAME,
+                        hover_text: None,
+                        separator_after: true,
+                    });
+                    for info in syntaxes {
+                        items.push(ComboItem {
+                            label: info.name,
+                            hover_text: None,
+                            separator_after: false,
+                        });
+                    }
+                    let current_idx = if is_plain_text_name(&rule.syntax) {
+                        Some(0)
+                    } else {
+                        syntaxes
+                            .iter()
+                            .position(|info| rule.syntax.trim().eq_ignore_ascii_case(info.name))
+                            .map(|pos| pos + 1)
+                    };
+                    let combo = show_keyboard_combo_box(
+                        ui,
+                        ("filetype_mapping_syntax", idx),
+                        selected_rich,
+                        current_idx,
+                        &items,
+                        syntax_w,
+                        Some(260.0),
+                        true,
+                        focus_tracker,
+                    );
+                    if focus_tracker.is_newly_focused(&combo.response) || combo.response.clicked() {
+                        *selected = Some(idx);
+                    }
+                    if let Some(chosen) = combo.chosen {
+                        rule.syntax = items[chosen].label.into();
                         *selected = Some(idx);
                     }
                     if let Some(msg) = syntax_err.as_deref() {
-                        combo_resp.on_hover_text(msg);
+                        combo.response.on_hover_text(msg);
                     }
+                    interaction = interaction.merge(combo.interaction);
                 });
                 if let Some(msg) = syntax_err.as_deref() {
                     ui.label(RichText::new(msg).small().color(palette.status_error));
                 }
             });
         });
+    if scroll_to_selected && is_selected {
+        row_resp.response.scroll_to_me(None);
+    }
     if row_resp.response.contains_pointer() && ui.input(|i| i.pointer.primary_clicked()) {
         *selected = Some(idx);
     }
@@ -1190,7 +1637,9 @@ fn show_custom_filetype_mappings_table(
     ui: &mut Ui,
     rules: &mut [FiletypeMappingRule],
     selected: &mut Option<usize>,
+    scroll_to_selected: bool,
     palette: &Palette,
+    focus_tracker: &mut FocusTracker,
 ) -> SectionInteraction {
     let mut interaction = SectionInteraction::default();
     if let Some(sel) = *selected {
@@ -1250,11 +1699,13 @@ fn show_custom_filetype_mappings_table(
                             idx,
                             rule,
                             selected,
+                            scroll_to_selected,
                             active_w,
                             pattern_w,
                             syntax_w,
                             row_h,
                             palette,
+                            focus_tracker,
                         ));
                     }
                 });
@@ -1266,8 +1717,10 @@ fn show_supported_filetypes_tab(
     ui: &mut Ui,
     rules: &mut Vec<FiletypeMappingRule>,
     selected: &mut Option<usize>,
+    scroll_to_selected: &mut bool,
     query_buf: &mut String,
     palette: &Palette,
+    focus_tracker: &mut FocusTracker,
 ) -> SectionInteraction {
     ui.label(RichText::new("Custom filetype mappings").strong());
     ui.label(
@@ -1279,11 +1732,19 @@ fn show_supported_filetypes_tab(
     );
     ui.add_space(6.0);
 
-    let mut interaction = show_custom_filetype_mappings_table(ui, rules, selected, palette);
+    let scroll_now = std::mem::take(scroll_to_selected);
+    let mut interaction = show_custom_filetype_mappings_table(
+        ui,
+        rules,
+        selected,
+        scroll_now,
+        palette,
+        focus_tracker,
+    );
 
     ui.add_space(6.0);
     let mut clear_all = false;
-    show_ordered_list_controls(
+    if show_ordered_list_controls(
         ui,
         rules,
         selected,
@@ -1296,8 +1757,12 @@ fn show_supported_filetypes_tab(
         },
         "Clear all",
         !rules.is_empty(),
+        true,
         &mut clear_all,
-    );
+        focus_tracker,
+    ) {
+        *scroll_to_selected = true;
+    }
     if clear_all {
         rules.clear();
         *selected = None;
@@ -1324,20 +1789,12 @@ fn show_supported_filetypes_tab(
     });
     ui.add_space(4.0);
 
-    let mut filter_active = false;
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !query_buf.is_empty() && ui.button("Clear").clicked() {
-                query_buf.clear();
-            }
-            let resp = ui.add(
-                TextEdit::singleline(query_buf)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Filter by language or extension (e.g. rust, .py, Makefile)..."),
-            );
-            filter_active = resp.has_focus() || resp.lost_focus();
-        });
-    });
+    let filter_interaction = show_filter_query_bar(
+        ui,
+        query_buf,
+        "Filter by language or extension (e.g. rust, .py, Makefile)...",
+        focus_tracker,
+    );
     ui.add_space(6.0);
 
     let avail_w = ui.available_width().max(320.0);
@@ -1356,7 +1813,7 @@ fn show_supported_filetypes_tab(
         });
     }
 
-    interaction.escape_blocked |= filter_active;
+    interaction = interaction.merge(filter_interaction);
     interaction
 }
 
@@ -1421,6 +1878,7 @@ fn show_shortcuts_tab(
     ui: &mut Ui,
     query_buf: &mut String,
     palette: &Palette,
+    focus_tracker: &mut FocusTracker,
 ) -> SectionInteraction {
     ui.label(
         RichText::new(
@@ -1431,20 +1889,12 @@ fn show_shortcuts_tab(
     );
     ui.add_space(6.0);
 
-    let mut filter_active = false;
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !query_buf.is_empty() && ui.button("Clear").clicked() {
-                query_buf.clear();
-            }
-            let resp = ui.add(
-                TextEdit::singleline(query_buf)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Filter shortcuts by key or action..."),
-            );
-            filter_active = resp.has_focus() || resp.lost_focus();
-        });
-    });
+    let filter_interaction = show_filter_query_bar(
+        ui,
+        query_buf,
+        "Filter shortcuts by key or action...",
+        focus_tracker,
+    );
     ui.add_space(8.0);
 
     let query = query_buf.trim().to_lowercase();
@@ -1499,10 +1949,7 @@ fn show_shortcuts_tab(
         ui.label(RichText::new("No matching shortcuts.").color(palette.muted));
     }
 
-    SectionInteraction {
-        escape_blocked: filter_active,
-        editing_settings: false,
-    }
+    filter_interaction
 }
 
 const ABOUT_COL_GAP: f32 = 12.0;
@@ -1542,10 +1989,20 @@ fn show_about_row(
     (row_resp.rect, left_rect, right_rect)
 }
 
+#[cfg(test)]
 fn show_about_tab(
     ui: &mut Ui,
     config_path_label: &str,
     palette: &Palette,
+) -> Vec<(egui::Rect, egui::Rect, egui::Rect)> {
+    show_about_tab_tracked(ui, config_path_label, palette, None)
+}
+
+fn show_about_tab_tracked(
+    ui: &mut Ui,
+    config_path_label: &str,
+    palette: &Palette,
+    focus_tracker: Option<&mut FocusTracker>,
 ) -> Vec<(egui::Rect, egui::Rect, egui::Rect)> {
     let build_profile = if cfg!(debug_assertions) {
         "debug"
@@ -1609,7 +2066,21 @@ fn show_about_tab(
             meta_label_w,
             meta_val_w,
             |ui| ui.add(egui::Label::new(RichText::new("Repository").strong()).wrap()).rect,
-            |ui| ui.hyperlink(env!("CARGO_PKG_REPOSITORY")).rect,
+            |ui| {
+                let resp = ui.hyperlink(env!("CARGO_PKG_REPOSITORY"));
+                if let Some(tracker) = focus_tracker {
+                    tracker.track(&resp);
+                }
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        resp.rect.expand(2.0),
+                        2.0,
+                        Stroke::new(1.5_f32, palette.status_modified),
+                        StrokeKind::Outside,
+                    );
+                }
+                resp.rect
+            },
         ));
         let platform_text = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
         rows.push(show_about_row(
@@ -1671,7 +2142,9 @@ fn show_filter_table(
     id_salt: &str,
     rows: &mut [(&mut bool, &mut String, &mut String, Option<String>)],
     selected: &mut Option<usize>,
+    scroll_to_selected: bool,
     palette: &Palette,
+    focus_tracker: &mut FocusTracker,
 ) -> SectionInteraction {
     let mut interaction = SectionInteraction::default();
     if let Some(sel) = *selected {
@@ -1719,7 +2192,11 @@ fn show_filter_table(
                                                 egui::Direction::LeftToRight,
                                             ),
                                             |ui| {
-                                                if ui.checkbox(active, "").clicked() {
+                                                let cb_resp = ui.checkbox(active, "");
+                                                focus_tracker.track(&cb_resp);
+                                                if focus_tracker.is_newly_focused(&cb_resp)
+                                                    || cb_resp.clicked()
+                                                {
                                                     *selected = Some(idx);
                                                 }
                                             },
@@ -1727,12 +2204,16 @@ fn show_filter_table(
                                         let name_resp = ui.add(
                                             TextEdit::singleline(*name).desired_width(name_w),
                                         );
-                                        if name_resp.gained_focus() || name_resp.clicked() {
+                                        focus_tracker.track(&name_resp);
+                                        if focus_tracker.is_newly_focused(&name_resp)
+                                            || name_resp.clicked()
+                                        {
                                             *selected = Some(idx);
                                         }
                                         interaction.escape_blocked |=
                                             name_resp.has_focus() || name_resp.lost_focus();
                                         interaction.editing_settings |= name_resp.has_focus();
+                                        interaction.owns_vertical_arrows |= name_resp.has_focus();
 
                                         let mut pat_edit =
                                             TextEdit::singleline(*pattern).desired_width(pattern_w);
@@ -1740,12 +2221,16 @@ fn show_filter_table(
                                             pat_edit = pat_edit.text_color(palette.status_error);
                                         }
                                         let pat_resp = ui.add(pat_edit);
-                                        if pat_resp.gained_focus() || pat_resp.clicked() {
+                                        focus_tracker.track(&pat_resp);
+                                        if focus_tracker.is_newly_focused(&pat_resp)
+                                            || pat_resp.clicked()
+                                        {
                                             *selected = Some(idx);
                                         }
                                         interaction.escape_blocked |=
                                             pat_resp.has_focus() || pat_resp.lost_focus();
                                         interaction.editing_settings |= pat_resp.has_focus();
+                                        interaction.owns_vertical_arrows |= pat_resp.has_focus();
                                         if let Some(msg) = err.as_deref() {
                                             pat_resp.on_hover_text(msg);
                                         }
@@ -1759,6 +2244,9 @@ fn show_filter_table(
                                     }
                                 });
                             });
+                        if scroll_to_selected && is_selected {
+                            row_resp.response.scroll_to_me(None);
+                        }
                         if row_resp.response.contains_pointer()
                             && ui.input(|i| i.pointer.primary_clicked())
                         {
@@ -1776,7 +2264,8 @@ fn show_filter_list_controls<T>(
     selected: &mut Option<usize>,
     make_new: impl FnOnce() -> T,
     reset: &mut bool,
-) {
+    focus_tracker: &mut FocusTracker,
+) -> bool {
     show_ordered_list_controls(
         ui,
         items,
@@ -1786,10 +2275,15 @@ fn show_filter_list_controls<T>(
         make_new,
         "Reset defaults",
         true,
+        false,
         reset,
-    );
+        focus_tracker,
+    )
 }
 
+/// Renders `+`, `-`, `^`, `v`, and a right-aligned reset/clear button for ordered
+/// rule tables, returning `true` when the selected row moved or was added so the
+/// caller can scroll it into view.
 #[allow(clippy::too_many_arguments)]
 fn show_ordered_list_controls<T>(
     ui: &mut Ui,
@@ -1800,19 +2294,26 @@ fn show_ordered_list_controls<T>(
     make_new: impl FnOnce() -> T,
     right_button_label: &str,
     right_button_enabled: bool,
+    focus_add_on_right_click: bool,
     right_clicked: &mut bool,
-) {
+    focus_tracker: &mut FocusTracker,
+) -> bool {
+    let mut selection_moved = false;
     ui.horizontal(|ui| {
-        if ui.button("+").on_hover_text(add_tooltip).clicked() {
+        let add_resp = ui.button("+").on_hover_text(add_tooltip);
+        focus_tracker.track(&add_resp);
+        if add_resp.clicked() {
             items.push(make_new());
             *selected = Some(items.len() - 1);
+            selection_moved = true;
         }
         let can_remove = selected.is_some_and(|i| i < items.len());
-        if ui
+        let remove_resp = ui
             .add_enabled(can_remove, Button::new("-"))
-            .on_hover_text(remove_tooltip)
-            .clicked()
-        {
+            .on_hover_text(remove_tooltip);
+        focus_tracker.track(&remove_resp);
+        if remove_resp.clicked() {
+            let was_focused = remove_resp.has_focus();
             if let Some(idx) = *selected {
                 items.remove(idx);
                 *selected = if items.is_empty() {
@@ -1820,59 +2321,96 @@ fn show_ordered_list_controls<T>(
                 } else {
                     Some(idx.min(items.len() - 1))
                 };
+                selection_moved = true;
+            }
+            if was_focused && items.is_empty() {
+                add_resp.request_focus();
+                ui.ctx().request_repaint();
             }
         }
         ui.separator();
         let can_up = selected.is_some_and(|i| i > 0 && i < items.len());
-        if ui
+        let up_resp = ui
             .add_enabled(can_up, Button::new("^"))
-            .on_hover_text("Move up")
-            .clicked()
-        {
+            .on_hover_text("Move up");
+        focus_tracker.track(&up_resp);
+        let mut up_became_disabled = false;
+        if up_resp.clicked() {
+            let was_focused = up_resp.has_focus();
             if let Some(idx) = *selected {
                 items.swap(idx, idx - 1);
                 *selected = Some(idx - 1);
+                selection_moved = true;
+                up_became_disabled = was_focused && idx - 1 == 0;
             }
         }
         let can_down = selected.is_some_and(|i| i + 1 < items.len());
-        if ui
+        let down_resp = ui
             .add_enabled(can_down, Button::new("v"))
-            .on_hover_text("Move down")
-            .clicked()
-        {
+            .on_hover_text("Move down");
+        focus_tracker.track(&down_resp);
+        if up_became_disabled {
+            if items.len() > 1 {
+                down_resp.request_focus();
+            } else {
+                add_resp.request_focus();
+            }
+            ui.ctx().request_repaint();
+        }
+        if down_resp.clicked() {
+            let was_focused = down_resp.has_focus();
             if let Some(idx) = *selected {
                 items.swap(idx, idx + 1);
                 *selected = Some(idx + 1);
+                selection_moved = true;
+                if was_focused && idx + 2 >= items.len() {
+                    if items.len() > 1 {
+                        up_resp.request_focus();
+                    } else {
+                        add_resp.request_focus();
+                    }
+                    ui.ctx().request_repaint();
+                }
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add_enabled(right_button_enabled, Button::new(right_button_label))
-                .clicked()
-            {
+            let right_resp = ui.add_enabled(right_button_enabled, Button::new(right_button_label));
+            focus_tracker.track(&right_resp);
+            if right_resp.clicked() {
+                let was_focused = right_resp.has_focus();
                 *right_clicked = true;
+                if was_focused && focus_add_on_right_click {
+                    add_resp.request_focus();
+                    ui.ctx().request_repaint();
+                }
             }
         });
     });
+    selection_moved
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_font_picker(
     ui: &mut Ui,
     spec: &FontSlotSpec,
     selected_family: &mut Option<String>,
     query_buf: &mut String,
+    cursor: &mut usize,
     list_state: &FontListState<'_>,
     palette: &Palette,
-) -> bool {
+    focus_tracker: &mut FocusTracker,
+) -> SectionInteraction {
     let current = selected_family
         .clone()
         .unwrap_or_else(|| spec.default_label.into());
+    let mut default_clicked_focused = false;
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add_enabled(selected_family.is_some(), Button::new("Default"))
-                .clicked()
-            {
+            let default_resp =
+                ui.add_enabled(selected_family.is_some(), Button::new("Default"));
+            focus_tracker.track(&default_resp);
+            if default_resp.clicked() {
+                default_clicked_focused = default_resp.has_focus();
                 *selected_family = None;
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1886,50 +2424,53 @@ fn show_font_picker(
             .desired_width(f32::INFINITY)
             .hint_text(spec.hint_text),
     );
+    if default_clicked_focused {
+        filter_resp.request_focus();
+        ui.ctx().request_repaint();
+    }
+    focus_tracker.track(&filter_resp);
     ui.add_space(4.0);
 
     let query = query_buf.trim().to_lowercase();
     let default_lower = spec.default_label.to_lowercase();
-    egui::Frame::group(ui.style())
-        .inner_margin(4.0)
-        .show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("settings_font_list")
-                .max_height(150.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let mut any = false;
-                    if query.is_empty() || default_lower.contains(&query) {
-                        any = true;
-                        let selected = selected_family.is_none();
-                        if ui.selectable_label(selected, spec.default_label).clicked() {
-                            *selected_family = None;
-                        }
-                    }
-                    if list_state.scanning {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new("Scanning system fonts...").color(palette.muted));
-                        });
-                    } else if let Some(fonts) = list_state.fonts {
-                        let selected_lower = selected_family.as_deref().map(str::to_lowercase);
-                        for font in fonts {
-                            let family_lower = font.family.to_lowercase();
-                            if !query.is_empty() && !family_lower.contains(&query) {
-                                continue;
-                            }
-                            any = true;
-                            let selected = selected_lower.as_deref() == Some(family_lower.as_str());
-                            if ui.selectable_label(selected, &font.family).clicked() {
-                                *selected_family = Some(font.family.clone());
-                            }
-                        }
-                        if !any && !query.is_empty() {
-                            ui.label(RichText::new("No matching fonts.").color(palette.muted));
-                        }
-                    }
-                });
+    let mut visible: Vec<Option<&str>> = Vec::new();
+    if query.is_empty() || default_lower.contains(&query) {
+        visible.push(None);
+    }
+    if !list_state.scanning {
+        if let Some(fonts) = list_state.fonts {
+            for font in fonts {
+                if query.is_empty() || font.family.to_lowercase().contains(&query) {
+                    visible.push(Some(font.family.as_str()));
+                }
+            }
+        }
+    }
+
+    let listbox_id = ui.id().with("settings_font_listbox");
+    let jumped_from_filter = filter_resp.has_focus()
+        && !visible.is_empty()
+        && ui.input_mut(|i| {
+            crate::consume_exact_binding(i, &[(Modifiers::NONE, Key::ArrowDown, ())]).is_some()
         });
+    if jumped_from_filter {
+        ui.memory_mut(|m| m.request_focus(listbox_id));
+        ui.ctx().request_repaint();
+    }
+
+    let listbox_focused = show_font_listbox(
+        ui,
+        listbox_id,
+        spec.default_label,
+        &query,
+        &visible,
+        selected_family,
+        cursor,
+        list_state.scanning,
+        jumped_from_filter,
+        palette,
+        focus_tracker,
+    );
 
     if let Some(err) = list_state.scan_error {
         ui.label(RichText::new(err).small().color(palette.status_error));
@@ -1937,75 +2478,373 @@ fn show_font_picker(
     if let Some(err) = list_state.font_error {
         ui.label(RichText::new(err).small().color(palette.status_error));
     }
-    filter_resp.has_focus() || filter_resp.lost_focus()
+    SectionInteraction {
+        escape_blocked: filter_resp.has_focus() || filter_resp.lost_focus(),
+        editing_settings: false,
+        owns_vertical_arrows: filter_resp.has_focus() || listbox_focused,
+    }
 }
 
-fn show_theme_picker(ui: &mut Ui, selected: &mut ThemeId) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Theme").strong());
-        ComboBox::from_id_salt("settings_theme_combo")
-            .selected_text(selected.label())
-            .width(200.0)
-            .show_ui(ui, |ui| {
-                for &id in ThemeId::ALL {
-                    ui.selectable_value(selected, id, id.label());
-                }
-            });
+/// Renders the scrollable font list as a single keyboard Tab stop supporting
+/// `ArrowUp`/`ArrowDown`/`PageUp`/`PageDown`/`Home`/`End` and `Enter`/`Space`.
+#[allow(clippy::too_many_arguments)]
+fn show_font_listbox(
+    ui: &mut Ui,
+    listbox_id: Id,
+    default_label: &str,
+    query: &str,
+    visible: &[Option<&str>],
+    selected_family: &mut Option<String>,
+    cursor: &mut usize,
+    scanning: bool,
+    jumped_from_filter: bool,
+    palette: &Palette,
+    focus_tracker: &mut FocusTracker,
+) -> bool {
+    let selected_lower = selected_family.as_deref().map(str::to_lowercase);
+    let selected_visible_idx = visible.iter().position(|entry| match entry {
+        None => selected_family.is_none(),
+        Some(fam) => selected_lower.as_deref() == Some(fam.to_lowercase().as_str()),
     });
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        for &id in ThemeId::ALL {
-            let p = Palette::for_theme(id);
-            let is_selected = *selected == id;
-            let (rect, resp) = ui.allocate_exact_size(vec2(252.0, 26.0), egui::Sense::click());
-            let painter = ui.painter();
-            painter.rect_filled(rect, 3.0, p.editor_bg);
-            let border = if is_selected {
-                Stroke::new(2.0_f32, p.status_modified)
-            } else {
-                Stroke::new(1.0_f32, p.gutter_border)
+
+    let mut scroll_to_cursor = false;
+    let newly_focused_before =
+        jumped_from_filter || focus_tracker.just_focused == Some(listbox_id);
+    if newly_focused_before && !visible.is_empty() {
+        *cursor = selected_visible_idx.unwrap_or(0);
+        scroll_to_cursor = true;
+    } else if !visible.is_empty() {
+        *cursor = (*cursor).min(visible.len() - 1);
+    } else {
+        *cursor = 0;
+    }
+
+    let listbox_has_focus_before = ui.memory(|m| m.has_focus(listbox_id));
+    if listbox_has_focus_before && !jumped_from_filter && !visible.is_empty() {
+        let len = visible.len();
+        const NONE: Modifiers = Modifiers::NONE;
+        const NAV: &[(Modifiers, Key, i32)] = &[
+            (NONE, Key::ArrowDown, 1),
+            (NONE, Key::ArrowUp, -1),
+            (NONE, Key::PageDown, 6),
+            (NONE, Key::PageUp, -6),
+            (NONE, Key::Home, i32::MIN),
+            (NONE, Key::End, i32::MAX),
+        ];
+        if let Some(delta) = ui.input_mut(|i| crate::consume_exact_binding(i, NAV)) {
+            let next = match delta {
+                i32::MIN => 0,
+                i32::MAX => len - 1,
+                d if d > 0 => (*cursor + d as usize).min(len - 1),
+                d => cursor.saturating_sub(d.unsigned_abs() as usize),
             };
-            painter.rect_stroke(rect, 3.0, border, StrokeKind::Inside);
-            for (i, kind) in [
-                ChunkVisual::Insert,
-                ChunkVisual::Replace,
-                ChunkVisual::Delete,
-                ChunkVisual::Moved,
-                ChunkVisual::Conflict,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let x = rect.right() - 8.0 - (4 - i) as f32 * 6.0;
-                let dot = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 5.0), vec2(4.0, 16.0));
-                painter.rect_filled(dot, 1.0, p.map_color(kind));
-            }
-            let text_clip =
-                egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - 38.0, rect.max.y));
-            ui.painter_at(text_clip).text(
-                egui::pos2(rect.left() + 8.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                id.label(),
-                FontId::proportional(11.5),
-                p.editor_text,
-            );
-            if resp.clicked() {
-                *selected = id;
+            if next != *cursor {
+                *cursor = next;
+                scroll_to_cursor = true;
             }
         }
+        const ACTIVATE: &[(Modifiers, Key, ())] = &[
+            (NONE, Key::Enter, ()),
+            (NONE, Key::Space, ()),
+        ];
+        if ui.input_mut(|i| crate::consume_exact_binding(i, ACTIVATE).is_some()) {
+            *selected_family = visible[*cursor].map(str::to_owned);
+        }
+    }
+
+    let mut group_frame = egui::Frame::group(ui.style()).inner_margin(4.0);
+    if listbox_has_focus_before {
+        group_frame = group_frame.stroke(Stroke::new(1.5_f32, palette.status_modified));
+    }
+    let any_popup_open = ui.ctx().memory(|m| m.any_popup_open());
+    let mut clicked_idx = None;
+    let group_resp = group_frame
+        .show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("settings_font_list")
+                .max_height(150.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let row_h = ui.spacing().interact_size.y;
+                    let row_w = ui.available_width().max(120.0);
+                    for (idx, entry) in visible.iter().enumerate() {
+                        let label = entry.unwrap_or(default_label);
+                        let is_selected = selected_visible_idx == Some(idx);
+                        let is_cursor = listbox_has_focus_before && *cursor == idx;
+                        let (rect, row_resp) =
+                            ui.allocate_exact_size(vec2(row_w, row_h), egui::Sense::hover());
+                        let visuals = ui.visuals();
+                        if is_selected {
+                            ui.painter()
+                                .rect_filled(rect, 2.0, visuals.selection.bg_fill);
+                        } else if is_cursor || row_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, 2.0, visuals.widgets.hovered.weak_bg_fill);
+                        }
+                        if is_cursor {
+                            ui.painter().rect_stroke(
+                                rect,
+                                2.0,
+                                Stroke::new(1.0_f32, palette.status_modified),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        let text_color = if is_selected {
+                            visuals.strong_text_color()
+                        } else {
+                            visuals.text_color()
+                        };
+                        ui.painter_at(rect.shrink2(vec2(6.0, 0.0))).text(
+                            egui::pos2(rect.left() + 6.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            TextStyle::Body.resolve(ui.style()),
+                            text_color,
+                        );
+                        if scroll_to_cursor && *cursor == idx {
+                            row_resp.scroll_to_me(None);
+                        }
+                        if !any_popup_open
+                            && row_resp.hovered()
+                            && ui.input(|i| i.pointer.primary_clicked())
+                        {
+                            *selected_family = entry.map(str::to_owned);
+                            *cursor = idx;
+                            clicked_idx = Some(idx);
+                            ui.memory_mut(|m| m.request_focus(listbox_id));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    if scanning {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("Scanning system fonts...").color(palette.muted));
+                        });
+                    } else if visible.is_empty() && !query.is_empty() {
+                        ui.label(RichText::new("No matching fonts.").color(palette.muted));
+                    }
+                });
+        })
+        .response;
+
+    let listbox_resp = ui.interact(
+        group_resp.rect,
+        listbox_id,
+        egui::Sense::focusable_noninteractive(),
+    );
+    if listbox_resp.gained_focus() && !newly_focused_before && clicked_idx.is_none() {
+        *cursor = selected_visible_idx.unwrap_or(0);
+        ui.ctx().request_repaint();
+    }
+    focus_tracker.track(&listbox_resp);
+    listbox_resp.has_focus()
+}
+
+fn show_theme_picker(
+    ui: &mut Ui,
+    selected: &mut ThemeId,
+    swatch_cursor: &mut usize,
+    palette: &Palette,
+    focus_tracker: &mut FocusTracker,
+) -> SectionInteraction {
+    let mut interaction = SectionInteraction::default();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Theme").strong());
+        let items: Vec<ComboItem<'_>> = ThemeId::ALL
+            .iter()
+            .map(|id| ComboItem {
+                label: id.label(),
+                hover_text: None,
+                separator_after: false,
+            })
+            .collect();
+        let current_idx = ThemeId::ALL.iter().position(|&id| id == *selected);
+        let combo = show_keyboard_combo_box(
+            ui,
+            "settings_theme_combo",
+            selected.label(),
+            current_idx,
+            &items,
+            200.0,
+            None,
+            false,
+            focus_tracker,
+        );
+        if let Some(chosen) = combo.chosen {
+            *selected = ThemeId::ALL[chosen];
+            *swatch_cursor = chosen;
+        }
+        interaction = interaction.merge(combo.interaction);
     });
+    ui.add_space(6.0);
+    interaction.owns_vertical_arrows |=
+        show_theme_swatch_grid(ui, selected, swatch_cursor, palette, focus_tracker);
+    interaction
+}
+
+/// Renders the visual theme swatch cards as a single keyboard Tab stop
+/// navigable with arrow keys / `Home` / `End` and activatable with `Enter` /
+/// `Space`, while keeping every card directly clickable with the mouse.
+fn show_theme_swatch_grid(
+    ui: &mut Ui,
+    selected: &mut ThemeId,
+    swatch_cursor: &mut usize,
+    palette: &Palette,
+    focus_tracker: &mut FocusTracker,
+) -> bool {
+    let grid_id = ui.id().with("settings_theme_swatches");
+    let count = ThemeId::ALL.len();
+    let newly_focused_before = focus_tracker.just_focused == Some(grid_id);
+    if newly_focused_before {
+        *swatch_cursor = ThemeId::ALL
+            .iter()
+            .position(|&id| id == *selected)
+            .unwrap_or(0);
+    } else {
+        *swatch_cursor = (*swatch_cursor).min(count.saturating_sub(1));
+    }
+
+    let grid_has_focus_before = ui.memory(|m| m.has_focus(grid_id));
+    let cols = ((ui.available_width() + ui.spacing().item_spacing.x)
+        / (252.0 + ui.spacing().item_spacing.x))
+        .floor()
+        .max(1.0) as usize;
+    if grid_has_focus_before && count > 0 {
+        #[derive(Clone, Copy)]
+        enum GridNav {
+            Left,
+            Right,
+            Up,
+            Down,
+            Home,
+            End,
+        }
+        const NONE: Modifiers = Modifiers::NONE;
+        const NAV: &[(Modifiers, Key, GridNav)] = &[
+            (NONE, Key::ArrowLeft, GridNav::Left),
+            (NONE, Key::ArrowRight, GridNav::Right),
+            (NONE, Key::ArrowUp, GridNav::Up),
+            (NONE, Key::ArrowDown, GridNav::Down),
+            (NONE, Key::Home, GridNav::Home),
+            (NONE, Key::End, GridNav::End),
+        ];
+        if let Some(nav) = ui.input_mut(|i| crate::consume_exact_binding(i, NAV)) {
+            *swatch_cursor = match nav {
+                GridNav::Left => (*swatch_cursor + count - 1) % count,
+                GridNav::Right => (*swatch_cursor + 1) % count,
+                GridNav::Up => swatch_cursor.saturating_sub(cols),
+                GridNav::Down => {
+                    if *swatch_cursor + cols < count {
+                        *swatch_cursor + cols
+                    } else {
+                        *swatch_cursor
+                    }
+                }
+                GridNav::Home => 0,
+                GridNav::End => count - 1,
+            };
+        }
+        const ACTIVATE: &[(Modifiers, Key, ())] = &[
+            (NONE, Key::Enter, ()),
+            (NONE, Key::Space, ()),
+        ];
+        if ui.input_mut(|i| crate::consume_exact_binding(i, ACTIVATE).is_some()) {
+            *selected = ThemeId::ALL[*swatch_cursor];
+        }
+    }
+
+    let any_popup_open = ui.ctx().memory(|m| m.any_popup_open());
+    let grid_resp = ui
+        .horizontal_wrapped(|ui| {
+            for (idx, &id) in ThemeId::ALL.iter().enumerate() {
+                let p = Palette::for_theme(id);
+                let is_selected = *selected == id;
+                let is_cursor = grid_has_focus_before && *swatch_cursor == idx;
+                let (rect, resp) =
+                    ui.allocate_exact_size(vec2(252.0, 26.0), egui::Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 3.0, p.editor_bg);
+                let border = if is_selected {
+                    Stroke::new(2.0_f32, p.status_modified)
+                } else if resp.hovered() {
+                    Stroke::new(1.5_f32, palette.status_modified)
+                } else {
+                    Stroke::new(1.0_f32, p.gutter_border)
+                };
+                painter.rect_stroke(rect, 3.0, border, StrokeKind::Inside);
+                if is_cursor {
+                    painter.rect_stroke(
+                        rect.expand(1.5),
+                        4.0,
+                        Stroke::new(2.0_f32, palette.cursor),
+                        StrokeKind::Outside,
+                    );
+                }
+                for (i, kind) in [
+                    ChunkVisual::Insert,
+                    ChunkVisual::Replace,
+                    ChunkVisual::Delete,
+                    ChunkVisual::Moved,
+                    ChunkVisual::Conflict,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let x = rect.right() - 8.0 - (4 - i) as f32 * 6.0;
+                    let dot = egui::Rect::from_min_size(
+                        egui::pos2(x, rect.top() + 5.0),
+                        vec2(4.0, 16.0),
+                    );
+                    painter.rect_filled(dot, 1.0, p.map_color(kind));
+                }
+                let text_clip = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(rect.right() - 38.0, rect.max.y),
+                );
+                ui.painter_at(text_clip).text(
+                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    id.label(),
+                    FontId::proportional(11.5),
+                    p.editor_text,
+                );
+                if !any_popup_open && resp.hovered() && ui.input(|i| i.pointer.primary_clicked()) {
+                    *selected = id;
+                    *swatch_cursor = idx;
+                }
+            }
+        })
+        .response;
+
+    let swatch_focus_resp = ui.interact(
+        grid_resp.rect,
+        grid_id,
+        egui::Sense::focusable_noninteractive(),
+    );
+    if swatch_focus_resp.gained_focus() && !newly_focused_before {
+        *swatch_cursor = ThemeId::ALL
+            .iter()
+            .position(|&id| id == *selected)
+            .unwrap_or(0);
+        ui.ctx().request_repaint();
+    }
+    focus_tracker.track(&swatch_focus_resp);
+    swatch_focus_resp.has_focus()
 }
 
 fn show_diff_color_strength_picker(
     ui: &mut Ui,
     selected: &mut DiffColorStrength,
     palette: &Palette,
+    focus_tracker: &mut FocusTracker,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Diff colors").strong());
         for &strength in DiffColorStrength::ALL {
-            ui.selectable_value(selected, strength, strength.label())
+            let resp = ui
+                .selectable_value(selected, strength, strength.label())
                 .on_hover_text(strength.description());
+            focus_tracker.track(&resp);
         }
         let preview_palette = palette.clone().with_diff_color_strength(*selected);
         ui.add_space(6.0);
@@ -2030,36 +2869,635 @@ fn show_diff_color_strength_picker(
     });
 }
 
-fn show_font_size_row(ui: &mut Ui, font_size: &mut f32, default_size: f32) -> SectionInteraction {
+fn show_font_size_row(
+    ui: &mut Ui,
+    font_size: &mut f32,
+    default_size: f32,
+    focus_tracker: &mut FocusTracker,
+) -> SectionInteraction {
+    let mut reset_clicked_focused = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Font size").strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add_enabled(
-                    (*font_size - default_size).abs() > f32::EPSILON,
-                    Button::new("Reset"),
-                )
-                .clicked()
-            {
+            let reset_resp = ui.add_enabled(
+                (*font_size - default_size).abs() > f32::EPSILON,
+                Button::new("Reset"),
+            );
+            focus_tracker.track(&reset_resp);
+            if reset_resp.clicked() {
+                reset_clicked_focused = reset_resp.has_focus();
                 *font_size = default_size;
             }
         });
     });
     // Place the slider on its own row so its left anchor stays fixed while dragging
     // the live UI font size instead of shifting as the label text resizes.
-    ui.scope(|ui| {
+    ui.horizontal(|ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 96.0).clamp(120.0, 260.0);
-        let resp = ui.add(
-            Slider::new(font_size, MIN_FONT_SIZE..=MAX_FONT_SIZE)
-                .step_by(0.5)
-                .suffix(" pt"),
-        );
-        SectionInteraction {
-            escape_blocked: resp.has_focus() || resp.lost_focus(),
-            editing_settings: resp.dragged() || resp.has_focus(),
-        }
+        show_slider_with_drag_value(
+            ui,
+            font_size,
+            MIN_FONT_SIZE..=MAX_FONT_SIZE,
+            Some(0.5),
+            " pt",
+            reset_clicked_focused,
+            focus_tracker,
+        )
+        .1
     })
     .inner
+}
+
+/// Renders an `egui::Slider` paired with a separate `egui::DragValue` so both
+/// the slider handle and the numeric entry box are explicitly registered in the
+/// Settings dialog's keyboard focus order and defer persistence while active.
+fn show_slider_with_drag_value<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    step_by: Option<f64>,
+    suffix: &str,
+    request_slider_focus: bool,
+    focus_tracker: &mut FocusTracker,
+) -> (Id, SectionInteraction) {
+    let mut slider = Slider::new(value, range.clone()).show_value(false);
+    if let Some(step) = step_by {
+        slider = slider.step_by(step);
+    }
+    let slider_resp = ui.add(slider);
+    if request_slider_focus {
+        slider_resp.request_focus();
+        ui.ctx().request_repaint();
+    }
+    focus_tracker.track(&slider_resp);
+
+    let mut drag = egui::DragValue::new(value).range(range);
+    if let Some(step) = step_by {
+        drag = drag.speed(step);
+    }
+    if !suffix.is_empty() {
+        drag = drag.suffix(suffix);
+    }
+    let drag_resp = ui.add(drag);
+    focus_tracker.track(&drag_resp);
+
+    let has_focus = slider_resp.has_focus() || drag_resp.has_focus();
+    let lost_focus = slider_resp.lost_focus() || drag_resp.lost_focus();
+    let dragged = slider_resp.dragged() || drag_resp.dragged();
+    (
+        slider_resp.id,
+        SectionInteraction {
+            escape_blocked: has_focus || lost_focus,
+            editing_settings: dragged || has_focus,
+            owns_vertical_arrows: has_focus,
+        },
+    )
+}
+
+/// Clears transient `DragValue` edit buffers across a pre-`begin_pass` focus
+/// transfer so `DragValue` never shows stale cached text after another control
+/// updates the underlying value.
+fn cleanup_widget_focus_transition(ctx: &egui::Context, old_focused: Option<Id>, target_id: Id) {
+    ctx.data_mut(|d| {
+        if let Some(old_id) = old_focused {
+            d.remove::<String>(old_id);
+        }
+        d.remove::<String>(target_id);
+    });
+}
+
+/// Renders the Settings tab header row as a single keyboard Tab stop (the active
+/// tab), supporting `ArrowLeft`/`ArrowRight`/`Home`/`End` when focused while
+/// keeping every inactive tab directly clickable with the mouse.
+fn show_settings_tab_strip(
+    ui: &mut Ui,
+    active_tab: &mut SettingsTab,
+    request_focus: bool,
+    palette: &Palette,
+    focus_tracker: &mut FocusTracker,
+) -> bool {
+    let active_tab_id = Id::new(SETTINGS_ACTIVE_TAB_ID);
+    let mut tab_changed = false;
+
+    if ui.memory(|m| m.has_focus(active_tab_id)) {
+        #[derive(Clone, Copy)]
+        enum TabNav {
+            Prev,
+            Next,
+            First,
+            Last,
+        }
+        const NONE: Modifiers = Modifiers::NONE;
+        const NAV: &[(Modifiers, Key, TabNav)] = &[
+            (NONE, Key::ArrowLeft, TabNav::Prev),
+            (NONE, Key::ArrowRight, TabNav::Next),
+            (NONE, Key::Home, TabNav::First),
+            (NONE, Key::End, TabNav::Last),
+        ];
+        if let Some(nav) = ui.input_mut(|i| crate::consume_exact_binding(i, NAV)) {
+            let next = match nav {
+                TabNav::Prev => active_tab.step(-1),
+                TabNav::Next => active_tab.step(1),
+                TabNav::First => SettingsTab::ALL[0],
+                TabNav::Last => *SettingsTab::ALL.last().unwrap(),
+            };
+            if next != *active_tab {
+                *active_tab = next;
+                tab_changed = true;
+            }
+        }
+    }
+
+    let any_popup_open = ui.ctx().memory(|m| m.any_popup_open());
+    let mut clicked_tab = None;
+    ui.horizontal_wrapped(|ui| {
+        let padding = ui.spacing().button_padding;
+        let min_h = ui.spacing().interact_size.y;
+        let font_id = TextStyle::Button.resolve(ui.style());
+        for &tab in SettingsTab::ALL {
+            let is_active = *active_tab == tab;
+            let text_galley = ui.painter().layout_no_wrap(
+                tab.label().to_owned(),
+                font_id.clone(),
+                ui.visuals().text_color(),
+            );
+            let desired = vec2(
+                text_galley.size().x + padding.x * 2.0,
+                (text_galley.size().y + padding.y * 2.0).max(min_h),
+            );
+            let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+            let resp = if is_active {
+                let r = ui.interact(rect, active_tab_id, egui::Sense::click());
+                if request_focus {
+                    r.request_focus();
+                }
+                focus_tracker.track(&r);
+                r
+            } else {
+                ui.interact(
+                    rect,
+                    ui.id().with(("settings_tab", tab as u8)),
+                    egui::Sense::hover(),
+                )
+            };
+
+            let visuals = ui.visuals();
+            let radius = visuals.widgets.inactive.corner_radius;
+            let text_color = if is_active {
+                ui.painter()
+                    .rect_filled(rect, radius, visuals.selection.bg_fill);
+                let stroke = if resp.has_focus() {
+                    Stroke::new(1.5_f32, palette.status_modified)
+                } else if resp.hovered() {
+                    visuals.widgets.hovered.bg_stroke
+                } else {
+                    visuals.selection.stroke
+                };
+                ui.painter()
+                    .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+                visuals.selection.stroke.color
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(rect, radius, visuals.widgets.hovered.weak_bg_fill);
+                ui.painter().rect_stroke(
+                    rect,
+                    radius,
+                    visuals.widgets.hovered.bg_stroke,
+                    StrokeKind::Inside,
+                );
+                visuals.widgets.hovered.text_color()
+            } else {
+                visuals.widgets.inactive.text_color()
+            };
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(tab.label().to_owned(), font_id.clone(), text_color);
+            let text_pos = egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, text_color);
+
+            if !is_active
+                && !any_popup_open
+                && resp.hovered()
+                && ui.input(|i| i.pointer.primary_clicked())
+            {
+                clicked_tab = Some(tab);
+            }
+        }
+    });
+    if let Some(tab) = clicked_tab {
+        *active_tab = tab;
+        tab_changed = true;
+        ui.ctx().request_repaint();
+    }
+    tab_changed
+}
+
+/// Handles vertical keyboard scrolling (`ArrowUp`/`ArrowDown`/`PageUp`/`PageDown`/
+/// `Home`/`End`) on the active Settings body `ScrollArea` when no popup or
+/// arrow-owning control (such as a `TextEdit`, `Slider`, `ComboBox`, or listbox)
+/// has focus.
+fn poll_body_keyboard_scroll(
+    ctx: &egui::Context,
+    metrics: BodyScrollMetrics,
+) -> Option<f32> {
+    let max_scroll = (metrics.content_h - metrics.viewport_h).max(0.0);
+    if max_scroll <= 0.5 {
+        return None;
+    }
+    #[derive(Clone, Copy)]
+    enum ScrollKey {
+        LineUp,
+        LineDown,
+        PageUp,
+        PageDown,
+        Home,
+        End,
+    }
+    const NONE: Modifiers = Modifiers::NONE;
+    const BINDINGS: &[(Modifiers, Key, ScrollKey)] = &[
+        (NONE, Key::ArrowUp, ScrollKey::LineUp),
+        (NONE, Key::ArrowDown, ScrollKey::LineDown),
+        (NONE, Key::PageUp, ScrollKey::PageUp),
+        (NONE, Key::PageDown, ScrollKey::PageDown),
+        (NONE, Key::Home, ScrollKey::Home),
+        (NONE, Key::End, ScrollKey::End),
+    ];
+    let key = ctx.input_mut(|i| crate::consume_exact_binding(i, BINDINGS))?;
+    let page = (metrics.viewport_h * 0.85).max(48.0);
+    let line = 48.0;
+    let next = match key {
+        ScrollKey::LineUp => (metrics.offset_y - line).max(0.0),
+        ScrollKey::LineDown => (metrics.offset_y + line).min(max_scroll),
+        ScrollKey::PageUp => (metrics.offset_y - page).max(0.0),
+        ScrollKey::PageDown => (metrics.offset_y + page).min(max_scroll),
+        ScrollKey::Home => 0.0,
+        ScrollKey::End => max_scroll,
+    };
+    if (next - metrics.offset_y).abs() > 0.25 {
+        Some(next)
+    } else {
+        None
+    }
+}
+
+/// Renders a single-line filter input followed in LTR Tab order by an optional
+/// right-aligned `"Clear"` button that returns focus to the input when activated
+/// via keyboard.
+fn show_filter_query_bar(
+    ui: &mut Ui,
+    query_buf: &mut String,
+    hint_text: &str,
+    focus_tracker: &mut FocusTracker,
+) -> SectionInteraction {
+    let mut interaction = SectionInteraction::default();
+    ui.horizontal(|ui| {
+        let show_clear = !query_buf.is_empty();
+        let clear_w = if show_clear {
+            let font_id = TextStyle::Button.resolve(ui.style());
+            let text_w = ui
+                .fonts(|f| {
+                    f.layout_no_wrap("Clear".to_owned(), font_id, ui.visuals().text_color())
+                        .size()
+                        .x
+                })
+                .ceil();
+            text_w + ui.spacing().button_padding.x * 2.0 + ui.spacing().item_spacing.x + 2.0
+        } else {
+            0.0
+        };
+        let input_w = (ui.available_width() - clear_w).max(120.0);
+        let resp = ui.add(
+            TextEdit::singleline(query_buf)
+                .desired_width(input_w)
+                .hint_text(hint_text),
+        );
+        focus_tracker.track(&resp);
+        interaction.escape_blocked |= resp.has_focus() || resp.lost_focus();
+        interaction.owns_vertical_arrows |= resp.has_focus();
+        if show_clear {
+            let clear_resp = ui.button("Clear");
+            focus_tracker.track(&clear_resp);
+            if clear_resp.clicked() {
+                let was_focused = clear_resp.has_focus();
+                query_buf.clear();
+                if was_focused {
+                    resp.request_focus();
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    });
+    interaction
+}
+
+struct ComboItem<'a> {
+    label: &'a str,
+    hover_text: Option<&'a str>,
+    separator_after: bool,
+}
+
+struct ComboBoxOutcome {
+    response: egui::Response,
+    chosen: Option<usize>,
+    interaction: SectionInteraction,
+}
+
+#[derive(Clone, Default)]
+struct KeyboardComboState {
+    owner_combo_id: Option<Id>,
+    button_id: Option<Id>,
+    highlighted: Option<usize>,
+    scroll_to_highlighted: bool,
+}
+
+fn clear_combo_kb_state(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<KeyboardComboState>(Id::new(SETTINGS_COMBO_STATE_ID)));
+}
+
+/// Handles keyboard navigation, type-ahead prefix search, confirmation, and
+/// `Escape` dismissal for an already-open Settings `ComboBox` popup.
+fn handle_open_combo_keyboard(
+    ui: &Ui,
+    ctx: &egui::Context,
+    items: &[ComboItem<'_>],
+    kb: &mut KeyboardComboState,
+) -> (Option<usize>, bool) {
+    let count = items.len();
+    if ui.input_mut(crate::escape_shortcut_pressed) {
+        let restore_id = kb.button_id;
+        ctx.memory_mut(|m| {
+            m.close_popup();
+            if let Some(bid) = restore_id {
+                m.request_focus(bid);
+            }
+        });
+        clear_combo_kb_state(ctx);
+        ctx.request_repaint();
+        return (None, true);
+    }
+
+    const NONE: Modifiers = Modifiers::NONE;
+    const SHIFT: Modifiers = Modifiers::SHIFT;
+    const ACTIVATE: &[(Modifiers, Key, ())] = &[
+        (NONE, Key::Enter, ()),
+        (NONE, Key::Space, ()),
+    ];
+    if ui.input_mut(|i| crate::consume_exact_binding(i, ACTIVATE).is_some()) {
+        let chosen = kb.highlighted.filter(|&idx| idx < count);
+        let restore_id = kb.button_id;
+        ctx.memory_mut(|m| {
+            m.close_popup();
+            if let Some(bid) = restore_id {
+                m.request_focus(bid);
+            }
+        });
+        clear_combo_kb_state(ctx);
+        ctx.request_repaint();
+        return (chosen, true);
+    }
+
+    if count == 0 {
+        return (None, false);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ComboNav {
+        Next,
+        Prev,
+        PageDown,
+        PageUp,
+        First,
+        Last,
+        NoOp,
+    }
+    const NAV: &[(Modifiers, Key, ComboNav)] = &[
+        (NONE, Key::ArrowDown, ComboNav::Next),
+        (NONE, Key::Tab, ComboNav::Next),
+        (NONE, Key::ArrowUp, ComboNav::Prev),
+        (SHIFT, Key::Tab, ComboNav::Prev),
+        (NONE, Key::PageDown, ComboNav::PageDown),
+        (NONE, Key::PageUp, ComboNav::PageUp),
+        (NONE, Key::Home, ComboNav::First),
+        (NONE, Key::End, ComboNav::Last),
+        (NONE, Key::ArrowLeft, ComboNav::NoOp),
+        (NONE, Key::ArrowRight, ComboNav::NoOp),
+    ];
+    if let Some(nav) = ui.input_mut(|i| crate::consume_exact_binding(i, NAV)) {
+        let next = match nav {
+            ComboNav::Next => kb.highlighted.map_or(0, |i| (i + 1) % count),
+            ComboNav::Prev => kb.highlighted.map_or(count - 1, |i| (i + count - 1) % count),
+            ComboNav::PageDown => kb.highlighted.map_or(0, |i| (i + 8).min(count - 1)),
+            ComboNav::PageUp => kb.highlighted.map_or(0, |i| i.saturating_sub(8)),
+            ComboNav::First => 0,
+            ComboNav::Last => count - 1,
+            ComboNav::NoOp => kb.highlighted.unwrap_or(0).min(count - 1),
+        };
+        if kb.highlighted != Some(next) {
+            kb.highlighted = Some(next);
+            kb.scroll_to_highlighted = true;
+        }
+        return (None, false);
+    }
+
+    let mut typed: Option<String> = None;
+    ui.input_mut(|i| {
+        i.events.retain(|ev| {
+            if typed.is_none() {
+                if let egui::Event::Text(text) = ev {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        typed = Some(trimmed.to_lowercase());
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+    });
+    if let Some(prefix) = typed {
+        let start = kb.highlighted.map_or(0, |i| (i + 1) % count);
+        for offset in 0..count {
+            let idx = (start + offset) % count;
+            if items[idx].label.to_lowercase().starts_with(&prefix) {
+                kb.highlighted = Some(idx);
+                kb.scroll_to_highlighted = true;
+                break;
+            }
+        }
+    }
+    (None, false)
+}
+
+fn render_combo_popup_items(
+    ui: &mut Ui,
+    items: &[ComboItem<'_>],
+    selected_idx: Option<usize>,
+    kb: &mut KeyboardComboState,
+    pointer_moved: bool,
+) -> Option<usize> {
+    let mut chosen = None;
+    for (idx, item) in items.iter().enumerate() {
+        let is_selected = selected_idx == Some(idx);
+        let is_highlighted = kb.highlighted == Some(idx);
+        // Reserve a painter slot behind the selectable label so keyboard focus
+        // highlights paint behind wrapped text without double-drawing text.
+        let bg_idx = ui.painter().add(egui::Shape::Noop);
+        let mut item_resp = ui.selectable_label(is_selected, item.label);
+        if let Some(tip) = item.hover_text {
+            item_resp = item_resp.on_hover_text(tip);
+        }
+        if is_highlighted {
+            let hovered = ui.visuals().widgets.hovered;
+            if !is_selected {
+                ui.painter().set(
+                    bg_idx,
+                    egui::Shape::rect_filled(item_resp.rect, 2.0, hovered.weak_bg_fill),
+                );
+            }
+            ui.painter().rect_stroke(
+                item_resp.rect,
+                2.0,
+                hovered.bg_stroke,
+                StrokeKind::Inside,
+            );
+        }
+        if kb.scroll_to_highlighted && is_highlighted {
+            item_resp.scroll_to_me(None);
+        }
+        if pointer_moved && item_resp.hovered() {
+            kb.highlighted = Some(idx);
+        }
+        if item_resp.clicked() {
+            chosen = Some(idx);
+        }
+        if item.separator_after {
+            ui.separator();
+        }
+    }
+    kb.scroll_to_highlighted = false;
+    chosen
+}
+
+fn handle_closed_combo_step(
+    ui: &Ui,
+    selected_idx: Option<usize>,
+    item_count: usize,
+) -> Option<usize> {
+    const NONE: Modifiers = Modifiers::NONE;
+    const STEP: &[(Modifiers, Key, i32)] = &[
+        (NONE, Key::ArrowDown, 1),
+        (NONE, Key::ArrowUp, -1),
+    ];
+    let step = ui.input_mut(|i| crate::consume_exact_binding(i, STEP))?;
+    let next = match (selected_idx, step) {
+        (Some(cur), 1) => (cur + 1).min(item_count - 1),
+        (Some(cur), -1) => cur.saturating_sub(1),
+        (None, _) => 0,
+        (Some(cur), _) => cur,
+    };
+    (selected_idx != Some(next)).then_some(next)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_keyboard_combo_box(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    selected_text: impl Into<egui::WidgetText>,
+    selected_idx: Option<usize>,
+    items: &[ComboItem<'_>],
+    width: f32,
+    max_height: Option<f32>,
+    truncate: bool,
+    focus_tracker: &mut FocusTracker,
+) -> ComboBoxOutcome {
+    let ctx = ui.ctx().clone();
+    let kb_state_id = Id::new(SETTINGS_COMBO_STATE_ID);
+    let combo_id = ui.make_persistent_id(&id_salt);
+    let mut kb = ctx.data_mut(|d| {
+        d.get_temp::<KeyboardComboState>(kb_state_id)
+            .unwrap_or_default()
+    });
+    let any_popup_open = ctx.memory(|m| m.any_popup_open());
+    if !any_popup_open && kb.owner_combo_id == Some(combo_id) {
+        kb = KeyboardComboState::default();
+        ctx.data_mut(|d| d.remove::<KeyboardComboState>(kb_state_id));
+    }
+
+    let is_this_open = any_popup_open && kb.owner_combo_id == Some(combo_id);
+    let (mut chosen, closed_by_kb) = if is_this_open {
+        handle_open_combo_keyboard(ui, &ctx, items, &mut kb)
+    } else {
+        (None, false)
+    };
+
+    let pointer_moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+    let mut popup_rendered = false;
+    let mut combo = ComboBox::from_id_salt(id_salt)
+        .selected_text(selected_text)
+        .width(width);
+    if let Some(h) = max_height {
+        combo = combo.height(h);
+    }
+    if truncate {
+        combo = combo.truncate();
+    }
+
+    let inner = combo.show_ui(ui, |ui| {
+        popup_rendered = true;
+        if !is_this_open {
+            kb.owner_combo_id = Some(combo_id);
+            kb.highlighted = selected_idx
+                .filter(|&i| i < items.len())
+                .or_else(|| (!items.is_empty()).then_some(0));
+            kb.scroll_to_highlighted = true;
+        }
+        if let Some(idx) = render_combo_popup_items(ui, items, selected_idx, &mut kb, pointer_moved)
+        {
+            chosen = Some(idx);
+        }
+    });
+
+    let resp = inner.response;
+    focus_tracker.track(&resp);
+
+    // Check whether the popup is still open after `combo.show_ui`: clicking an
+    // item or clicking outside closes it during `show_ui`, so we must not leave
+    // `COMBO_POPUP_LOCK_FILTER` installed on a closed ComboBox button.
+    let popup_still_open = popup_rendered && ctx.memory(|m| m.any_popup_open());
+    if popup_still_open {
+        kb.owner_combo_id = Some(combo_id);
+        kb.button_id = Some(resp.id);
+        ctx.data_mut(|d| d.insert_temp(kb_state_id, kb));
+        ctx.memory_mut(|m| {
+            if m.focused() != Some(resp.id) {
+                m.request_focus(resp.id);
+            }
+            m.set_focus_lock_filter(resp.id, COMBO_POPUP_LOCK_FILTER);
+        });
+        if !is_this_open {
+            ctx.request_repaint();
+        }
+    } else if popup_rendered || (is_this_open && !closed_by_kb) {
+        clear_combo_kb_state(&ctx);
+    } else if !any_popup_open && !closed_by_kb && resp.has_focus() && !items.is_empty() {
+        if let Some(next) = handle_closed_combo_step(ui, selected_idx, items.len()) {
+            chosen = Some(next);
+        }
+    }
+
+    let interaction = SectionInteraction {
+        escape_blocked: closed_by_kb || popup_still_open,
+        editing_settings: false,
+        owns_vertical_arrows: resp.has_focus() || popup_still_open,
+    };
+    ComboBoxOutcome {
+        response: resp,
+        chosen,
+        interaction,
+    }
 }
 
 fn show_editor_preview(
@@ -2743,6 +4181,699 @@ mod tests {
         assert!(
             dialog.open,
             "Escape while editing a filetype mapping pattern must blur the input instead of closing Settings"
+        );
+    }
+
+    fn key_evt(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn run_dialog(
+        ctx: &egui::Context,
+        dialog: &mut SettingsDialog,
+        settings: &mut Settings,
+        palette: &Palette,
+        font_catalog: &FontCatalogState,
+        events: Vec<egui::Event>,
+    ) -> SettingsDialogStatus {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(800.0, 620.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        dialog.preprocess_raw_input(ctx, &mut raw);
+        let mut status = SettingsDialogStatus::default();
+        let _ = ctx.run(raw, |ctx| {
+            status = dialog.show(ctx, settings, palette, font_catalog);
+        });
+        status
+    }
+
+    #[test]
+    fn settings_keyboard_combo_box_navigation_type_ahead_confirm_and_cancel() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let palette = Palette::dark();
+        let font_catalog = FontCatalogState::default();
+        let mut dialog = SettingsDialog {
+            open: true,
+            active_tab: SettingsTab::Ui,
+            ..SettingsDialog::default()
+        };
+
+        // Settle initial frame, then Tab to ActiveTab -> Tab to Theme ComboBox.
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(Id::new(SETTINGS_ACTIVE_TAB_ID)));
+
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        let theme_combo_id = ctx.memory(|m| m.focused()).expect("Theme ComboBox should be focused");
+        assert_ne!(theme_combo_id, Id::new(SETTINGS_ACTIVE_TAB_ID));
+
+        // While closed and focused, ArrowDown / ArrowUp step themes directly.
+        assert_eq!(settings.theme, ThemeId::Dark);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::ArrowDown, Modifiers::NONE)],
+        );
+        assert_eq!(settings.theme, ThemeId::Light);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::ArrowUp, Modifiers::NONE)],
+        );
+        assert_eq!(settings.theme, ThemeId::Dark);
+
+        // Space opens the Theme popup, ArrowDown moves highlight, Enter confirms and keeps focus on the ComboBox.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Space, Modifiers::NONE)],
+        );
+        assert!(ctx.memory(|m| m.any_popup_open()));
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::End, Modifiers::NONE)],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Enter, Modifiers::NONE)],
+        );
+        assert_eq!(settings.theme, *ThemeId::ALL.last().unwrap());
+        assert!(!ctx.memory(|m| m.any_popup_open()));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(theme_combo_id));
+
+        // Re-open with Enter, navigate, and press Escape: theme stays unchanged, popup closes,
+        // Settings remains open, and focus stays on the Theme ComboBox.
+        let before_cancel = settings.theme;
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Enter, Modifiers::NONE)],
+        );
+        assert!(ctx.memory(|m| m.any_popup_open()));
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Home, Modifiers::NONE)],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(dialog.open);
+        assert!(!ctx.memory(|m| m.any_popup_open()));
+        assert_eq!(settings.theme, before_cancel);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(theme_combo_id));
+
+        // Test Syntax ComboBox type-ahead on Supported filetypes tab.
+        settings.filetype_mappings.push(FiletypeMappingRule {
+            active: true,
+            pattern: "*.rsx".into(),
+            syntax: PLAIN_TEXT_SYNTAX_NAME.into(),
+        });
+        dialog.active_tab = SettingsTab::SupportedFiletypes;
+        ctx.memory_mut(|m| m.surrender_focus(theme_combo_id));
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        // Tab order: ActiveTab -> Active checkbox -> Pattern TextEdit -> Syntax ComboBox.
+        for _ in 0..4 {
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &palette,
+                &font_catalog,
+                vec![key_evt(Key::Tab, Modifiers::NONE)],
+            );
+        }
+        assert_eq!(dialog.selected_filetype_mapping, Some(0));
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Space, Modifiers::NONE)],
+        );
+        assert!(ctx.memory(|m| m.any_popup_open()));
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![egui::Event::Text("rust".into())],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Enter, Modifiers::NONE)],
+        );
+        assert_eq!(settings.filetype_mappings[0].syntax, "Rust");
+        assert!(!ctx.memory(|m| m.any_popup_open()));
+    }
+
+    #[test]
+    fn settings_ui_tab_theme_swatches_font_listbox_and_slider_keyboard_operation() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let palette = Palette::dark();
+        let mock_fonts: Vec<SystemFont> = (0..25)
+            .map(|i| SystemFont {
+                family: format!("TestMono {i:02}"),
+                path: std::path::PathBuf::from(format!("/fake/font_{i:02}.ttf")),
+                index: 0,
+            })
+            .collect();
+        let font_catalog = FontCatalogState::from_catalog(crate::fonts::FontCatalog {
+            monospace: mock_fonts.clone(),
+            all: mock_fonts,
+        });
+        let mut dialog = SettingsDialog {
+            open: true,
+            active_tab: SettingsTab::Ui,
+            ..SettingsDialog::default()
+        };
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+
+        // Walk the entire UI tab from ActiveTab to Close and verify it completes in < 20 Tabs
+        // despite 25 system fonts (proving the font listbox and theme swatches are single Tab stops).
+        let mut visited = Vec::new();
+        for _ in 0..25 {
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &palette,
+                &font_catalog,
+                vec![key_evt(Key::Tab, Modifiers::NONE)],
+            );
+            let focused = ctx.memory(|m| m.focused()).expect("Tab must focus a Settings control");
+            visited.push(focused);
+            if visited.len() > 1 && focused == Id::new(SETTINGS_ACTIVE_TAB_ID) {
+                break;
+            }
+        }
+        assert_eq!(
+            visited.first().copied(),
+            Some(Id::new(SETTINGS_ACTIVE_TAB_ID)),
+            "first Tab must land on ActiveTab"
+        );
+        assert_eq!(
+            visited.last().copied(),
+            Some(Id::new(SETTINGS_ACTIVE_TAB_ID)),
+            "Tab must wrap cleanly from Close back to ActiveTab within < 25 stops (visited={})",
+            visited.len()
+        );
+        assert!(
+            visited.len() <= 18,
+            "25 system fonts must not create 25 Tab stops; got {} stops",
+            visited.len()
+        );
+        assert_eq!(
+            visited[visited.len() - 2],
+            dialog.close_btn_id.unwrap(),
+            "Close button must immediately precede wrap back to ActiveTab"
+        );
+
+        // Theme swatch grid (stop index 2): ArrowRight + Enter selects Light theme.
+        let swatch_id = visited[2];
+        ctx.memory_mut(|m| m.request_focus(swatch_id));
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::ArrowRight, Modifiers::NONE)],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Enter, Modifiers::NONE)],
+        );
+        assert_eq!(settings.theme, ThemeId::Light);
+
+        // Font filter TextEdit -> ArrowDown jumps into Font listbox -> End + Enter selects last font.
+        // Locate filter input by tabbing from ActiveTab until font filter accepts text.
+        ctx.memory_mut(|m| m.request_focus(Id::new(SETTINGS_ACTIVE_TAB_ID)));
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        let mut found_font_filter = false;
+        for _ in 0..15 {
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &palette,
+                &font_catalog,
+                vec![key_evt(Key::Tab, Modifiers::NONE)],
+            );
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &palette,
+                &font_catalog,
+                vec![egui::Event::Text("TestMono".into())],
+            );
+            if !dialog.font_queries[FontSlot::Editor.index()].is_empty() {
+                found_font_filter = true;
+                break;
+            }
+        }
+        assert!(found_font_filter, "Tab must reach font filter TextEdit");
+        dialog.font_queries[FontSlot::Editor.index()].clear();
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+
+        // ArrowDown from font filter focuses the font listbox.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::ArrowDown, Modifiers::NONE)],
+        );
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::End, Modifiers::NONE)],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Enter, Modifiers::NONE)],
+        );
+        assert_eq!(settings.font_family.as_deref(), Some("TestMono 24"));
+
+        // Tab from font listbox reaches Font size Slider; ArrowRight increases font size.
+        let size_before = settings.font_size;
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::ArrowRight, Modifiers::NONE)],
+        );
+        assert!(
+            settings.font_size > size_before,
+            "ArrowRight on focused Font size Slider must increase font_size ({} -> {})",
+            size_before,
+            settings.font_size
+        );
+    }
+
+    #[test]
+    fn settings_tabs_filters_clear_and_body_scroll_keyboard_operation() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let palette = Palette::dark();
+        let font_catalog = FontCatalogState::default();
+        let mut dialog = SettingsDialog {
+            open: true,
+            active_tab: SettingsTab::Ui,
+            ..SettingsDialog::default()
+        };
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+
+        // Focus ActiveTab and switch tabs with ArrowRight / ArrowLeft / End / Home.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::ArrowRight, Modifiers::NONE)],
+        );
+        assert_eq!(dialog.active_tab(), SettingsTab::Editor);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(Id::new(SETTINGS_ACTIVE_TAB_ID)));
+
+        // First Tab on Editor focuses "Show line numbers" checkbox; Space toggles it.
+        let line_nums_before = settings.show_line_numbers;
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Space, Modifiers::NONE)],
+        );
+        assert_eq!(settings.show_line_numbers, !line_nums_before);
+
+        // Ctrl+Tab switches Editor -> FileFilters; Tab onto row 1 Active checkbox selects row 1.
+        let ctrl = Modifiers::CTRL.plus(Modifiers::COMMAND);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, ctrl)],
+        );
+        assert_eq!(dialog.active_tab(), SettingsTab::FileFilters);
+        assert_eq!(dialog.selected_file_filter, Some(0));
+        // Tab 4 times from ActiveTab: row0(cb, name, pat) -> row1(cb).
+        for _ in 0..4 {
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &palette,
+                &font_catalog,
+                vec![key_evt(Key::Tab, Modifiers::NONE)],
+            );
+        }
+        assert_eq!(
+            dialog.selected_file_filter,
+            Some(1),
+            "focusing row 1's Active checkbox via Tab must select row 1"
+        );
+
+        // Switch to Shortcuts tab: verify LTR Clear button returns focus to filter TextEdit
+        // and PageDown scrolls the body when filter TextEdit is not focused.
+        dialog.active_tab = SettingsTab::Shortcuts;
+        dialog.shortcut_query = "zoom".into();
+        ctx.memory_mut(|m| m.request_focus(Id::new(SETTINGS_ACTIVE_TAB_ID)));
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        // Tab 1 -> filter TextEdit; Tab 2 -> Clear button.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        let filter_id = ctx.memory(|m| m.focused()).unwrap();
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        let clear_id = ctx.memory(|m| m.focused()).unwrap();
+        assert_ne!(clear_id, filter_id);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Space, Modifiers::NONE)],
+        );
+        assert!(dialog.shortcut_query.is_empty());
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(filter_id),
+            "activating Clear via keyboard must return focus to the filter input"
+        );
+
+        // Move focus back to ActiveTab and press PageDown to scroll the Shortcuts list.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::SHIFT)],
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(Id::new(SETTINGS_ACTIVE_TAB_ID)));
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::PageDown, Modifiers::NONE)],
+        );
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        assert!(
+            dialog.body_scroll_metrics[SettingsTab::Shortcuts.index()].offset_y > 10.0,
+            "PageDown must scroll the Shortcuts tab body when filter input is not focused"
+        );
+    }
+
+    #[test]
+    fn settings_review_regressions_drag_value_combo_click_dismiss_and_ordered_handoff() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let palette = Palette::dark();
+        let font_catalog = FontCatalogState::default();
+        let mut dialog = SettingsDialog {
+            open: true,
+            active_tab: SettingsTab::Ui,
+            ..SettingsDialog::default()
+        };
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+
+        // 1. DragValue Tab round-trip: typing into DragValue then tabbing out and resetting
+        // font_size must not leave a stale String buffer cached under the DragValue's Id.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::SHIFT)],
+        );
+        // One Shift+Tab from ActiveTab lands on Close; one more Shift+Tab lands on Font size DragValue.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::SHIFT)],
+        );
+        let drag_id = ctx.memory(|m| m.focused()).expect("DragValue should be focused");
+        ctx.data_mut(|d| d.insert_temp(drag_id, "22".to_owned()));
+        // Tab away from DragValue clears its cached String buffer.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        assert!(
+            ctx.data(|d| d.get_temp::<String>(drag_id)).is_none(),
+            "Tabbing out of DragValue must clear its cached text buffer"
+        );
+
+        // 2. Mouse-dismissing an open ComboBox popup (click outside) must clear
+        // COMBO_POPUP_LOCK_FILTER so the very next Escape closes Settings.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Space, Modifiers::NONE)],
+        );
+        assert!(ctx.memory(|m| m.any_popup_open()));
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        // Click outside the popup to dismiss it with the pointer.
+        let outside = egui::pos2(780.0, 600.0);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![
+                egui::Event::PointerMoved(outside),
+                egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!ctx.memory(|m| m.any_popup_open()));
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(
+            !dialog.open,
+            "Escape after mouse-dismissing a ComboBox popup must close Settings cleanly"
+        );
+
+        // 3. Immediate ArrowRight right after Ctrl+Tab (without an empty settle frame)
+        // steps another tab cleanly while keeping focus on ActiveTab.
+        dialog.open();
+        dialog.active_tab = SettingsTab::Ui;
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        let ctrl = Modifiers::CTRL.plus(Modifiers::COMMAND);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, ctrl)],
+        );
+        assert_eq!(dialog.active_tab(), SettingsTab::Editor);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::ArrowRight, Modifiers::NONE)],
+        );
+        assert_eq!(dialog.active_tab(), SettingsTab::FileFilters);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(Id::new(SETTINGS_ACTIVE_TAB_ID))
+        );
+
+        // 4. Ordered list controls: removing the last row via '-' hands focus to '+'.
+        settings.file_filters.truncate(1);
+        dialog.selected_file_filter = Some(0);
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        // Focus order on FileFilters with 1 row: ActiveTab, cb, name, pat, '+', '-', Reset, Close.
+        let plus_id = dialog.focus_order[4];
+        let minus_id = dialog.focus_order[5];
+        ctx.memory_mut(|m| m.request_focus(minus_id));
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Space, Modifiers::NONE)],
+        );
+        assert!(settings.file_filters.is_empty());
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(plus_id),
+            "removing the last filter row with '-' must hand focus to '+'"
         );
     }
 }

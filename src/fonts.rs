@@ -57,6 +57,15 @@ pub struct FontCatalogState {
 }
 
 impl FontCatalogState {
+    #[cfg(test)]
+    pub(crate) fn from_catalog(catalog: FontCatalog) -> Self {
+        Self {
+            catalog: Some(catalog),
+            scan_rx: None,
+            scan_error: None,
+        }
+    }
+
     pub fn ensure_scan_started(&mut self, ctx: &egui::Context) {
         if self.catalog.is_none() && self.scan_rx.is_none() && self.scan_error.is_none() {
             self.scan_rx = Some(spawn_font_scan(ctx.clone()));
