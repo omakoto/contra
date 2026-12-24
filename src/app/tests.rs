@@ -5105,10 +5105,14 @@ struct TabBarHarness {
 
 impl TabBarHarness {
     fn new(tab_count: usize, position: TabBarPosition) -> Self {
+        Self::with_first_tab(LaunchTarget::Empty, tab_count, position)
+    }
+
+    fn with_first_tab(target: LaunchTarget, tab_count: usize, position: TabBarPosition) -> Self {
         let ctx = egui::Context::default();
         let mut loaded = test_loaded_settings();
         loaded.settings.tab_bar_position = position;
-        let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+        let mut app = ContraApp::new(&ctx, target, loaded, 1.0);
         while app.tabs.len() < tab_count {
             app.push_launcher_tab();
         }
@@ -5125,16 +5129,38 @@ impl TabBarHarness {
         harness
     }
 
-    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+    fn raw_input(&mut self, events: Vec<egui::Event>) -> egui::RawInput {
         self.time += 0.05;
-        let input = egui::RawInput {
+        egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
             ..Default::default()
-        };
+        }
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = self.raw_input(events);
         let app = &mut self.app;
         self.ctx.run(input, |ctx| app.update_ui(ctx))
+    }
+
+    /// Like `frame`, but also runs the raw input hook as eframe does.
+    fn hooked_frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        use eframe::App as _;
+        let mut input = self.raw_input(events);
+        self.app.raw_input_hook(&self.ctx, &mut input);
+        let app = &mut self.app;
+        self.ctx.run(input, |ctx| app.update_ui(ctx))
+    }
+
+    /// Runs only the tab bar, so `prefs_dirty` can be observed before the rest of
+    /// the frame saves the settings and resets it.
+    fn tab_bar_frame(&mut self, events: Vec<egui::Event>) {
+        let input = self.raw_input(events);
+        let palette = Palette::for_theme(self.app.settings.theme);
+        let app = &mut self.app;
+        let _ = self.ctx.run(input, |ctx| app.show_tab_bar(ctx, &palette));
     }
 
     fn button(&mut self, pos: egui::Pos2, button: egui::PointerButton, pressed: bool) {
@@ -5345,7 +5371,6 @@ fn tab_context_menu_closes_the_clicked_tab_and_toggles_orientation() {
     let out = h.right_click(h.tab_rect(ids[2]).center());
     assert!(find_label_center(&out.shapes, "Show tabs horizontally").is_none());
     let vertical = find_label_center(&out.shapes, "Show tabs vertically").unwrap();
-    h.app.prefs_dirty = false;
     h.click(vertical);
     assert_eq!(h.app.settings.tab_bar_position, TabBarPosition::Left);
     assert_eq!(h.app.active, 0, "using the menu must not switch tabs");
@@ -5375,7 +5400,6 @@ fn vertical_tab_bar_resizes_and_adapts_to_narrow_windows() {
     let mut h = TabBarHarness::new(2, TabBarPosition::Left);
     let initial = h.app.settings.vertical_tab_bar_width;
     let edge = egui::pos2(initial, 300.0);
-    h.app.prefs_dirty = false;
     h.press(edge);
     h.move_to(edge + egui::vec2(60.0, 0.0));
     h.move_to(edge + egui::vec2(100.0, 0.0));
@@ -5502,4 +5526,225 @@ fn settings_checkbox_switches_the_tab_bar_orientation() {
         let stacked = h.tab_rect(ids[0]).bottom() <= h.tab_rect(ids[1]).top();
         assert_eq!(stacked, expected == TabBarPosition::Left);
     }
+}
+
+#[test]
+fn open_tab_menu_or_tab_drag_blocks_shortcuts_of_the_active_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let (left, right) = (dir.path().join("left"), dir.path().join("right"));
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::create_dir_all(&right).unwrap();
+    std::fs::write(left.join("a.txt"), "left\n").unwrap();
+    std::fs::write(right.join("a.txt"), "right\n").unwrap();
+    let mut h = TabBarHarness::with_first_tab(
+        LaunchTarget::Dirs { left, right },
+        2,
+        TabBarPosition::Top,
+    );
+    let ids = h.ids();
+    for _ in 0..200 {
+        h.frame(vec![key_press_event(Key::ArrowDown, Modifiers::NONE)]);
+        if matches!(&h.app.tabs[0].kind, Tab::DirDiff(t) if t.list_selected_for_test().is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!h.app.has_modal_open());
+    let delete = || vec![key_press_event(Key::Delete, Modifiers::NONE)];
+
+    let out = h.right_click(h.tab_rect(ids[1]).center());
+    assert!(find_label_center(&out.shapes, "Close tab").is_some());
+    h.frame(delete());
+    assert!(!h.app.has_modal_open(), "Delete must not reach the tab behind the menu");
+    h.frame(vec![key_press_event(Key::Escape, Modifiers::NONE)]);
+
+    let to = h.tab_rect(ids[1]).right_center() - egui::vec2(4.0, 0.0);
+    h.drag_and_hold(ids[0], to);
+    assert!(h.app.tab_drag.is_some());
+    h.frame(delete());
+    assert!(!h.app.has_modal_open(), "Delete must not act on the tab during a drag");
+    h.frame(vec![key_press_event(Key::Escape, Modifiers::NONE)]);
+    h.release(to);
+
+    // The shortcut works again once neither is active.
+    h.frame(vec![]);
+    h.frame(delete());
+    assert!(h.app.has_modal_open());
+}
+
+#[test]
+fn tab_menu_keyboard_navigation_works_while_settings_is_open() {
+    let mut h = TabBarHarness::new(2, TabBarPosition::Top);
+    let ids = h.ids();
+    h.app.settings_dialog.open();
+    h.hooked_frame(vec![]);
+    h.hooked_frame(vec![]);
+    h.right_click(h.tab_rect(ids[1]).center());
+    // The menu wraps from its last item back to the first, so this ends on the last.
+    for _ in 0..2 {
+        h.hooked_frame(vec![key_press_event(Key::Tab, Modifiers::NONE)]);
+    }
+    h.hooked_frame(vec![key_press_event(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(h.ids(), ids);
+    assert_eq!(h.app.settings.tab_bar_position, TabBarPosition::Left);
+    assert!(h.app.settings_dialog.open);
+}
+
+#[test]
+fn vertical_tab_bar_cannot_be_resized_behind_a_modal() {
+    let mut h = TabBarHarness::new(2, TabBarPosition::Left);
+    let width = h.app.settings.vertical_tab_bar_width;
+    h.app.pending_close_id = Some(h.app.tabs[0].id);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let edge = egui::pos2(width, 550.0);
+    h.press(edge);
+    h.move_to(edge + egui::vec2(40.0, 0.0));
+    h.move_to(edge + egui::vec2(80.0, 0.0));
+    h.release(edge + egui::vec2(80.0, 0.0));
+    assert!(h.app.has_modal_open());
+    assert_eq!(h.app.settings.vertical_tab_bar_width, width);
+}
+
+#[test]
+fn vertical_tab_bar_width_is_saved_once_per_resize_even_if_interrupted() {
+    let press_at = |pos| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    let mut h = TabBarHarness::new(2, TabBarPosition::Left);
+    let edge = egui::pos2(h.app.settings.vertical_tab_bar_width, 300.0);
+    h.tab_bar_frame(vec![]);
+    h.app.prefs_dirty = false;
+
+    // Pressing the divider without moving it changes nothing worth saving.
+    h.tab_bar_frame(press_at(edge));
+    h.tab_bar_frame(vec![]);
+    h.ctx.stop_dragging();
+    h.tab_bar_frame(vec![egui::Event::PointerButton {
+        pos: edge,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    h.tab_bar_frame(vec![]);
+    assert!(!h.app.prefs_dirty);
+
+    h.tab_bar_frame(press_at(edge));
+    h.tab_bar_frame(vec![egui::Event::PointerMoved(edge + egui::vec2(50.0, 0.0))]);
+    h.tab_bar_frame(vec![egui::Event::PointerMoved(edge + egui::vec2(60.0, 0.0))]);
+    assert!(h.app.settings.vertical_tab_bar_width > edge.x + 40.0);
+    assert!(!h.app.prefs_dirty, "must not save on every frame of the drag");
+    // An Alt+drag window move ends the drag this way, without a normal release.
+    h.ctx.stop_dragging();
+    h.tab_bar_frame(vec![]);
+    assert!(h.app.prefs_dirty);
+    h.app.prefs_dirty = false;
+    h.tab_bar_frame(vec![]);
+    assert!(!h.app.prefs_dirty);
+}
+
+#[test]
+fn tabs_do_not_auto_scroll_while_dragged_away_from_the_tab_bar() {
+    let mut h = TabBarHarness::new(60, TabBarPosition::Left);
+    let ids = h.ids();
+    h.drag_and_hold(ids[0], egui::pos2(700.0, 590.0));
+    let before = h.tab_rect(ids[59]).top();
+    for _ in 0..20 {
+        h.frame(vec![]);
+    }
+    assert!(h.app.tab_drag.is_some());
+    assert_eq!(h.tab_rect(ids[59]).top(), before);
+}
+
+#[test]
+fn tab_drag_ends_when_only_one_tab_remains_or_settings_opens() {
+    let mut h = TabBarHarness::new(2, TabBarPosition::Top);
+    let ids = h.ids();
+    let away = egui::pos2(600.0, 14.0);
+    h.drag_and_hold(ids[1], away);
+    assert!(h.app.tab_drag.is_some());
+    h.frame(vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    assert_eq!(h.ids(), ids[1..]);
+    assert!(h.app.tab_drag.is_none());
+
+    let mut h = TabBarHarness::new(2, TabBarPosition::Top);
+    h.drag_and_hold(h.app.tabs[1].id, away);
+    assert!(h.app.tab_drag.is_some());
+    h.app.settings_dialog.open();
+    h.frame(vec![]);
+    assert!(h.app.tab_drag.is_none());
+}
+
+#[test]
+fn escape_reaches_a_modal_that_interrupts_a_tab_drag() {
+    let mut h = TabBarHarness::new(2, TabBarPosition::Top);
+    h.drag_and_hold(h.app.tabs[1].id, egui::pos2(600.0, 14.0));
+    assert!(h.app.tab_drag.is_some());
+    h.app.pending_close_id = Some(h.app.tabs[0].id);
+    h.frame(vec![key_press_event(Key::Escape, Modifiers::NONE)]);
+    assert!(h.app.tab_drag.is_none());
+    assert!(!h.app.has_modal_open(), "Escape must dismiss the modal");
+}
+
+#[test]
+fn tab_menu_does_not_open_during_a_tab_drag() {
+    let mut h = TabBarHarness::new(3, TabBarPosition::Top);
+    let ids = h.ids();
+    let over = h.tab_rect(ids[1]).center();
+    h.drag_and_hold(ids[0], over);
+    assert!(h.app.tab_drag.is_some());
+    let out = h.right_click(over);
+    assert!(find_label_center(&out.shapes, "Close tab").is_none());
+    h.release(over);
+    assert_eq!(h.ids(), ids);
+}
+
+#[test]
+fn long_press_released_away_from_the_tab_does_not_select_it() {
+    let mut h = TabBarHarness::new(3, TabBarPosition::Top);
+    let ids = h.ids();
+    let pos = h.tab_rect(ids[2]).center();
+    h.press(pos);
+    h.time += 2.0;
+    h.frame(vec![]);
+    // The pointer moves and releases within a single frame.
+    h.release(egui::pos2(600.0, 400.0));
+    assert_eq!(h.app.active, 0);
+    assert_eq!(h.ids(), ids);
+}
+
+#[test]
+fn open_tab_menu_blocks_editing_shortcuts_of_the_active_file_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = vec![dir.path().join("a.txt"), dir.path().join("b.txt")];
+    // Both sides have text in the chunk at the caret, so whichever pane is focused
+    // has something to delete.
+    std::fs::write(&paths[0], "left\nsame\nend\n").unwrap();
+    std::fs::write(&paths[1], "right\nsame\nend\n").unwrap();
+    let target = LaunchTarget::Files { paths, labels: Vec::new(), output: None };
+    let mut h = TabBarHarness::with_first_tab(target, 2, TabBarPosition::Top);
+    let ids = h.ids();
+    for _ in 0..40 {
+        h.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let delete_chunk = || vec![key_press_event(Key::Delete, Modifiers::ALT)];
+
+    let out = h.right_click(h.tab_rect(ids[1]).center());
+    assert!(find_label_center(&out.shapes, "Close tab").is_some());
+    h.frame(delete_chunk());
+    assert!(!h.app.tabs[0].kind.has_unsaved(), "the menu must block chunk deletion");
+
+    h.frame(vec![key_press_event(Key::Escape, Modifiers::NONE)]);
+    h.frame(vec![]);
+    h.frame(delete_chunk());
+    assert!(h.app.tabs[0].kind.has_unsaved(), "the shortcut must work without the menu");
 }

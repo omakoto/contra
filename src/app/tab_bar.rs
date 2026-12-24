@@ -10,7 +10,9 @@ use eframe::egui::{
     TextWrapMode, TopBottomPanel, Ui, Vec2, WidgetInfo, WidgetText, WidgetType,
 };
 
-use crate::context_menu::{is_open_for, row_menu_anchor, show_context_menu, RowMenuFrameTracker};
+use crate::context_menu::{
+    is_open_for, lock_focus_if_open, row_menu_anchor, show_context_menu, RowMenuFrameTracker,
+};
 use crate::self_update::TabBarUpdateBadge;
 use crate::settings::{TabBarPosition, MAX_VERTICAL_TAB_BAR_WIDTH, MIN_VERTICAL_TAB_BAR_WIDTH};
 use crate::theme::Palette;
@@ -43,6 +45,9 @@ pub(super) struct TabDrag {
     /// Last known pointer position. egui briefly reports none when the pointer
     /// leaves the window, even though the button is still held.
     pointer: Pos2,
+    /// Whether Settings was open when the drag started. Opening or closing it
+    /// mid-drag cancels the drag.
+    settings_open: bool,
 }
 
 /// What the user asked for on this frame. Collected while rendering and applied
@@ -136,6 +141,10 @@ impl TabBarPosition {
 }
 
 impl ContraApp {
+    pub(super) fn is_tab_menu_open(&self, ctx: &egui::Context) -> bool {
+        self.open_tab_menu_id.is_some_and(|id| is_open_for(ctx, id))
+    }
+
     /// Reserves the tab bar's space while startup fonts are still loading, so the
     /// content area does not move once the real tab bar appears.
     pub(super) fn show_tab_bar_loading_chrome(&self, ctx: &egui::Context) {
@@ -162,6 +171,9 @@ impl ContraApp {
         let position = self.settings.tab_bar_position;
         let enabled = !self.has_modal_open();
         let mut actions = TabBarActions::default();
+        if enabled {
+            lock_focus_if_open(ctx, self.open_tab_menu_id);
+        }
         match position {
             TabBarPosition::Top => {
                 TopBottomPanel::top(HORIZONTAL_PANEL_ID).show(ctx, |ui| {
@@ -178,7 +190,9 @@ impl ContraApp {
                 // window even after the window grows back.
                 ctx.data_mut(|d| d.remove::<PanelState>(panel_id));
                 let panel = SidePanel::left(panel_id)
-                    .resizable(true)
+                    // The divider is outside the panel's contents, so disabling
+                    // those does not stop it from being dragged behind a modal.
+                    .resizable(enabled)
                     .default_width(self.settings.vertical_tab_bar_width)
                     .width_range(range)
                     .show(ctx, |ui| {
@@ -186,15 +200,19 @@ impl ContraApp {
                             self.show_vertical_tab_bar(ui, palette, &mut actions);
                         });
                     });
-                if let Some(resize) = ctx.read_response(panel_id.with("__resize")) {
-                    if resize.dragged() {
-                        self.settings.vertical_tab_bar_width =
-                            range.clamp(panel.response.rect.width());
+                // "__resize" is how egui's `SidePanel` names its divider internally.
+                let resizing = enabled && ctx.is_being_dragged(panel_id.with("__resize"));
+                if resizing {
+                    let width = range.clamp(panel.response.rect.width());
+                    if width != self.settings.vertical_tab_bar_width {
+                        self.settings.vertical_tab_bar_width = width;
+                        self.tab_bar_width_dirty = true;
                     }
+                } else if std::mem::take(&mut self.tab_bar_width_dirty) {
                     // Save once per resize rather than on every frame of the drag.
-                    if resize.drag_stopped() {
-                        self.prefs_dirty = true;
-                    }
+                    // Checking for the drag's absence, not for its release, also
+                    // covers drags cut short by the compositor or a modal.
+                    self.prefs_dirty = true;
                 }
             }
         }
@@ -320,6 +338,8 @@ impl ContraApp {
         } else {
             ScrollArea::horizontal()
         };
+        let was_dragging = self.tab_drag.is_some();
+        self.refresh_tab_drag(ui);
         let mut tab_rects = Vec::with_capacity(self.tabs.len());
         let out = scroll_area
             .id_salt("tab_bar_scroll")
@@ -338,19 +358,29 @@ impl ContraApp {
                     egui::vec2(0.0, ui.spacing().interact_size.y)
                 };
                 ui.allocate_ui_with_layout(size, layout, |ui| {
-                    self.show_tab_items(ui, scroll_to_active, &mut tab_rects, actions);
+                    self.show_tab_items(
+                        ui,
+                        scroll_to_active,
+                        was_dragging,
+                        &mut tab_rects,
+                        actions,
+                    );
                 });
                 if let Some(drag) = &self.tab_drag {
                     auto_scroll_during_drag(ui, position, drag.pointer, &tab_rects);
                 }
             });
-        self.update_tab_drag(ui, out.inner_rect, &tab_rects, actions);
+        self.finish_tab_drag_frame(ui, out.inner_rect, &tab_rects, actions);
     }
 
+    /// `was_dragging` tells whether a tab drag was active when the frame started,
+    /// even if it has just been cancelled. The input that ended it must not also
+    /// count as a click, start another drag, or open a menu.
     fn show_tab_items(
         &mut self,
         ui: &mut Ui,
         scroll_to_active: bool,
+        was_dragging: bool,
         tab_rects: &mut Vec<Rect>,
         actions: &mut TabBarActions,
     ) {
@@ -382,16 +412,17 @@ impl ContraApp {
             let clicked = tab.clicked_by(egui::PointerButton::Primary)
                 || (tab.clicked() && !menu_was_open);
             // egui reports a long press as a drag even if the pointer stayed put,
-            // which the user still means as a click.
-            let long_pressed = self.tab_drag.is_none()
-                && tab.drag_stopped_by(egui::PointerButton::Primary);
+            // which the user still means as a click if they release it on the tab.
+            let long_pressed = !was_dragging
+                && tab.drag_stopped_by(egui::PointerButton::Primary)
+                && tab.contains_pointer();
             if clicked || long_pressed {
                 actions.select = Some(i);
             }
             if close.clicked() {
                 actions.close = Some(i);
             }
-            if self.tab_drag.is_none()
+            if !was_dragging
                 && self.tabs.len() > 1
                 && tab.dragged_by(egui::PointerButton::Primary)
             {
@@ -403,31 +434,34 @@ impl ContraApp {
                         grab_offset: origin - tab.rect.min,
                         size: tab.rect.size(),
                         pointer,
+                        settings_open: self.settings_dialog.open,
                     });
                 }
             }
 
-            let open_menu_at = (tab.has_focus()
-                && !menu_was_open
-                && ui.input_mut(crate::context_menu_shortcut_pressed))
-            .then(|| row_menu_anchor(ui, tab.rect, 8.0));
-            let menu_owner = tab.union(close.clone());
-            let outcome = show_context_menu(ui, &menu_owner, open_menu_at, |menu| {
-                if menu.button("Close tab") {
-                    actions.close = Some(i);
-                }
-                menu.separator();
-                let (label, target) = if vertical {
-                    ("Show tabs horizontally", TabBarPosition::Top)
-                } else {
-                    ("Show tabs vertically", TabBarPosition::Left)
-                };
-                if menu.button(label) {
-                    actions.set_position = Some(target);
-                }
-            });
-            actions.menu_dismissed_by_keyboard |= outcome.dismissed_by_keyboard();
-            menu_tracker.record(outcome);
+            if !was_dragging {
+                let open_menu_at = (tab.has_focus()
+                    && !menu_was_open
+                    && ui.input_mut(crate::context_menu_shortcut_pressed))
+                .then(|| row_menu_anchor(ui, tab.rect, 8.0));
+                let menu_owner = tab.union(close.clone());
+                let outcome = show_context_menu(ui, &menu_owner, open_menu_at, |menu| {
+                    if menu.button("Close tab") {
+                        actions.close = Some(i);
+                    }
+                    menu.separator();
+                    let (label, target) = if vertical {
+                        ("Show tabs horizontally", TabBarPosition::Top)
+                    } else {
+                        ("Show tabs vertically", TabBarPosition::Left)
+                    };
+                    if menu.button(label) {
+                        actions.set_position = Some(target);
+                    }
+                });
+                actions.menu_dismissed_by_keyboard |= outcome.dismissed_by_keyboard();
+                menu_tracker.record(outcome);
+            }
 
             if !vertical {
                 ui.separator();
@@ -436,64 +470,71 @@ impl ContraApp {
         menu_tracker.finish(ui.ctx(), &mut self.open_tab_menu_id);
     }
 
-    /// Advances an in-progress tab drag: cancels it, paints its feedback, or turns
-    /// a release into a reorder action.
-    fn update_tab_drag(
+    /// Updates an in-progress tab drag from this frame's input, before rendering
+    /// anything that depends on it. Cancels the drag if it can no longer continue.
+    fn refresh_tab_drag(&mut self, ui: &Ui) {
+        let Some(mut drag) = self.tab_drag.take() else {
+            return;
+        };
+        let ctx = ui.ctx();
+        let focus_lost = ui.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+        });
+        let interrupted = focus_lost
+            || !ui.is_enabled()
+            || self.settings_dialog.open != drag.settings_open
+            || self.tabs.len() < 2
+            || !self.tabs.iter().any(|t| t.id == drag.tab_id);
+        // Consume Escape only when it is what cancels the drag. Then it does not
+        // also reach the active tab (where it may clear a filter or selection), but
+        // a modal that interrupted the drag still gets it.
+        if interrupted || ui.input_mut(crate::escape_shortcut_pressed) {
+            ctx.stop_dragging();
+            return;
+        }
+        // Something else ended the drag, such as the compositor taking over the
+        // pointer to move the window.
+        if !ctx.is_being_dragged(tab_item_id(drag.tab_id)) && !tab_drag_released(ui, &drag) {
+            return;
+        }
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            drag.pointer = pos;
+        }
+        self.tab_drag = Some(drag);
+    }
+
+    /// Turns a released tab drag into a reorder action, or paints the feedback for
+    /// one still in progress.
+    fn finish_tab_drag_frame(
         &mut self,
         ui: &Ui,
         strip_rect: Rect,
         tab_rects: &[Rect],
         actions: &mut TabBarActions,
     ) {
-        let Some(mut drag) = self.tab_drag.take() else {
+        let Some(drag) = self.tab_drag.take() else {
             return;
         };
-        let ctx = ui.ctx();
-        // Consume Escape so it only cancels the drag, without also reaching the
-        // active tab (where it may clear a filter or selection).
-        let escaped = ui.input_mut(crate::escape_shortcut_pressed);
-        let focus_lost = ui.input(|i| {
-            i.events
-                .iter()
-                .any(|e| matches!(e, egui::Event::WindowFocused(false)))
-        });
         let Some(from) = self.tabs.iter().position(|t| t.id == drag.tab_id) else {
             return;
         };
-        if escaped || focus_lost || !ui.is_enabled() {
-            ctx.stop_dragging();
-            return;
-        }
-        let item_id = tab_item_id(drag.tab_id);
-        let released = ctx.drag_stopped_id() == Some(item_id)
-            && ui.input(|i| i.pointer.primary_released());
-        // Something else ended the drag, such as the compositor taking over the
-        // pointer to move the window.
-        if !released && !ctx.is_being_dragged(item_id) {
-            return;
-        }
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-            drag.pointer = pos;
-        }
         let pointer = drag.pointer;
-
         let position = self.settings.tab_bar_position;
-        let near_strip = position
-            .cross_span(strip_rect)
-            .expand(DRAG_CROSS_AXIS_TOLERANCE)
-            .contains(position.cross_pos(pointer));
+        let near_strip = is_near_strip(position, strip_rect, pointer);
         let view = position.main_span(strip_rect);
         let spans: Vec<Rangef> = tab_rects.iter().map(|r| position.main_span(*r)).collect();
         // Clamp to the visible part so tabs scrolled out of view are never targets.
         let gap = drop_gap(&spans, view.clamp(position.main_pos(pointer)));
         let target = near_strip.then(|| reorder_target(from, gap)).flatten();
 
-        if released {
+        if tab_drag_released(ui, &drag) {
             actions.reorder = target.map(|to| (from, to));
             return;
         }
 
-        ctx.set_cursor_icon(CursorIcon::Grabbing);
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         if target.is_some() {
             paint_drop_indicator(ui, position, strip_rect, &spans, gap);
         }
@@ -526,6 +567,8 @@ impl ContraApp {
         let mut restore_focus = actions.menu_dismissed_by_keyboard;
         if let Some((from, to)) = actions.reorder {
             self.move_tab(from, to);
+            // The tabs were already painted in their old order this frame.
+            ctx.request_repaint();
             restore_focus = true;
         }
         if let Some(position) = actions.set_position {
@@ -564,6 +607,20 @@ fn show_new_tab_button(ui: &mut Ui, actions: &mut TabBarActions) {
     if ui.button("+").on_hover_text("New comparison (Ctrl+N)").clicked() {
         actions.new_tab = true;
     }
+}
+
+fn tab_drag_released(ui: &Ui, drag: &TabDrag) -> bool {
+    ui.ctx().drag_stopped_id() == Some(tab_item_id(drag.tab_id))
+        && ui.input(|i| i.pointer.primary_released())
+}
+
+/// Whether `pointer` is close enough to the tab strip, measured across it, for a
+/// dragged tab to be dropped there.
+fn is_near_strip(position: TabBarPosition, strip_rect: Rect, pointer: Pos2) -> bool {
+    position
+        .cross_span(strip_rect)
+        .expand(DRAG_CROSS_AXIS_TOLERANCE)
+        .contains(position.cross_pos(pointer))
 }
 
 /// Returns the press and current positions of a held pointer once it has moved
@@ -677,6 +734,9 @@ fn auto_scroll_during_drag(ui: &Ui, position: TabBarPosition, pointer: Pos2, tab
     let (Some(first), Some(last)) = (tab_rects.first(), tab_rects.last()) else {
         return;
     };
+    if !is_near_strip(position, ui.clip_rect(), pointer) {
+        return;
+    }
     let view = position.main_span(ui.clip_rect());
     let speed = auto_scroll_speed(view, position.main_pos(pointer));
     let has_more = if speed < 0.0 {

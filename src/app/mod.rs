@@ -200,6 +200,8 @@ pub struct ContraApp {
     last_zoom_factor: f32,
     prefs_dirty: bool,
     window_size_dirty: bool,
+    /// Set while the vertical tab bar has been resized but not yet saved.
+    tab_bar_width_dirty: bool,
     pending_close_id: Option<u64>,
     pending_quit: bool,
     allow_close: bool,
@@ -293,6 +295,7 @@ impl ContraApp {
             last_zoom_factor: initial_zoom,
             prefs_dirty: false,
             window_size_dirty: false,
+            tab_bar_width_dirty: false,
             pending_close_id: None,
             pending_quit: false,
             allow_close: false,
@@ -1466,7 +1469,10 @@ impl ContraApp {
             return;
         }
         self.pending_ctrl_tab_delta = crate::drain_ctrl_tab_delta(&mut raw_input.events);
+        // An open tab menu handles its own navigation keys, so keep Settings from
+        // claiming them first.
         if self.settings_dialog.open
+            && !self.is_tab_menu_open(ctx)
             && !self.has_modal_open()
             && !self.has_active_ime_preedit()
             && !crate::editor_pane::ctx_has_ime_activity(ctx)
@@ -1872,7 +1878,13 @@ impl ContraApp {
             self.font_catalog.ensure_scan_started(ctx);
         }
         self.font_catalog.poll();
-        let tab_shortcuts_enabled = !modal_open && !settings_was_open && !self.allow_close;
+        // Keys pressed while a tab's menu is open or a tab is being dragged must not
+        // act on the active tab's content behind it.
+        let tab_shortcuts_enabled = !modal_open
+            && !settings_was_open
+            && !self.allow_close
+            && !self.is_tab_menu_open(ctx)
+            && self.tab_drag.is_none();
         let mut dir_action = None;
         let mut git_action = None;
         let mut git_log_action = None;
@@ -2187,7 +2199,7 @@ impl eframe::App for ContraApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.prefs_dirty || self.window_size_dirty {
+        if self.prefs_dirty || self.window_size_dirty || self.tab_bar_width_dirty {
             self.persist_settings();
         }
     }
