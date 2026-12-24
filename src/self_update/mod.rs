@@ -26,6 +26,7 @@ const COPIED_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
 pub struct BuildInfo {
     pub version: &'static str,
     pub commit: Option<&'static str>,
+    pub commit_timestamp: Option<i64>,
     pub dirty: bool,
 }
 
@@ -77,10 +78,13 @@ pub(crate) fn normalize_hex_commit(raw: &str, min_len: usize, max_len: usize) ->
 pub fn build_info() -> BuildInfo {
     let raw_commit = option_env!("CONTRA_BUILD_COMMIT").unwrap_or("").trim();
     let commit = (!raw_commit.is_empty()).then_some(raw_commit);
+    let commit_timestamp = option_env!("CONTRA_BUILD_COMMIT_TIMESTAMP")
+        .and_then(|raw| raw.trim().parse::<i64>().ok());
     let dirty = option_env!("CONTRA_BUILD_DIRTY") == Some("1");
     BuildInfo {
         version: env!("CARGO_PKG_VERSION"),
         commit,
+        commit_timestamp,
         dirty,
     }
 }
@@ -106,6 +110,11 @@ pub enum UpdateCheckState {
         current_commit: String,
         remote_commit: String,
     },
+    LocalNewer {
+        current_commit: String,
+        remote_commit: String,
+        current_dirty: bool,
+    },
     UpdateAvailable {
         current_commit: String,
         remote_commit: String,
@@ -126,6 +135,15 @@ impl UpdateCheckState {
             } => Self::UpToDate {
                 current_commit,
                 remote_commit,
+            },
+            UpdateCheckOutcome::LocalNewer {
+                current_commit,
+                remote_commit,
+                current_dirty,
+            } => Self::LocalNewer {
+                current_commit,
+                remote_commit,
+                current_dirty,
             },
             UpdateCheckOutcome::UpdateAvailable {
                 current_commit,
@@ -520,6 +538,18 @@ fn format_cli_check_report(info: &BuildInfo, outcome: &UpdateCheckOutcome) -> St
         UpdateCheckOutcome::UpToDate { .. } => {
             format!("contra {} is up to date.\n", info.version_with_commit())
         }
+        UpdateCheckOutcome::LocalNewer {
+            current_commit,
+            remote_commit,
+            current_dirty,
+        } => {
+            let current_label = format_short_commit(current_commit, *current_dirty);
+            let remote_short = short_commit(remote_commit);
+            format!(
+                "contra {} ({current_label}) is newer than remote ({remote_short}); no update available.\n",
+                info.version
+            )
+        }
         UpdateCheckOutcome::UpdateAvailable {
             current_commit,
             remote_commit,
@@ -696,6 +726,7 @@ mod tests {
         let clean = BuildInfo {
             version: "0.9.0",
             commit: Some("ff3a86d1234567890abcdef1234567890abcdef1"),
+            commit_timestamp: Some(1_700_000_000),
             dirty: false,
         };
         assert_eq!(clean.short_commit(), Some("ff3a86d"));
@@ -704,6 +735,7 @@ mod tests {
         let dirty = BuildInfo {
             version: "0.9.0",
             commit: Some("ff3a86d1234567890abcdef1234567890abcdef1"),
+            commit_timestamp: Some(1_700_000_000),
             dirty: true,
         };
         assert_eq!(dirty.version_with_commit(), "0.9.0 (ff3a86d-dirty)");
@@ -711,6 +743,7 @@ mod tests {
         let unknown = BuildInfo {
             version: "0.9.0",
             commit: None,
+            commit_timestamp: None,
             dirty: false,
         };
         assert_eq!(unknown.short_commit(), None);
@@ -722,6 +755,7 @@ mod tests {
         let info = BuildInfo {
             version: "0.9.0",
             commit: Some("aa8ee851234567890abcdef1234567890abcdef1"),
+            commit_timestamp: Some(1_700_000_000),
             dirty: false,
         };
         let up_to_date = format_cli_check_report(
@@ -732,6 +766,19 @@ mod tests {
             },
         );
         assert_eq!(up_to_date, "contra 0.9.0 (aa8ee85) is up to date.\n");
+
+        let local_newer = format_cli_check_report(
+            &info,
+            &UpdateCheckOutcome::LocalNewer {
+                current_commit: "bb9ff961234567890abcdef1234567890abcdef1".into(),
+                remote_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+                current_dirty: true,
+            },
+        );
+        assert_eq!(
+            local_newer,
+            "contra 0.9.0 (bb9ff96-dirty) is newer than remote (aa8ee85); no update available.\n"
+        );
 
         let available = format_cli_check_report(
             &info,
@@ -749,6 +796,7 @@ mod tests {
             &BuildInfo {
                 version: "0.9.0",
                 commit: None,
+                commit_timestamp: None,
                 dirty: false,
             },
             &UpdateCheckOutcome::UnknownCurrentCommit {
@@ -762,6 +810,13 @@ mod tests {
     #[test]
     fn tab_bar_badge_prioritizes_install_state_over_check_state() {
         let mut mgr = UpdateManager::default();
+        assert_eq!(mgr.tab_bar_badge(), None);
+
+        mgr.set_check_state_for_test(UpdateCheckState::LocalNewer {
+            current_commit: "bb9ff961234567890abcdef1234567890abcdef1".into(),
+            remote_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+            current_dirty: false,
+        });
         assert_eq!(mgr.tab_bar_badge(), None);
 
         mgr.set_check_state_for_test(UpdateCheckState::UpdateAvailable {

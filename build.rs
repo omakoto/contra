@@ -3,6 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+struct BuildGitInfo {
+    commit: String,
+    commit_timestamp: Option<i64>,
+    dirty: bool,
+}
+
 fn main() {
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
@@ -14,19 +20,27 @@ fn main() {
     // Prefer Cargo's `git/checkouts/<repo>/<rev>` layout before probing `git`
     // so an unrelated enclosing repository above `CARGO_HOME` cannot hijack
     // commit detection during `cargo install --git`.
-    let (commit, dirty) = detect_cargo_git_checkout_info(&manifest_dir)
-        .map(|sha| (sha, false))
-        .or_else(|| detect_git_repo_info(&manifest_dir))
-        .map(|(sha, dirty)| (Some(sha), dirty))
-        .unwrap_or((None, false));
+    let info = detect_cargo_git_checkout_info(&manifest_dir)
+        .or_else(|| detect_git_repo_info(&manifest_dir));
 
     println!(
         "cargo:rustc-env=CONTRA_BUILD_COMMIT={}",
-        commit.as_deref().unwrap_or("")
+        info.as_ref().map(|i| i.commit.as_str()).unwrap_or("")
+    );
+    println!(
+        "cargo:rustc-env=CONTRA_BUILD_COMMIT_TIMESTAMP={}",
+        info.as_ref()
+            .and_then(|i| i.commit_timestamp)
+            .map(|ts| ts.to_string())
+            .unwrap_or_default()
     );
     println!(
         "cargo:rustc-env=CONTRA_BUILD_DIRTY={}",
-        if dirty { "1" } else { "0" }
+        if info.as_ref().is_some_and(|i| i.dirty) {
+            "1"
+        } else {
+            "0"
+        }
     );
 }
 
@@ -77,6 +91,13 @@ fn normalize_hex_commit(raw: &str, min_len: usize, max_len: usize) -> Option<Str
     }
 }
 
+fn parse_commit_and_timestamp(raw: &str) -> Option<(String, Option<i64>)> {
+    let mut lines = raw.lines();
+    let sha = normalize_hex_commit(lines.next()?, 40, 64)?;
+    let timestamp = lines.next().and_then(|s| s.trim().parse::<i64>().ok());
+    Some((sha, timestamp))
+}
+
 fn resolve_git_path(manifest_dir: &Path, rel_or_abs: &str) -> PathBuf {
     let p = PathBuf::from(rel_or_abs);
     if p.is_absolute() {
@@ -86,7 +107,7 @@ fn resolve_git_path(manifest_dir: &Path, rel_or_abs: &str) -> PathBuf {
     }
 }
 
-fn detect_git_repo_info(manifest_dir: &Path) -> Option<(String, bool)> {
+fn detect_git_repo_info(manifest_dir: &Path) -> Option<BuildGitInfo> {
     // Require the package root itself to own a `.git` directory or worktree
     // gitfile so builds unpacked inside an unrelated enclosing repo do not
     // inherit that parent repo's commit hash.
@@ -94,8 +115,18 @@ fn detect_git_repo_info(manifest_dir: &Path) -> Option<(String, bool)> {
         return None;
     }
 
-    let head_sha = run_git_stdout(manifest_dir, &["rev-parse", "--verify", "HEAD"])
-        .and_then(|s| normalize_hex_commit(&s, 40, 64))?;
+    let (head_sha, commit_timestamp) = run_git_stdout(
+        manifest_dir,
+        &[
+            "log",
+            "-1",
+            "--no-patch",
+            "--no-show-signature",
+            "--format=%H%n%ct",
+            "HEAD",
+        ],
+    )
+    .and_then(|s| parse_commit_and_timestamp(&s))?;
 
     if let Some(head_rel) = run_git_stdout(manifest_dir, &["rev-parse", "--git-path", "HEAD"]) {
         let head_path = resolve_git_path(manifest_dir, &head_rel);
@@ -139,14 +170,18 @@ fn detect_git_repo_info(manifest_dir: &Path) -> Option<(String, bool)> {
         .ok()
         .is_some_and(|out| out.status.success() && !out.stdout.is_empty());
 
-    Some((head_sha, dirty))
+    Some(BuildGitInfo {
+        commit: head_sha,
+        commit_timestamp,
+        dirty,
+    })
 }
 
-/// Detects the commit hash when built via `cargo install --git <url>`, where
-/// Cargo extracts source into `<CARGO_HOME>/git/checkouts/<repo>-<hash>/<rev>/`
-/// without a `.git` directory and keeps the bare repository under
-/// `<CARGO_HOME>/git/db/<repo>-<hash>/`.
-fn detect_cargo_git_checkout_info(manifest_dir: &Path) -> Option<String> {
+/// Detects the commit hash and committer timestamp when built via
+/// `cargo install --git <url>`, where Cargo extracts source into
+/// `<CARGO_HOME>/git/checkouts/<repo>-<hash>/<rev>/` without a `.git` directory
+/// and keeps the bare repository under `<CARGO_HOME>/git/db/<repo>-<hash>/`.
+fn detect_cargo_git_checkout_info(manifest_dir: &Path) -> Option<BuildGitInfo> {
     let rev_name = manifest_dir.file_name()?.to_str()?;
     let short_rev = normalize_hex_commit(rev_name, 7, 64)?;
     let repo_dir = manifest_dir.parent()?;
@@ -166,18 +201,33 @@ fn detect_cargo_git_checkout_info(manifest_dir: &Path) -> Option<String> {
         if let Ok(output) = git_cmd()
             .arg("--git-dir")
             .arg(&db_dir)
-            .args(["rev-parse", "--verify", &rev_spec])
+            .args([
+                "log",
+                "-1",
+                "--no-patch",
+                "--no-show-signature",
+                "--format=%H%n%ct",
+                &rev_spec,
+            ])
             .output()
         {
             if output.status.success() {
                 if let Ok(text) = String::from_utf8(output.stdout) {
-                    if let Some(full) = normalize_hex_commit(&text, 40, 64) {
-                        return Some(full);
+                    if let Some((full, commit_timestamp)) = parse_commit_and_timestamp(&text) {
+                        return Some(BuildGitInfo {
+                            commit: full,
+                            commit_timestamp,
+                            dirty: false,
+                        });
                     }
                 }
             }
         }
     }
 
-    Some(short_rev)
+    Some(BuildGitInfo {
+        commit: short_rev,
+        commit_timestamp: None,
+        dirty: false,
+    })
 }

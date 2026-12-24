@@ -2068,6 +2068,23 @@ fn show_about_update_check_status(ui: &mut Ui, check_state: &UpdateCheckState, p
                 .wrap(),
             );
         }
+        UpdateCheckState::LocalNewer {
+            current_commit,
+            remote_commit,
+            current_dirty,
+        } => {
+            let current_label = format_short_commit(current_commit, *current_dirty);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Up to date ({current_label} is newer than remote {}).",
+                        short_commit(remote_commit)
+                    ))
+                    .color(palette.status_added),
+                )
+                .wrap(),
+            );
+        }
         UpdateCheckState::UpdateAvailable {
             current_commit,
             remote_commit,
@@ -4270,12 +4287,11 @@ mod tests {
                     ..SettingsDialog::default()
                 };
                 let mut update_manager = UpdateManager::default();
-                update_manager.set_check_state_for_test(UpdateCheckState::UpdateAvailable {
-                    current_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
-                    remote_commit: "ff3a86d1234567890abcdef1234567890abcdef1".into(),
+                update_manager.set_check_state_for_test(UpdateCheckState::LocalNewer {
+                    current_commit: "bb9ff961234567890abcdef1234567890abcdef1".into(),
+                    remote_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
                     current_dirty: false,
                 });
-                let mut status = SettingsDialogStatus::default();
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::pos2(0.0, 0.0),
@@ -4283,6 +4299,21 @@ mod tests {
                     )),
                     ..Default::default()
                 };
+                let _ = ctx.run(input.clone(), |ctx| {
+                    let _ = dialog.show(
+                        ctx,
+                        &mut settings,
+                        &palette,
+                        &font_catalog,
+                        &mut update_manager,
+                    );
+                });
+                update_manager.set_check_state_for_test(UpdateCheckState::UpdateAvailable {
+                    current_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+                    remote_commit: "ff3a86d1234567890abcdef1234567890abcdef1".into(),
+                    current_dirty: false,
+                });
+                let mut status = SettingsDialogStatus::default();
                 let _ = ctx.run(input.clone(), |ctx| {
                     status = dialog.show(
                         ctx,

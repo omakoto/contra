@@ -175,10 +175,10 @@ No external syntax files are required. `syntect` (with pure-Rust `regex-fancy`) 
 
 ## Project Layout
 
-- `build.rs` — Embeds the built Git commit hash and dirty state (supporting both local Git worktrees and `cargo install --git` checkouts).
+- `build.rs` — Embeds the built Git commit hash, committer timestamp, and dirty state (supporting both local Git worktrees and `cargo install --git` checkouts).
 - `src/main.rs` — CLI parsing (`clap`), Linux X11/Wayland & WSLg software-GL startup selection, and `eframe` bootstrap.
 - `src/detach.rs` — Terminal detachment (`setsid` + readiness-pipe startup handoff on Unix; detached process creation on Windows) when `--wait` is not specified.
-- `src/self_update/` — Build commit metadata, self-update (`--update`) via `cargo install --git ... --locked` (`exec` on Unix; rename-and-wait with Ctrl+C restore on Windows), version availability checks (`--check-update` and cached 24h background `git ls-remote` checks), and cancellable streaming in-app updater.
+- `src/self_update/` — Build commit metadata, self-update (`--update`) via `cargo install --git ... --locked` (`exec` on Unix; rename-and-wait with Ctrl+C restore on Windows), version availability checks (`--check-update` and cached 24h background `git ls-remote` + commit-date checks so newer local builds are not flagged as updates), and cancellable streaming in-app updater.
 - `src/dpi.rs` — Wayland GNOME `text-scaling-factor` DPI detection (`gsettings` with `xdg-desktop-portal` fallback) so high-DPI text scaling applies consistently alongside X11's `Xft.dpi`.
 - `src/app/` — Tab management, Settings & theme/font wiring, DPI-aware zoom shortcuts, and close/quit dialogs (`mod.rs`), custom Wayland/WSLg borderless titlebar (`titlebar.rs`), launcher tab (`launcher.rs`), and `LaunchTarget`/pane-spec builders (`launch.rs`).
 - `src/text_buf.rs` — `ropey` wrapper (`cr_lines`), probing/loading, atomic saving, undo/redo history, and wrapping text search.
