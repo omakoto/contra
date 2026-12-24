@@ -539,7 +539,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
     assert_eq!(tab3.selected_row, Some(0));
     assert!(matches!(tab3.rows[0], GitLogRow::LocalChanges));
 
-    // Pressing Tab (toggle_base_on_selected) on row 0 before Meta arrives marks
+    // Pressing Space (toggle_base_on_selected) on row 0 before Meta arrives marks
     // user_selected so Meta keeps focus on that commit instead of snapping to row 0.
     let (tx4, rx4) = std::sync::mpsc::channel();
     let mut tab4 = GitLogTab::new_with_stream(
@@ -1777,4 +1777,220 @@ fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() 
         key_input(Key::F10, Modifiers::NONE),
     );
     assert!(!tab.is_context_menu_open());
+}
+
+#[test]
+fn space_toggles_base_and_tab_moves_focus_freely_in_git_log_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+
+    // Populate 20 commits so any accidental per-row Tab focus stops would blow past
+    // the short cycle bound below.
+    let commits: Vec<GitLogCommit> = (0..20)
+        .map(|i| GitLogCommit {
+            full_hash: format!("{i:040x}"),
+            short_hash: format!("{i:07x}"),
+            subject: format!("Commit {i}"),
+            is_upstream_base: i > 0,
+            ..sample_commit()
+        })
+        .collect();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut tab = GitLogTab::new_with_stream(
+        99,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx),
+    );
+    tx.send(GitLogEvent::CommitsBatch(commits)).unwrap();
+    tx.send(GitLogEvent::Meta {
+        main_dirty: false,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tx.send(GitLogEvent::Done { elapsed_ms: 1.0 }).unwrap();
+
+    let mut preview_h = 200.0;
+    let pump = |tab: &mut GitLogTab, preview_h: &mut f32, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = tab.show(ui, &palette, 13.0, 0, preview_h, true);
+            });
+        })
+    };
+    let key_evt = |key: Key, modifiers: Modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+
+    // Initial frames populate commits and focus the log list.
+    pump(&mut tab, &mut preview_h, vec![]);
+    pump(&mut tab, &mut preview_h, vec![]);
+    let list_focus_id = tab.id.with("log_list_focus");
+    assert_eq!(tab.rows.len(), 20);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(list_focus_id));
+    assert_eq!(tab.base_target, None);
+
+    // Space toggles base commit on and off; ArrowRight does not leak focus to the scrollbar.
+    pump(&mut tab, &mut preview_h, vec![key_evt(Key::Space, Modifiers::NONE)]);
+    assert!(tab.base_target.is_some());
+    pump(&mut tab, &mut preview_h, vec![key_evt(Key::ArrowRight, Modifiers::NONE)]);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(list_focus_id));
+    pump(&mut tab, &mut preview_h, vec![key_evt(Key::Space, Modifiers::NONE)]);
+    assert_eq!(tab.base_target, None);
+
+    // Tab leaves the commit list (last focus stop in the pass) and requests a repaint
+    // so the first toolbar control receives focus on the follow-up pass without toggling base.
+    let tab_out = pump(&mut tab, &mut preview_h, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+    assert_eq!(tab.base_target, None);
+    assert!(
+        tab_out
+            .viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero()),
+        "Tab leaving log_list_focus should schedule an immediate repaint"
+    );
+    pump(&mut tab, &mut preview_h, vec![]);
+    let toolbar_focus = ctx.memory(|m| m.focused());
+    assert!(
+        toolbar_focus.is_some() && toolbar_focus != Some(list_focus_id),
+        "Tab must advance focus onto a toolbar control, got {toolbar_focus:?}"
+    );
+
+    // Pressing Escape while a toolbar control is focused blurs it back to the commit list
+    // without clearing an existing base commit and requests a repaint so the focus lock
+    // activates before the next arrow key; a second Escape then clears base.
+    tab.base_target = Some(DiffTarget::Commit {
+        full_hash: format!("{:040x}", 0),
+        short_hash: format!("{:07x}", 0),
+    });
+    let esc_blur_out = pump(&mut tab, &mut preview_h, vec![key_evt(Key::Escape, Modifiers::NONE)]);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(list_focus_id));
+    assert!(
+        esc_blur_out
+            .viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero()),
+        "Regaining log_list_focus via Escape must schedule an immediate repaint"
+    );
+    assert!(
+        tab.base_target.is_some(),
+        "Escape blurring a toolbar control must not clear base_target"
+    );
+    // Run the scheduled repaint so the focus lock activates, then confirm ArrowDown
+    // advances selection without losing focus from `list_focus_id`.
+    pump(&mut tab, &mut preview_h, vec![]);
+    let sel_before_down = tab.selected_row;
+    pump(&mut tab, &mut preview_h, vec![key_evt(Key::ArrowDown, Modifiers::NONE)]);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(list_focus_id));
+    assert_ne!(tab.selected_row, sel_before_down);
+    pump(&mut tab, &mut preview_h, vec![key_evt(Key::Escape, Modifiers::NONE)]);
+    assert_eq!(tab.base_target, None);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(list_focus_id));
+
+    // Full Tab cycle from `list_focus_id` returns in <= 8 steps (well below the 20
+    // commit rows), proving individual commit rows are not Tab focus stops.
+    pump(&mut tab, &mut preview_h, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+    pump(&mut tab, &mut preview_h, vec![]);
+    let mut returned_to_list = false;
+    let mut visited = vec![ctx.memory(|m| m.focused())];
+    for _ in 0..8 {
+        let step_out = pump(&mut tab, &mut preview_h, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+        let f = ctx.memory(|m| m.focused());
+        visited.push(f);
+        if f == Some(list_focus_id) {
+            assert!(
+                step_out
+                    .viewport_output
+                    .values()
+                    .any(|v| v.repaint_delay.is_zero()),
+                "Tab landing on log_list_focus must schedule an immediate repaint"
+            );
+            returned_to_list = true;
+            break;
+        }
+    }
+    assert!(
+        returned_to_list,
+        "Tab must cycle back to log_list_focus ({list_focus_id:?}) without stopping on rows; visited={visited:?}"
+    );
+    assert_eq!(tab.rows.len(), 20);
+    // Run the scheduled repaint so `set_focus_lock_filter` activates after Tab return.
+    pump(&mut tab, &mut preview_h, vec![]);
+
+    // Shift+Tab from the commit list moves focus to the preceding control (preview pane),
+    // and Space while that control holds focus does not toggle the commit list base.
+    let shift_out = pump(&mut tab, &mut preview_h, vec![key_evt(Key::Tab, Modifiers::SHIFT)]);
+    assert!(
+        shift_out
+            .viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero()),
+        "Shift+Tab leaving log_list_focus should schedule an immediate repaint"
+    );
+    pump(&mut tab, &mut preview_h, vec![]);
+    let shift_tab_focus = ctx.memory(|m| m.focused());
+    assert!(
+        shift_tab_focus.is_some() && shift_tab_focus != Some(list_focus_id),
+        "Shift+Tab must move focus off log_list_focus, got {shift_tab_focus:?}"
+    );
+    pump(&mut tab, &mut preview_h, vec![key_evt(Key::Space, Modifiers::NONE)]);
+    assert_eq!(tab.base_target, None);
+    assert_eq!(tab.rows.len(), 20);
+
+    // Right-clicking a commit row opens its context menu and keeps menu focus locked
+    // instead of stealing focus back to `list_focus_id`.
+    let frame = pump(&mut tab, &mut preview_h, vec![]);
+    let row_pos = crate::tree_list::test_support::find_text_center(&frame.shapes, &|t| {
+        t.contains("Commit 0")
+    })
+    .expect("Commit 0 row should be rendered");
+    pump(
+        &mut tab,
+        &mut preview_h,
+        vec![
+            egui::Event::PointerMoved(row_pos),
+            egui::Event::PointerButton {
+                pos: row_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    pump(
+        &mut tab,
+        &mut preview_h,
+        vec![
+            egui::Event::PointerMoved(row_pos),
+            egui::Event::PointerButton {
+                pos: row_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(tab.is_context_menu_open());
+    assert_ne!(
+        ctx.memory(|m| m.focused()),
+        Some(list_focus_id),
+        "Right-click context menu must keep its own focus lock instead of list_focus_id"
+    );
 }

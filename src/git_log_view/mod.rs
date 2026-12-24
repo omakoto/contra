@@ -104,6 +104,7 @@ pub struct GitLogTab {
     repo_changed: bool,
     open_context_menu_id: Option<Id>,
     pending_keyboard_menu: crate::context_menu::PendingKeyboardMenu,
+    non_list_had_focus: bool,
 }
 
 fn format_tab_title(repo_root: &Path, subdir: Option<&Path>) -> String {
@@ -178,6 +179,7 @@ impl GitLogTab {
             repo_changed: false,
             open_context_menu_id: None,
             pending_keyboard_menu: crate::context_menu::PendingKeyboardMenu::default(),
+            non_list_had_focus: false,
         }
     }
 
@@ -1173,7 +1175,7 @@ impl GitLogTab {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(
-                    "Enter: Open diff  |  Tab: Toggle base  |  Esc: Clear base  |  Ctrl+R / F5: Refresh",
+                    "Enter: Open diff  |  Space: Toggle base  |  Esc: Clear base  |  Ctrl+R / F5: Refresh",
                 )
                 .small()
                 .color(palette.muted),
@@ -1210,65 +1212,82 @@ impl GitLogTab {
 
                 let popup_open =
                     ui.ctx().memory(|m| m.any_popup_open()) || self.is_context_menu_open();
+                let focused_now = ui.ctx().memory(|m| m.focused());
+                let blurred_other_widget = self.non_list_had_focus && focused_now.is_none();
+                let focus_on_list = focused_now.is_none_or(|id| id == list_focus_id);
                 if shortcuts_enabled && !self.has_modal_open() && !popup_open {
-                    // Hold focus on the log list with Tab locked so pressing Tab toggles the base
-                    // commit instead of moving focus onto toolbar buttons that Enter would click.
-                    ui.memory_mut(|m| {
-                        if m.focused() != Some(list_focus_id) {
-                            m.request_focus(list_focus_id);
-                        }
-                        m.set_focus_lock_filter(
-                            list_focus_id,
-                            EventFilter {
-                                tab: true,
-                                vertical_arrows: true,
-                                horizontal_arrows: false,
-                                escape: false,
-                            },
-                        );
-                    });
+                    // Focus the log list when no other control holds focus, locking
+                    // arrows and Escape while keeping Tab unlocked so keyboard focus
+                    // can move freely across toolbar buttons and other controls.
+                    if focus_on_list {
+                        ui.memory_mut(|m| {
+                            if m.focused().is_none() {
+                                m.request_focus(list_focus_id);
+                            }
+                            if m.focused() == Some(list_focus_id) {
+                                m.set_focus_lock_filter(
+                                    list_focus_id,
+                                    EventFilter {
+                                        tab: false,
+                                        vertical_arrows: true,
+                                        horizontal_arrows: true,
+                                        escape: true,
+                                    },
+                                );
+                            }
+                        });
 
-                    let prev_sel = self.selected_row;
-                    if let Some(y) = crate::handle_list_keyboard_nav(
-                        ui,
-                        false,
-                        &mut self.selected_row,
-                        self.rows.len(),
-                        self.scroll_y,
-                        self.viewport_h,
-                        row_stride,
-                    ) {
-                        scroll_to = Some(y);
+                        let prev_sel = self.selected_row;
+                        if let Some(y) = crate::handle_list_keyboard_nav(
+                            ui,
+                            false,
+                            &mut self.selected_row,
+                            self.rows.len(),
+                            self.scroll_y,
+                            self.viewport_h,
+                            row_stride,
+                        ) {
+                            scroll_to = Some(y);
+                        }
+                        if self.selected_row != prev_sel {
+                            self.pending_restore_key = None;
+                            self.user_selected = true;
+                            self.pending_keyboard_menu.clear();
+                        }
+                        self.selected_key = self
+                            .selected_row
+                            .and_then(|i| self.rows.get(i))
+                            .map(GitLogRow::stable_key);
                     }
-                    if self.selected_row != prev_sel {
-                        self.pending_restore_key = None;
-                        self.user_selected = true;
-                        self.pending_keyboard_menu.clear();
-                    }
-                    self.selected_key = self
-                        .selected_row
-                        .and_then(|i| self.rows.get(i))
-                        .map(GitLogRow::stable_key);
 
                     #[derive(Clone, Copy)]
                     enum LogKey {
                         Enter,
-                        Tab,
+                        Space,
                         Escape,
                         Inject,
                         AmendMessage,
                         OpenContextMenu,
                     }
-                    const LOG_BINDINGS: &[(Modifiers, Key, LogKey)] = &[
+                    const LIST_FOCUSED_BINDINGS: &[(Modifiers, Key, LogKey)] = &[
                         (Modifiers::NONE, Key::Enter, LogKey::Enter),
-                        (Modifiers::NONE, Key::Tab, LogKey::Tab),
+                        (Modifiers::NONE, Key::Space, LogKey::Space),
                         (Modifiers::NONE, Key::Escape, LogKey::Escape),
                         (Modifiers::COMMAND, Key::K, LogKey::Inject),
                         (Modifiers::COMMAND, Key::G, LogKey::AmendMessage),
                         (Modifiers::NONE, Key::F10, LogKey::OpenContextMenu),
                     ];
+                    const GLOBAL_LOG_BINDINGS: &[(Modifiers, Key, LogKey)] = &[
+                        (Modifiers::COMMAND, Key::K, LogKey::Inject),
+                        (Modifiers::COMMAND, Key::G, LogKey::AmendMessage),
+                    ];
+                    let active_bindings = if focus_on_list {
+                        LIST_FOCUSED_BINDINGS
+                    } else {
+                        GLOBAL_LOG_BINDINGS
+                    };
                     if let Some(action) =
-                        ui.input_mut(|i| crate::consume_exact_binding(i, LOG_BINDINGS))
+                        ui.input_mut(|i| crate::consume_exact_binding(i, active_bindings))
                     {
                         match action {
                             LogKey::Enter => {
@@ -1276,15 +1295,17 @@ impl GitLogTab {
                                     trigger = Some(RowTrigger::Activate(idx));
                                 }
                             }
-                            LogKey::Tab => {
+                            LogKey::Space => {
                                 self.toggle_base_on_selected();
                             }
                             LogKey::Escape => {
-                                if self.base_target.is_some() {
-                                    self.base_target = None;
-                                    self.status_message = Some("Cleared base commit.".into());
-                                } else {
-                                    self.status_message = None;
+                                if !blurred_other_widget {
+                                    if self.base_target.is_some() {
+                                        self.base_target = None;
+                                        self.status_message = Some("Cleared base commit.".into());
+                                    } else {
+                                        self.status_message = None;
+                                    }
                                 }
                             }
                             LogKey::Inject => {
@@ -1354,13 +1375,38 @@ impl GitLogTab {
                         );
                         menu_tracker.record(painted.menu_outcome);
                         if let Some(row_trig) = painted.trigger {
+                            if !painted.menu_outcome.is_open() {
+                                ui.memory_mut(|m| m.request_focus(list_focus_id));
+                            }
                             trigger = Some(row_trig);
                         }
                     }
                 });
+                // Register `list_focus_id` in egui's `used_ids` every frame so it
+                // acts as a Tab focus stop and preserves its arrow-key `EventFilter`.
+                let list_resp = ui.interact(
+                    out.inner_rect,
+                    list_focus_id,
+                    egui::Sense::focusable_noninteractive(),
+                );
+                // Schedule an immediate follow-up repaint when focus enters or leaves
+                // `list_focus_id`: gaining focus activates `set_focus_lock_filter` on
+                // the next pass, while wrap-around Tab (`give_to_next`) and reverse
+                // Shift+Tab (`id_next_frame`) deliver focus on the following pass.
+                if list_resp.gained_focus()
+                    || list_resp.lost_focus()
+                    || (list_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Tab)))
+                {
+                    ui.ctx().request_repaint();
+                }
                 pending_kb_menu.finish_frame(ui.ctx());
                 self.pending_keyboard_menu = pending_kb_menu;
                 menu_tracker.finish(ui.ctx(), &mut self.open_context_menu_id);
+                self.non_list_had_focus = !self.has_modal_open()
+                    && !self.is_context_menu_open()
+                    && ui
+                        .ctx()
+                        .memory(|m| m.focused().is_some_and(|id| id != list_focus_id));
                 self.scroll_y = out.state.offset.y;
                 self.viewport_h = out.inner_rect.height().max(row_height);
             });

@@ -299,7 +299,7 @@ pub fn show_context_menu(
         menu::MenuRoot::handle_menu_response(&mut bar_state, menu::MenuResponse::Close);
         closed_by_toggle_key = true;
     } else {
-        menu::MenuRoot::context_click_interaction(resp, &mut bar_state);
+        context_click_interaction_without_focus(resp, &mut bar_state);
     }
 
     let is_target_open = bar_state.as_ref().is_some_and(|root| root.id == resp.id);
@@ -473,6 +473,44 @@ fn clamp_anchor_to_screen(ctx: &egui::Context, pos: Pos2) -> Pos2 {
     } else {
         pos
     }
+}
+
+/// Handles secondary-click open and outside-click dismissal without calling
+/// `resp.interact(Sense::click())`, so non-focusable `Sense::CLICK` row widgets
+/// stay out of egui's Tab focus order.
+fn context_click_interaction_without_focus(
+    resp: &Response,
+    bar_state: &mut menu::MenuRootManager,
+) {
+    let owned_resp;
+    let resp = if resp.sense.senses_click() {
+        resp
+    } else {
+        owned_resp = resp.interact(egui::Sense::CLICK);
+        &owned_resp
+    };
+    let hovered = resp.hovered();
+    let secondary_clicked = resp.secondary_clicked();
+    let menu_response = resp.ctx.input(|input| {
+        let pointer = &input.pointer;
+        if let Some(pos) = pointer.interact_pos() {
+            let mut in_old_menu = false;
+            let mut destroy = false;
+            if let Some(root) = bar_state.as_ref() {
+                in_old_menu = root.menu_state.read().area_contains(pos);
+                destroy = !in_old_menu && pointer.any_pressed() && root.id == resp.id;
+            }
+            if !in_old_menu {
+                if hovered && secondary_clicked {
+                    return menu::MenuResponse::Create(pos, resp.id);
+                } else if destroy || (hovered && pointer.primary_down()) {
+                    return menu::MenuResponse::Close;
+                }
+            }
+        }
+        menu::MenuResponse::Stay
+    });
+    menu::MenuRoot::handle_menu_response(bar_state, menu_response);
 }
 
 fn lock_menu_focus(ctx: &egui::Context, owner_id: Id) {

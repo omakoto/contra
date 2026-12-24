@@ -378,7 +378,7 @@ pub(super) fn paint_log_row(
             if menu.button("Open Diff (Enter)") {
                 trig = Some(RowTrigger::Activate(idx));
             }
-            if menu.button("Toggle Base Commit (Tab)") {
+            if menu.button("Toggle Base Commit (Space)") {
                 trig = Some(RowTrigger::ToggleBase(idx));
             }
             menu.separator();

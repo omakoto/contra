@@ -283,13 +283,23 @@ pub fn full_path_for_copy(root: &Path, rel_path: &Path) -> String {
 /// Allocates a row rectangle of `size` and interacts with it under a stable
 /// semantic `id`, keeping virtualized `ScrollArea::show_rows` interactions and
 /// open context menus bound to row identity across scrolling and list updates.
+///
+/// Individual rows are non-focusable (`Sense::CLICK`) so Tab cycles cleanly
+/// across container controls rather than stepping through every visible row;
+/// only a row whose own context menu is currently open opts into focusability
+/// so the menu's focus lock remains intact.
 pub fn allocate_row_with_id(
     ui: &mut Ui,
     size: egui::Vec2,
     id: egui::Id,
 ) -> (egui::Rect, egui::Response) {
     let (_, rect) = ui.allocate_space(size);
-    let resp = ui.interact(rect, id, egui::Sense::click());
+    let sense = if crate::context_menu::is_open_for(ui.ctx(), id) {
+        egui::Sense::click()
+    } else {
+        egui::Sense::CLICK
+    };
+    let resp = ui.interact(rect, id, sense);
     (rect, resp)
 }
 

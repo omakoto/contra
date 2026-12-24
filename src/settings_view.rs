@@ -383,7 +383,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Open commit / range diff or switch repo",
             },
             ShortcutEntry {
-                keys: "Tab",
+                keys: "Space",
                 action: "Toggle base commit for inclusive range diff",
             },
             ShortcutEntry {
