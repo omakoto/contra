@@ -81,24 +81,24 @@ struct DeltaBatchState {
 /// Thread-safe batching and repaint-throttling sender for async tree line deltas.
 pub struct LineDeltaBatcher {
     tx: Sender<LineDeltaMsg>,
-    ctx: egui::Context,
+    notifier: crate::RepaintNotifier,
     flush_interval: Duration,
     state: Mutex<DeltaBatchState>,
 }
 
 impl LineDeltaBatcher {
-    pub fn new(tx: Sender<LineDeltaMsg>, ctx: egui::Context) -> Self {
-        Self::with_flush_interval(tx, ctx, DELTA_FLUSH_INTERVAL)
+    pub fn new(tx: Sender<LineDeltaMsg>, notifier: crate::RepaintNotifier) -> Self {
+        Self::with_flush_interval(tx, notifier, DELTA_FLUSH_INTERVAL)
     }
 
     fn with_flush_interval(
         tx: Sender<LineDeltaMsg>,
-        ctx: egui::Context,
+        notifier: crate::RepaintNotifier,
         flush_interval: Duration,
     ) -> Self {
         Self {
             tx,
-            ctx,
+            notifier,
             flush_interval,
             state: Mutex::new(DeltaBatchState {
                 pending: Vec::with_capacity(DELTA_BATCH_LIMIT),
@@ -133,7 +133,7 @@ impl LineDeltaBatcher {
             if self.tx.send(LineDeltaMsg::Batch(batch)).is_err() {
                 return false;
             }
-            self.ctx.request_repaint();
+            self.notifier.request_repaint();
         }
         true
     }
@@ -162,7 +162,7 @@ impl LineDeltaBatcher {
         if self.tx.send(LineDeltaMsg::Batch(batch)).is_err() {
             return false;
         }
-        self.ctx.request_repaint();
+        self.notifier.request_repaint();
         true
     }
 
@@ -176,7 +176,7 @@ impl LineDeltaBatcher {
             let _ = self.tx.send(LineDeltaMsg::Batch(remaining));
         }
         let _ = self.tx.send(LineDeltaMsg::Finished);
-        self.ctx.request_repaint();
+        self.notifier.request_repaint();
     }
 }
 
@@ -1774,7 +1774,7 @@ mod tests {
         // and returns false after receiver drop.
         let ctx = egui::Context::default();
         let (tx, rx) = std::sync::mpsc::channel();
-        let batcher = LineDeltaBatcher::with_flush_interval(tx, ctx.clone(), Duration::from_secs(60));
+        let batcher = LineDeltaBatcher::with_flush_interval(tx, crate::RepaintNotifier::new(), Duration::from_secs(60));
         assert!(batcher.push(
             PathBuf::from("a.rs"),
             FileLineDelta::Lines {

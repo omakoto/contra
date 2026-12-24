@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
-use eframe::egui;
 
 use crate::tree_list::{run_bounded_par_for_each, FileLineDelta, LineDeltaBatcher, LineDeltaMsg};
 
@@ -380,11 +379,7 @@ pub fn repo_relative_path(repo_root: &Path, file_path: &Path) -> Result<PathBuf,
     }
 }
 
-pub fn spawn_git_scan(ctx: egui::Context, request: GitDiffRequest) -> GitScanHandle {
-    spawn_git_scan_with_notifier(crate::RepaintNotifier::from_ctx(ctx), request)
-}
-
-pub fn spawn_git_scan_with_notifier(
+pub fn spawn_git_scan(
     notifier: crate::RepaintNotifier,
     request: GitDiffRequest,
 ) -> GitScanHandle {
@@ -1217,7 +1212,7 @@ fn stream_all_submodules_line_deltas(
 /// (`+added, -removed` or `Binary`) for `entries` and streams updates back to
 /// `GitVcsTab` asynchronously via `LineDeltaMsg`.
 pub fn spawn_git_line_deltas(
-    ctx: egui::Context,
+    notifier: crate::RepaintNotifier,
     request: GitDiffRequest,
     entries: Vec<GitEntry>,
 ) -> GitLineDeltaHandle {
@@ -1232,7 +1227,7 @@ pub fn spawn_git_line_deltas(
     let _ = thread::Builder::new()
         .name("contra-git-line-deltas".into())
         .spawn(move || {
-            let batcher = LineDeltaBatcher::new(tx, ctx);
+            let batcher = LineDeltaBatcher::new(tx, notifier);
             match &request.mode {
                 GitDiffMode::Status => {
                     let (tracked, untracked) = partition_tracked_untracked(&entries);

@@ -450,7 +450,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
     let ctx = egui::Context::default();
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = GitLogStreamHandle::from_receiver(rx);
-    let mut tab = GitLogTab::new_with_stream(2, dir.path().to_path_buf(), None, handle);
+    let mut tab = GitLogTab::new_with_stream(crate::RepaintNotifier::new(), 2, dir.path().to_path_buf(), None, handle);
 
     // Commits arrive before Meta; initial selection is provisionally row 0 (first commit).
     tx.send(GitLogEvent::CommitsBatch(vec![sample_commit()])).unwrap();
@@ -491,6 +491,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
     commit2.short_hash = "2222222".into();
     let (tx2, rx2) = std::sync::mpsc::channel();
     let mut tab2 = GitLogTab::new_with_stream(
+        crate::RepaintNotifier::new(),
         3,
         dir.path().to_path_buf(),
         None,
@@ -519,6 +520,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
     // CommitsBatch arrives before Meta, fallback lands on row 0 ([Local changes]).
     let (tx3, rx3) = std::sync::mpsc::channel();
     let mut tab3 = GitLogTab::new_with_stream(
+        crate::RepaintNotifier::new(),
         4,
         dir.path().to_path_buf(),
         None,
@@ -543,6 +545,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
     // user_selected so Meta keeps focus on that commit instead of snapping to row 0.
     let (tx4, rx4) = std::sync::mpsc::channel();
     let mut tab4 = GitLogTab::new_with_stream(
+        crate::RepaintNotifier::new(),
         5,
         dir.path().to_path_buf(),
         None,
@@ -1146,6 +1149,7 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
     let palette = Palette::dark();
     let (tx, rx) = std::sync::mpsc::channel();
     let mut tab = GitLogTab::new_with_stream(
+        crate::RepaintNotifier::new(),
         99,
         work_dir.path().to_path_buf(),
         None,
@@ -1342,7 +1346,7 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
     // `refresh()` resets editability to `Loading`, and stream `Done` without `Editability`
     // fails closed to `Unknown`.
     tab.amend_modal = None;
-    tab.refresh(&ctx);
+    tab.refresh();
     assert_eq!(tab.commit_editability, CommitEditability::Loading);
     let (tx_done, rx_done) = std::sync::mpsc::channel();
     tab.load_handle = Some(GitLogStreamHandle::from_receiver(rx_done));
@@ -1499,6 +1503,7 @@ fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() 
 
     let (tx, rx) = std::sync::mpsc::channel();
     let mut tab = GitLogTab::new_with_stream(
+        crate::RepaintNotifier::new(),
         101,
         dir.path().to_path_buf(),
         None,
@@ -1800,6 +1805,7 @@ fn space_toggles_base_and_tab_moves_focus_freely_in_git_log_view() {
 
     let (tx, rx) = std::sync::mpsc::channel();
     let mut tab = GitLogTab::new_with_stream(
+        crate::RepaintNotifier::new(),
         99,
         dir.path().to_path_buf(),
         None,
@@ -2004,6 +2010,7 @@ fn preview_splitter_is_draggable_when_commit_list_scrolls_horizontally() {
 
     let (tx, rx) = std::sync::mpsc::channel();
     let mut tab = GitLogTab::new_with_stream(
+        crate::RepaintNotifier::new(),
         102,
         dir.path().to_path_buf(),
         None,
@@ -2060,4 +2067,21 @@ fn preview_splitter_is_draggable_when_commit_list_scrolls_horizontally() {
         });
     }
     assert!((tab.viewport_h - min_viewport_h).abs() <= 1.0, "{}", tab.viewport_h);
+}
+
+#[test]
+fn workers_wake_the_window_the_tab_was_moved_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut tab = GitLogTab::new_with_stream(
+        crate::RepaintNotifier::new(),
+        1,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx),
+    );
+
+    let woken = crate::attach_to_new_test_window(&tab.notifier);
+    tab.refresh();
+    woken.recv_timeout(std::time::Duration::from_secs(5)).expect("reload");
 }

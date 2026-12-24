@@ -110,6 +110,9 @@ pub(crate) struct DirActionOutcome {
 
 pub struct DirDiffTab {
     id: Id,
+    /// Wakes the window showing this tab. Every background worker of the tab uses a clone,
+    /// so attaching it to another window's context redirects workers already running.
+    pub(crate) notifier: crate::RepaintNotifier,
     title: String,
     left_root: PathBuf,
     right_root: PathBuf,
@@ -147,16 +150,18 @@ impl DirDiffTab {
             quick_stat: prefs.quick_stat,
             file_filters: Arc::new(CompiledFileFilters::compile(file_filters)),
         };
+        let notifier = crate::RepaintNotifier::from_ctx(ctx.clone());
         let scan = spawn_dir_scan(
-            ctx.clone(),
+            notifier.clone(),
             left_root.clone(),
             right_root.clone(),
             options.clone(),
         );
-        Self::new_with_scan(id_seed, left_root, right_root, prefs, options, scan)
+        Self::new_with_scan(notifier, id_seed, left_root, right_root, prefs, options, scan)
     }
 
     pub fn new_with_scan(
+        notifier: crate::RepaintNotifier,
         id_seed: u64,
         left_root: PathBuf,
         right_root: PathBuf,
@@ -175,6 +180,7 @@ impl DirDiffTab {
         };
         Self {
             id: Id::new(("dir_diff_tab", id_seed)),
+            notifier,
             title: format!("{ln} <> {rn}"),
             left_root,
             right_root,
@@ -244,9 +250,9 @@ impl DirDiffTab {
                     self.action_rx = None;
                     self.status_message = Some(outcome.status_message);
                     if outcome.rescan || std::mem::take(&mut self.pending_rescan) {
-                        self.restart_scan(ctx);
+                        self.restart_scan();
                     } else {
-                        self.schedule_missing_line_deltas(ctx);
+                        self.schedule_missing_line_deltas();
                     }
                     ctx.request_repaint();
                 }
@@ -256,19 +262,19 @@ impl DirDiffTab {
                     self.pending_rescan = false;
                     self.status_message =
                         Some("Directory action thread terminated unexpectedly.".into());
-                    self.restart_scan(ctx);
+                    self.restart_scan();
                     ctx.request_repaint();
                 }
             }
         }
     }
 
-    pub fn set_file_filters(&mut self, ctx: &egui::Context, rules: &[FileFilterRule]) {
+    pub fn set_file_filters(&mut self, rules: &[FileFilterRule]) {
         self.options.file_filters = Arc::new(CompiledFileFilters::compile(rules));
-        self.restart_scan(ctx);
+        self.restart_scan();
     }
 
-    fn swap_roots(&mut self, ctx: &egui::Context) {
+    fn swap_roots(&mut self) {
         if self.action_rx.is_some() {
             return;
         }
@@ -284,7 +290,7 @@ impl DirDiffTab {
         self.list.clear_selection();
         self.pending_confirm = None;
         self.status_message = Some("Swapped left and right directories.".into());
-        self.restart_scan(ctx);
+        self.restart_scan();
     }
 
     fn selected_file_row_indices(&self) -> Vec<usize> {
@@ -313,12 +319,12 @@ impl DirDiffTab {
             .collect()
     }
 
-    fn request_copy(&mut self, ctx: &egui::Context, to_right: bool) {
+    fn request_copy(&mut self, to_right: bool) {
         let rows = self.selected_action_rows();
-        self.request_copy_rows(ctx, &rows, to_right);
+        self.request_copy_rows(&rows, to_right);
     }
 
-    fn request_copy_rows(&mut self, ctx: &egui::Context, row_indices: &[usize], to_right: bool) {
+    fn request_copy_rows(&mut self, row_indices: &[usize], to_right: bool) {
         if self.action_rx.is_some() || row_indices.is_empty() {
             return;
         }
@@ -386,20 +392,19 @@ impl DirDiffTab {
                 focus_cancel: true,
             });
         } else {
-            self.execute_copy_items(ctx, to_right, items);
+            self.execute_copy_items(to_right, items);
         }
     }
 
     fn execute_copy_items(
         &mut self,
-        ctx: &egui::Context,
         to_right: bool,
         items: Vec<DirCopyItem>,
     ) {
         if self.action_rx.is_some() || items.is_empty() {
             return;
         }
-        let ctx_clone = ctx.clone();
+        let notifier = self.notifier.clone();
         let (tx, rx) = mpsc::channel();
         match thread::Builder::new()
             .name("contra-dir-copy".into())
@@ -464,7 +469,7 @@ impl DirDiffTab {
                     }
                 };
                 let _ = tx.send(outcome);
-                ctx_clone.request_repaint();
+                notifier.request_repaint();
             }) {
             Ok(_) => {
                 if let Some(prev) = self.scan.take() {
@@ -726,7 +731,7 @@ impl DirDiffTab {
                 if confirmed {
                     let to_right = *to_right;
                     let items = std::mem::take(items);
-                    self.execute_copy_items(ctx, to_right, items);
+                    self.execute_copy_items(to_right, items);
                     ctx.request_repaint();
                     return;
                 }
@@ -740,7 +745,7 @@ impl DirDiffTab {
                     self.show_delete_modal(ctx, palette, items, focus_cancel);
                 if del_left || del_right {
                     let items = std::mem::take(items);
-                    self.execute_delete_items(ctx, items, del_left, del_right);
+                    self.execute_delete_items(items, del_left, del_right);
                     ctx.request_repaint();
                     return;
                 }
@@ -951,7 +956,6 @@ impl DirDiffTab {
 
     fn execute_delete_items(
         &mut self,
-        ctx: &egui::Context,
         items: Vec<DirDeleteItem>,
         delete_left: bool,
         delete_right: bool,
@@ -980,7 +984,7 @@ impl DirDiffTab {
         if entry_targets.is_empty() {
             return;
         }
-        let ctx_clone = ctx.clone();
+        let notifier = self.notifier.clone();
         let (tx, rx) = mpsc::channel();
         match thread::Builder::new()
             .name("contra-dir-delete".into())
@@ -1022,7 +1026,7 @@ impl DirDiffTab {
                     status_message,
                     rescan: true,
                 });
-                ctx_clone.request_repaint();
+                notifier.request_repaint();
             }) {
             Ok(_) => {
                 if let Some(prev) = self.scan.take() {
@@ -1070,12 +1074,12 @@ impl DirDiffTab {
                     self.status_message = None;
                 }
             }
-            DirShortcut::CopyToLeft => self.request_copy(ui.ctx(), false),
-            DirShortcut::CopyToRight => self.request_copy(ui.ctx(), true),
+            DirShortcut::CopyToLeft => self.request_copy(false),
+            DirShortcut::CopyToRight => self.request_copy(true),
             DirShortcut::Delete => self.request_delete(),
             DirShortcut::StepChange(delta) => return self.step_change(delta, row_stride),
             DirShortcut::OpenExternal => self.open_selected_external(external_editor),
-            DirShortcut::SwapPanes => self.swap_roots(ui.ctx()),
+            DirShortcut::SwapPanes => self.swap_roots(),
             DirShortcut::OpenContextMenu => {
                 return self
                     .list
@@ -1085,7 +1089,7 @@ impl DirDiffTab {
         None
     }
 
-    fn restart_scan(&mut self, ctx: &egui::Context) {
+    fn restart_scan(&mut self) {
         self.list.pending_keyboard_menu.clear();
         if self.action_rx.is_some() {
             self.pending_rescan = true;
@@ -1098,7 +1102,7 @@ impl DirDiffTab {
         self.cancel_delta_scans();
         self.cancelled = false;
         self.scan = Some(spawn_dir_scan(
-            ctx.clone(),
+            self.notifier.clone(),
             self.left_root.clone(),
             self.right_root.clone(),
             self.options.clone(),
@@ -1128,11 +1132,11 @@ impl DirDiffTab {
         self.delta_scheduled.clear();
     }
 
-    fn schedule_missing_line_deltas(&mut self, ctx: &egui::Context) {
+    fn schedule_missing_line_deltas(&mut self) {
         let tasks = collect_dir_delta_tasks(&self.nodes, &mut self.delta_scheduled);
         if !tasks.is_empty() {
             self.delta_scans.push(spawn_dir_line_deltas(
-                ctx.clone(),
+                self.notifier.clone(),
                 self.left_root.clone(),
                 self.right_root.clone(),
                 tasks,
@@ -1170,7 +1174,7 @@ impl DirDiffTab {
                     // Preserve any previously completed tree, counts, and expanded
                     // folder state when a scan is cancelled mid-flight, and resume
                     // any paused line-delta computation for the preserved tree.
-                    self.schedule_missing_line_deltas(ctx);
+                    self.schedule_missing_line_deltas();
                     return;
                 }
                 self.scan_error = None;
@@ -1201,7 +1205,7 @@ impl DirDiffTab {
                 }
                 self.rebuild_flat();
                 self.reset_line_deltas();
-                self.schedule_missing_line_deltas(ctx);
+                self.schedule_missing_line_deltas();
             }
             Err(TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
@@ -2083,7 +2087,7 @@ impl DirDiffTab {
                     );
                     self.expanded.insert(rel);
                     if populated {
-                        self.schedule_missing_line_deltas(ctx);
+                        self.schedule_missing_line_deltas();
                     }
                 }
                 self.rebuild_flat();
@@ -2117,11 +2121,11 @@ impl DirDiffTab {
                 None
             }
             Some(DirRowAction::CopyToLeft(indices)) => {
-                self.request_copy_rows(ctx, &indices, false);
+                self.request_copy_rows(&indices, false);
                 None
             }
             Some(DirRowAction::CopyToRight(indices)) => {
-                self.request_copy_rows(ctx, &indices, true);
+                self.request_copy_rows(&indices, true);
                 None
             }
             Some(DirRowAction::DeleteRows(indices)) => {
@@ -2182,21 +2186,21 @@ impl DirDiffTab {
 
         if toolbar.filters_changed {
             self.options.file_filters = Arc::new(CompiledFileFilters::compile(file_filters));
-            self.restart_scan(ui.ctx());
+            self.restart_scan();
         } else if toolbar.rescan
             || (shortcuts_enabled
                 && !self.has_modal_open()
                 && !popup_open
                 && crate::refresh_shortcut_pressed(ui))
         {
-            self.restart_scan(ui.ctx());
+            self.restart_scan();
         } else if toolbar.refilter {
             self.rebuild_flat();
         }
         if toolbar.copy_to_left {
-            self.request_copy(ui.ctx(), false);
+            self.request_copy(false);
         } else if toolbar.copy_to_right {
-            self.request_copy(ui.ctx(), true);
+            self.request_copy(true);
         } else if toolbar.delete_selected {
             self.request_delete();
         }
@@ -2538,7 +2542,7 @@ mod tests {
             .position(|r| r.name == "b_left_only.txt")
             .unwrap();
         tab.set_selected_row(Some(left_only_idx));
-        tab.request_copy(&ctx, true);
+        tab.request_copy(true);
         assert!(!tab.has_modal_open());
         wait_for_scan(&ctx, &mut tab);
         assert_eq!(
@@ -2553,7 +2557,7 @@ mod tests {
             .position(|r| r.name == "d_type")
             .unwrap();
         tab.set_selected_row(Some(type_idx));
-        tab.request_copy(&ctx, true);
+        tab.request_copy(true);
         assert!(tab.has_modal_open());
         match &tab.pending_confirm {
             Some(DirConfirmAction::CopyOverwrite { items, .. }) => {
@@ -2601,7 +2605,7 @@ mod tests {
         // swap_roots clears stale rows and pending confirmation before rescanning.
         let orig_left = tab.left_root.clone();
         let orig_right = tab.right_root.clone();
-        tab.swap_roots(&ctx);
+        tab.swap_roots();
         assert_eq!(tab.left_root, orig_right);
         assert_eq!(tab.right_root, orig_left);
         assert!(tab.flat_rows.is_empty());
@@ -2666,7 +2670,7 @@ mod tests {
 
         // Rescanning must keep both user-expanded folders (including re-populating lazy one-sided dir)
         // and keep z_target.txt selected.
-        tab.restart_scan(&ctx);
+        tab.restart_scan();
         wait_for_scan(&ctx, &mut tab);
         assert!(tab.expanded.contains(&PathBuf::from("a_dir")));
         assert!(tab.expanded.contains(&PathBuf::from("only_left_dir")));
@@ -2856,13 +2860,13 @@ mod tests {
         assert!(tab.is_mutating());
 
         // Copy and delete requests are ignored while an action is already running.
-        tab.request_copy(&ctx, true);
+        tab.request_copy(true);
         tab.request_delete();
         assert!(tab.pending_confirm.is_none());
         assert!(!right.path().join("only_left.txt").exists());
 
         // Rescan requests are deferred until the running action finishes.
-        tab.restart_scan(&ctx);
+        tab.restart_scan();
         assert!(tab.pending_rescan);
         assert!(tab.scan.is_none());
 
@@ -4152,7 +4156,7 @@ mod tests {
             Modifiers::COMMAND,
         );
         assert_eq!(tab.list.selected_file_count(), 2);
-        tab.request_copy(&ctx, true);
+        tab.request_copy(true);
         assert!(!tab.has_modal_open());
         wait_for_scan(&ctx, &mut tab);
         assert_eq!(
@@ -4256,7 +4260,7 @@ mod tests {
         };
 
         // Batch Copy -> skips the Error row and warns about recursive directory deletion.
-        tab.request_copy_rows(&ctx, &[a_idx, mm_idx, err_idx], true);
+        tab.request_copy_rows(&[a_idx, mm_idx, err_idx], true);
         match &tab.pending_confirm {
             Some(DirConfirmAction::CopyOverwrite { items, .. }) => {
                 assert_eq!(items.len(), 2, "Error row must be excluded from batch copy");
@@ -4780,7 +4784,7 @@ mod tests {
         );
 
         // Swapping roots reverses (+2, -1) into (+1, -2).
-        tab.swap_roots(&ctx);
+        tab.swap_roots();
         wait_for_scan(&ctx, &mut tab);
         wait_deltas(&mut tab, &mut prefs, &mut file_filters);
         let (swapped_frame, _) = pump_dir_tab(
@@ -4845,5 +4849,36 @@ mod tests {
         assert_eq!(click_label("Filters"), [false, false]);
         assert_eq!(click_label("Objects"), [true, false]);
         assert_eq!(click_label("Backups"), [true, true], "menu should still be open");
+    }
+
+    #[test]
+    fn workers_wake_the_window_the_tab_was_moved_to() {
+        let ctx = egui::Context::default();
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join("a.txt"), "one\n").unwrap();
+        std::fs::write(right.path().join("a.txt"), "two\n").unwrap();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            1,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &DirDiffSettings::default(),
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        let woken = crate::attach_to_new_test_window(&tab.notifier);
+        tab.restart_scan();
+        woken.recv_timeout(std::time::Duration::from_secs(5)).expect("rescan");
+
+        wait_for_scan(&ctx, &mut tab);
+        let idx = tab.flat_rows.iter().position(|r| !r.is_dir).unwrap();
+        let woken = crate::attach_to_new_test_window(&tab.notifier);
+        tab.request_copy_rows(&[idx], true);
+        if let Some(DirConfirmAction::CopyOverwrite { to_right, items, .. }) = tab.pending_confirm.take() {
+            tab.execute_copy_items(to_right, items);
+        }
+        woken.recv_timeout(std::time::Duration::from_secs(5)).expect("copy");
     }
 }

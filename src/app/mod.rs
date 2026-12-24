@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 
 use eframe::egui::{
@@ -172,8 +173,22 @@ struct PrefsSnapshot {
 pub(super) const BASE_WINDOW_TITLE: &str = "contra";
 const USER_ZOOM_STEP: f32 = 0.1;
 
+/// Returns a tab id that is unique in the whole process, so a tab keeps its id, and the
+/// widget ids derived from it, without clashing when it moves to another window.
+fn alloc_tab_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Returns a value identifying one installed set of fonts. Tabs cache laid-out text under
+/// it, and that text refers to the font atlas of a single window. Uniqueness across the
+/// process makes a tab lay its text out again after moving to another window.
+fn next_font_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct ContraApp {
-    next_id: u64,
     tabs: Vec<TabEntry>,
     active: usize,
     /// Active tab and orientation the tab bar last rendered, used to scroll the
@@ -233,6 +248,7 @@ impl ContraApp {
         prefetch: StartupPrefetch,
     ) -> Self {
         prefetch.notifier.attach(ctx.clone());
+        prefetch.tab_notifier.attach(ctx.clone());
         let base_scale = if base_scale.is_finite() && base_scale > 0.0 {
             base_scale.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
         } else {
@@ -270,7 +286,6 @@ impl ContraApp {
             .any(|slot| loaded.settings.font_family(slot).is_some());
         let awaiting_startup_fonts = has_custom_startup_fonts && prefetch.fonts.is_some();
         let mut app = Self {
-            next_id: 1,
             tabs: Vec::new(),
             active: 0,
             last_tab_bar_state: None,
@@ -290,7 +305,7 @@ impl ContraApp {
             startup_fonts_rx: prefetch.fonts,
             awaiting_startup_fonts,
             pending_font_apply: false,
-            font_generation: 0,
+            font_generation: next_font_generation(),
             base_scale,
             last_zoom_factor: initial_zoom,
             prefs_dirty: false,
@@ -308,7 +323,7 @@ impl ContraApp {
             has_presented_first_frame: false,
         };
         app.poll_startup_fonts(ctx, true);
-        app.open_target_with_prefetch(ctx, initial, prefetch.work);
+        app.open_target_with_prefetch(ctx, initial, prefetch.tab_notifier, prefetch.work);
         app.last_window_title = app.active_window_title().to_owned();
         app
     }
@@ -366,19 +381,20 @@ impl ContraApp {
         title: String,
         specs: Vec<PaneSpec>,
     ) -> FileDiffTab {
-        self.new_file_diff_tab_with_prefetched(ctx, id, title, specs, None)
+        let notifier = crate::RepaintNotifier::from_ctx(ctx.clone());
+        self.new_file_diff_tab_with_prefetched(notifier, id, title, specs, None)
     }
 
     fn new_file_diff_tab_with_prefetched(
         &self,
-        ctx: &egui::Context,
+        notifier: crate::RepaintNotifier,
         id: u64,
         title: String,
         specs: Vec<PaneSpec>,
         prefetched_load: Option<PrefetchedFileLoad>,
     ) -> FileDiffTab {
         FileDiffTab::new_with_prefetched(
-            ctx,
+            notifier,
             id,
             title,
             specs,
@@ -456,7 +472,7 @@ impl ContraApp {
         }
         if changed {
             self.font_state.install(ctx);
-            self.font_generation = self.font_generation.wrapping_add(1);
+            self.font_generation = next_font_generation();
             if slots_changed && !before_begin_pass {
                 // `ctx.set_fonts` takes effect on the next `begin_pass`, so hold text
                 // rendering until the following pass uses the newly installed font atlas.
@@ -481,7 +497,7 @@ impl ContraApp {
         ) {
             Ok(()) => {
                 // Re-installing font definitions rebuilds egui's font atlas for every family.
-                self.font_generation = self.font_generation.wrapping_add(1);
+                self.font_generation = next_font_generation();
                 if slot == FontSlot::Editor {
                     if let Some(prev_err) = self.settings_dialog.font_error(slot).map(str::to_owned)
                     {
@@ -560,12 +576,6 @@ impl ContraApp {
         }
     }
 
-    fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
     fn push_tab(&mut self, id: u64, kind: Tab, window_title: String, fixed_window_title: bool) {
         self.push_tab_with_activation(id, kind, window_title, fixed_window_title, true);
     }
@@ -632,7 +642,7 @@ impl ContraApp {
     }
 
     fn push_launcher_tab(&mut self) {
-        let id = self.alloc_id();
+        let id = alloc_tab_id();
         self.push_tab(
             id,
             Tab::Launcher(LauncherState::default()),
@@ -678,16 +688,18 @@ impl ContraApp {
     }
 
     fn open_target(&mut self, ctx: &egui::Context, target: LaunchTarget) {
-        self.open_target_with_prefetch(ctx, target, PrefetchedTargetWork::None);
+        let notifier = crate::RepaintNotifier::from_ctx(ctx.clone());
+        self.open_target_with_prefetch(ctx, target, notifier, PrefetchedTargetWork::None);
     }
 
     fn open_target_with_prefetch(
         &mut self,
         ctx: &egui::Context,
         target: LaunchTarget,
+        notifier: crate::RepaintNotifier,
         prefetched: PrefetchedTargetWork,
     ) {
-        let id = self.alloc_id();
+        let id = alloc_tab_id();
         let window_title = target.window_title();
         match (target, prefetched) {
             (
@@ -699,7 +711,7 @@ impl ContraApp {
                     fixed_window_title,
                 },
             ) => {
-                let tab = self.new_file_diff_tab_with_prefetched(ctx, id, title, specs, load);
+                let tab = self.new_file_diff_tab_with_prefetched(notifier, id, title, specs, load);
                 self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, fixed_window_title);
             }
             (
@@ -707,6 +719,7 @@ impl ContraApp {
                 PrefetchedTargetWork::DirScan { options, handle },
             ) => {
                 let tab = DirDiffTab::new_with_scan(
+                    notifier,
                     id,
                     left,
                     right,
@@ -725,6 +738,7 @@ impl ContraApp {
                 },
             ) => {
                 let tab = GitVcsTab::new_with_scan(
+                    notifier,
                     id,
                     *request,
                     pending_cli,
@@ -741,7 +755,7 @@ impl ContraApp {
                     handle,
                 },
             ) => {
-                let tab = GitLogTab::new_with_stream(id, repo_root, subdir, handle);
+                let tab = GitLogTab::new_with_stream(notifier, id, repo_root, subdir, handle);
                 self.push_tab(id, Tab::GitLog(Box::new(tab)), window_title, true);
             }
             #[cfg(test)]
@@ -749,7 +763,7 @@ impl ContraApp {
                 _,
                 PrefetchedTargetWork::RepoTop { repo_top, handle },
             ) => {
-                let tab = RepoTopTab::new_with_scan(id, repo_top, handle);
+                let tab = RepoTopTab::new_with_scan(notifier, id, repo_top, handle);
                 self.push_tab(id, Tab::RepoTop(Box::new(tab)), window_title, true);
             }
             (LaunchTarget::Empty, _) => {
@@ -794,10 +808,11 @@ impl ContraApp {
             (LaunchTarget::GitDiffDeferred(spec), _) => {
                 let request = spec.placeholder_request();
                 let handle = spawn_deferred_git_diff_scan(
-                    crate::RepaintNotifier::from_ctx(ctx.clone()),
+                    notifier.clone(),
                     spec.clone(),
                 );
                 let tab = GitVcsTab::new_with_scan(
+                    notifier,
                     id,
                     request,
                     Some(spec),
@@ -840,7 +855,7 @@ impl ContraApp {
         action: DirOpenAction,
         activate: bool,
     ) {
-        let id = self.alloc_id();
+        let id = alloc_tab_id();
         let present_paths: Vec<PathBuf> = action
             .left
             .iter()
@@ -878,7 +893,7 @@ impl ContraApp {
         action: GitOpenAction,
         activate: bool,
     ) {
-        let id = self.alloc_id();
+        let id = alloc_tab_id();
         let window_title = window_title_for_dir(&action.entry.repo_root);
         let title = action.entry.tree_path.display().to_string();
         let kind = if activate {
@@ -900,7 +915,7 @@ impl ContraApp {
     }
 
     fn open_git_log_diff(&mut self, ctx: &egui::Context, action: GitLogOpenDiff) {
-        let id = self.alloc_id();
+        let id = alloc_tab_id();
         let window_title = window_title_for_dir(&action.request.repo_root);
         let tab = GitVcsTab::new(ctx, id, action.request, &self.settings.git_vcs);
         self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
@@ -913,7 +928,7 @@ impl ContraApp {
                 repo_root,
                 background,
             } => {
-                let id = self.alloc_id();
+                let id = alloc_tab_id();
                 let window_title = window_title_for_dir(&repo_root);
                 let title = format!("log: {}", rel_path.display());
                 let kind = if background {
@@ -931,7 +946,7 @@ impl ContraApp {
                 rel_path,
                 repo_root,
             } => {
-                let id = self.alloc_id();
+                let id = alloc_tab_id();
                 let window_title = window_title_for_dir(&repo_root);
                 let title = format!("git: {}", rel_path.display());
                 let tab = GitVcsTab::new(
@@ -961,7 +976,7 @@ impl ContraApp {
             match &mut entry.kind {
                 Tab::DirDiff(dir_tab) => dir_tab.poll_action(ctx),
                 Tab::GitLog(log_tab) => log_tab.poll_mutation(ctx),
-                Tab::GitVcs(vcs_tab) => vcs_tab.poll_action(ctx),
+                Tab::GitVcs(vcs_tab) => vcs_tab.poll_action(),
                 _ => {}
             }
         }
@@ -2023,7 +2038,7 @@ impl ContraApp {
             for (idx, entry) in self.tabs.iter_mut().enumerate() {
                 if idx != self.active {
                     if let Tab::DirDiff(dir_tab) = &mut entry.kind {
-                        dir_tab.set_file_filters(ctx, &filters);
+                        dir_tab.set_file_filters(&filters);
                     }
                 }
             }
@@ -2078,7 +2093,7 @@ impl ContraApp {
                 let filters = self.settings.file_filters.clone();
                 for entry in &mut self.tabs {
                     if let Tab::DirDiff(dir_tab) = &mut entry.kind {
-                        dir_tab.set_file_filters(ctx, &filters);
+                        dir_tab.set_file_filters(&filters);
                     }
                 }
             }

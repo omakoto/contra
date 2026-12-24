@@ -81,6 +81,9 @@ enum RowAction {
 
 pub struct GitVcsTab {
     id: Id,
+    /// Wakes the window showing this tab. Every background worker of the tab uses a clone,
+    /// so attaching it to another window's context redirects workers already running.
+    pub(crate) notifier: crate::RepaintNotifier,
     title: String,
     request: GitDiffRequest,
     pending_cli: Option<GitDiffCliSpec>,
@@ -114,11 +117,13 @@ impl GitVcsTab {
         request: GitDiffRequest,
         prefs: &GitVcsSettings,
     ) -> Self {
-        let scan = spawn_git_scan(ctx.clone(), request.clone());
-        Self::new_with_scan(id_seed, request, None, scan, prefs)
+        let notifier = crate::RepaintNotifier::from_ctx(ctx.clone());
+        let scan = spawn_git_scan(notifier.clone(), request.clone());
+        Self::new_with_scan(notifier, id_seed, request, None, scan, prefs)
     }
 
     pub fn new_with_scan(
+        notifier: crate::RepaintNotifier,
         id_seed: u64,
         request: GitDiffRequest,
         pending_cli: Option<GitDiffCliSpec>,
@@ -132,6 +137,7 @@ impl GitVcsTab {
         };
         Self {
             id: Id::new(("git_vcs_tab", id_seed)),
+            notifier,
             title,
             request,
             pending_cli,
@@ -249,7 +255,7 @@ impl GitVcsTab {
         }
     }
 
-    fn refresh(&mut self, ctx: &egui::Context) {
+    fn refresh(&mut self) {
         self.list.pending_keyboard_menu.clear();
         if self.action_rx.is_some() {
             return;
@@ -257,9 +263,9 @@ impl GitVcsTab {
         self.cancel_in_flight_scan();
         self.status_message = None;
         self.scan = Some(if let Some(spec) = &self.pending_cli {
-            spawn_deferred_git_diff_scan(crate::RepaintNotifier::from_ctx(ctx.clone()), spec.clone())
+            spawn_deferred_git_diff_scan(self.notifier.clone(), spec.clone())
         } else {
-            spawn_git_scan(ctx.clone(), self.request.clone())
+            spawn_git_scan(self.notifier.clone(), self.request.clone())
         });
     }
 
@@ -568,7 +574,6 @@ impl GitVcsTab {
 
     fn spawn_git_action(
         &mut self,
-        ctx: &egui::Context,
         kind: GitConfirmKind,
         entries: Vec<GitEntry>,
     ) {
@@ -576,7 +581,7 @@ impl GitVcsTab {
             return;
         }
         let left = self.request.left.clone();
-        let ctx_clone = ctx.clone();
+        let notifier = self.notifier.clone();
         let thread_name = match kind {
             GitConfirmKind::Revert => "contra-git-revert",
             GitConfirmKind::Delete => "contra-git-delete",
@@ -597,7 +602,7 @@ impl GitVcsTab {
                     },
                 };
                 let _ = tx.send(GitActionOutcome { status_message });
-                ctx_clone.request_repaint();
+                notifier.request_repaint();
             }) {
             Ok(_) => {
                 // Cancel any stale scan in flight; a fresh rescan starts as soon as the action finishes.
@@ -645,7 +650,7 @@ impl GitVcsTab {
         );
 
         if confirmed {
-            self.spawn_git_action(ctx, dialog.kind, dialog.entries);
+            self.spawn_git_action(dialog.kind, dialog.entries);
             ctx.request_repaint();
             return;
         }
@@ -656,7 +661,7 @@ impl GitVcsTab {
         }
     }
 
-    pub fn poll_action(&mut self, ctx: &egui::Context) {
+    pub fn poll_action(&mut self) {
         if let Some((_, rx)) = &self.action_rx {
             match rx.try_recv() {
                 Ok(outcome) => {
@@ -664,7 +669,7 @@ impl GitVcsTab {
                     self.status_message = Some(outcome.status_message);
                     // Always rescan so partial batch mutations stay in sync with disk.
                     self.cancel_in_flight_scan();
-                    self.scan = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
+                    self.scan = Some(spawn_git_scan(self.notifier.clone(), self.request.clone()));
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
@@ -672,14 +677,14 @@ impl GitVcsTab {
                     self.status_message =
                         Some("Git action thread terminated unexpectedly.".into());
                     self.cancel_in_flight_scan();
-                    self.scan = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
+                    self.scan = Some(spawn_git_scan(self.notifier.clone(), self.request.clone()));
                 }
             }
         }
     }
 
-    fn poll_scan(&mut self, ctx: &egui::Context) {
-        self.poll_action(ctx);
+    fn poll_scan(&mut self) {
+        self.poll_action();
         self.poll_line_deltas();
 
         let Some(handle) = &self.scan else {
@@ -694,7 +699,7 @@ impl GitVcsTab {
                         && self.delta_scan.is_none()
                     {
                         self.delta_scan = Some(spawn_git_line_deltas(
-                            ctx.clone(),
+                            self.notifier.clone(),
                             self.request.clone(),
                             self.entries.clone(),
                         ));
@@ -728,7 +733,7 @@ impl GitVcsTab {
                         self.line_deltas_complete = self.entries.is_empty();
                         if !self.entries.is_empty() {
                             self.delta_scan = Some(spawn_git_line_deltas(
-                                ctx.clone(),
+                                self.notifier.clone(),
                                 self.request.clone(),
                                 self.entries.clone(),
                             ));
@@ -1447,7 +1452,7 @@ impl GitVcsTab {
     /// Draws the toolbar/header separator chrome without text while custom startup
     /// fonts are loading, while continuing to poll the background Git scan.
     pub fn show_loading_chrome(&mut self, ui: &mut Ui) {
-        self.poll_scan(ui.ctx());
+        self.poll_scan();
         crate::reserve_list_loading_header(ui);
     }
 
@@ -1460,7 +1465,7 @@ impl GitVcsTab {
         external_editor: &ExternalEditorConfig,
         shortcuts_enabled: bool,
     ) -> Option<TreeOpenBatch<GitOpenAction>> {
-        self.poll_scan(ui.ctx());
+        self.poll_scan();
         if ui.is_enabled() && shortcuts_enabled {
             crate::context_menu::lock_focus_if_open(ui.ctx(), self.list.open_context_menu_id);
         } else {
@@ -1526,7 +1531,7 @@ impl GitVcsTab {
                 && !popup_open
                 && crate::refresh_shortcut_pressed(ui))
         {
-            self.refresh(ui.ctx());
+            self.refresh();
         } else if toolbar.refilter {
             self.rebuild_flat();
         }
@@ -2933,5 +2938,27 @@ mod tests {
             }
         }
         assert!(saw_colored);
+    }
+
+    #[test]
+    fn workers_wake_the_window_the_tab_was_moved_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        // No scan thread may be running yet, as it would wake the window by itself.
+        let mut tab = GitVcsTab::new_with_scan(
+            crate::RepaintNotifier::new(),
+            1,
+            GitDiffRequest::status(dir.path().to_path_buf()),
+            None,
+            GitScanHandle {
+                rx,
+                cancel: std::sync::Arc::new(crate::git_vcs::LfsCancelToken::new()),
+            },
+            &GitVcsSettings::default(),
+        );
+
+        let woken = crate::attach_to_new_test_window(&tab.notifier);
+        tab.refresh();
+        woken.recv_timeout(std::time::Duration::from_secs(5)).expect("rescan");
     }
 }

@@ -64,6 +64,9 @@ pub(super) struct CommitEditActionState {
 
 pub struct GitLogTab {
     id: Id,
+    /// Wakes the window showing this tab. Every background worker of the tab uses a clone,
+    /// so attaching it to another window's context redirects workers already running.
+    pub(crate) notifier: crate::RepaintNotifier,
     title: String,
     repo_root: PathBuf,
     subdir: Option<PathBuf>,
@@ -124,15 +127,17 @@ impl GitLogTab {
         repo_root: PathBuf,
         subdir: Option<PathBuf>,
     ) -> Self {
+        let notifier = crate::RepaintNotifier::from_ctx(ctx.clone());
         let load_handle = spawn_git_log_stream(
-            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            notifier.clone(),
             repo_root.clone(),
             subdir.clone(),
         );
-        Self::new_with_stream(id_seed, repo_root, subdir, load_handle)
+        Self::new_with_stream(notifier, id_seed, repo_root, subdir, load_handle)
     }
 
     pub fn new_with_stream(
+        notifier: crate::RepaintNotifier,
         id_seed: u64,
         repo_root: PathBuf,
         subdir: Option<PathBuf>,
@@ -141,6 +146,7 @@ impl GitLogTab {
         let title = format_tab_title(&repo_root, subdir.as_deref());
         Self {
             id: Id::new(("git_log_tab", id_seed)),
+            notifier,
             title,
             repo_root,
             subdir,
@@ -304,7 +310,7 @@ impl GitLogTab {
         std::mem::take(&mut self.repo_changed)
     }
 
-    fn refresh(&mut self, ctx: &egui::Context) {
+    fn refresh(&mut self) {
         self.load_handle = None;
         self.pending_restore_key = self.selected_key.clone();
         self.rows.clear();
@@ -326,13 +332,13 @@ impl GitLogTab {
         self.pending_scroll_to = None;
         self.pending_keyboard_menu.clear();
         self.load_handle = Some(spawn_git_log_stream(
-            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.notifier.clone(),
             self.repo_root.clone(),
             self.subdir.clone(),
         ));
     }
 
-    fn switch_repo(&mut self, ctx: &egui::Context, new_root: PathBuf) {
+    fn switch_repo(&mut self, new_root: PathBuf) {
         if self.is_mutating() {
             return;
         }
@@ -369,7 +375,7 @@ impl GitLogTab {
         self.repo_changed = true;
         self.pending_keyboard_menu.clear();
         self.load_handle = Some(spawn_git_log_stream(
-            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.notifier.clone(),
             self.repo_root.clone(),
             None,
         ));
@@ -469,18 +475,18 @@ impl GitLogTab {
             PollOutcome::Succeeded(msg) => {
                 self.stashed_amend_modal = None;
                 self.mutation_modal = None;
-                self.refresh(ctx);
+                self.refresh();
                 self.status_message = Some(msg);
                 ctx.request_repaint();
             }
             PollOutcome::SucceededWithWarnings(msg) => {
                 self.stashed_amend_modal = None;
-                self.refresh(ctx);
+                self.refresh();
                 self.status_message = Some(msg);
                 ctx.request_repaint();
             }
             PollOutcome::FinishedOpen => {
-                self.refresh(ctx);
+                self.refresh();
                 ctx.request_repaint();
             }
         }
@@ -725,7 +731,7 @@ impl GitLogTab {
         self.preview_text = "Loading preview...".into();
         self.preview_galley_cache = None;
         self.preview_rx = Some(spawn_git_log_preview(
-            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.notifier.clone(),
             self.preview_generation,
             self.repo_root.clone(),
             row.clone(),
@@ -760,7 +766,7 @@ impl GitLogTab {
         }
     }
 
-    fn activate_row(&mut self, ctx: &egui::Context, idx: usize) -> Option<GitLogOpenDiff> {
+    fn activate_row(&mut self, idx: usize) -> Option<GitLogOpenDiff> {
         let row = self.rows.get(idx)?.clone();
         match row {
             GitLogRow::SubmodulesMenu => {
@@ -771,11 +777,11 @@ impl GitLogTab {
                 None
             }
             GitLogRow::ParentRepo(parent_dir) => {
-                self.switch_repo(ctx, parent_dir);
+                self.switch_repo(parent_dir);
                 None
             }
             GitLogRow::DirtySubmodule(sub) => {
-                self.switch_repo(ctx, sub.abs_path);
+                self.switch_repo(sub.abs_path);
                 None
             }
             GitLogRow::AllSubmodules => {
@@ -879,7 +885,7 @@ impl GitLogTab {
         }
     }
 
-    fn start_inject_for_row(&mut self, ctx: &egui::Context, idx: usize) {
+    fn start_inject_for_row(&mut self, idx: usize) {
         if self.mutation_modal.is_some() || self.inject_prep_rx.is_some() {
             return;
         }
@@ -889,7 +895,7 @@ impl GitLogTab {
         };
         self.status_message = Some("Checking uncommitted changes...".into());
         self.inject_prep_rx = Some(spawn_prepare_inject(
-            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.notifier.clone(),
             self.repo_root.clone(),
             commit,
         ));
@@ -989,7 +995,7 @@ impl GitLogTab {
             && !popup_open
             && crate::refresh_shortcut_pressed(ui)
         {
-            self.refresh(ui.ctx());
+            self.refresh();
         }
 
         self.show_toolbar(ui, palette);
@@ -1036,7 +1042,7 @@ impl GitLogTab {
                 RowTrigger::Select(idx) => self.set_selected_row(Some(idx)),
                 RowTrigger::Activate(idx) => {
                     self.set_selected_row(Some(idx));
-                    open_diff = self.activate_row(ui.ctx(), idx);
+                    open_diff = self.activate_row(idx);
                 }
                 RowTrigger::ToggleBase(idx) => {
                     self.set_selected_row(Some(idx));
@@ -1060,7 +1066,7 @@ impl GitLogTab {
                 }
                 RowTrigger::Inject(idx) => {
                     self.set_selected_row(Some(idx));
-                    self.start_inject_for_row(ui.ctx(), idx);
+                    self.start_inject_for_row(idx);
                 }
                 RowTrigger::AmendMessage(idx) => {
                     self.set_selected_row(Some(idx));
@@ -1086,7 +1092,7 @@ impl GitLogTab {
                 .on_hover_text("Reload git log (Ctrl+R / F5)")
                 .clicked()
             {
-                self.refresh(ui.ctx());
+                self.refresh();
             }
             let mut inject_resp = ui
                 .add_enabled(edit_state.can_inject, egui::Button::new("Inject (Ctrl+K)"))
@@ -1098,7 +1104,7 @@ impl GitLogTab {
                 if let Some(idx) = self.selected_row {
                     self.pending_restore_key = None;
                     self.user_selected = true;
-                    self.start_inject_for_row(ui.ctx(), idx);
+                    self.start_inject_for_row(idx);
                 }
             }
             let mut amend_resp = ui

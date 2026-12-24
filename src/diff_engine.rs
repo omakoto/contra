@@ -10,7 +10,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
 use imara_diff::intern::{InternedInput, TokenSource};
 use imara_diff::{diff, Algorithm};
 use ropey::iter::Lines;
@@ -1054,23 +1053,23 @@ pub enum DiffWorkerEvent {
 /// Coalescing background diff thread where each new request supersedes any
 /// unstarted snapshot. Automatically respawns if the worker thread ever exits.
 pub struct DiffWorker {
-    ctx: egui::Context,
+    notifier: crate::RepaintNotifier,
     shared: Arc<(Mutex<WorkerState>, Condvar)>,
     rx: Option<Receiver<DiffWorkerEvent>>,
 }
 
 impl DiffWorker {
-    pub fn new(ctx: egui::Context) -> Self {
-        let (shared, rx) = Self::spawn_thread(ctx.clone());
+    pub fn new(notifier: crate::RepaintNotifier) -> Self {
+        let (shared, rx) = Self::spawn_thread(notifier.clone());
         Self {
-            ctx,
+            notifier,
             shared,
             rx: Some(rx),
         }
     }
 
     fn spawn_thread(
-        ctx: egui::Context,
+        notifier: crate::RepaintNotifier,
     ) -> (
         Arc<(Mutex<WorkerState>, Condvar)>,
         Receiver<DiffWorkerEvent>,
@@ -1086,7 +1085,7 @@ impl DiffWorker {
         let worker_shared = Arc::clone(&shared);
         thread::Builder::new()
             .name("contra-diff".into())
-            .spawn(move || worker_loop(worker_shared, tx, ctx))
+            .spawn(move || worker_loop(worker_shared, tx, notifier))
             .expect("failed to spawn diff worker thread");
         (shared, rx)
     }
@@ -1100,7 +1099,7 @@ impl DiffWorker {
         debounce: Duration,
     ) {
         if self.rx.is_none() {
-            let (shared, rx) = Self::spawn_thread(self.ctx.clone());
+            let (shared, rx) = Self::spawn_thread(self.notifier.clone());
             self.shared = shared;
             self.rx = Some(rx);
         }
@@ -1169,7 +1168,7 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
 fn worker_loop(
     shared: Arc<(Mutex<WorkerState>, Condvar)>,
     tx: Sender<DiffWorkerEvent>,
-    ctx: egui::Context,
+    notifier: crate::RepaintNotifier,
 ) {
     let (lock, cvar) = &*shared;
     loop {
@@ -1211,7 +1210,7 @@ fn worker_loop(
         if tx.send(event).is_err() {
             return;
         }
-        ctx.request_repaint();
+        notifier.request_repaint();
     }
 }
 
@@ -1966,7 +1965,7 @@ mod tests {
         .unwrap();
         drop(tx);
         let mut worker = DiffWorker {
-            ctx: egui::Context::default(),
+            notifier: crate::RepaintNotifier::new(),
             shared,
             rx: Some(rx),
         };

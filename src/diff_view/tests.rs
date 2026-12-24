@@ -800,7 +800,7 @@ fn reload_confirms_dirty_edits_and_save_detects_external_disk_changes() {
     let out_path = dir.path().join("output.txt");
     std::fs::write(&out_path, "external output content\n").unwrap();
     tab.panes[0].save_path = Some(out_path.clone());
-    tab.reload_conflict_panes(&ctx, &[0]);
+    tab.reload_conflict_panes(&[0]);
     for _ in 0..80 {
         tab.poll_background();
         if !tab.is_loading() {
@@ -1120,7 +1120,7 @@ fn git_blob_right_pane_binds_to_matching_worktree_for_edited_new_and_staged_file
     assert_eq!(std::fs::read_to_string(root.join("edited.txt")).unwrap(), "v3\n");
 
     // Reload keeps the pane bound to the working tree with the saved content.
-    edited_tab.reload_files(&ctx);
+    edited_tab.reload_files();
     wait_for_tab_load(&mut edited_tab);
     assert!(!edited_tab.panes[1].read_only);
     assert_eq!(edited_tab.panes[1].label, "HEAD:edited.txt (Worktree)");
@@ -1252,7 +1252,7 @@ fn git_blob_right_pane_binds_to_matching_worktree_for_edited_new_and_staged_file
     // is verified to shift focus back to the newly editable right pane.
     diverged_tab.focused_pane = 0;
     std::fs::write(root.join("diverged.txt"), "committed\n").unwrap();
-    diverged_tab.reload_files(&ctx);
+    diverged_tab.reload_files();
     wait_for_tab_load(&mut diverged_tab);
     assert!(!diverged_tab.panes[1].read_only);
     assert_eq!(diverged_tab.panes[1].label, "HEAD:diverged.txt (Worktree)");
@@ -1597,7 +1597,7 @@ fn git_blob_pane_uses_syntax_hint_for_live_mappings_and_preserves_manual_selecti
         .expect("Rust syntax should exist")
         .index;
     tab.set_syntax_selection(SyntaxSelection::Syntax(rust_idx));
-    tab.reload_files(&ctx);
+    tab.reload_files();
     for _ in 0..80 {
         tab.poll_background();
         if !tab.is_loading() {
@@ -1891,9 +1891,8 @@ fn loader_reports_permission_error_instead_of_treating_inaccessible_file_as_miss
         return;
     }
 
-    let ctx = egui::Context::default();
     let (rx, _cancel) = spawn_file_loader(
-        ctx,
+        crate::RepaintNotifier::new(),
         vec![LoadJob {
             index: 0,
             source: PaneSource::File(secret.clone()),
@@ -2166,7 +2165,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
     assert!(!tab.panes[1].read_only);
 
     // Toggling pane 0 ON resolves only pane 0 (independent per pane) and keeps JSON syntax.
-    tab.toggle_pane_lfs_content(&ctx, 0, true);
+    tab.toggle_pane_lfs_content(0, true);
     wait_for_tab_load(&mut tab);
     assert!(tab.lfs_states[0].showing_content);
     assert!(!tab.lfs_states[1].showing_content);
@@ -2177,7 +2176,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
     assert_eq!(tab.panes[0].syntax.syntax_name(), "JSON");
 
     // Toggling pane 1 ON resolves the worktree pointer read-only without mutating disk.
-    tab.toggle_pane_lfs_content(&ctx, 1, true);
+    tab.toggle_pane_lfs_content(1, true);
     wait_for_tab_load(&mut tab);
     assert!(tab.lfs_states[1].showing_content);
     assert_eq!(tab.panes[1].buf.rope().to_string(), content_new);
@@ -2185,7 +2184,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
     assert_eq!(fs::read_to_string(root.join("data.json")).unwrap(), ptr_new);
 
     // Swapping panes carries `lfs_states` along with `panes` and `sources`.
-    tab.toggle_pane_lfs_content(&ctx, 0, false);
+    tab.toggle_pane_lfs_content(0, false);
     wait_for_tab_load(&mut tab);
     assert!(!tab.lfs_states[0].showing_content);
     assert!(tab.lfs_states[1].showing_content);
@@ -2196,7 +2195,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
     assert_eq!(tab.panes[1].buf.rope().to_string(), ptr_old);
 
     // Unchecking the swapped worktree pane restores pointer content and editability.
-    tab.toggle_pane_lfs_content(&ctx, 0, false);
+    tab.toggle_pane_lfs_content(0, false);
     wait_for_tab_load(&mut tab);
     assert!(!tab.lfs_states[0].showing_content);
     assert!(!tab.panes[0].read_only);
@@ -2212,7 +2211,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
         crate::text_buf::EditGroup::Discrete,
     );
     assert!(tab.panes[0].buf.is_dirty());
-    tab.toggle_pane_lfs_content(&ctx, 0, true);
+    tab.toggle_pane_lfs_content(0, true);
     assert!(!tab.is_loading());
     assert!(!tab.lfs_states[0].requested_content);
 
@@ -2268,7 +2267,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
 
     // Missing local cache object opens the fetch confirmation dialog and leaves the
     // checkbox unchecked until the user confirms or cancels.
-    missing_tab.toggle_pane_lfs_content(&ctx, 0, true);
+    missing_tab.toggle_pane_lfs_content(0, true);
     wait_for_tab_load(&mut missing_tab);
     assert!(missing_tab.lfs_states[0].info.is_some());
     assert!(!missing_tab.lfs_states[0].showing_content);
@@ -2304,7 +2303,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
     // subsequent Ctrl+R once cached loads the actual content.
     missing_tab.lfs_states[0].showing_content = true;
     missing_tab.lfs_states[0].requested_content = true;
-    missing_tab.reload_files(&ctx);
+    missing_tab.reload_files();
     wait_for_tab_load(&mut missing_tab);
     assert!(!missing_tab.has_modal_open());
     assert!(missing_tab.lfs_states[0].showing_content);
@@ -2315,7 +2314,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
         .is_some_and(|n| n.contains("not in local cache") && n.contains("git lfs fetch")));
 
     write_lfs_cache_object(root, oid_missing, content_missing.as_bytes());
-    missing_tab.reload_files(&ctx);
+    missing_tab.reload_files();
     wait_for_tab_load(&mut missing_tab);
     assert!(missing_tab.lfs_states[0].showing_content);
     assert!(missing_tab.lfs_states[0].content_loaded);
@@ -2323,7 +2322,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
     assert_eq!(missing_tab.panes[0].notice, None);
 
     // Binary cached LFS object triggers binary notice while keeping checkbox toggleable back.
-    missing_tab.toggle_pane_lfs_content(&ctx, 1, true);
+    missing_tab.toggle_pane_lfs_content(1, true);
     wait_for_tab_load(&mut missing_tab);
     assert!(missing_tab.lfs_states[1].info.is_some());
     assert!(missing_tab.lfs_states[1].showing_content);
@@ -2333,7 +2332,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
         .as_deref()
         .is_some_and(|n| n.contains("Binary file")));
 
-    missing_tab.toggle_pane_lfs_content(&ctx, 1, false);
+    missing_tab.toggle_pane_lfs_content(1, false);
     wait_for_tab_load(&mut missing_tab);
     assert!(!missing_tab.lfs_states[1].showing_content);
     assert_eq!(missing_tab.panes[1].buf.rope().to_string(), ptr_bin);
@@ -2344,7 +2343,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
     let outside_file = outside_dir.path().join("pointer.txt");
     fs::write(&outside_file, &ptr_old).unwrap();
     let (rx, _cancel) = spawn_file_loader(
-        ctx,
+        crate::RepaintNotifier::new(),
         vec![LoadJob {
             index: 0,
             source: PaneSource::File(outside_file),
@@ -2677,7 +2676,7 @@ fn lfs_edge_cases_worktree_match_output_save_size_mismatch_invalid_utf8_and_over
     // 1. Size-mismatch prints exact byte counts; binary+mismatch combines both notices;
     //    invalid UTF-8 decodes lossily; missing object sets `content_loaded == false`.
     let (rx, _cancel) = spawn_file_loader(
-        ctx.clone(),
+        crate::RepaintNotifier::new(),
         vec![
             LoadJob {
                 index: 0,
@@ -2778,7 +2777,7 @@ fn lfs_edge_cases_worktree_match_output_save_size_mismatch_invalid_utf8_and_over
     assert!(wt_tab.panes[1].read_only, "pointer blob != smudged worktree");
     assert!(wt_tab.lfs_states[1].info.is_some());
 
-    wt_tab.toggle_pane_lfs_content(&ctx, 1, true);
+    wt_tab.toggle_pane_lfs_content(1, true);
     wait_for_tab_load(&mut wt_tab);
     assert!(wt_tab.lfs_states[1].showing_content);
     assert!(wt_tab.lfs_states[1].content_loaded);
@@ -2786,7 +2785,7 @@ fn lfs_edge_cases_worktree_match_output_save_size_mismatch_invalid_utf8_and_over
 
     // Stage the plain non-LFS file so `:wt_blob.txt` now matches worktree and is no longer LFS.
     run_git_test(root, &["add", "wt_blob.txt"]);
-    wt_tab.reload_files(&ctx);
+    wt_tab.reload_files();
     wait_for_tab_load(&mut wt_tab);
     assert!(wt_tab.lfs_states[1].info.is_none());
     assert!(!wt_tab.lfs_states[1].showing_content);
@@ -2838,7 +2837,7 @@ fn lfs_edge_cases_worktree_match_output_save_size_mismatch_invalid_utf8_and_over
     overlap_tab.panes[0].loading = true;
     overlap_tab.lfs_states[0].requested_content = true;
     overlap_tab.loader_rx = Some(hold_rx);
-    overlap_tab.toggle_pane_lfs_content(&ctx, 1, true);
+    overlap_tab.toggle_pane_lfs_content(1, true);
     wait_for_tab_load(&mut overlap_tab);
     assert!(overlap_tab.lfs_states[0].showing_content);
     assert!(overlap_tab.lfs_states[0].content_loaded);
@@ -2897,7 +2896,7 @@ fn lfs_edge_cases_worktree_match_output_save_size_mismatch_invalid_utf8_and_over
     // Conflict reload of `--output` containing an LFS pointer keeps LFS disabled because
     // `sources[0]` still points to the input file rather than `output_target`.
     fs::write(&output_target, &ptr_wt).unwrap();
-    out_tab.reload_conflict_panes(&ctx, &[0]);
+    out_tab.reload_conflict_panes(&[0]);
     wait_for_tab_load(&mut out_tab);
     assert_eq!(out_tab.panes[0].buf.rope().to_string(), ptr_wt);
     assert!(out_tab.lfs_states[0].info.is_none());
@@ -3031,7 +3030,7 @@ fn lfs_fetch_modal_cancel_error_toctou_reload_and_cancel_in_flight() {
 
     // Checking LFS content on pane 1 opens FetchLfs without losing editability or jumping scroll.
     tab.pending_jump_first = false;
-    tab.toggle_pane_lfs_content(&ctx, 1, true);
+    tab.toggle_pane_lfs_content(1, true);
     wait_for_tab_load(&mut tab);
     assert!(!tab.pending_jump_first, "prompt-only load must not jump scroll position");
     assert!(matches!(
@@ -3062,7 +3061,7 @@ fn lfs_fetch_modal_cancel_error_toctou_reload_and_cancel_in_flight() {
 
     // TOCTOU guard: if the file changes to a different OID while the modal is open, clicking
     // Fetch refuses to download the unconfirmed object and alerts the user.
-    tab.toggle_pane_lfs_content(&ctx, 1, true);
+    tab.toggle_pane_lfs_content(1, true);
     wait_for_tab_load(&mut tab);
     assert!(tab.has_modal_open());
     fs::write(root.join("uncached.txt"), &other_ptr).unwrap();
@@ -3089,9 +3088,9 @@ fn lfs_fetch_modal_cancel_error_toctou_reload_and_cancel_in_flight() {
     // Restore original pointer, re-open modal, and click Fetch on remote-less repo:
     // fails cleanly without double periods, reverts checkbox, and keeps worktree editable.
     fs::write(root.join("uncached.txt"), &ptr).unwrap();
-    tab.reload_files(&ctx);
+    tab.reload_files();
     wait_for_tab_load(&mut tab);
-    tab.toggle_pane_lfs_content(&ctx, 1, true);
+    tab.toggle_pane_lfs_content(1, true);
     wait_for_tab_load(&mut tab);
     let modal_out2 = render_diff_modal(&ctx, &mut tab, &palette, modal_rect);
     let fetch_pos = find_rendered_label(&modal_out2.shapes, "Fetch")
@@ -3110,7 +3109,7 @@ fn lfs_fetch_modal_cancel_error_toctou_reload_and_cancel_in_flight() {
     assert!(tab.is_loading());
     assert!(tab.loader_fetching_lfs);
     // While a fetch is in flight, toggling LFS on another pane is ignored.
-    tab.toggle_pane_lfs_content(&ctx, 0, true);
+    tab.toggle_pane_lfs_content(0, true);
     assert!(!tab.lfs_states[0].requested_content);
 
     wait_for_tab_load(&mut tab);
@@ -3132,7 +3131,7 @@ fn lfs_fetch_modal_cancel_error_toctou_reload_and_cancel_in_flight() {
     tab.loader_rx = Some(hold_rx0);
     tab.loader_cancel = Some(Arc::clone(&reload_cancel));
     tab.loader_fetching_lfs = true;
-    tab.reload_files(&ctx);
+    tab.reload_files();
     assert!(reload_cancel.is_cancelled());
     assert!(!tab.loader_fetching_lfs);
     assert!(!tab.lfs_states[0].requested_content);
@@ -3268,7 +3267,7 @@ fn lfs_fetch_modal_end_to_end_with_local_remote() {
     assert!(!remote_tab.lfs_states[0].showing_content);
 
     // Toggle pane 0 ON -> opens FetchLfs -> click Fetch -> displays actual JSON read-only.
-    remote_tab.toggle_pane_lfs_content(&ctx, 0, true);
+    remote_tab.toggle_pane_lfs_content(0, true);
     wait_for_tab_load(&mut remote_tab);
     assert!(matches!(
         remote_tab.pending_modal,
@@ -3296,7 +3295,7 @@ fn lfs_fetch_modal_end_to_end_with_local_remote() {
     assert_eq!(remote_tab.panes[0].syntax.syntax_name(), "JSON");
 
     // Pane 1 now finds the same object in local cache immediately without a modal.
-    remote_tab.toggle_pane_lfs_content(&ctx, 1, true);
+    remote_tab.toggle_pane_lfs_content(1, true);
     wait_for_tab_load(&mut remote_tab);
     assert!(!remote_tab.has_modal_open());
     assert!(remote_tab.lfs_states[1].showing_content);
@@ -3756,4 +3755,49 @@ fn diff_view_ime_preedit_blocks_tab_and_find_bar_shortcuts() {
     // Subsequent Escape (no preedit) closes Find bar normally.
     run_frame(&mut tab, vec![key(Key::Escape, Modifiers::NONE)]);
     assert!(!tab.find_open);
+}
+
+#[test]
+fn workers_wake_the_window_the_tab_was_moved_to() {
+    let ctx = egui::Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let specs = Vec::from(["a.txt", "b.txt"].map(|name| {
+        let path = dir.path().join(name);
+        fs::write(&path, name).unwrap();
+        PaneSpec {
+            label: name.into(),
+            path: Some(path.clone()),
+            save_path: Some(path.clone()),
+            source: PaneSource::File(path),
+            reload_source: None,
+        }
+    }));
+    let mut tab = FileDiffTab::new(
+        &ctx,
+        1,
+        "moved".into(),
+        specs,
+        &FileDiffSettings::default(),
+        false,
+        Vec::new(),
+        &[],
+        ThemeId::Dark,
+    );
+    wait_for_tab_load(&mut tab);
+    // The first diff has to finish too, as its result would wake the new window by itself.
+    while tab.diff_pending {
+        tab.poll_background();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let woken = crate::attach_to_new_test_window(&tab.notifier);
+    tab.reload_files();
+    woken.recv_timeout(std::time::Duration::from_secs(5)).expect("file loader");
+    // Diff requests are ignored while files are loading.
+    wait_for_tab_load(&mut tab);
+
+    // The diff thread was started before the move and keeps running after it.
+    let woken = crate::attach_to_new_test_window(&tab.notifier);
+    tab.schedule_diff(Duration::ZERO);
+    woken.recv_timeout(std::time::Duration::from_secs(5)).expect("diff worker");
 }

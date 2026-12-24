@@ -60,6 +60,9 @@ struct ToolbarOutcome {
 
 pub struct RepoTopTab {
     id: Id,
+    /// Wakes the window showing this tab. Every background worker of the tab uses a clone,
+    /// so attaching it to another window's context redirects workers already running.
+    pub(crate) notifier: crate::RepaintNotifier,
     title: String,
     repo_top: PathBuf,
     projects: Vec<RepoProjectStatus>,
@@ -98,17 +101,21 @@ fn format_tab_title(repo_top: &Path) -> String {
 
 impl RepoTopTab {
     pub fn new(ctx: &egui::Context, id_seed: u64, repo_top: PathBuf) -> Self {
-        let scan = spawn_repo_scan(
-            crate::RepaintNotifier::from_ctx(ctx.clone()),
-            repo_top.clone(),
-        );
-        Self::new_with_scan(id_seed, repo_top, scan)
+        let notifier = crate::RepaintNotifier::from_ctx(ctx.clone());
+        let scan = spawn_repo_scan(notifier.clone(), repo_top.clone());
+        Self::new_with_scan(notifier, id_seed, repo_top, scan)
     }
 
-    pub fn new_with_scan(id_seed: u64, repo_top: PathBuf, scan: RepoScanHandle) -> Self {
+    pub fn new_with_scan(
+        notifier: crate::RepaintNotifier,
+        id_seed: u64,
+        repo_top: PathBuf,
+        scan: RepoScanHandle,
+    ) -> Self {
         let title = format_tab_title(&repo_top);
         Self {
             id: Id::new(("repo_top_tab", id_seed)),
+            notifier,
             title,
             repo_top,
             projects: Vec::new(),
@@ -160,7 +167,7 @@ impl RepoTopTab {
         had_text
     }
 
-    fn refresh(&mut self, ctx: &egui::Context) {
+    fn refresh(&mut self) {
         self.scan = None;
         self.pending_restore_path = self
             .selected_path
@@ -183,7 +190,7 @@ impl RepoTopTab {
         self.pending_keyboard_menu.clear();
         self.clear_preview();
         self.scan = Some(spawn_repo_scan(
-            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.notifier.clone(),
             self.repo_top.clone(),
         ));
     }
@@ -482,7 +489,7 @@ impl RepoTopTab {
         self.preview_text = "Loading preview...".into();
         self.preview_galley_cache = None;
         self.preview_handle = Some(spawn_repo_project_preview(
-            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.notifier.clone(),
             self.preview_generation,
             project.abs_path,
             project.head_not_remote,
@@ -545,7 +552,7 @@ impl RepoTopTab {
         } else if toolbar.refresh
             || (shortcuts_enabled && !popup_open && crate::refresh_shortcut_pressed(ui))
         {
-            self.refresh(ui.ctx());
+            self.refresh();
         } else if toolbar.refilter {
             self.rebuild_visible(RebuildScrollMode::RevealSelected);
         }
@@ -1320,7 +1327,7 @@ mod tests {
         tx.send(RepoScanEvent::Finished { elapsed_ms: 42.0 }).unwrap();
 
         let ctx = test_ctx();
-        let mut tab = RepoTopTab::new_with_scan(1, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let mut tab = RepoTopTab::new_with_scan(crate::RepaintNotifier::new(), 1, top.to_path_buf(), RepoScanHandle::from_rx(rx));
         let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
 
         // Default mode shows only changed projects in alphabetical order.
@@ -1384,7 +1391,7 @@ mod tests {
         tx.send(RepoScanEvent::Finished { elapsed_ms: 10.0 }).unwrap();
 
         let ctx = test_ctx();
-        let mut tab = RepoTopTab::new_with_scan(2, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let mut tab = RepoTopTab::new_with_scan(crate::RepaintNotifier::new(), 2, top.to_path_buf(), RepoScanHandle::from_rx(rx));
         let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
         assert_eq!(tab.selected_row, Some(0));
 
@@ -1463,7 +1470,7 @@ mod tests {
         .unwrap();
 
         let ctx = test_ctx();
-        let mut tab = RepoTopTab::new_with_scan(3, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let mut tab = RepoTopTab::new_with_scan(crate::RepaintNotifier::new(), 3, top.to_path_buf(), RepoScanHandle::from_rx(rx));
         let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
         assert_eq!(tab.selected_row, Some(0));
         assert_eq!(tab.selected_path, Some(PathBuf::from("cts")));
@@ -1497,7 +1504,7 @@ mod tests {
         tx.send(RepoScanEvent::Finished { elapsed_ms: 5.0 }).unwrap();
 
         let ctx = test_ctx();
-        let mut tab = RepoTopTab::new_with_scan(4, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let mut tab = RepoTopTab::new_with_scan(crate::RepaintNotifier::new(), 4, top.to_path_buf(), RepoScanHandle::from_rx(rx));
         let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
 
         // Press F10 to open context menu on selected project.
@@ -1579,7 +1586,7 @@ mod tests {
         tx.send(RepoScanEvent::Finished { elapsed_ms: 3.0 }).unwrap();
 
         let ctx = test_ctx();
-        let mut tab = RepoTopTab::new_with_scan(5, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let mut tab = RepoTopTab::new_with_scan(crate::RepaintNotifier::new(), 5, top.to_path_buf(), RepoScanHandle::from_rx(rx));
         let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
 
         assert_eq!(tab.error_count, 1);
@@ -1605,7 +1612,7 @@ mod tests {
         .unwrap();
 
         let ctx = test_ctx();
-        let mut tab = RepoTopTab::new_with_scan(6, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let mut tab = RepoTopTab::new_with_scan(crate::RepaintNotifier::new(), 6, top.to_path_buf(), RepoScanHandle::from_rx(rx));
         let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
         let stride = tab.last_row_stride.expect("row stride must be recorded");
         tab.scroll_y = stride + 3.0; // anchored on visible row 1 (`proj_4`) + 3px sub-offset
@@ -1645,7 +1652,7 @@ mod tests {
         // Keep `tx` alive so scan stays active for Escape step 1.
 
         let ctx = test_ctx();
-        let mut tab = RepoTopTab::new_with_scan(7, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let mut tab = RepoTopTab::new_with_scan(crate::RepaintNotifier::new(), 7, top.to_path_buf(), RepoScanHandle::from_rx(rx));
         let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
         assert!(!tab.preview_text.is_empty());
 
@@ -1710,15 +1717,15 @@ mod tests {
         tx.send(RepoScanEvent::Finished { elapsed_ms: 4.0 }).unwrap();
 
         let ctx = test_ctx();
-        let mut tab = RepoTopTab::new_with_scan(8, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let mut tab = RepoTopTab::new_with_scan(crate::RepaintNotifier::new(), 8, top.to_path_buf(), RepoScanHandle::from_rx(rx));
         let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
 
         // Select `cts` then verify rapid double-refresh preserves `pending_restore_path`.
         tab.set_selected_row(Some(1));
         assert_eq!(tab.selected_path, Some(PathBuf::from("cts")));
-        tab.refresh(&ctx);
+        tab.refresh();
         assert_eq!(tab.pending_restore_path, Some(PathBuf::from("cts")));
-        tab.refresh(&ctx);
+        tab.refresh();
         assert_eq!(
             tab.pending_restore_path,
             Some(PathBuf::from("cts")),
@@ -1779,7 +1786,7 @@ mod tests {
 
         let ctx = test_ctx();
         let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
-        let mut tab = RepoTopTab::new_with_scan(1, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let mut tab = RepoTopTab::new_with_scan(crate::RepaintNotifier::new(), 1, top.to_path_buf(), RepoScanHandle::from_rx(rx));
         let panel_id = tab.id.with("preview_panel");
         let mut preview_h = 200.0;
         crate::tree_list::test_support::assert_splitter_and_scroll_bar_draggable(
@@ -1815,5 +1822,21 @@ mod tests {
             });
         }
         assert!((tab.viewport_h - min_viewport_h).abs() <= 1.0, "{}", tab.viewport_h);
+    }
+
+    #[test]
+    fn workers_wake_the_window_the_tab_was_moved_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut tab = RepoTopTab::new_with_scan(
+            crate::RepaintNotifier::new(),
+            1,
+            dir.path().to_path_buf(),
+            RepoScanHandle::from_rx(rx),
+        );
+
+        let woken = crate::attach_to_new_test_window(&tab.notifier);
+        tab.refresh();
+        woken.recv_timeout(std::time::Duration::from_secs(5)).expect("rescan");
     }
 }

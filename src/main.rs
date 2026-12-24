@@ -38,8 +38,11 @@ use crate::app::{ContraApp, LaunchTarget, StartupPrefetch};
 use crate::git_vcs::GitDiffCliSpec;
 use crate::settings::{Settings, MIN_WINDOW_SIZE};
 
-/// Allows a background worker started before `eframe::run_native()` to wake the
-/// UI as soon as the `egui::Context` becomes available.
+/// Lets background workers wake the window that shows their results.
+///
+/// Clones share one target, which can be attached after workers have started (they start
+/// before `eframe::run_native()` creates the window) and changed later (a tab can move to
+/// another window while its workers are running).
 #[derive(Clone, Default)]
 pub struct RepaintNotifier {
     state: Arc<Mutex<RepaintNotifierState>>,
@@ -91,6 +94,19 @@ impl RepaintNotifier {
             ctx.request_repaint();
         }
     }
+}
+
+/// Attaches `notifier` to a new window and returns a channel that receives a message
+/// whenever that window is asked to repaint.
+#[cfg(test)]
+pub(crate) fn attach_to_new_test_window(notifier: &RepaintNotifier) -> std::sync::mpsc::Receiver<()> {
+    let ctx = egui::Context::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |_| {
+        let _ = tx.send(());
+    });
+    notifier.attach(ctx);
+    rx
 }
 
 pub fn path_display_name(path: &Path) -> String {
@@ -1685,6 +1701,13 @@ mod tests {
         });
         let live_notifier = RepaintNotifier::from_ctx(live_ctx);
         live_notifier.request_repaint();
+        assert_eq!(live_repaints.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A worker's clone made before the tab moved wakes only the new window.
+        let worker_notifier = live_notifier.clone();
+        let moved = attach_to_new_test_window(&live_notifier);
+        worker_notifier.request_repaint();
+        assert!(moved.try_recv().is_ok());
         assert_eq!(live_repaints.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 

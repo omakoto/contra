@@ -1461,8 +1461,8 @@ fn parse_diff_numstat_z_handles_normal_binary_renames_tabs_and_unmerged_duplicat
 #[test]
 fn spawn_git_line_deltas_computes_status_diff_untracked_binary_and_unborn() {
     let collect_deltas = |req: GitDiffRequest, entries: Vec<GitEntry>| {
-        let ctx = egui::Context::default();
-        let handle = spawn_git_line_deltas(ctx, req, entries);
+        let notifier = crate::RepaintNotifier::new();
+        let handle = spawn_git_line_deltas(notifier, req, entries);
         let mut map = HashMap::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -1645,8 +1645,8 @@ fn spawn_git_line_deltas_computes_status_diff_untracked_binary_and_unborn() {
 #[test]
 fn spawn_git_line_deltas_handles_rd_ad_mm_conflicts_and_all_submodules() {
     let collect_deltas = |req: GitDiffRequest, entries: Vec<GitEntry>| {
-        let ctx = egui::Context::default();
-        let handle = spawn_git_line_deltas(ctx, req, entries);
+        let notifier = crate::RepaintNotifier::new();
+        let handle = spawn_git_line_deltas(notifier, req, entries);
         let mut map = HashMap::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

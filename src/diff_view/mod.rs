@@ -142,6 +142,9 @@ struct PaneTextMetrics {
 
 pub struct FileDiffTab {
     id: Id,
+    /// Wakes the window showing this tab. Every background worker of the tab uses a clone,
+    /// so attaching it to another window's context redirects workers already running.
+    pub(crate) notifier: crate::RepaintNotifier,
     title: String,
     panes: Vec<EditorPane>,
     sources: Vec<Option<PaneSource>>,
@@ -230,7 +233,7 @@ impl FileDiffTab {
         theme_id: ThemeId,
     ) -> Self {
         Self::new_with_prefetched(
-            ctx,
+            crate::RepaintNotifier::from_ctx(ctx.clone()),
             id_seed,
             title,
             specs,
@@ -246,7 +249,7 @@ impl FileDiffTab {
     }
 
     pub(crate) fn new_with_prefetched(
-        ctx: &egui::Context,
+        notifier: crate::RepaintNotifier,
         id_seed: u64,
         title: String,
         specs: Vec<PaneSpec>,
@@ -314,7 +317,7 @@ impl FileDiffTab {
         } else if file_jobs.is_empty() {
             (None, None)
         } else {
-            let (rx, cancel) = spawn_file_loader(ctx.clone(), file_jobs);
+            let (rx, cancel) = spawn_file_loader(notifier.clone(), file_jobs);
             (Some(rx), Some(cancel))
         };
 
@@ -337,7 +340,8 @@ impl FileDiffTab {
             loader_cancel,
             loader_fetching_lfs: false,
             save_as_rx: None,
-            diff_worker: DiffWorker::new(ctx.clone()),
+            diff_worker: DiffWorker::new(notifier.clone()),
+            notifier,
             options: options.clone(),
             compiled_text_filters,
             filetype_mappings: compiled_filetype_mappings,
@@ -523,10 +527,10 @@ impl FileDiffTab {
             ctx.request_repaint();
             return;
         }
-        self.reload_files(ctx);
+        self.reload_files();
     }
 
-    fn reload_files(&mut self, ctx: &egui::Context) {
+    fn reload_files(&mut self) {
         let jobs: Vec<LoadJob> = self
             .sources
             .iter()
@@ -545,10 +549,10 @@ impl FileDiffTab {
                 })
             })
             .collect();
-        self.reload_jobs(ctx, jobs, "Reloading files...");
+        self.reload_jobs(jobs, "Reloading files...");
     }
 
-    fn reload_conflict_panes(&mut self, ctx: &egui::Context, pane_indices: &[usize]) {
+    fn reload_conflict_panes(&mut self, pane_indices: &[usize]) {
         // Reload from `save_path` first so `--output` panes load the externally modified
         // output file instead of silently reloading the original input file.
         let jobs: Vec<LoadJob> = pane_indices
@@ -578,10 +582,10 @@ impl FileDiffTab {
                 })
             })
             .collect();
-        self.reload_jobs(ctx, jobs, "Reloading files...");
+        self.reload_jobs(jobs, "Reloading files...");
     }
 
-    fn toggle_pane_lfs_content(&mut self, ctx: &egui::Context, pane_idx: usize, show_content: bool) {
+    fn toggle_pane_lfs_content(&mut self, pane_idx: usize, show_content: bool) {
         if self.save_as_rx.is_some() {
             self.status_message = Some("Close the Save As dialog before toggling LFS content.".into());
             return;
@@ -605,7 +609,6 @@ impl FileDiffTab {
             "Reloading LFS pointer..."
         };
         self.reload_jobs(
-            ctx,
             vec![LoadJob {
                 index: pane_idx,
                 source,
@@ -619,7 +622,7 @@ impl FileDiffTab {
         );
     }
 
-    fn start_fetch_lfs(&mut self, ctx: &egui::Context, pane_idx: usize, pointer: LfsPointer) {
+    fn start_fetch_lfs(&mut self, pane_idx: usize, pointer: LfsPointer) {
         if self.save_as_rx.is_some() {
             self.status_message = Some("Close the Save As dialog before fetching LFS content.".into());
             return;
@@ -634,7 +637,6 @@ impl FileDiffTab {
             return;
         };
         self.reload_jobs(
-            ctx,
             vec![LoadJob {
                 index: pane_idx,
                 source,
@@ -667,7 +669,7 @@ impl FileDiffTab {
         };
     }
 
-    fn reload_jobs(&mut self, ctx: &egui::Context, mut jobs: Vec<LoadJob>, status: &str) {
+    fn reload_jobs(&mut self, mut jobs: Vec<LoadJob>, status: &str) {
         if self.save_as_rx.is_some() {
             self.status_message = Some("Close the Save As dialog before reloading.".into());
             return;
@@ -717,7 +719,7 @@ impl FileDiffTab {
             self.lfs_states[job.index].requested_content = job.lfs_mode.resolves_lfs();
             self.lfs_states[job.index].in_flight_mode = Some(job.lfs_mode.clone());
         }
-        let (rx, cancel) = spawn_file_loader(ctx.clone(), jobs);
+        let (rx, cancel) = spawn_file_loader(self.notifier.clone(), jobs);
         self.loader_rx = Some(rx);
         self.loader_cancel = Some(cancel);
         self.status_message = Some(match active_fetch_size {
@@ -825,7 +827,7 @@ impl FileDiffTab {
                 });
             });
         if confirm {
-            self.reload_files(ctx);
+            self.reload_files();
             self.needs_focus = true;
             ctx.request_repaint();
         } else if cancel || !open || esc_pressed {
@@ -902,7 +904,7 @@ impl FileDiffTab {
             ctx.request_repaint();
         } else if reload {
             let pane_indices: Vec<usize> = entries.iter().map(|e| e.pane_idx).collect();
-            self.reload_conflict_panes(ctx, &pane_indices);
+            self.reload_conflict_panes(&pane_indices);
             self.needs_focus = true;
             ctx.request_repaint();
         } else if cancel || !open || esc_pressed {
@@ -956,7 +958,7 @@ impl FileDiffTab {
                 });
             });
         if fetch {
-            self.start_fetch_lfs(ctx, pane_idx, pointer);
+            self.start_fetch_lfs(pane_idx, pointer);
             self.needs_focus = true;
             ctx.request_repaint();
         } else if cancel || !open || esc_pressed {
@@ -1559,7 +1561,7 @@ impl FileDiffTab {
                     ui.ctx().request_repaint();
                 }
             }
-            TabShortcut::SaveAs => self.start_save_as(ui.ctx()),
+            TabShortcut::SaveAs => self.start_save_as(),
             TabShortcut::SaveAll => {
                 self.save_all();
                 if self.has_modal_open() {
@@ -1658,7 +1660,7 @@ impl FileDiffTab {
         }
     }
 
-    fn start_save_as(&mut self, ctx: &egui::Context) {
+    fn start_save_as(&mut self) {
         if self.save_as_rx.is_some() {
             return;
         }
@@ -1692,17 +1694,17 @@ impl FileDiffTab {
             if let Some(target) = build_dialog().save_file() {
                 self.apply_save_as(idx, target);
             }
-            ctx.request_repaint();
+            self.notifier.request_repaint();
         }
         #[cfg(not(target_os = "macos"))]
         {
             let (tx, rx) = mpsc::channel();
-            let ctx_clone = ctx.clone();
+            let notifier = self.notifier.clone();
             if let Err(err) = thread::Builder::new()
                 .name("contra-save-as".into())
                 .spawn(move || {
                     let _ = tx.send(build_dialog().save_file());
-                    ctx_clone.request_repaint();
+                    notifier.request_repaint();
                 })
             {
                 self.status_message = Some(format!("Failed to open Save As dialog: {err}"));
@@ -2462,7 +2464,7 @@ impl FileDiffTab {
             self.open_pane_external(pane_idx, external_editor);
         }
         if let Some((pane_idx, show_content)) = lfs_toggle {
-            self.toggle_pane_lfs_content(ui.ctx(), pane_idx, show_content);
+            self.toggle_pane_lfs_content(pane_idx, show_content);
             ui.ctx().request_repaint();
         }
         if let Some((pane_idx, action)) = context_action {
@@ -2930,7 +2932,7 @@ impl FileDiffTab {
             }
         }
         if save_as {
-            self.start_save_as(ui.ctx());
+            self.start_save_as();
         }
         if save_all {
             self.save_all();

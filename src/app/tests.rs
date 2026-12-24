@@ -2396,7 +2396,7 @@ fn startup_fonts_slot_errors_and_late_fallback_do_not_reblock_text() {
     .unwrap();
     let out_fb = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
     assert!(app.startup_fonts_rx.is_none());
-    assert_eq!(app.font_generation, gen_before.wrapping_add(1));
+    assert_ne!(app.font_generation, gen_before);
     assert!(!app.pending_font_apply);
     assert!(shapes_contain_text(&out_fb.shapes));
 }
@@ -4485,6 +4485,7 @@ fn repo_top_tab_opens_git_log_foreground_and_deferred_background_tabs() {
     let ctx = egui::Context::default();
     let prefetch = StartupPrefetch {
         notifier: crate::RepaintNotifier::new(),
+        tab_notifier: crate::RepaintNotifier::new(),
         dpi: crate::dpi::PrefetchedScale::default(),
         fonts: None,
         update_check: crate::self_update::StartupUpdateCheck::Disabled,
@@ -5747,4 +5748,18 @@ fn open_tab_menu_blocks_editing_shortcuts_of_the_active_file_diff() {
     h.frame(vec![]);
     h.frame(delete_chunk());
     assert!(h.app.tabs[0].kind.has_unsaved(), "the shortcut must work without the menu");
+}
+
+#[test]
+fn tab_ids_and_font_generations_are_unique_across_windows() {
+    let mut windows = [(); 2].map(|()| {
+        let ctx = egui::Context::default();
+        ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0)
+    });
+    for app in &mut windows {
+        app.push_launcher_tab();
+    }
+    let [a, b] = &windows;
+    assert!(a.tabs.iter().all(|x| b.tabs.iter().all(|y| x.id != y.id)));
+    assert_ne!(a.font_generation, b.font_generation);
 }

@@ -954,7 +954,7 @@ impl GitLogTab {
                 ctx.request_repaint();
             } else {
                 let rx = spawn_amend_commit_message(
-                    crate::RepaintNotifier::from_ctx(ctx.clone()),
+                    self.notifier.clone(),
                     self.repo_root.clone(),
                     state.target_hash.clone(),
                     raw_msg,
@@ -1054,7 +1054,7 @@ impl GitLogTab {
             state.preview_text = "Loading diff preview...".into();
             state.preview_galley_cache = None;
             state.preview_rx = Some(spawn_dirty_file_preview(
-                crate::RepaintNotifier::from_ctx(ctx.clone()),
+                self.notifier.clone(),
                 state.preview_generation,
                 self.repo_root.clone(),
                 state.files[state.selected_idx].clone(),
@@ -1195,7 +1195,7 @@ impl GitLogTab {
             if !selected_items.is_empty() {
                 let count = selected_items.len();
                 let rx = spawn_inject_files(
-                    crate::RepaintNotifier::from_ctx(ctx.clone()),
+                    self.notifier.clone(),
                     self.repo_root.clone(),
                     state.target_hash,
                     selected_items,
@@ -1323,7 +1323,7 @@ impl GitLogTab {
         }
 
         if let Some(sub_path) = chosen {
-            self.switch_repo(ctx, sub_path);
+            self.switch_repo(sub_path);
         } else if open && !close_modal {
             self.submodule_picker = Some(picker);
         }

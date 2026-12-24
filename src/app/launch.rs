@@ -3,7 +3,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 use crate::diff_view::{prefetch_file_load, PaneSource, PaneSpec, PrefetchedFileLoad};
-use crate::dir_diff::{spawn_dir_scan_with_notifier, DirCompareOptions, DirScanHandle};
+use crate::dir_diff::{spawn_dir_scan, DirCompareOptions, DirScanHandle};
 use crate::filters::CompiledFileFilters;
 use crate::fonts::{spawn_startup_font_load, StartupFontEvent};
 use crate::git_log::{spawn_git_log_stream, GitLogStreamHandle};
@@ -13,7 +13,7 @@ use crate::git_vcs::{
     GitStatusKind,
 };
 #[cfg(test)]
-use crate::git_vcs::spawn_git_scan_with_notifier;
+use crate::git_vcs::spawn_git_scan;
 use crate::normalize_path;
 use crate::repo_top::find_android_repo_top;
 #[cfg(test)]
@@ -58,7 +58,11 @@ pub enum LaunchTarget {
 /// directory/Git scanning, and Wayland DPI detection overlap with window and
 /// OpenGL initialization.
 pub struct StartupPrefetch {
+    /// Wakes the window for work that belongs to the window itself, such as font loading.
     pub(super) notifier: crate::RepaintNotifier,
+    /// Wakes the window for `work`, and is then owned by the tab showing it. It is separate
+    /// from `notifier` because a tab can outlive the window it was opened in.
+    pub(super) tab_notifier: crate::RepaintNotifier,
     pub(crate) dpi: crate::dpi::PrefetchedScale,
     pub(super) fonts: Option<Receiver<StartupFontEvent>>,
     pub(super) update_check: StartupUpdateCheck,
@@ -99,6 +103,7 @@ impl StartupPrefetch {
     pub fn empty() -> Self {
         Self {
             notifier: crate::RepaintNotifier::new(),
+            tab_notifier: crate::RepaintNotifier::new(),
             dpi: crate::dpi::PrefetchedScale::default(),
             fonts: None,
             update_check: StartupUpdateCheck::Disabled,
@@ -108,6 +113,7 @@ impl StartupPrefetch {
 
     pub fn start(target: &LaunchTarget, settings: &Settings, may_use_wayland: bool) -> Self {
         let notifier = crate::RepaintNotifier::new();
+        let tab_notifier = crate::RepaintNotifier::new();
         let dpi = crate::dpi::spawn_wayland_scale_prefetch(may_use_wayland);
         let fonts = spawn_startup_font_load(
             notifier.clone(),
@@ -127,7 +133,7 @@ impl StartupPrefetch {
                 output,
             } => {
                 let (title, specs) = build_file_pane_specs(paths, labels, output.as_ref());
-                let load = prefetch_file_load(notifier.clone(), &specs);
+                let load = prefetch_file_load(tab_notifier.clone(), &specs);
                 PrefetchedTargetWork::FileLoad {
                     title,
                     specs,
@@ -149,7 +155,7 @@ impl StartupPrefetch {
                     left_label.as_deref(),
                     right_label.as_deref(),
                 );
-                let load = prefetch_file_load(notifier.clone(), &specs);
+                let load = prefetch_file_load(tab_notifier.clone(), &specs);
                 PrefetchedTargetWork::FileLoad {
                     title,
                     specs,
@@ -162,8 +168,8 @@ impl StartupPrefetch {
                     quick_stat: settings.dir_diff.quick_stat,
                     file_filters: Arc::new(CompiledFileFilters::compile(&settings.file_filters)),
                 };
-                let handle = spawn_dir_scan_with_notifier(
-                    notifier.clone(),
+                let handle = spawn_dir_scan(
+                    tab_notifier.clone(),
                     left.clone(),
                     right.clone(),
                     options.clone(),
@@ -172,7 +178,7 @@ impl StartupPrefetch {
             }
             LaunchTarget::GitLog { repo_root, subdir } => {
                 let handle =
-                    spawn_git_log_stream(notifier.clone(), repo_root.clone(), subdir.clone());
+                    spawn_git_log_stream(tab_notifier.clone(), repo_root.clone(), subdir.clone());
                 PrefetchedTargetWork::GitLog {
                     repo_root: repo_root.clone(),
                     subdir: subdir.clone(),
@@ -187,7 +193,7 @@ impl StartupPrefetch {
             }
             #[cfg(test)]
             LaunchTarget::GitDiff(request) => {
-                let handle = spawn_git_scan_with_notifier(notifier.clone(), request.clone());
+                let handle = spawn_git_scan(tab_notifier.clone(), request.clone());
                 PrefetchedTargetWork::GitScan {
                     request: Box::new(request.clone()),
                     pending_cli: None,
@@ -196,7 +202,7 @@ impl StartupPrefetch {
             }
             LaunchTarget::GitDiffDeferred(spec) => {
                 let request = spec.placeholder_request();
-                let handle = spawn_deferred_git_diff_scan(notifier.clone(), spec.clone());
+                let handle = spawn_deferred_git_diff_scan(tab_notifier.clone(), spec.clone());
                 PrefetchedTargetWork::GitScan {
                     request: Box::new(request),
                     pending_cli: Some(spec.clone()),
@@ -206,6 +212,7 @@ impl StartupPrefetch {
         };
         Self {
             notifier,
+            tab_notifier,
             dpi,
             fonts,
             update_check,

@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
-use eframe::egui;
 use rayon::prelude::*;
 
 use crate::diff_engine::{count_single_file_delta, diff_file_pair_delta};
@@ -140,20 +139,6 @@ pub struct FlatDirRow {
 }
 
 pub fn spawn_dir_scan(
-    ctx: egui::Context,
-    left_root: PathBuf,
-    right_root: PathBuf,
-    options: DirCompareOptions,
-) -> DirScanHandle {
-    spawn_dir_scan_with_notifier(
-        crate::RepaintNotifier::from_ctx(ctx),
-        left_root,
-        right_root,
-        options,
-    )
-}
-
-pub fn spawn_dir_scan_with_notifier(
     notifier: crate::RepaintNotifier,
     left_root: PathBuf,
     right_root: PathBuf,
@@ -1289,7 +1274,7 @@ fn collect_dir_delta_tasks_rec(
 /// (`+added, -removed` or `Binary`) for changed directory comparison files and
 /// streams updates asynchronously via `LineDeltaMsg`.
 pub fn spawn_dir_line_deltas(
-    ctx: egui::Context,
+    notifier: crate::RepaintNotifier,
     left_root: PathBuf,
     right_root: PathBuf,
     tasks: Vec<DirDeltaTask>,
@@ -1305,7 +1290,7 @@ pub fn spawn_dir_line_deltas(
     let _ = thread::Builder::new()
         .name("contra-dir-line-deltas".into())
         .spawn(move || {
-            let batcher = LineDeltaBatcher::new(tx, ctx);
+            let batcher = LineDeltaBatcher::new(tx, notifier);
             let run_one = |task: &DirDeltaTask| {
                 if cancel_worker.load(Ordering::Relaxed) {
                     return;
@@ -1794,9 +1779,8 @@ mod tests {
             "Unexpanded lazy one-sided dir children are scheduled only upon expansion"
         );
 
-        let ctx = egui::Context::default();
         let handle = spawn_dir_line_deltas(
-            ctx,
+            crate::RepaintNotifier::new(),
             left.path().to_path_buf(),
             right.path().to_path_buf(),
             tasks,

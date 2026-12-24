@@ -6,7 +6,6 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 
-use eframe::egui;
 
 use crate::git_vcs::{
     fetch_local_lfs_object, find_local_lfs_object, find_repo_root, format_byte_size,
@@ -115,7 +114,7 @@ pub(crate) fn prefetch_file_load(
     if file_jobs.is_empty() {
         None
     } else {
-        let (rx, cancel) = spawn_file_loader_with_notifier(notifier, file_jobs);
+        let (rx, cancel) = spawn_file_loader(notifier, file_jobs);
         Some(PrefetchedFileLoad { rx, cancel })
     }
 }
@@ -513,13 +512,6 @@ fn load_git_blob_pane(
 }
 
 pub(super) fn spawn_file_loader(
-    ctx: egui::Context,
-    jobs: Vec<LoadJob>,
-) -> (Receiver<Vec<LoadedPane>>, Arc<LfsCancelToken>) {
-    spawn_file_loader_with_notifier(crate::RepaintNotifier::from_ctx(ctx), jobs)
-}
-
-pub(super) fn spawn_file_loader_with_notifier(
     notifier: crate::RepaintNotifier,
     jobs: Vec<LoadJob>,
 ) -> (Receiver<Vec<LoadedPane>>, Arc<LfsCancelToken>) {
