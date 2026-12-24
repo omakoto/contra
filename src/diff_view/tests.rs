@@ -1335,7 +1335,7 @@ fn pane_syntax_selection_syncs_all_panes_and_respects_live_filetype_mappings() {
     tab.panes[1].set_buffer(TextBuffer::from_str_content("cc_binary { name: \"a\" }\n"), None, &empty_mappings);
 
     assert_eq!(tab.panes[0].syntax.syntax_name(), "Rust");
-    assert_eq!(tab.panes[1].syntax.syntax_name(), PLAIN_TEXT_SYNTAX_NAME);
+    assert_eq!(tab.panes[1].syntax.syntax_name(), "Android.bp");
 
     // Live custom filetype mapping updates panes in Auto mode immediately.
     tab.set_filetype_mappings(&[FiletypeMappingRule {
@@ -1579,7 +1579,7 @@ fn git_blob_pane_uses_syntax_hint_for_live_mappings_and_preserves_manual_selecti
         &empty,
     );
     assert_eq!(tab.panes[0].path, None);
-    assert_eq!(tab.panes[0].syntax.syntax_name(), PLAIN_TEXT_SYNTAX_NAME);
+    assert_eq!(tab.panes[0].syntax.syntax_name(), "Android.bp");
 
     // Live custom filetype mapping resolves the GitBlob pane via its preserved syntax_hint.
     tab.set_filetype_mappings(&[FiletypeMappingRule {

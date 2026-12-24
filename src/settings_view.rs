@@ -42,6 +42,7 @@ const ABOUT_CREDITS: &[(&str, &str)] = &[
     ("ropey", "UTF-8 text rope buffer"),
     ("imara-diff", "Histogram and Myers line diff engine"),
     ("syntect / two-face", "Sublime Text grammar syntax highlighting & extended syntax bundle"),
+    ("sublime-text-android-syntax", "Android Blueprint (Android.bp) syntax grammar (Apache-2.0)"),
     ("rayon", "Parallel directory comparison"),
     ("clap / rfd / serde", "CLI parsing, native file dialogs, and settings"),
 ];

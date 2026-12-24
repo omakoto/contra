@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::Color32;
 use serde::{Deserialize, Serialize};
 use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter, ThemeSet};
-use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet};
 
 use crate::filters::{expand_braces, CompiledGlob};
 use crate::text_buf::TextBuffer;
@@ -150,19 +150,82 @@ pub enum SyntaxSelection {
     Auto,
     /// Explicitly disable language parsing (Plain Text).
     PlainText,
-    /// Explicitly select a bundled non-Plain-Text syntax by index in `SyntaxSet`.
+    /// Explicitly select a bundled non-Plain-Text syntax by unified index across bundled syntax sets.
     Syntax(usize),
 }
 
 struct SyntaxAssets {
-    syntax_set: SyntaxSet,
+    base_set: SyntaxSet,
+    extra_set: SyntaxSet,
     theme_set: ThemeSet,
+}
+
+impl SyntaxAssets {
+    fn all_syntaxes(&self) -> impl Iterator<Item = (usize, &SyntaxReference)> {
+        let base_len = self.base_set.syntaxes().len();
+        self.base_set.syntaxes().iter().enumerate().chain(
+            self.extra_set
+                .syntaxes()
+                .iter()
+                .enumerate()
+                .map(move |(i, s)| (base_len + i, s)),
+        )
+    }
+
+    fn syntax_by_index(&self, idx: usize) -> Option<(&SyntaxSet, &SyntaxReference)> {
+        let base_len = self.base_set.syntaxes().len();
+        if idx < base_len {
+            Some((&self.base_set, &self.base_set.syntaxes()[idx]))
+        } else {
+            self.extra_set
+                .syntaxes()
+                .get(idx - base_len)
+                .map(|s| (&self.extra_set, s))
+        }
+    }
+
+    fn find_syntax(&self, mut f: impl FnMut(&SyntaxSet) -> Option<&SyntaxReference>) -> Option<(usize, &SyntaxReference)> {
+        if let Some(found) = f(&self.extra_set) {
+            let local = self
+                .extra_set
+                .syntaxes()
+                .iter()
+                .position(|s| std::ptr::eq(s, found))?;
+            return Some((self.base_set.syntaxes().len() + local, found));
+        }
+        let found = f(&self.base_set)?;
+        let local = self
+            .base_set
+            .syntaxes()
+            .iter()
+            .position(|s| std::ptr::eq(s, found))?;
+        Some((local, found))
+    }
+}
+
+/// Extra bundled Sublime Text syntaxes embedded directly in the binary.
+/// Kept in a separate `SyntaxSet` so `two_face`'s pre-linked set does not
+/// need to be rebuilt at startup.
+const EXTRA_SYNTAXES: &[(&str, &str)] = &[(
+    "Android.bp.sublime-syntax",
+    include_str!("../assets/syntaxes/Android.bp.sublime-syntax"),
+)];
+
+fn build_extra_syntax_set() -> SyntaxSet {
+    let mut builder = syntect::parsing::SyntaxSetBuilder::new();
+    for &(label, src) in EXTRA_SYNTAXES {
+        let def = SyntaxDefinition::load_from_str(src, true, None)
+            .unwrap_or_else(|err| panic!("failed to load bundled syntax {label}: {err}"));
+        builder.add(def);
+    }
+    builder.build()
 }
 
 fn assets() -> &'static SyntaxAssets {
     static ASSETS: OnceLock<SyntaxAssets> = OnceLock::new();
     ASSETS.get_or_init(|| SyntaxAssets {
-        syntax_set: two_face::syntax::extra_newlines(),
+        base_set: two_face::syntax::extra_newlines(),
+        extra_set: build_extra_syntax_set(),
         theme_set: ThemeSet::load_defaults(),
     })
 }
@@ -172,10 +235,7 @@ pub fn supported_filetypes() -> &'static [FiletypeEntry] {
     static ENTRIES: OnceLock<Vec<FiletypeEntry>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
         let mut list: Vec<FiletypeEntry> = assets()
-            .syntax_set
-            .syntaxes()
-            .iter()
-            .enumerate()
+            .all_syntaxes()
             .filter(|(_, s)| !s.hidden)
             .map(|(index, s)| FiletypeEntry {
                 name: s.name.as_str(),
@@ -223,14 +283,17 @@ pub fn resolve_syntax_name(name: &str) -> Option<Option<usize>> {
     if is_plain_text_name(trimmed) {
         return Some(None);
     }
-    let syntaxes = assets().syntax_set.syntaxes();
-    if let Some(idx) = syntaxes.iter().position(|s| !s.hidden && s.name == trimmed) {
+    let assets = assets();
+    if let Some((idx, _)) = assets
+        .all_syntaxes()
+        .find(|(_, s)| !s.hidden && s.name == trimmed)
+    {
         return Some(Some(idx));
     }
-    syntaxes
-        .iter()
-        .position(|s| !s.hidden && s.name.eq_ignore_ascii_case(trimmed))
-        .map(Some)
+    assets
+        .all_syntaxes()
+        .find(|(_, s)| !s.hidden && s.name.eq_ignore_ascii_case(trimmed))
+        .map(|(idx, _)| Some(idx))
 }
 
 pub fn validate_filetype_mapping_syntax(syntax: &str) -> Result<(), String> {
@@ -319,15 +382,15 @@ impl SyntaxCache {
     }
 
     pub fn syntax_name(&self) -> &'static str {
-        self.syntax_ref()
-            .map(|s| s.name.as_str())
+        self.syntax_entry()
+            .map(|(_, s)| s.name.as_str())
             .unwrap_or(PLAIN_TEXT_SYNTAX_NAME)
     }
 
     pub fn detected_syntax_name(&self) -> &'static str {
         self.detected_syntax_index
-            .and_then(|idx| assets().syntax_set.syntaxes().get(idx))
-            .map(|s| s.name.as_str())
+            .and_then(|idx| assets().syntax_by_index(idx))
+            .map(|(_, s)| s.name.as_str())
             .unwrap_or(PLAIN_TEXT_SYNTAX_NAME)
     }
 
@@ -361,7 +424,7 @@ impl SyntaxCache {
         if count == 0 {
             return (Vec::new(), false);
         }
-        let Some(syntax) = self.syntax_ref() else {
+        let Some((syntax_set, syntax)) = self.syntax_entry() else {
             return (vec![Vec::new(); count], false);
         };
         let assets = assets();
@@ -388,7 +451,7 @@ impl SyntaxCache {
                     buf,
                     line_idx,
                     &mut scratch,
-                    &assets.syntax_set,
+                    syntax_set,
                     &highlighter,
                     &mut parse_state,
                     &mut hl_state,
@@ -407,7 +470,7 @@ impl SyntaxCache {
                 buf,
                 line_idx,
                 &mut scratch,
-                &assets.syntax_set,
+                syntax_set,
                 &highlighter,
                 &mut parse_state,
                 &mut hl_state,
@@ -421,7 +484,7 @@ impl SyntaxCache {
             if raw_len == 0 {
                 // Feed the newline into the parser even on empty lines so line-terminated
                 // grammar scopes (e.g. backslash continuations) close before checkpoints.
-                if let Ok(ops) = parse_state.parse_line("\n", &assets.syntax_set) {
+                if let Ok(ops) = parse_state.parse_line("\n", syntax_set) {
                     for _ in HighlightIterator::new(&mut hl_state, &ops, "\n", &highlighter) {}
                 }
                 rows.push(Vec::new());
@@ -431,7 +494,7 @@ impl SyntaxCache {
                 scratch.clear();
                 scratch.push_str(&text);
                 scratch.push('\n');
-                if let Ok(ops) = parse_state.parse_line(&scratch, &assets.syntax_set) {
+                if let Ok(ops) = parse_state.parse_line(&scratch, syntax_set) {
                     let mut spans = Vec::new();
                     let mut byte_pos = 0usize;
                     for (style, piece) in
@@ -470,9 +533,9 @@ impl SyntaxCache {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
-    fn syntax_ref(&self) -> Option<&'static SyntaxReference> {
+    fn syntax_entry(&self) -> Option<(&'static SyntaxSet, &'static SyntaxReference)> {
         let idx = self.active_syntax_index()?;
-        assets().syntax_set.syntaxes().get(idx)
+        assets().syntax_by_index(idx)
     }
 }
 
@@ -522,21 +585,24 @@ fn detect_syntax_index(
     if let Some(custom) = path.and_then(|p| mappings.resolve(p)) {
         return custom;
     }
-    let ss = &assets().syntax_set;
-    let found = path
+    let assets = assets();
+    let (idx, found) = path
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        .and_then(|name| ss.find_syntax_by_token(name))
+        .and_then(|name| assets.find_syntax(|ss| ss.find_syntax_by_token(name)))
         .or_else(|| {
             path.and_then(|p| p.extension())
                 .and_then(|e| e.to_str())
-                .and_then(|ext| ss.find_syntax_by_extension(ext))
+                .and_then(|ext| assets.find_syntax(|ss| ss.find_syntax_by_extension(ext)))
         })
-        .or_else(|| first_line.and_then(|line| ss.find_syntax_by_first_line(line)))?;
+        .or_else(|| {
+            first_line
+                .and_then(|line| assets.find_syntax(|ss| ss.find_syntax_by_first_line(line)))
+        })?;
     if is_plain_text_name(&found.name) {
         return None;
     }
-    ss.syntaxes().iter().position(|s| std::ptr::eq(s, found))
+    Some(idx)
 }
 
 #[cfg(test)]
@@ -911,5 +977,107 @@ mod tests {
             rows[0].len() > 1,
             "expected TypeScript line to produce multiple syntax-highlighted spans"
         );
+    }
+
+    #[test]
+    fn bundled_android_bp_syntax_detects_and_highlights_blueprint_constructs() {
+        let empty = CompiledFiletypeMappings::default();
+
+        let bp_cache =
+            SyntaxCache::new(Some(Path::new("frameworks/base/Android.bp")), None, &empty, ThemeId::Dark);
+        assert_eq!(bp_cache.syntax_name(), "Android.bp");
+
+        let other_bp =
+            SyntaxCache::new(Some(Path::new("build/soong/foo.bp")), None, &empty, ThemeId::Dark);
+        assert_eq!(other_bp.syntax_name(), "Android.bp");
+
+        let sample = "\
+// Top-level comment with #123 and /* not a block comment
+/* Block comment with https://example.com inside */
+my_srcs = [\"a.cpp\", \"b.cpp\"]
+my_srcs += [\"c.cpp\"]
+
+cc_library {
+    name: \"libdemo\" + suffix,
+    srcs: my_srcs + [\":generated_src\", \"extra.cpp\"],
+    data: [\"https://example.com/resource\"],
+    deps: [\"libbase\" + suffix],
+    cflags: [\"-Wall\"] + select((soong_config_variable(\"ns\", \"flag\"), arch()), {
+        (\"on\", any @ a): [\"-DARCH=\" + a],
+        (default, default): unset,
+    }) + select(soong_config_variable(\"ns\", \"other\"), {
+        any: [\"-DOTHER\"],
+        default: [],
+    }),
+    enabled: true,
+    min_sdk_version: 34,
+    target: {
+        android: {
+            shared_libs: [\"liblog\"],
+        },
+    },
+}
+";
+        let ss = &assets().extra_set;
+        let syntax = ss
+            .find_syntax_by_name("Android.bp")
+            .expect("Android.bp syntax should be bundled");
+        let mut parse_state = ParseState::new(syntax);
+        let mut scope_stack = ScopeStack::new();
+        let mut saw_module_type = false;
+        let mut saw_module_name = false;
+        let mut saw_module_ref = false;
+        let mut saw_select = false;
+        let mut saw_unset = false;
+        for (line_no, line) in sample.lines().enumerate() {
+            let line_nl = format!("{line}\n");
+            let ops = parse_state
+                .parse_line(&line_nl, ss)
+                .expect("Android.bp line should parse");
+            let mut prev = 0usize;
+            for (pos, op) in ops {
+                if pos > prev {
+                    let scopes = format!("{scope_stack:?}");
+                    let token = &line_nl[prev..pos];
+                    assert!(
+                        !scopes.contains("invalid.illegal"),
+                        "unexpected invalid.illegal scope on line {}: {:?} ({})",
+                        line_no + 1,
+                        token,
+                        scopes
+                    );
+                    if token == "cc_library" && scopes.contains("support.class.bp") {
+                        saw_module_type = true;
+                    }
+                    if token == "libdemo" && scopes.contains("entity.name.module.bp") {
+                        saw_module_name = true;
+                    }
+                    if token == "generated_src" && scopes.contains("variable.other.module.bp") {
+                        saw_module_ref = true;
+                    }
+                    if token == "select" && scopes.contains("support.function.select.bp") {
+                        saw_select = true;
+                    }
+                    if token == "unset" && scopes.contains("constant.language.unset.bp") {
+                        saw_unset = true;
+                    }
+                }
+                scope_stack.apply(&op).unwrap();
+                prev = pos;
+            }
+        }
+        assert!(saw_module_type, "expected cc_library module type scope");
+        assert!(saw_module_name, "expected libdemo entity.name.module.bp scope");
+        assert!(saw_module_ref, "expected :generated_src variable.other.module.bp scope");
+        assert!(saw_select, "expected select support.function.select.bp scope");
+        assert!(saw_unset, "expected unset constant.language.unset.bp scope");
+
+        let buf = TextBuffer::from_str_content(sample);
+        let default_color = Color32::from_rgb(1, 2, 3);
+        let mut cache = bp_cache;
+        let (rows, needs_more) = cache.highlight_visible(&buf, 0..buf.editor_line_count(), default_color);
+        assert!(!needs_more);
+        assert!(rows[5].len() > 1, "expected cc_library header to have multiple spans");
+        assert!(rows[6].len() > 1, "expected name property to have multiple spans");
     }
 }
