@@ -24,7 +24,7 @@ A fast visual diff and merge tool with `git` and Android `repo` integration, ins
 
 ## How to install
 
-Requires Rust `1.86+` and standard Linux X11/Wayland/OpenGL runtime libraries (`libGL`/`libEGL`, `libxkbcommon`). Cargo installs the binary into `~/.cargo/bin/contra`.
+Requires Rust `1.88+` and standard Linux X11/Wayland/OpenGL runtime libraries (`libGL`/`libEGL`, `libxkbcommon`). Cargo installs the binary into `~/.cargo/bin/contra`.
 
 Directly from GitHub:
 

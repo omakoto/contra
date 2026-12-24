@@ -1310,7 +1310,11 @@ impl DirDiffTab {
             } else {
                 "Filters".into()
             };
-            ui.menu_button(filter_label, |ui| {
+            // Stay open while several filters are toggled; menus close on any click by default.
+            let menu_config = egui::containers::menu::MenuConfig::default()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let filter_menu = egui::containers::menu::MenuButton::new(filter_label).config(menu_config);
+            let (filter_button, _) = filter_menu.ui(ui, |ui| {
                 if file_filters.is_empty() {
                     ui.label(RichText::new("No file filters configured.").color(palette.muted));
                 } else {
@@ -1331,9 +1335,9 @@ impl DirDiffTab {
                         }
                     }
                 }
-            })
-            .response
-            .on_hover_text("Toggle filename ignore filters (configure in Settings -> File Filters)");
+            });
+            filter_button
+                .on_hover_text("Toggle filename ignore filters (configure in Settings -> File Filters)");
             if ui
                 .button("Expand changed")
                 .on_hover_text("Expand all folders containing differences")
@@ -2158,7 +2162,7 @@ impl DirDiffTab {
         }
         let prefs_before = self.prefs();
         let popup_open =
-            ui.ctx().memory(|m| m.any_popup_open()) || self.list.is_context_menu_open();
+            egui::Popup::is_any_open(ui.ctx()) || self.list.is_context_menu_open();
         let focus_filter = shortcuts_enabled
             && !self.has_modal_open()
             && !popup_open
@@ -4791,5 +4795,55 @@ mod tests {
             find_text_center(&swapped_frame.shapes, &|t| t == "(+1, -2)").is_some(),
             "swapping left and right roots should recompute delta as (+1, -2)"
         );
+    }
+
+    #[test]
+    fn filters_menu_stays_open_while_toggling_several_filters() {
+        use crate::tree_list::test_support::find_text_center;
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::write(left.path().join("a.txt"), "left").unwrap();
+        fs::write(right.path().join("a.txt"), "right").unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let mut prefs = DirDiffSettings::default();
+        let mut filters: Vec<FileFilterRule> = ["Objects", "Backups"]
+            .into_iter()
+            .zip(["*.o", "*.bak"])
+            .map(|(name, pattern)| FileFilterRule {
+                active: false,
+                name: name.into(),
+                pattern: pattern.into(),
+            })
+            .collect();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            90,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &prefs,
+            &filters,
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        // Locate each label on a fresh frame, since toggling a filter rescans the tree
+        // and changes the button's count.
+        let mut click_label = |label: &str| {
+            let idle = egui::RawInput::default();
+            let _ = pump_dir_tab(&ctx, &mut tab, &mut prefs, &mut filters, true, idle.clone());
+            let (frame, _) = pump_dir_tab(&ctx, &mut tab, &mut prefs, &mut filters, true, idle);
+            let pos = find_text_center(&frame.shapes, &|t| t == label)
+                .unwrap_or_else(|| panic!("{label:?} should be visible"));
+            let primary = egui::PointerButton::Primary;
+            let _ = click_dir_tab(&ctx, &mut tab, &mut prefs, &mut filters, pos, primary);
+            wait_for_scan(&ctx, &mut tab);
+            filters.iter().map(|rule| rule.active).collect::<Vec<_>>()
+        };
+
+        assert_eq!(click_label("Filters"), [false, false]);
+        assert_eq!(click_label("Objects"), [true, false]);
+        assert_eq!(click_label("Backups"), [true, true], "menu should still be open");
     }
 }

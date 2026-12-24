@@ -3,7 +3,7 @@ name = "contra"
 version = "0.9.1"
 edition = "2021"
 resolver = "3"
-rust-version = "1.86"
+rust-version = "1.88"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/omakoto/contra"
 description = "Fast GUI diff/merge with git/repo integration"
@@ -11,7 +11,7 @@ description = "Fast GUI diff/merge with git/repo integration"
 [dependencies]
 ab_glyph = "0.2"
 clap = { version = "4.5", features = ["derive"] }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 fancy-regex = "0.16"
 imara-diff = "0.1.8"
 raw-window-handle = "0.6"

@@ -156,7 +156,7 @@ impl ContraApp {
                 });
             }
             TabBarPosition::Left => {
-                let range = vertical_width_range(ctx.screen_rect().width());
+                let range = vertical_width_range(ctx.content_rect().width());
                 SidePanel::left(VERTICAL_PANEL_ID)
                     .resizable(false)
                     .exact_width(range.clamp(self.settings.vertical_tab_bar_width))
@@ -183,7 +183,7 @@ impl ContraApp {
                 });
             }
             TabBarPosition::Left => {
-                let range = vertical_width_range(ctx.screen_rect().width());
+                let range = vertical_width_range(ctx.content_rect().width());
                 let panel_id = Id::new(VERTICAL_PANEL_ID);
                 // The settings value is the source of truth for the width. Without
                 // this, egui would keep a width clamped by a temporarily narrow

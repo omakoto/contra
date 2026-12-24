@@ -1472,7 +1472,7 @@ impl GitVcsTab {
         }
         let prefs_before = self.prefs();
         let popup_open =
-            ui.ctx().memory(|m| m.any_popup_open()) || self.list.is_context_menu_open();
+            egui::Popup::is_any_open(ui.ctx()) || self.list.is_context_menu_open();
         let focus_filter = shortcuts_enabled
             && !self.has_modal_open()
             && !popup_open

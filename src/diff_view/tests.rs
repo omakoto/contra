@@ -1471,7 +1471,7 @@ fn open_popup_blocks_editor_keyboard_and_escape_shortcut_and_header_scales_with_
     // Simulate an open dropdown popup (e.g. syntax ComboBox): typing and Escape must not
     // edit the focused buffer or close the find bar.
     let fake_popup_id = Id::new("test_syntax_popup");
-    ctx.memory_mut(|m| m.open_popup(fake_popup_id));
+    egui::Popup::open_id(&ctx, fake_popup_id);
     let blocked_input = egui::RawInput {
         events: vec![
             egui::Event::Text("X".into()),
@@ -1488,7 +1488,7 @@ fn open_popup_blocks_editor_keyboard_and_escape_shortcut_and_header_scales_with_
     run_frame(&ctx, &mut tab, &mut prefs, &mut appearance, blocked_input);
     assert_eq!(tab.panes[0].buf.rope().to_string(), "hello\n");
     assert!(tab.find_open, "Escape while a popup was open must not close the find bar");
-    ctx.memory_mut(|m| m.close_popup());
+    egui::Popup::close_all(&ctx);
 
     // Verify pane header height scales cleanly with large UI font sizes and clips narrow widths.
     let large_ctx = egui::Context::default();

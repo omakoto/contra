@@ -1,3 +1,8 @@
+// The shared context menu opens at arbitrary anchors for rows that never call
+// `Response::context_menu`, and drives its own open/close state. That state lives in
+// `egui::menu`, which egui deprecates in favor of `egui::Popup`.
+#![allow(deprecated)]
+
 use eframe::egui::{
     self, menu, Button, EventFilter, Id, Key, Modifiers, Pos2, Response, Ui, Vec2, WidgetText,
 };
@@ -202,7 +207,7 @@ impl<'a> ContextMenuUi<'a> {
             self.activate_focused && enabled_idx.is_some() && enabled_idx == self.focused_index;
         if resp.clicked() || keyboard_activated {
             self.activated_by_keyboard |= keyboard_activated;
-            self.ui.close_menu();
+            self.ui.close();
             return true;
         }
         false
@@ -467,7 +472,7 @@ fn step_menu_focus(current: Option<usize>, count: usize, nav: MenuNavKey) -> Opt
 }
 
 fn clamp_anchor_to_screen(ctx: &egui::Context, pos: Pos2) -> Pos2 {
-    let bounds = ctx.screen_rect().shrink(4.0);
+    let bounds = ctx.content_rect().shrink(4.0);
     if bounds.is_positive() {
         bounds.clamp(pos)
     } else {

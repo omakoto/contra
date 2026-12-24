@@ -45,9 +45,9 @@ pub(crate) fn cached_preview_galley(
     font_id: &FontId,
     palette: &Palette,
 ) -> Arc<Galley> {
-    let (ppp_bits, row_h_bits, glyph_w_bits) = ui.fonts(|f| {
+    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let (row_h_bits, glyph_w_bits) = ui.fonts_mut(|f| {
         (
-            f.pixels_per_point().to_bits(),
             f.row_height(font_id).to_bits(),
             f.glyph_width(font_id, 'M').to_bits(),
         )
@@ -67,7 +67,7 @@ pub(crate) fn cached_preview_galley(
         }
     }
     let job = ansi_to_layout_job(text, font_id, palette);
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
     *cache = Some((key, Arc::clone(&galley)));
     galley
 }

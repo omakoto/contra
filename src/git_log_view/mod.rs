@@ -983,7 +983,7 @@ impl GitLogTab {
         }
 
         let popup_open =
-            ui.ctx().memory(|m| m.any_popup_open()) || self.is_context_menu_open();
+            egui::Popup::is_any_open(ui.ctx()) || self.is_context_menu_open();
         if shortcuts_enabled
             && !self.has_modal_open()
             && !popup_open
@@ -1211,7 +1211,7 @@ impl GitLogTab {
                 });
 
                 let popup_open =
-                    ui.ctx().memory(|m| m.any_popup_open()) || self.is_context_menu_open();
+                    egui::Popup::is_any_open(ui.ctx()) || self.is_context_menu_open();
                 let focused_now = ui.ctx().memory(|m| m.focused());
                 let blurred_other_widget = self.non_list_had_focus && focused_now.is_none();
                 let focus_on_list = focused_now.is_none_or(|id| id == list_focus_id);

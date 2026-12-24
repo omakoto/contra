@@ -543,7 +543,7 @@ impl ContraApp {
             {
                 return None;
             }
-            let rect = vp.inner_rect.unwrap_or_else(|| i.screen_rect());
+            let rect = vp.inner_rect.unwrap_or_else(|| i.content_rect());
             Some(rect.size() * zoom)
         });
         if let Some(sz) = size {
@@ -1531,7 +1531,7 @@ impl ContraApp {
             }
             AltDragRequest::Resize(pos) => {
                 if !self.is_maximized(ctx) {
-                    let dir = alt_drag_resize_direction(ctx.screen_rect(), pos);
+                    let dir = alt_drag_resize_direction(ctx.content_rect(), pos);
                     ctx.set_cursor_icon(resize_cursor_icon(dir));
                     ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
                 }
@@ -1550,7 +1550,7 @@ impl ContraApp {
             return;
         }
 
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let border_color = ctx.style().visuals.widgets.noninteractive.bg_stroke.color;
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
@@ -2646,8 +2646,8 @@ fn surrender_focus_and_popups(ctx: &egui::Context) {
         if let Some(id) = m.focused() {
             m.surrender_focus(id);
         }
-        m.close_popup();
     });
+    egui::Popup::close_all(ctx);
 }
 
 fn patterns_eq(current: &[&str], applied: &[String]) -> bool {

@@ -1,5 +1,5 @@
 use eframe::egui::{
-    self, vec2, Align, Button, Color32, ComboBox, Id, Key, Layout, Modifiers, Pos2, Rect, RichText,
+    self, vec2, Align, Button, ComboBox, Id, Key, Layout, Modifiers, Pos2, Rect, RichText,
     Stroke, StrokeKind, Ui,
 };
 
@@ -423,7 +423,7 @@ pub(super) fn show_pane_header(
         let banner_h = 22.0;
         let banner_rect = Rect::from_min_size(Pos2::new(area.min.x, top), vec2(area.width(), banner_h));
         ui.painter()
-            .rect_filled(banner_rect, 0.0, Color32::from_rgba_unmultiplied(210, 140, 32, 48));
+            .rect_filled(banner_rect, 0.0, crate::theme::translucent(210, 140, 32, 48));
         let mut banner_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(banner_rect.shrink2(vec2(6.0, 0.0)))
@@ -672,7 +672,7 @@ fn show_labeled_toolbar_combo<R>(
         (base_combo_width * toolbar_ui_scale(ui)).min(ui.max_rect().width().max(64.0));
     let font_id = egui::TextStyle::Body.resolve(ui.style());
     let label_width = ui
-        .fonts(|f| {
+        .fonts_mut(|f| {
             f.layout_no_wrap(label.to_owned(), font_id, palette.muted)
                 .size()
                 .x

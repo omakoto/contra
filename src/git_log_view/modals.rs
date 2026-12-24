@@ -369,7 +369,7 @@ impl AmendModalState {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) -> AmendShortcuts {
         let popup_open =
-            self.editor_context_menu_open || ctx.memory(|m| m.any_popup_open());
+            self.editor_context_menu_open || egui::Popup::is_any_open(ctx);
         // Yield modal shortcuts (Escape, Ctrl+Z, Ctrl+Enter, Alt+E) while an IME composition
         // is active so cancelling or editing preedit does not dismiss the modal or mutate history.
         if popup_open
@@ -419,7 +419,7 @@ impl AmendModalState {
             ..editor_cfg.view_opts
         };
         if view_opts.wrap_lines && editor_cfg.wrap_to_window {
-            let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
+            let char_w = ui.fonts_mut(|f| f.glyph_width(font_id, 'M').max(4.0));
             let gutter_w = gutter_width_for_lines(
                 self.editor.buf.editor_line_count(),
                 char_w,

@@ -242,7 +242,7 @@ pub fn render_file_name_with_delta(
     };
 
     let delta_galley =
-        ui.fonts(|f| f.layout_job(build_line_delta_layout_job(delta, palette, &tree_font.secondary)));
+        ui.fonts_mut(|f| f.layout_job(build_line_delta_layout_job(delta, palette, &tree_font.secondary)));
     let available_w = ui.available_width().max(0.0);
     let spacing = ui.spacing().item_spacing.x;
     let delta_reserve = delta_galley.size().x + spacing;
@@ -261,7 +261,7 @@ pub fn render_file_name_with_delta(
         },
     );
     name_job.wrap = egui::text::TextWrapping::truncate_at_width((available_w - delta_reserve).max(0.0));
-    let name_galley = ui.fonts(|f| f.layout_job(name_job));
+    let name_galley = ui.fonts_mut(|f| f.layout_job(name_job));
     ui.add(egui::Label::new(name_galley));
     ui.add(egui::Label::new(delta_galley));
 }

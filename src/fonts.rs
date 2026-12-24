@@ -281,14 +281,24 @@ impl FontState {
     }
 }
 
-/// Scales egui's built-in text styles across both dark and light themes relative
-/// to egui's default body size while preserving the hierarchy between styles.
+/// Applies `body_size` as the body text size across both dark and light themes and
+/// scales the other text styles with it, preserving the hierarchy between styles.
+///
+/// The base sizes are contra's own rather than egui's defaults so that the "UI font
+/// size" setting always equals the rendered body size, whichever egui version is used.
 pub fn apply_ui_font_size(ctx: &egui::Context, body_size: f32) {
+    use egui::{FontFamily::Monospace, FontFamily::Proportional, TextStyle};
     let scale = body_size / DEFAULT_UI_FONT_SIZE;
-    let mut styles = egui::style::default_text_styles();
-    for font_id in styles.values_mut() {
-        font_id.size = (font_id.size * scale).max(6.0);
-    }
+    let styles: std::collections::BTreeMap<TextStyle, FontId> = [
+        (TextStyle::Small, 9.0, Proportional),
+        (TextStyle::Body, DEFAULT_UI_FONT_SIZE, Proportional),
+        (TextStyle::Button, DEFAULT_UI_FONT_SIZE, Proportional),
+        (TextStyle::Heading, 18.0, Proportional),
+        (TextStyle::Monospace, 12.0, Monospace),
+    ]
+    .into_iter()
+    .map(|(style, size, family)| (style, FontId::new((size * scale).max(6.0), family)))
+    .collect();
     ctx.all_styles_mut(|style| {
         style.text_styles = styles.clone();
     });
@@ -312,7 +322,7 @@ pub fn tree_font_metrics(ui: &Ui, size: f32) -> TreeFontMetrics {
     let secondary = FontId::new(small_size, tree_font_family());
     let mono = FontId::monospace(size);
     let mono_small = FontId::monospace(small_size);
-    let line_h = ui.fonts(|f| f.row_height(&primary).max(f.row_height(&mono)));
+    let line_h = ui.fonts_mut(|f| f.row_height(&primary).max(f.row_height(&mono)));
     let row_height = (line_h + 6.0).ceil().max(18.0);
     TreeFontMetrics {
         primary,
@@ -324,7 +334,7 @@ pub fn tree_font_metrics(ui: &Ui, size: f32) -> TreeFontMetrics {
 }
 
 pub fn tree_arrow_width(ui: &Ui, font: &FontId) -> f32 {
-    ui.fonts(|f| f.glyph_width(font, '>').max(f.glyph_width(font, 'v')))
+    ui.fonts_mut(|f| f.glyph_width(font, '>').max(f.glyph_width(font, 'v')))
         .max(10.0)
         + 6.0
 }

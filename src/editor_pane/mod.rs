@@ -113,7 +113,7 @@ pub fn pane_width_for_wrap_cols(
 }
 
 pub fn editor_row_height(ui: &Ui, font_id: &FontId) -> f32 {
-    ui.fonts(|f| (f.row_height(font_id) + ROW_PAD_Y).ceil().max(12.0))
+    ui.fonts_mut(|f| (f.row_height(font_id) + ROW_PAD_Y).ceil().max(12.0))
 }
 
 /// Removes control characters from transient IME preedit strings so inline
@@ -747,7 +747,7 @@ impl EditorPane {
         }
 
         let row_height = editor_row_height(ui, font_id);
-        let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
+        let char_w = ui.fonts_mut(|f| f.glyph_width(font_id, 'M').max(4.0));
         let line_count = self.buf.editor_line_count();
         let total_vis_rows = self.total_visual_rows();
         let gutter_width =
@@ -858,7 +858,7 @@ impl EditorPane {
                 && !menu_was_open
                 && self.ime_preedit.is_none()
                 && !ctx_has_ime_activity(ui.ctx())
-                && !ui.ctx().memory(|m| m.any_popup_open())
+                && !egui::Popup::is_any_open(ui.ctx())
                 && ui.input_mut(crate::context_menu_shortcut_pressed)
             {
                 Some(self.caret_context_menu_anchor(
@@ -916,7 +916,7 @@ impl EditorPane {
             // Skip keyboard events while a popup or context menu is open or on the frame focus
             // arrives via Tab or UI activation so popup/activation keys are not inserted into the buffer.
             let popup_open =
-                ui.ctx().memory(|m| m.any_popup_open()) || menu_was_open || menu_is_open;
+                egui::Popup::is_any_open(ui.ctx()) || menu_was_open || menu_is_open;
             let mut pasted = false;
             if out.focused && ui.is_enabled() && keyboard_enabled && !popup_open {
                 if !gained_focus_now || pointer_activated {
@@ -1252,7 +1252,7 @@ impl EditorPane {
                 if segments.contains_key(&seg_idx) {
                     continue;
                 }
-                let galley = ui.fonts(|f| f.layout_job(job));
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
                 let right_pad = if wrap_width.is_some() {
                     WRAP_RIGHT_PAD
                 } else {
@@ -1351,7 +1351,7 @@ impl EditorPane {
                         font_id,
                         palette.editor_text,
                     );
-                    let spliced_galley = ui.fonts(|f| f.layout_job(spliced_job));
+                    let spliced_galley = ui.fonts_mut(|f| f.layout_job(spliced_job));
                     Some((col_in_seg, preedit.chars().count(), spliced_galley))
                 });
                 let paint_galley: Arc<egui::Galley> = match &preedit_layout {
@@ -1645,18 +1645,17 @@ impl EditorPane {
             if let Some(galley) = entry.segments.get(&seg_idx) {
                 let col_in_seg = galley
                     .cursor_from_pos(vec2(local_x, row_height * 0.5))
-                    .ccursor
                     .index;
                 let vis = seg_start_vis + col_in_seg;
                 entry.tab_map.as_ref().map_or(vis, |m| m.vis_to_raw(vis))
             } else {
-                let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M')).max(4.0);
+                let char_w = ui.fonts_mut(|f| f.glyph_width(font_id, 'M')).max(4.0);
                 let est = (local_x / char_w).round() as usize;
                 let vis = seg_start_vis + wrap_width.map_or(est, |w| est.min(w));
                 entry.tab_map.as_ref().map_or(vis, |m| m.vis_to_raw(vis))
             }
         } else {
-            let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M')).max(4.0);
+            let char_w = ui.fonts_mut(|f| f.glyph_width(font_id, 'M')).max(4.0);
             let est = (local_x / char_w).round() as usize;
             let vis = seg_start_vis + wrap_width.map_or(est, |w| est.min(w));
             line_vis_to_raw_col(&self.buf, line, vis, self.wrap_layout.tab_width)

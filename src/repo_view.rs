@@ -535,7 +535,7 @@ impl RepoTopTab {
         }
 
         let popup_open =
-            ui.ctx().memory(|m| m.any_popup_open()) || self.is_context_menu_open();
+            egui::Popup::is_any_open(ui.ctx()) || self.is_context_menu_open();
         let focus_filter =
             shortcuts_enabled && !popup_open && crate::find_shortcut_pressed(ui);
         let toolbar = self.show_toolbar(ui, palette, focus_filter);

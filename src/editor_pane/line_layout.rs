@@ -65,8 +65,7 @@ impl CachedLine {
 }
 
 pub(super) fn seg_col_to_x(galley: &Galley, col_in_seg: usize) -> f32 {
-    let cursor = galley.from_ccursor(CCursor::new(col_in_seg));
-    galley.pos_from_cursor(&cursor).min.x
+    galley.pos_from_cursor(CCursor::new(col_in_seg)).min.x
 }
 
 pub(super) fn expand_tabs(
@@ -372,7 +371,7 @@ pub(super) fn slice_char_segments(text: &str, width: usize, seg_range: Range<usi
     for (char_idx, (byte_idx, _)) in text.char_indices().enumerate() {
         if char_idx == first_char && cur_start_byte.is_none() {
             cur_start_byte = Some(byte_idx);
-        } else if char_idx > first_char && (char_idx - first_char) % width == 0 {
+        } else if char_idx > first_char && (char_idx - first_char).is_multiple_of(width) {
             if let Some(sb) = cur_start_byte {
                 out.push((cur_seg, sb..byte_idx));
                 cur_seg += 1;

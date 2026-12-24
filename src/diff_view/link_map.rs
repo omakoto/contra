@@ -322,9 +322,9 @@ pub(super) fn paint_move_jump_button(
     let bg = if resp.hovered() {
         accent
     } else if palette.dark {
-        Color32::from_rgba_unmultiplied(40, 44, 52, 220)
+        crate::theme::translucent(40, 44, 52, 220)
     } else {
-        Color32::from_rgba_unmultiplied(250, 250, 252, 230)
+        crate::theme::translucent(250, 250, 252, 230)
     };
     let fg = if resp.hovered() { Color32::WHITE } else { accent };
     let painter = ui.painter_at(map_rect);
@@ -572,9 +572,9 @@ fn mini_action_button(
     let bg = if resp.hovered() {
         palette.status_modified
     } else if palette.dark {
-        Color32::from_rgba_unmultiplied(40, 44, 52, 220)
+        crate::theme::translucent(40, 44, 52, 220)
     } else {
-        Color32::from_rgba_unmultiplied(250, 250, 252, 230)
+        crate::theme::translucent(250, 250, 252, 230)
     };
     let fg = if resp.hovered() {
         Color32::WHITE

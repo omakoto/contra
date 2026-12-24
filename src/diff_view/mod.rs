@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, vec2, Align, Button, Color32, ComboBox, CursorIcon, FontId, Id, Key, Layout, Pos2, Rect,
+    self, vec2, Align, Button, ComboBox, CursorIcon, FontId, Id, Key, Layout, Pos2, Rect,
     RichText, Sense, Stroke, TextEdit, Ui, Window,
 };
 
@@ -1510,7 +1510,7 @@ impl FileDiffTab {
     ) {
         if !ui.is_enabled()
             || popup_was_open
-            || ui.ctx().memory(|m| m.any_popup_open())
+            || egui::Popup::is_any_open(ui.ctx())
             || self.has_active_ime_preedit()
             || crate::editor_pane::ctx_has_ime_activity(ui.ctx())
         {
@@ -2146,7 +2146,7 @@ impl FileDiffTab {
         // Snapshot popup/context-menu state before toolbar/header ComboBoxes run so dismissing
         // a popup or context menu with Escape or selection never leaks into tab shortcuts or editors.
         let popup_was_open =
-            ui.ctx().memory(|m| m.any_popup_open()) || self.editor_context_menu_open;
+            egui::Popup::is_any_open(ui.ctx()) || self.editor_context_menu_open;
         self.poll_background();
         // Disable interaction and shortcuts on the same frame `poll_background` opens a modal
         // (e.g. `FetchLfs`) so a simultaneous keypress or toolbar click cannot race with it.
@@ -2165,7 +2165,7 @@ impl FileDiffTab {
             && !popup_was_open
             && !self.has_active_ime_preedit()
             && !crate::editor_pane::ctx_has_ime_activity(ui.ctx())
-            && !ui.ctx().memory(|m| m.any_popup_open());
+            && !egui::Popup::is_any_open(ui.ctx());
         if self.goto_open {
             self.show_goto_line_bar(ui, palette, bar_shortcuts);
         } else {
@@ -2349,7 +2349,7 @@ impl FileDiffTab {
             ui.ctx().request_repaint();
         }
         let editor_keyboard_enabled =
-            shortcuts_enabled && !popup_was_open && !ui.ctx().memory(|m| m.any_popup_open());
+            shortcuts_enabled && !popup_was_open && !egui::Popup::is_any_open(ui.ctx());
         let menu_state = EditorContextMenuState {
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
@@ -2497,7 +2497,7 @@ impl FileDiffTab {
     }
 
     fn pane_text_metrics(&self, ui: &Ui, font_id: &FontId, show_line_numbers: bool) -> PaneTextMetrics {
-        let char_w = ui.fonts(|f| f.glyph_width(font_id, 'M').max(4.0));
+        let char_w = ui.fonts_mut(|f| f.glyph_width(font_id, 'M').max(4.0));
         let scrollbar_reserve = if ui.spacing().scroll.floating {
             0.0
         } else {
@@ -2741,7 +2741,7 @@ impl FileDiffTab {
                         .on_disabled_hover_text("No file on disk to open externally");
                     if resp.clicked() {
                         open_external = Some(Some(idx));
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 ui.separator();
@@ -2751,7 +2751,7 @@ impl FileDiffTab {
                     .clicked()
                 {
                     open_external = Some(None);
-                    ui.close_menu();
+                    ui.close();
                 }
             })
             .response
@@ -3691,9 +3691,9 @@ impl FileDiffTab {
             thumb_rect,
             1.0,
             if palette.dark {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+                crate::theme::translucent(255, 255, 255, 42)
             } else {
-                Color32::from_rgba_unmultiplied(0, 0, 0, 36)
+                crate::theme::translucent(0, 0, 0, 36)
             },
         );
 

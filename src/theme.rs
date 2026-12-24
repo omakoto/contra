@@ -214,9 +214,9 @@ impl Palette {
             gutter_text: Color32::from_rgb(112, 122, 138),
             gutter_border: Color32::from_rgb(52, 58, 68),
             link_map_bg: Color32::from_rgb(22, 24, 29),
-            active_line_tint: Color32::from_rgba_unmultiplied(255, 255, 255, 11),
-            selection_bg: Color32::from_rgba_unmultiplied(82, 139, 255, 92),
-            search_match_bg: Color32::from_rgba_unmultiplied(240, 192, 64, 96),
+            active_line_tint: translucent(255, 255, 255, 11),
+            selection_bg: translucent(82, 139, 255, 92),
+            search_match_bg: translucent(240, 192, 64, 96),
             cursor: Color32::from_rgb(235, 240, 248),
             status_same: Color32::from_rgb(138, 148, 162),
             status_modified: Color32::from_rgb(116, 178, 255),
@@ -245,9 +245,9 @@ impl Palette {
             gutter_text: Color32::from_rgb(122, 130, 142),
             gutter_border: Color32::from_rgb(210, 214, 222),
             link_map_bg: Color32::from_rgb(237, 239, 243),
-            active_line_tint: Color32::from_rgba_unmultiplied(0, 0, 0, 10),
-            selection_bg: Color32::from_rgba_unmultiplied(64, 132, 244, 72),
-            search_match_bg: Color32::from_rgba_unmultiplied(245, 196, 48, 128),
+            active_line_tint: translucent(0, 0, 0, 10),
+            selection_bg: translucent(64, 132, 244, 72),
+            search_match_bg: translucent(245, 196, 48, 128),
             cursor: Color32::from_rgb(24, 28, 34),
             status_same: Color32::from_rgb(106, 114, 126),
             status_modified: Color32::from_rgb(26, 98, 196),
@@ -291,8 +291,8 @@ impl Palette {
             gutter_text: Color32::from_rgb(126, 148, 154),
             gutter_border: Color32::from_rgb(36, 86, 98),
             link_map_bg: Color32::from_rgb(4, 48, 60),
-            selection_bg: Color32::from_rgba_unmultiplied(38, 139, 210, 88),
-            search_match_bg: Color32::from_rgba_unmultiplied(181, 137, 0, 96),
+            selection_bg: translucent(38, 139, 210, 88),
+            search_match_bg: translucent(181, 137, 0, 96),
             cursor: Color32::from_rgb(212, 224, 224),
             status_same: Color32::from_rgb(138, 158, 164),
             status_modified: Color32::from_rgb(92, 174, 232),
@@ -319,8 +319,8 @@ impl Palette {
             gutter_text: Color32::from_rgb(90, 106, 112),
             gutter_border: Color32::from_rgb(194, 185, 164),
             link_map_bg: Color32::from_rgb(230, 223, 202),
-            selection_bg: Color32::from_rgba_unmultiplied(38, 139, 210, 68),
-            search_match_bg: Color32::from_rgba_unmultiplied(181, 137, 0, 88),
+            selection_bg: translucent(38, 139, 210, 68),
+            search_match_bg: translucent(181, 137, 0, 88),
             cursor: Color32::from_rgb(40, 52, 56),
             status_same: Color32::from_rgb(86, 102, 108),
             status_modified: Color32::from_rgb(18, 96, 162),
@@ -387,8 +387,8 @@ impl Palette {
             gutter_text: Color32::from_rgb(156, 166, 180),
             gutter_border: Color32::from_rgb(92, 102, 118),
             link_map_bg: Color32::from_rgb(8, 10, 13),
-            active_line_tint: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-            selection_bg: Color32::from_rgba_unmultiplied(96, 165, 255, 128),
+            active_line_tint: translucent(255, 255, 255, 18),
+            selection_bg: translucent(96, 165, 255, 128),
             cursor: Color32::WHITE,
             chunk_insert: (56, 217, 102),
             chunk_delete: (244, 88, 88),
@@ -412,7 +412,7 @@ impl Palette {
     fn tint(&self, kind: ChunkVisual, alpha: u8) -> Color32 {
         let (r, g, b) = self.base_rgb(kind);
         if self.dark {
-            Color32::from_rgba_unmultiplied(r, g, b, alpha)
+            translucent(r, g, b, alpha)
         } else {
             // Premultiply in gamma space on light surfaces so egui_glow's sRGB
             // `ONE, ONE_MINUS_SRC_ALPHA` blend composites cleanly as
@@ -467,6 +467,18 @@ impl Palette {
     }
 }
 
+/// Builds a semi-transparent color, applying `a` in linear light.
+///
+/// `Color32::from_rgba_unmultiplied` applies alpha to the gamma-encoded channels, which
+/// makes low-alpha tints much fainter on dark surfaces. Contra's palettes and tint alphas
+/// are tuned for linear light, so all translucent palette colors go through here.
+pub fn translucent(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    use egui::ecolor::{gamma_u8_from_linear_f32, linear_f32_from_gamma_u8, linear_f32_from_linear_u8};
+    let alpha = linear_f32_from_linear_u8(a);
+    let [r, g, b] = [r, g, b].map(|c| gamma_u8_from_linear_f32(linear_f32_from_gamma_u8(c) * alpha));
+    Color32::from_rgba_premultiplied(r, g, b, a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,6 +492,24 @@ mod tests {
 
     fn channel_l1_distance(a: (u8, u8, u8), b: (u8, u8, u8)) -> u32 {
         a.0.abs_diff(b.0) as u32 + a.1.abs_diff(b.1) as u32 + a.2.abs_diff(b.2) as u32
+    }
+
+    #[test]
+    fn dark_theme_diff_tints_and_selection_stay_visible() {
+        let p = Palette::for_theme(ThemeId::Dark);
+        let bg = (p.editor_bg.r(), p.editor_bg.g(), p.editor_bg.b());
+        let distance = |fg| channel_l1_distance(bg, composite_over(p.editor_bg, fg));
+        for kind in [
+            ChunkVisual::Insert,
+            ChunkVisual::Delete,
+            ChunkVisual::Replace,
+            ChunkVisual::Moved,
+        ] {
+            assert!(distance(p.line_bg(kind, false)) >= 60, "{kind:?} is too faint");
+        }
+        assert!(distance(p.selection_bg) >= 180, "selection is too faint");
+        assert_eq!(translucent(10, 20, 30, 255), Color32::from_rgb(10, 20, 30));
+        assert_eq!(translucent(10, 20, 30, 0), Color32::TRANSPARENT);
     }
 
     #[test]

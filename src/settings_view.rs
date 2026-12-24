@@ -697,8 +697,8 @@ impl SettingsDialog {
             return;
         }
         // Close any foreign (background) popup when tabbing within Settings.
-        if ctx.memory(|m| m.any_popup_open()) {
-            ctx.memory_mut(|m| m.close_popup());
+        if egui::Popup::is_any_open(ctx) {
+            egui::Popup::close_all(ctx);
         }
 
         let first_id = Id::new(SETTINGS_ACTIVE_TAB_ID);
@@ -756,10 +756,8 @@ impl SettingsDialog {
         let prev_focused = ctx.memory(|m| m.focused());
         cleanup_widget_focus_target(ctx, active_tab_id);
         self.record_leaving_focus(prev_focused);
-        ctx.memory_mut(|m| {
-            m.close_popup();
-            m.request_focus(active_tab_id);
-        });
+        egui::Popup::close_all(ctx);
+        ctx.memory_mut(|m| m.request_focus(active_tab_id));
         self.just_focused_id = Some(active_tab_id);
         self.pending_focus = Some(PendingFocus::ActiveTab);
         ctx.request_repaint();
@@ -794,7 +792,7 @@ impl SettingsDialog {
         self.non_settings_widget_focused_before_pass =
             focused.is_some_and(|id| !self.focus_order.contains(&id));
 
-        let settings_combo_open = ctx.memory(|m| m.any_popup_open())
+        let settings_combo_open = egui::Popup::is_any_open(ctx)
             && ctx.data(|d| {
                 d.get_temp::<KeyboardComboState>(Id::new(SETTINGS_COMBO_STATE_ID))
                     .is_some_and(|kb| kb.owner_combo_id.is_some())
@@ -942,15 +940,15 @@ impl SettingsDialog {
             self.step_tab(ctx, standalone_ctrl_tab);
         }
 
-        let popup_was_open = ctx.memory(|m| m.any_popup_open());
+        let popup_was_open = egui::Popup::is_any_open(ctx);
         let body_pt = ctx
             .style()
             .text_styles
             .get(&TextStyle::Body)
             .map_or(DEFAULT_UI_FONT_SIZE, |f| f.size);
         let chrome_h = body_pt * 6.0 + 96.0;
-        let max_body_h = (ctx.screen_rect().height() - chrome_h).max(160.0);
-        let max_win_w = (ctx.screen_rect().width() - 40.0).max(360.0);
+        let max_body_h = (ctx.content_rect().height() - chrome_h).max(160.0);
+        let max_win_w = (ctx.content_rect().width() - 40.0).max(360.0);
         let mut keep_open = true;
         let mut interaction = SectionInteraction::default();
         let mut focus_tracker = FocusTracker::new(
@@ -978,7 +976,7 @@ impl SettingsDialog {
                     &mut focus_tracker,
                 ) {
                     clear_combo_kb_state(ctx);
-                    ctx.memory_mut(|m| m.close_popup());
+                    egui::Popup::close_all(ctx);
                 }
                 ui.separator();
                 ui.add_space(4.0);
@@ -1140,7 +1138,7 @@ impl SettingsDialog {
             self.pending_focus = Some(next_pf);
             ctx.request_repaint();
         }
-        let popup_is_open = ctx.memory(|m| m.any_popup_open());
+        let popup_is_open = egui::Popup::is_any_open(ctx);
         let requested_focus_id = focus_tracker.just_focused;
         self.focus_order = focus_tracker.focus_order;
         let mut current_focused = ctx.memory(|m| m.focused());
@@ -1204,8 +1202,8 @@ impl SettingsDialog {
                 if let Some(id) = m.focused() {
                     m.surrender_focus(id);
                 }
-                m.close_popup();
             });
+            egui::Popup::close_all(ctx);
             self.close();
             return SettingsDialogStatus::default();
         }
@@ -1857,7 +1855,7 @@ fn show_custom_filetype_mappings_table(
     let body_font = TextStyle::Body.resolve(ui.style());
     let header_h = ui.text_style_height(&TextStyle::Body).max(18.0);
     let active_label_w = ui
-        .fonts(|f| {
+        .fonts_mut(|f| {
             f.layout_no_wrap("Active".to_owned(), body_font, ui.visuals().text_color())
                 .size()
                 .x
@@ -3228,7 +3226,7 @@ fn show_font_listbox(
     if listbox_has_focus_before {
         group_frame = group_frame.stroke(Stroke::new(1.5_f32, palette.status_modified));
     }
-    let any_popup_open = ui.ctx().memory(|m| m.any_popup_open());
+    let any_popup_open = egui::Popup::is_any_open(ui.ctx());
     let mut clicked_idx = None;
     let group_resp = group_frame
         .show(ui, |ui| {
@@ -3425,7 +3423,7 @@ fn show_theme_swatch_grid(
         }
     }
 
-    let any_popup_open = ui.ctx().memory(|m| m.any_popup_open());
+    let any_popup_open = egui::Popup::is_any_open(ui.ctx());
     let grid_resp = ui
         .horizontal_wrapped(|ui| {
             for (idx, &id) in ThemeId::ALL.iter().enumerate() {
@@ -3722,7 +3720,7 @@ fn show_settings_tab_strip(
         }
     }
 
-    let any_popup_open = ui.ctx().memory(|m| m.any_popup_open());
+    let any_popup_open = egui::Popup::is_any_open(ui.ctx());
     let mut clicked_tab = None;
     ui.horizontal_wrapped(|ui| {
         let padding = ui.spacing().button_padding;
@@ -3872,7 +3870,7 @@ fn show_filter_query_bar(
         let clear_w = if show_clear {
             let font_id = TextStyle::Button.resolve(ui.style());
             let text_w = ui
-                .fonts(|f| {
+                .fonts_mut(|f| {
                     f.layout_no_wrap("Clear".to_owned(), font_id, ui.visuals().text_color())
                         .size()
                         .x
@@ -3942,12 +3940,10 @@ fn handle_open_combo_keyboard(
     let count = items.len();
     if ui.input_mut(crate::escape_shortcut_pressed) {
         let restore_id = kb.button_id;
-        ctx.memory_mut(|m| {
-            m.close_popup();
-            if let Some(bid) = restore_id {
-                m.request_focus(bid);
-            }
-        });
+        egui::Popup::close_all(ctx);
+        if let Some(bid) = restore_id {
+            ctx.memory_mut(|m| m.request_focus(bid));
+        }
         clear_combo_kb_state(ctx);
         ctx.request_repaint();
         return (None, true);
@@ -3962,12 +3958,10 @@ fn handle_open_combo_keyboard(
     if ui.input_mut(|i| crate::consume_exact_binding(i, ACTIVATE).is_some()) {
         let chosen = kb.highlighted.filter(|&idx| idx < count);
         let restore_id = kb.button_id;
-        ctx.memory_mut(|m| {
-            m.close_popup();
-            if let Some(bid) = restore_id {
-                m.request_focus(bid);
-            }
-        });
+        egui::Popup::close_all(ctx);
+        if let Some(bid) = restore_id {
+            ctx.memory_mut(|m| m.request_focus(bid));
+        }
         clear_combo_kb_state(ctx);
         ctx.request_repaint();
         return (chosen, true);
@@ -4134,7 +4128,7 @@ fn show_keyboard_combo_box(
         d.get_temp::<KeyboardComboState>(kb_state_id)
             .unwrap_or_default()
     });
-    let any_popup_open = ctx.memory(|m| m.any_popup_open());
+    let any_popup_open = egui::Popup::is_any_open(&ctx);
     if !any_popup_open && kb.owner_combo_id == Some(combo_id) {
         kb = KeyboardComboState::default();
         ctx.data_mut(|d| d.remove::<KeyboardComboState>(kb_state_id));
@@ -4180,7 +4174,7 @@ fn show_keyboard_combo_box(
     // Check whether the popup is still open after `combo.show_ui`: clicking an
     // item or clicking outside closes it during `show_ui`, so we must not leave
     // `COMBO_POPUP_LOCK_FILTER` installed on a closed ComboBox button.
-    let popup_still_open = popup_rendered && ctx.memory(|m| m.any_popup_open());
+    let popup_still_open = popup_rendered && egui::Popup::is_any_open(&ctx);
     if popup_still_open {
         kb.owner_combo_id = Some(combo_id);
         kb.button_id = Some(resp.id);
@@ -4241,13 +4235,13 @@ fn show_editor_preview(
             let width = ui.available_width();
             let row_h = editor_row_height(ui, &font_id);
             let gutter_w = if show_line_numbers {
-                (ui.fonts(|f| f.glyph_width(&font_id, '5')) + 14.0).ceil()
+                (ui.fonts_mut(|f| f.glyph_width(&font_id, '5')) + 14.0).ceil()
             } else {
                 0.0
             };
             let effective_wrap = if wrap_lines {
                 if wrap_to_window {
-                    let char_w = ui.fonts(|f| f.glyph_width(&font_id, 'M').max(4.0));
+                    let char_w = ui.fonts_mut(|f| f.glyph_width(&font_id, 'M').max(4.0));
                     Some(((width - gutter_w - 12.0) / char_w).floor().max(1.0) as usize)
                 } else {
                     Some(wrap_width)
@@ -5034,7 +5028,7 @@ mod tests {
             &font_catalog,
             vec![key_evt(Key::Space, Modifiers::NONE)],
         );
-        assert!(ctx.memory(|m| m.any_popup_open()));
+        assert!(egui::Popup::is_any_open(&ctx));
         run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
         run_dialog(
             &ctx,
@@ -5053,7 +5047,7 @@ mod tests {
             vec![key_evt(Key::Enter, Modifiers::NONE)],
         );
         assert_eq!(settings.theme, *ThemeId::ALL.last().unwrap());
-        assert!(!ctx.memory(|m| m.any_popup_open()));
+        assert!(!egui::Popup::is_any_open(&ctx));
         assert_eq!(ctx.memory(|m| m.focused()), Some(theme_combo_id));
 
         // Re-open with Enter, navigate, and press Escape: theme stays unchanged, popup closes,
@@ -5067,7 +5061,7 @@ mod tests {
             &font_catalog,
             vec![key_evt(Key::Enter, Modifiers::NONE)],
         );
-        assert!(ctx.memory(|m| m.any_popup_open()));
+        assert!(egui::Popup::is_any_open(&ctx));
         run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
         run_dialog(
             &ctx,
@@ -5086,7 +5080,7 @@ mod tests {
             vec![key_evt(Key::Escape, Modifiers::NONE)],
         );
         assert!(dialog.open);
-        assert!(!ctx.memory(|m| m.any_popup_open()));
+        assert!(!egui::Popup::is_any_open(&ctx));
         assert_eq!(settings.theme, before_cancel);
         assert_eq!(ctx.memory(|m| m.focused()), Some(theme_combo_id));
 
@@ -5119,7 +5113,7 @@ mod tests {
             &font_catalog,
             vec![key_evt(Key::Space, Modifiers::NONE)],
         );
-        assert!(ctx.memory(|m| m.any_popup_open()));
+        assert!(egui::Popup::is_any_open(&ctx));
         run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
         run_dialog(
             &ctx,
@@ -5138,7 +5132,7 @@ mod tests {
             vec![key_evt(Key::Enter, Modifiers::NONE)],
         );
         assert_eq!(settings.filetype_mappings[0].syntax, "Rust");
-        assert!(!ctx.memory(|m| m.any_popup_open()));
+        assert!(!egui::Popup::is_any_open(&ctx));
     }
 
     #[test]
@@ -5533,7 +5527,7 @@ mod tests {
             &font_catalog,
             vec![key_evt(Key::Space, Modifiers::NONE)],
         );
-        assert!(ctx.memory(|m| m.any_popup_open()));
+        assert!(egui::Popup::is_any_open(&ctx));
         run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
         // Click outside the popup to dismiss it with the pointer.
         let outside = egui::pos2(780.0, 600.0);
@@ -5559,7 +5553,7 @@ mod tests {
                 },
             ],
         );
-        assert!(!ctx.memory(|m| m.any_popup_open()));
+        assert!(!egui::Popup::is_any_open(&ctx));
         run_dialog(
             &ctx,
             &mut dialog,
