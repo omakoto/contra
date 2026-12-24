@@ -5485,3 +5485,21 @@ fn overflowing_horizontal_tabs_stay_draggable_and_clickable_below_their_middle()
     h.release(to);
     assert_eq!(h.ids()[..3], [ids[0], ids[2], ids[1]]);
 }
+
+#[test]
+fn settings_checkbox_switches_the_tab_bar_orientation() {
+    let mut h = TabBarHarness::new(2, TabBarPosition::Top);
+    let ids = h.ids();
+    h.app.settings_dialog.open();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    for expected in [TabBarPosition::Left, TabBarPosition::Top] {
+        let out = h.frame(vec![]);
+        let checkbox = find_label_center(&out.shapes, "Show tabs vertically")
+            .expect("the UI settings should offer vertical tabs");
+        h.click(checkbox);
+        assert_eq!(h.app.settings.tab_bar_position, expected);
+        let stacked = h.tab_rect(ids[0]).bottom() <= h.tab_rect(ids[1]).top();
+        assert_eq!(stacked, expected == TabBarPosition::Left);
+    }
+}

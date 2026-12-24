@@ -54,13 +54,8 @@ pub enum TabBarPosition {
 }
 
 impl TabBarPosition {
-    pub const ALL: &'static [Self] = &[Self::Top, Self::Left];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Top => "Horizontal (top)",
-            Self::Left => "Vertical (left)",
-        }
+    pub fn is_vertical(self) -> bool {
+        self == Self::Left
     }
 }
 

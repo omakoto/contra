@@ -101,10 +101,6 @@ fn auto_scroll_speed(view: Rangef, pos: f32) -> f32 {
 }
 
 impl TabBarPosition {
-    fn is_vertical(self) -> bool {
-        self == Self::Left
-    }
-
     /// Projects `rect` onto the axis along which tabs are laid out.
     fn main_span(self, rect: Rect) -> Rangef {
         if self.is_vertical() {

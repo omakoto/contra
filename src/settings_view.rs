@@ -1007,7 +1007,7 @@ impl SettingsDialog {
                             &mut focus_tracker,
                         );
                         ui.add_space(8.0);
-                        show_tab_bar_position_picker(
+                        show_vertical_tabs_checkbox(
                             ui,
                             &mut settings.tab_bar_position,
                             &mut focus_tracker,
@@ -3541,18 +3541,21 @@ fn show_diff_color_strength_picker(
     });
 }
 
-fn show_tab_bar_position_picker(
+fn show_vertical_tabs_checkbox(
     ui: &mut Ui,
-    selected: &mut TabBarPosition,
+    position: &mut TabBarPosition,
     focus_tracker: &mut FocusTracker,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Tab bar").strong());
-        for &position in TabBarPosition::ALL {
-            let resp = ui.selectable_value(selected, position, position.label());
-            focus_tracker.track(&resp);
-        }
-    });
+    let mut vertical = position.is_vertical();
+    let resp = ui.checkbox(&mut vertical, "Show tabs vertically");
+    if resp.changed() {
+        *position = if vertical {
+            TabBarPosition::Left
+        } else {
+            TabBarPosition::Top
+        };
+    }
+    focus_tracker.track(&resp);
 }
 
 fn show_font_size_row(
