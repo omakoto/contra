@@ -65,6 +65,7 @@ pub struct Settings {
     pub trim_blank_lines: bool,
     pub text_filters: Vec<TextFilterRule>,
     pub filetype_mappings: Vec<FiletypeMappingRule>,
+    pub check_for_updates: bool,
     pub window_size: [f32; 2],
     pub ui_zoom: f32,
     pub git_log_preview_height: f32,
@@ -100,6 +101,7 @@ impl Default for Settings {
             trim_blank_lines: false,
             text_filters: default_text_filters(),
             filetype_mappings: Vec::new(),
+            check_for_updates: true,
             window_size: DEFAULT_WINDOW_SIZE,
             ui_zoom: DEFAULT_UI_ZOOM,
             git_log_preview_height: DEFAULT_GIT_LOG_PREVIEW_HEIGHT,
@@ -464,6 +466,7 @@ impl Settings {
             trim_blank_lines,
             text_filters,
             filetype_mappings,
+            check_for_updates,
             window_size,
             ui_zoom,
             git_log_preview_height,
@@ -541,6 +544,9 @@ impl Settings {
         }
         if *filetype_mappings != before.filetype_mappings {
             self.filetype_mappings = filetype_mappings.clone();
+        }
+        if *check_for_updates != before.check_for_updates {
+            self.check_for_updates = *check_for_updates;
         }
         if window_size[0].to_bits() != before.window_size[0].to_bits()
             || window_size[1].to_bits() != before.window_size[1].to_bits()
@@ -697,6 +703,7 @@ mod tests {
                 pattern: "*.bp BUILD".into(),
                 syntax: "Python".into(),
             }],
+            check_for_updates: false,
             window_size: [1600.0, 950.0],
             ui_zoom: 1.3,
             git_log_preview_height: 320.0,
@@ -765,6 +772,7 @@ mod tests {
         assert_eq!(loaded.file_filters, default_file_filters());
         assert_eq!(loaded.text_filters, default_text_filters());
         assert!(loaded.filetype_mappings.is_empty());
+        assert!(loaded.check_for_updates);
         assert_eq!(loaded.window_size, [DEFAULT_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]]);
         assert_eq!(loaded.ui_zoom, MAX_UI_ZOOM);
         assert_eq!(loaded.file_diff.move_detection, MoveDetectionMode::Fuzzy);

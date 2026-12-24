@@ -18,6 +18,7 @@ use crate::normalize_path;
 use crate::repo_top::find_android_repo_top;
 #[cfg(test)]
 use crate::repo_top::RepoScanHandle;
+use crate::self_update::{start_startup_update_check, StartupUpdateCheck};
 use crate::settings::Settings;
 
 use super::BASE_WINDOW_TITLE;
@@ -60,6 +61,7 @@ pub struct StartupPrefetch {
     pub(super) notifier: crate::RepaintNotifier,
     pub(crate) dpi: crate::dpi::PrefetchedScale,
     pub(super) fonts: Option<Receiver<StartupFontEvent>>,
+    pub(super) update_check: StartupUpdateCheck,
     pub(super) work: PrefetchedTargetWork,
 }
 
@@ -99,6 +101,7 @@ impl StartupPrefetch {
             notifier: crate::RepaintNotifier::new(),
             dpi: crate::dpi::PrefetchedScale::default(),
             fonts: None,
+            update_check: StartupUpdateCheck::Disabled,
             work: PrefetchedTargetWork::None,
         }
     }
@@ -114,6 +117,8 @@ impl StartupPrefetch {
                 settings.ui_font_family.clone(),
             ],
         );
+        let update_check =
+            start_startup_update_check(settings.check_for_updates, notifier.clone());
         let work = match target {
             LaunchTarget::Empty => PrefetchedTargetWork::None,
             LaunchTarget::Files {
@@ -203,6 +208,7 @@ impl StartupPrefetch {
             notifier,
             dpi,
             fonts,
+            update_check,
             work,
         }
     }

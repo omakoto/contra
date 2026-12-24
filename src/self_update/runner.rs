@@ -1,0 +1,298 @@
+use std::io::{self, Read};
+use std::process::Stdio;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::git_vcs::{
+    configure_isolated_process_group, LfsCancelToken, SUBPROCESS_STDERR_DRAIN_WAIT,
+};
+use crate::RepaintNotifier;
+
+use super::{build_cargo_command, format_cargo_spawn_error};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+pub const MAX_LOG_LINES: usize = 500;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InAppUpdateEvent {
+    OutputLine(String),
+    Finished(InAppUpdateResult),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InAppUpdateResult {
+    Succeeded,
+    Cancelled,
+    Failed(String),
+}
+
+pub struct InAppUpdateHandle {
+    rx: Receiver<InAppUpdateEvent>,
+    cancel: Arc<LfsCancelToken>,
+}
+
+impl InAppUpdateHandle {
+    pub fn try_recv(&self) -> Result<InAppUpdateEvent, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel_graceful();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dummy_pending() -> (Self, Sender<InAppUpdateEvent>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self {
+                rx,
+                cancel: Arc::new(LfsCancelToken::new()),
+            },
+            tx,
+        )
+    }
+}
+
+impl Drop for InAppUpdateHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Strips ANSI CSI (`ESC [ ...`) and OSC (`ESC ] ... BEL/ST`) escape sequences
+/// so subprocess output renders cleanly in the plain monospace log viewer.
+pub(crate) fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && matches!(chars.peek(), Some('\\')) {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn send_clean_line(raw: &str, tx: &Sender<InAppUpdateEvent>, notifier: &RepaintNotifier) {
+    let cleaned = strip_ansi_escapes(raw);
+    let trimmed = cleaned.trim_end();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = tx.send(InAppUpdateEvent::OutputLine(trimmed.to_owned()));
+    notifier.request_repaint();
+}
+
+fn spawn_line_streamer<R: Read + Send + 'static>(
+    mut reader: R,
+    tx: Sender<InAppUpdateEvent>,
+    notifier: RepaintNotifier,
+) -> Receiver<()> {
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut pending = Vec::<u8>::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for &byte in &chunk[..n] {
+                        if byte == b'\n' || byte == b'\r' {
+                            if !pending.is_empty() {
+                                let line = String::from_utf8_lossy(&pending);
+                                send_clean_line(&line, &tx, &notifier);
+                                pending.clear();
+                            }
+                        } else if pending.len() < 4096 {
+                            pending.push(byte);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if !pending.is_empty() {
+            let line = String::from_utf8_lossy(&pending);
+            send_clean_line(&line, &tx, &notifier);
+        }
+        let _ = done_tx.send(());
+    });
+    done_rx
+}
+
+/// Spawns `cargo install --git <REPO_URL> --locked` in a background thread,
+/// streaming stdout/stderr lines incrementally and isolating the process group
+/// so cancelling kills `cargo` and any child `rustc`/`git` workers cleanly.
+pub fn spawn_in_app_update(notifier: RepaintNotifier) -> InAppUpdateHandle {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(LfsCancelToken::new());
+    let worker_cancel = Arc::clone(&cancel);
+
+    thread::spawn(move || {
+        let result = run_in_app_update_worker(&tx, &notifier, &worker_cancel);
+        let _ = tx.send(InAppUpdateEvent::Finished(result));
+        notifier.request_repaint();
+    });
+
+    InAppUpdateHandle { rx, cancel }
+}
+
+fn run_in_app_update_worker(
+    tx: &Sender<InAppUpdateEvent>,
+    notifier: &RepaintNotifier,
+    cancel: &LfsCancelToken,
+) -> InAppUpdateResult {
+    if cancel.is_cancelled() {
+        return InAppUpdateResult::Cancelled;
+    }
+
+    #[cfg(windows)]
+    let renamed = super::prepare_windows_exe_backup();
+
+    let mut cmd = build_cargo_command();
+    crate::clear_inherited_gl_fallback(&mut cmd);
+    cmd.env("CARGO_TERM_COLOR", "never")
+        .env("CARGO_TERM_PROGRESS_WHEN", "never")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_isolated_process_group(&mut cmd);
+
+    let spawn_res = cmd.spawn();
+    let mut child = match spawn_res {
+        Ok(child) => child,
+        Err(err) => {
+            #[cfg(windows)]
+            super::restore_windows_exe_if_missing(renamed);
+            return InAppUpdateResult::Failed(format_cargo_spawn_error(&err));
+        }
+    };
+
+    if !cancel.register_pid_graceful(child.id()) {
+        cancel.terminate_gracefully_and_clear(&mut child, CANCEL_GRACE);
+        #[cfg(windows)]
+        super::restore_windows_exe_if_missing(renamed);
+        return InAppUpdateResult::Cancelled;
+    }
+
+    let stdout_done = child
+        .stdout
+        .take()
+        .map(|out| spawn_line_streamer(out, tx.clone(), notifier.clone()));
+    let stderr_done = child
+        .stderr
+        .take()
+        .map(|err| spawn_line_streamer(err, tx.clone(), notifier.clone()));
+
+    let outcome = loop {
+        if cancel.is_cancelled() {
+            cancel.terminate_gracefully_and_clear(&mut child, CANCEL_GRACE);
+            break InAppUpdateResult::Cancelled;
+        }
+        match cancel.try_wait_and_clear(&mut child) {
+            Ok(Some(status)) => {
+                // Report success first so an install that finished writing the
+                // new binary at the same instant Cancel was clicked is reflected
+                // accurately.
+                if status.success() {
+                    break InAppUpdateResult::Succeeded;
+                }
+                if cancel.is_cancelled() {
+                    break InAppUpdateResult::Cancelled;
+                }
+                let detail = match status.code() {
+                    Some(code) => format!("`cargo install` exited with status code {code}."),
+                    None => "`cargo install` terminated by signal.".into(),
+                };
+                break InAppUpdateResult::Failed(detail);
+            }
+            Ok(None) => thread::sleep(POLL_INTERVAL),
+            Err(err) => {
+                cancel.terminate_gracefully_and_clear(&mut child, CANCEL_GRACE);
+                break InAppUpdateResult::Failed(format!("Failed waiting for `cargo install`: {err}"));
+            }
+        }
+    };
+
+    // Bound pipe draining so an escaped grandchild daemon inheriting stdout/stderr
+    // cannot hold the update worker open indefinitely.
+    let drain_deadline = Instant::now() + SUBPROCESS_STDERR_DRAIN_WAIT;
+    for done_rx in [stdout_done, stderr_done].into_iter().flatten() {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = done_rx.recv_timeout(remaining);
+    }
+
+    #[cfg(windows)]
+    super::restore_windows_exe_if_missing(renamed);
+
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_ansi_escapes_removes_csi_and_osc_sequences() {
+        assert_eq!(
+            strip_ansi_escapes("\x1b[1;32m   Compiling\x1b[0m contra v0.9.0"),
+            "   Compiling contra v0.9.0"
+        );
+        assert_eq!(
+            strip_ansi_escapes("\x1b]8;;https://example.com\x07link\x1b]8;;\x07"),
+            "link"
+        );
+        assert_eq!(
+            strip_ansi_escapes("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"),
+            "link"
+        );
+        assert_eq!(strip_ansi_escapes("plain text"), "plain text");
+    }
+
+    #[test]
+    fn line_streamer_splits_cr_and_lf_and_skips_blank_lines() {
+        let (tx, rx) = mpsc::channel();
+        let input = b"line one\r\n\x1b[32mprogress 1\x1b[0m\rprogress 2\n\ntrailing";
+        let done_rx = spawn_line_streamer(&input[..], tx, RepaintNotifier::new());
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let lines: Vec<String> = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                InAppUpdateEvent::OutputLine(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, vec!["line one", "progress 1", "progress 2", "trailing"]);
+    }
+}

@@ -393,7 +393,11 @@ pub fn scroll_row_into_view(
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "contra", version, about = "Visual diff and merge tool")]
+#[command(
+    name = "contra",
+    version = self_update::cli_version(),
+    about = "Visual diff and merge tool"
+)]
 struct Cli {
     /// Custom pane label (repeatable, matched positionally to input paths).
     #[arg(short = 'L', long = "label", value_name = "LABEL", allow_hyphen_values = true)]
@@ -438,6 +442,10 @@ struct Cli {
     /// Update `contra` to the latest version using `cargo install`.
     #[arg(long = "update", exclusive = true)]
     update: bool,
+
+    /// Check whether a newer version of `contra` is available.
+    #[arg(long = "check-update", exclusive = true)]
+    check_update: bool,
 
     /// Zero paths (Git log or Android repo in cwd, else launcher), 1 dir (Git log or Android repo), 1 file (Git diff vs. HEAD), 2 files/folders, or 3 files.
     #[arg(value_name = "PATH")]
@@ -548,8 +556,11 @@ fn parse_git_diff_cli_args(args: &[OsString]) -> Result<ParsedGitDiffCli, String
         if is_file_diff_only_flag(arg) {
             return Err("-L/--label and -o/--output cannot be used with --git-diff.".into());
         }
-        if arg == "--update" {
-            return Err("--update cannot be used with --git-diff.".into());
+        if arg == "--update" || arg == "--check-update" {
+            return Err(format!(
+                "{} cannot be used with --git-diff.",
+                arg.to_string_lossy()
+            ));
         }
         if arg == "--repo"
             || strip_os_prefix(arg, "--repo=").is_some()
@@ -932,6 +943,7 @@ fn build_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
 enum CliOutcome {
     Launch { target: LaunchTarget, wait: bool },
     Update,
+    CheckUpdate,
     Exit(ExitCode),
     Error { code: u8, message: String },
 }
@@ -989,6 +1001,9 @@ fn parse_cli_with_env(
         if cli.update {
             return CliOutcome::Update;
         }
+        if cli.check_update {
+            return CliOutcome::CheckUpdate;
+        }
         if cli.include_untracked
             || cli.all_submodules
             || cli.no_rename_detection
@@ -1038,6 +1053,7 @@ fn main() -> ExitCode {
     let (target, wait) = match parse_cli(&raw_args, is_detached_child) {
         CliOutcome::Launch { target, wait } => (target, wait),
         CliOutcome::Update => return self_update::run_update(),
+        CliOutcome::CheckUpdate => return self_update::run_check_update(),
         CliOutcome::Exit(code) => {
             if let Some(ref notifier) = ready_notifier {
                 notifier.notify_ok();
@@ -1932,6 +1948,59 @@ mod tests {
             pathspec_update.spec.raw_diff_args,
             vec![OsString::from("--"), OsString::from("--update")]
         );
+    }
+
+    #[test]
+    fn cli_check_update_flag_parses_standalone_and_rejects_other_args() {
+        let standalone: Vec<OsString> = ["contra", "--check-update"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(matches!(parse_cli(&standalone, false), CliOutcome::CheckUpdate));
+
+        for info_flag in ["--help", "--version"] {
+            let err = Cli::try_parse_from(["contra", "--check-update", info_flag]).unwrap_err();
+            assert_eq!(err.exit_code(), 0, "expected exit 0 for {info_flag}");
+        }
+
+        for conflicting in [
+            vec!["contra", "--check-update", "a.txt"],
+            vec!["contra", "--check-update", "--wait"],
+            vec!["contra", "--check-update", "--update"],
+            vec!["contra", "--check-update", "--repo"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&conflicting).is_err(),
+                "expected conflict for {conflicting:?}"
+            );
+        }
+
+        let repo = tempfile::tempdir().unwrap();
+        let st = Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        assert!(parse_git_diff_cli_args(&[
+            "contra".into(),
+            "-C".into(),
+            repo.path().as_os_str().to_os_string(),
+            "--git-diff".into(),
+            "--check-update".into(),
+        ])
+        .is_err());
+
+        let ver_err = Cli::try_parse_from(["contra", "--version"]).unwrap_err();
+        assert_eq!(ver_err.exit_code(), 0);
+        let ver_text = ver_err.to_string();
+        assert!(ver_text.contains(env!("CARGO_PKG_VERSION")));
+        if let Some(short) = self_update::build_info().short_commit() {
+            assert!(ver_text.contains(short), "version output missing commit: {ver_text}");
+        }
     }
 
     #[test]

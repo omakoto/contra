@@ -80,8 +80,9 @@ Options:
       --repo-top <DIR>    Android `repo` workspace directory (implies `--repo`)
       --wait              Stay attached to the terminal until the window closes (default detaches after startup)
       --update            Update `contra` to the latest version using `cargo install`
+      --check-update      Check whether a newer version of `contra` is available
   -h, --help              Print help
-  -V, --version           Print version
+  -V, --version           Print version (includes the built Git commit hash)
 ```
 
 By default, `contra` validates CLI arguments, launches the GUI window in a detached session, and returns control to the terminal as soon as window initialization succeeds (display/startup errors are still printed with a non-zero exit code). Pass `--wait` to stay attached to the terminal until the window closes (required by tools such as `git difftool` and `git mergetool` that clean up temporary files or continue once the command exits).
@@ -184,9 +185,10 @@ No external syntax files are required. `syntect` (with pure-Rust `regex-fancy`) 
 
 ## Project Layout
 
+- `build.rs` — Embeds the built Git commit hash and dirty state (supporting both local Git worktrees and `cargo install --git` checkouts).
 - `src/main.rs` — CLI parsing (`clap`), Linux X11/Wayland & WSLg software-GL startup selection, and `eframe` bootstrap.
 - `src/detach.rs` — Terminal detachment (`setsid` + readiness-pipe startup handoff on Unix; detached process creation on Windows) when `--wait` is not specified.
-- `src/self_update.rs` — Self-update (`--update`) via `cargo install --git ... --locked` (`exec` on Unix; rename-and-wait with Ctrl+C restore on Windows).
+- `src/self_update/` — Build commit metadata, self-update (`--update`) via `cargo install --git ... --locked` (`exec` on Unix; rename-and-wait with Ctrl+C restore on Windows), version availability checks (`--check-update` and cached 24h background `git ls-remote` checks), and cancellable streaming in-app updater.
 - `src/dpi.rs` — Wayland GNOME `text-scaling-factor` DPI detection (`gsettings` with `xdg-desktop-portal` fallback) so high-DPI text scaling applies consistently alongside X11's `Xft.dpi`.
 - `src/app/` — Tab management, Settings & theme/font wiring, DPI-aware zoom shortcuts, and close/quit dialogs (`mod.rs`), custom Wayland/WSLg borderless titlebar (`titlebar.rs`), launcher tab (`launcher.rs`), and `LaunchTarget`/pane-spec builders (`launch.rs`).
 - `src/text_buf.rs` — `ropey` wrapper (`cr_lines`), probing/loading, atomic saving, undo/redo history, and wrapping text search.
@@ -237,7 +239,7 @@ Open the **Settings** dialog from the top-right tab bar (organized into 7 tabs):
 - **Text Filters**: 6 whitespace-ignore modes (`Don't ignore whitespace`, `Ignore trailing whitespace`, `Ignore leading whitespace`, `Ignore leading & trailing whitespace`, `Ignore whitespace changes`, `Ignore all whitespace` — also selectable per tab from the diff toolbar), blank-line change trimming ("Trim blank line differences from the start and end of changes"), and configurable regex text filters with Meld-style capture-group replacement (`CVS/SVN keywords`, `C++ comment`, `C comment`, `All whitespace`, `Leading whitespace`, `Trailing whitespace`, `Script comment`).
 - **Supported filetypes**: Searchable list of built-in syntaxes and configurable custom filename/glob-to-syntax mappings (persisted in `settings.json`).
 - **Shortcuts**: Searchable reference list of all keyboard shortcuts (including File Diff, Directory/Git Trees, and Git Commit Log).
-- **About**: Application version/build profile, license, repository link, platform info, settings file path, and core crate credits.
+- **About**: Application version/commit/build profile, automatic & manual update availability checks (`git ls-remote`, cached for 24 hours) with an in-app `Update now` progress runner, license, repository link, platform info, settings file path, and core crate credits.
 
 Preferences are stored automatically at `$XDG_CONFIG_HOME/contra/settings.json` (falling back to `~/.config/contra/settings.json`).
 

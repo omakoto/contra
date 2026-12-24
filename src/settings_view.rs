@@ -14,6 +14,10 @@ use crate::filters::{
 use crate::fonts::{
     tree_arrow_width, tree_font_metrics, FontCatalogState, FontSlot, SystemFont,
 };
+use crate::self_update::{
+    build_info, compare_url, format_short_commit, short_commit, InAppUpdateState, UpdateCheckState,
+    UpdateManager, UPDATE_CLI_COMMAND,
+};
 use crate::settings::{
     settings_path, Settings, DEFAULT_FONT_SIZE, DEFAULT_TAB_WIDTH, DEFAULT_UI_FONT_SIZE,
     DEFAULT_WRAP_WIDTH, MAX_FONT_SIZE, MAX_TAB_WIDTH, MAX_WRAP_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
@@ -629,6 +633,15 @@ impl SettingsDialog {
         self.pending_body_scroll = None;
     }
 
+    pub fn open_about(&mut self) {
+        self.open = true;
+        self.active_tab = SettingsTab::About;
+        self.focus_order.clear();
+        self.pending_focus = None;
+        self.just_focused_id = None;
+        self.pending_body_scroll = None;
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.focus_order.clear();
@@ -783,6 +796,7 @@ impl SettingsDialog {
         settings: &mut Settings,
         palette: &Palette,
         font_catalog: &FontCatalogState,
+        update_manager: &mut UpdateManager,
     ) -> SettingsDialogStatus {
         if !self.open {
             return SettingsDialogStatus::default();
@@ -918,6 +932,8 @@ impl SettingsDialog {
                         show_about_tab_tracked(
                             ui,
                             &self.config_path_label,
+                            &mut settings.check_for_updates,
+                            update_manager,
                             palette,
                             Some(&mut focus_tracker),
                         );
@@ -1993,17 +2009,354 @@ fn show_about_row(
 fn show_about_tab(
     ui: &mut Ui,
     config_path_label: &str,
+    check_for_updates: &mut bool,
+    update_manager: &mut UpdateManager,
     palette: &Palette,
 ) -> Vec<(egui::Rect, egui::Rect, egui::Rect)> {
-    show_about_tab_tracked(ui, config_path_label, palette, None)
+    show_about_tab_tracked(
+        ui,
+        config_path_label,
+        check_for_updates,
+        update_manager,
+        palette,
+        None,
+    )
+}
+
+fn show_about_hyperlink(
+    ui: &mut Ui,
+    label: Option<&str>,
+    url: &str,
+    palette: &Palette,
+    focus_tracker: &mut Option<&mut FocusTracker>,
+) -> egui::Response {
+    let resp = match label {
+        Some(text) => ui.hyperlink_to(text, url),
+        None => ui.hyperlink(url),
+    };
+    if let Some(tracker) = focus_tracker.as_deref_mut() {
+        tracker.track(&resp);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect.expand(2.0),
+            2.0,
+            Stroke::new(1.5_f32, palette.status_modified),
+            StrokeKind::Outside,
+        );
+    }
+    resp
+}
+
+fn show_about_update_check_status(ui: &mut Ui, check_state: &UpdateCheckState, palette: &Palette) {
+    match check_state {
+        UpdateCheckState::Idle => {
+            ui.add(egui::Label::new(RichText::new("Not checked yet.").color(palette.muted)).wrap());
+        }
+        UpdateCheckState::Checking => {
+            ui.add(
+                egui::Label::new(RichText::new("Checking for updates...").color(palette.muted))
+                    .wrap(),
+            );
+        }
+        UpdateCheckState::UpToDate { current_commit, .. } => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Up to date ({}).", short_commit(current_commit)))
+                        .color(palette.status_added),
+                )
+                .wrap(),
+            );
+        }
+        UpdateCheckState::UpdateAvailable {
+            current_commit,
+            remote_commit,
+            current_dirty,
+        } => {
+            let current_label = format_short_commit(current_commit, *current_dirty);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Update available: {current_label} -> {}",
+                        short_commit(remote_commit)
+                    ))
+                    .strong()
+                    .color(palette.status_modified),
+                )
+                .wrap(),
+            );
+        }
+        UpdateCheckState::UnknownCurrentCommit { remote_commit } => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Built without Git commit info (latest remote: {}).",
+                        short_commit(remote_commit)
+                    ))
+                    .color(palette.muted),
+                )
+                .wrap(),
+            );
+        }
+        UpdateCheckState::Failed(err) => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Update check failed: {err}"))
+                        .color(palette.status_error),
+                )
+                .wrap(),
+            );
+        }
+    }
+}
+
+fn show_about_update_actions(
+    ui: &mut Ui,
+    check_state: &UpdateCheckState,
+    install_state: &InAppUpdateState,
+    update_manager: &mut UpdateManager,
+    palette: &Palette,
+    focus_tracker: &mut Option<&mut FocusTracker>,
+) {
+    let is_checking = update_manager.is_checking();
+    let is_updating = update_manager.is_updating();
+    let installed_pending_restart = matches!(install_state, InAppUpdateState::Succeeded { .. });
+    let recently_copied = update_manager.is_command_recently_copied(ui.ctx());
+    let mut trigger_check = false;
+    let mut trigger_update = false;
+    let mut trigger_copy_cmd = false;
+
+    ui.horizontal_wrapped(|ui| {
+        let check_label = match check_state {
+            UpdateCheckState::Idle | UpdateCheckState::Checking => "Check for updates",
+            UpdateCheckState::Failed(_) => "Retry check",
+            _ => "Check again",
+        };
+        let check_resp = ui.add_enabled(!is_checking && !is_updating, Button::new(check_label));
+        if let Some(tracker) = focus_tracker.as_deref_mut() {
+            tracker.track(&check_resp);
+        }
+        if check_resp.clicked() {
+            trigger_check = true;
+        }
+
+        let show_update_actions = matches!(
+            check_state,
+            UpdateCheckState::UpdateAvailable { .. }
+                | UpdateCheckState::UnknownCurrentCommit { .. }
+        );
+        if show_update_actions && !installed_pending_restart {
+            let update_label = if matches!(install_state, InAppUpdateState::Failed { .. }) {
+                "Retry update"
+            } else {
+                "Update now"
+            };
+            let update_resp = ui
+                .add_enabled(!is_updating, Button::new(update_label))
+                .on_hover_text(format!("Run `{UPDATE_CLI_COMMAND}` via Cargo"));
+            if let Some(tracker) = focus_tracker.as_deref_mut() {
+                tracker.track(&update_resp);
+            }
+            if update_resp.clicked() {
+                trigger_update = true;
+            }
+
+            let copy_label = if recently_copied {
+                "Copied!"
+            } else {
+                "Copy command"
+            };
+            let copy_resp = ui
+                .button(copy_label)
+                .on_hover_text(format!("Copy `{UPDATE_CLI_COMMAND}` to clipboard"));
+            if let Some(tracker) = focus_tracker.as_deref_mut() {
+                tracker.track(&copy_resp);
+            }
+            if copy_resp.clicked() {
+                trigger_copy_cmd = true;
+            }
+        }
+
+        if let UpdateCheckState::UpdateAvailable {
+            current_commit,
+            remote_commit,
+            ..
+        } = check_state
+        {
+            let url = compare_url(current_commit, remote_commit);
+            show_about_hyperlink(ui, Some("Compare changes"), &url, palette, focus_tracker);
+        }
+    });
+
+    if trigger_check {
+        update_manager.start_manual_check(ui.ctx());
+    }
+    if trigger_update {
+        update_manager.start_in_app_update(ui.ctx());
+    }
+    if trigger_copy_cmd {
+        ui.ctx().copy_text(UPDATE_CLI_COMMAND.to_owned());
+        update_manager.mark_command_copied(ui.ctx());
+    }
+}
+
+fn show_about_install_status(
+    ui: &mut Ui,
+    install_state: &InAppUpdateState,
+    update_manager: &mut UpdateManager,
+    palette: &Palette,
+    focus_tracker: &mut Option<&mut FocusTracker>,
+) {
+    if matches!(install_state, InAppUpdateState::Idle) {
+        return;
+    }
+
+    ui.add_space(6.0);
+    if update_manager.close_blocked_warning() {
+        ui.add(
+            egui::Label::new(
+                RichText::new("Finish or cancel the running update before closing contra.")
+                    .color(palette.status_error),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
+    }
+
+    let mut trigger_cancel = false;
+    let output_lines: &[String] = match install_state {
+        InAppUpdateState::Idle => &[],
+        InAppUpdateState::Running {
+            output_lines,
+            cancelling,
+        } => {
+            ui.horizontal_wrapped(|ui| {
+                let status_text = if *cancelling {
+                    "Cancelling update..."
+                } else {
+                    "Installing update via cargo install..."
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(status_text).color(palette.status_modified))
+                        .wrap(),
+                );
+                let cancel_resp = ui.add_enabled(!*cancelling, Button::new("Cancel"));
+                if let Some(tracker) = focus_tracker.as_deref_mut() {
+                    tracker.track(&cancel_resp);
+                }
+                if cancel_resp.clicked() {
+                    trigger_cancel = true;
+                }
+            });
+            output_lines
+        }
+        InAppUpdateState::Succeeded { output_lines } => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Update installed. Restart contra to use the new version.")
+                        .strong()
+                        .color(palette.status_added),
+                )
+                .wrap(),
+            );
+            output_lines
+        }
+        InAppUpdateState::Cancelled { output_lines } => {
+            ui.add(
+                egui::Label::new(RichText::new("Update cancelled.").color(palette.muted)).wrap(),
+            );
+            output_lines
+        }
+        InAppUpdateState::Failed {
+            message,
+            output_lines,
+        } => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Update failed: {message}"))
+                        .color(palette.status_error),
+                )
+                .wrap(),
+            );
+            output_lines
+        }
+    };
+
+    if trigger_cancel {
+        update_manager.cancel_in_app_update();
+    }
+    show_about_update_output_log(ui, output_lines, palette);
+}
+
+fn show_about_update_output_log(ui: &mut Ui, output_lines: &[String], palette: &Palette) {
+    if output_lines.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    egui::Frame::NONE
+        .fill(palette.editor_bg)
+        .stroke(Stroke::new(1.0_f32, palette.gutter_border))
+        .corner_radius(3.0)
+        .inner_margin(6.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ScrollArea::vertical()
+                .id_salt("about_update_output")
+                .max_height(140.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for line in output_lines {
+                        ui.add(egui::Label::new(RichText::new(line).monospace().small()).wrap());
+                    }
+                });
+        });
+}
+
+fn show_about_updates_section(
+    ui: &mut Ui,
+    check_for_updates: &mut bool,
+    update_manager: &mut UpdateManager,
+    palette: &Palette,
+    focus_tracker: &mut Option<&mut FocusTracker>,
+) {
+    ui.label(RichText::new("Updates").strong());
+    ui.add_space(4.0);
+
+    let auto_cb = ui.checkbox(
+        check_for_updates,
+        "Check for updates automatically on startup (once per day)",
+    );
+    if let Some(tracker) = focus_tracker.as_deref_mut() {
+        tracker.track(&auto_cb);
+    }
+    ui.add_space(4.0);
+
+    let check_state = update_manager.check_state().clone();
+    let install_state = update_manager.install_state().clone();
+
+    show_about_update_check_status(ui, &check_state, palette);
+    ui.add_space(4.0);
+    show_about_update_actions(
+        ui,
+        &check_state,
+        &install_state,
+        update_manager,
+        palette,
+        focus_tracker,
+    );
+    show_about_install_status(ui, &install_state, update_manager, palette, focus_tracker);
 }
 
 fn show_about_tab_tracked(
     ui: &mut Ui,
     config_path_label: &str,
+    check_for_updates: &mut bool,
+    update_manager: &mut UpdateManager,
     palette: &Palette,
-    focus_tracker: Option<&mut FocusTracker>,
+    mut focus_tracker: Option<&mut FocusTracker>,
 ) -> Vec<(egui::Rect, egui::Rect, egui::Rect)> {
+    let info = build_info();
     let build_profile = if cfg!(debug_assertions) {
         "debug"
     } else {
@@ -2026,7 +2379,7 @@ fn show_about_tab_tracked(
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(env!("CARGO_PKG_NAME")).heading().strong());
                         ui.label(
-                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            RichText::new(format!("v{}", info.version_with_commit()))
                                 .color(palette.muted),
                         );
                     });
@@ -2046,13 +2399,35 @@ fn show_about_tab_tracked(
     ui.add_space(10.0);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
-        let version_text = format!("{} ({build_profile})", env!("CARGO_PKG_VERSION"));
+        let version_text = format!("{} ({build_profile})", info.version);
         rows.push(show_about_row(
             ui,
             meta_label_w,
             meta_val_w,
             |ui| ui.add(egui::Label::new(RichText::new("Version").strong()).wrap()).rect,
             |ui| ui.add(egui::Label::new(&version_text).wrap()).rect,
+        ));
+        let commit_label = info
+            .commit_display()
+            .unwrap_or_else(|| "unknown".to_owned());
+        rows.push(show_about_row(
+            ui,
+            meta_label_w,
+            meta_val_w,
+            |ui| ui.add(egui::Label::new(RichText::new("Commit").strong()).wrap()).rect,
+            |ui| {
+                let text = if info.commit.is_some() {
+                    RichText::new(&commit_label).monospace()
+                } else {
+                    RichText::new(&commit_label).color(palette.muted)
+                };
+                let resp = ui.add(egui::Label::new(text).wrap());
+                if let Some(full_sha) = info.commit {
+                    resp.on_hover_text(full_sha).rect
+                } else {
+                    resp.rect
+                }
+            },
         ));
         rows.push(show_about_row(
             ui,
@@ -2067,19 +2442,14 @@ fn show_about_tab_tracked(
             meta_val_w,
             |ui| ui.add(egui::Label::new(RichText::new("Repository").strong()).wrap()).rect,
             |ui| {
-                let resp = ui.hyperlink(env!("CARGO_PKG_REPOSITORY"));
-                if let Some(tracker) = focus_tracker {
-                    tracker.track(&resp);
-                }
-                if resp.has_focus() {
-                    ui.painter().rect_stroke(
-                        resp.rect.expand(2.0),
-                        2.0,
-                        Stroke::new(1.5_f32, palette.status_modified),
-                        StrokeKind::Outside,
-                    );
-                }
-                resp.rect
+                show_about_hyperlink(
+                    ui,
+                    None,
+                    env!("CARGO_PKG_REPOSITORY"),
+                    palette,
+                    &mut focus_tracker,
+                )
+                .rect
             },
         ));
         let platform_text = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
@@ -2112,6 +2482,17 @@ fn show_about_tab_tracked(
             },
         ));
     });
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+    show_about_updates_section(
+        ui,
+        check_for_updates,
+        update_manager,
+        palette,
+        &mut focus_tracker,
+    );
 
     ui.add_space(10.0);
     ui.separator();
@@ -3687,10 +4068,11 @@ mod tests {
             ..SettingsDialog::default()
         };
 
+        let mut update_manager = UpdateManager::default();
         // Initial pass: no TextEdit focused -> nothing deferred.
         let mut status = SettingsDialogStatus::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
         });
         assert!(!status.defer_persist);
         assert!(!status.defer_file_filters);
@@ -3710,7 +4092,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(tab_input, |ctx| {
-                status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+                status = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
             });
             if status.defer_file_filters && status.defer_persist {
                 focused_input = true;
@@ -3735,7 +4117,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(enter_input, |ctx| {
-            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
         });
         assert!(!status.defer_persist);
         assert!(!status.defer_file_filters);
@@ -3772,15 +4154,16 @@ mod tests {
             ..SettingsDialog::default()
         };
 
+        let mut update_manager = UpdateManager::default();
         let mut status = SettingsDialogStatus::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
         });
         assert!(!status.defer_persist);
 
         dialog.shortcut_query = "maximize".into();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
         });
         assert!(!status.defer_persist);
     }
@@ -3886,6 +4269,12 @@ mod tests {
                     config_path_label: long_config_path.into(),
                     ..SettingsDialog::default()
                 };
+                let mut update_manager = UpdateManager::default();
+                update_manager.set_check_state_for_test(UpdateCheckState::UpdateAvailable {
+                    current_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+                    remote_commit: "ff3a86d1234567890abcdef1234567890abcdef1".into(),
+                    current_dirty: false,
+                });
                 let mut status = SettingsDialogStatus::default();
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -3895,7 +4284,13 @@ mod tests {
                     ..Default::default()
                 };
                 let _ = ctx.run(input.clone(), |ctx| {
-                    status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+                    status = dialog.show(
+                        ctx,
+                        &mut settings,
+                        &palette,
+                        &font_catalog,
+                        &mut update_manager,
+                    );
                 });
                 assert!(!status.defer_persist);
                 assert!(!status.defer_file_filters);
@@ -3915,7 +4310,13 @@ mod tests {
                 let out = ctx.run(panel_input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         panel_rect = ui.max_rect();
-                        rows = show_about_tab(ui, long_config_path, &palette);
+                        rows = show_about_tab(
+                            ui,
+                            long_config_path,
+                            &mut settings.check_for_updates,
+                            &mut update_manager,
+                            &palette,
+                        );
                     });
                 });
                 let app_icon_id = crate::icon::ui_texture(&ctx)
@@ -3972,7 +4373,7 @@ mod tests {
                 for clipped in &out.shapes {
                     check_shapes(&clipped.shape, width, ui_size, panel_rect, icon_rect);
                 }
-                assert_eq!(rows.len(), 5 + ABOUT_CREDITS.len());
+                assert_eq!(rows.len(), 6 + ABOUT_CREDITS.len());
                 for (idx, &(row_rect, left_rect, right_rect)) in rows.iter().enumerate() {
                     assert!(
                         left_rect.right() <= panel_rect.right() + 1.0
@@ -4081,9 +4482,10 @@ mod tests {
             ..SettingsDialog::default()
         };
 
+        let mut update_manager = UpdateManager::default();
         let mut status = SettingsDialogStatus::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
         });
         assert!(!status.defer_persist);
         assert!(!status.defer_filetype_mappings);
@@ -4101,7 +4503,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(tab_input, |ctx| {
-                status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+                status = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
             });
             if status.defer_filetype_mappings && status.defer_persist {
                 focused = true;
@@ -4124,7 +4526,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(enter_input, |ctx| {
-            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
         });
         assert!(!status.defer_persist);
         assert!(!status.defer_filetype_mappings);
@@ -4141,7 +4543,7 @@ mod tests {
             syntax: String::new(),
         });
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
         });
         assert!(dialog.open);
 
@@ -4158,7 +4560,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(tab_input, |ctx| {
-                status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+                status = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
             });
             if status.defer_filetype_mappings {
                 break;
@@ -4176,7 +4578,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(esc_input, |ctx| {
-            status = dialog.show(ctx, &mut settings, &palette, &font_catalog);
+            status = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
         });
         assert!(
             dialog.open,
@@ -4212,9 +4614,10 @@ mod tests {
             ..Default::default()
         };
         dialog.preprocess_raw_input(ctx, &mut raw);
+        let mut update_manager = UpdateManager::default();
         let mut status = SettingsDialogStatus::default();
         let _ = ctx.run(raw, |ctx| {
-            status = dialog.show(ctx, settings, palette, font_catalog);
+            status = dialog.show(ctx, settings, palette, font_catalog, &mut update_manager);
         });
         status
     }

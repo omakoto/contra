@@ -4480,6 +4480,7 @@ fn repo_top_tab_opens_git_log_foreground_and_deferred_background_tabs() {
         notifier: crate::RepaintNotifier::new(),
         dpi: crate::dpi::PrefetchedScale::default(),
         fonts: None,
+        update_check: crate::self_update::StartupUpdateCheck::Disabled,
         work: PrefetchedTargetWork::RepoTop {
             repo_top: repo_top.clone(),
             handle: RepoScanHandle::from_rx(rx),
@@ -4954,4 +4955,123 @@ fn settings_dialog_traps_tab_and_shift_tab_focus_within_dialog_over_main_window(
     );
     assert!(!app.settings_dialog.open);
     assert_eq!(ctx.memory(|m| m.focused()), None);
+}
+
+#[test]
+fn tab_bar_update_badge_opens_about_and_running_update_blocks_close() {
+    use crate::self_update::{InAppUpdateEvent, InAppUpdateResult, UpdateCheckState};
+    use crate::settings_view::SettingsTab;
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Empty,
+        LoadedSettings {
+            settings: Settings::default(),
+            load_failed: true,
+        },
+        1.0,
+    );
+    app.update_manager
+        .set_check_state_for_test(UpdateCheckState::UpdateAvailable {
+            current_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+            remote_commit: "ff3a86d1234567890abcdef1234567890abcdef1".into(),
+            current_dirty: false,
+        });
+
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            app.update_ui(ctx);
+        },
+    );
+    let frame_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            app.update_ui(ctx);
+        },
+    );
+
+    fn find_text_center(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Vec(children) => {
+                children.iter().find_map(|c| find_text_center(c, needle))
+            }
+            egui::epaint::Shape::Text(text) if text.galley.text() == needle => {
+                Some(shape.visual_bounding_rect().center())
+            }
+            _ => None,
+        }
+    }
+
+    let badge_pos = frame_out
+        .shapes
+        .iter()
+        .find_map(|s| find_text_center(&s.shape, "Update available"))
+        .expect("tab bar should display 'Update available' badge");
+
+    let click_events = vec![
+        egui::Event::PointerMoved(badge_pos),
+        egui::Event::PointerButton {
+            pos: badge_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos: badge_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        },
+    ];
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1000.0, 700.0),
+            )),
+            events: click_events,
+            ..Default::default()
+        },
+        |ctx| {
+            app.update_ui(ctx);
+        },
+    );
+    assert!(app.settings_dialog.open);
+    assert_eq!(app.settings_dialog.active_tab(), SettingsTab::About);
+
+    // Close Settings, start a running update, and verify closing the last tab is blocked.
+    app.settings_dialog.close();
+    let tx = app.update_manager.start_dummy_update_for_test();
+    tx.send(InAppUpdateEvent::OutputLine("Compiling contra".into()))
+        .unwrap();
+    app.request_close_tab(&ctx, 0);
+    assert!(!app.allow_close);
+    assert!(app.settings_dialog.open);
+    assert_eq!(app.settings_dialog.active_tab(), SettingsTab::About);
+    assert!(app.update_manager.close_blocked_warning());
+
+    // Finish the update and verify streaming output + post-install state.
+    tx.send(InAppUpdateEvent::Finished(InAppUpdateResult::Succeeded))
+        .unwrap();
+    app.update_manager.poll(&ctx);
+    assert!(!app.update_manager.is_updating());
+    assert!(!app.update_manager.close_blocked_warning());
+    assert_eq!(
+        app.update_manager.tab_bar_badge(),
+        Some(crate::self_update::TabBarUpdateBadge::InstalledPendingRestart)
+    );
 }

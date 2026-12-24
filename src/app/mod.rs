@@ -15,6 +15,7 @@ use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState, St
 use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
 use crate::git_vcs::{spawn_deferred_git_diff_scan, GitDiffRequest};
 use crate::repo_view::{RepoTopOpenAction, RepoTopTab};
+use crate::self_update::{TabBarUpdateBadge, UpdateManager};
 use crate::settings::{
     sanitize_ui_zoom, DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings,
     DEFAULT_UI_ZOOM, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
@@ -156,6 +157,7 @@ struct PrefsSnapshot {
     trim_blank_lines: bool,
     text_filters: Vec<TextFilterRule>,
     filetype_mappings: Vec<FiletypeMappingRule>,
+    check_for_updates: bool,
     file_diff: FileDiffSettings,
     dir_diff: DirDiffSettings,
     git_vcs: GitVcsSettings,
@@ -179,6 +181,7 @@ pub struct ContraApp {
     applied_filetype_mappings: Vec<FiletypeMappingRule>,
     settings_read_only: bool,
     settings_dialog: SettingsDialog,
+    update_manager: UpdateManager,
     font_catalog: FontCatalogState,
     font_state: FontState,
     startup_fonts_rx: Option<Receiver<StartupFontEvent>>,
@@ -268,6 +271,7 @@ impl ContraApp {
             applied_filetype_mappings,
             settings_read_only: loaded.load_failed,
             settings_dialog,
+            update_manager: UpdateManager::from_startup(prefetch.update_check),
             font_catalog: FontCatalogState::default(),
             font_state,
             startup_fonts_rx: prefetch.fonts,
@@ -330,6 +334,7 @@ impl ContraApp {
             trim_blank_lines: self.settings.trim_blank_lines,
             text_filters: self.settings.text_filters.clone(),
             filetype_mappings: self.settings.filetype_mappings.clone(),
+            check_for_updates: self.settings.check_for_updates,
             file_diff: self.settings.file_diff,
             dir_diff: self.settings.dir_diff,
             git_vcs: self.settings.git_vcs,
@@ -952,6 +957,10 @@ impl ContraApp {
             return;
         }
         self.poll_tab_mutations(ctx);
+        if self.tabs.len() == 1 && self.update_manager.is_updating() {
+            self.block_close_for_active_update(ctx);
+            return;
+        }
         if let Some(entry) = self.tabs.get_mut(index) {
             if entry.kind.has_active_mutation() {
                 entry.kind.notify_close_blocked_by_mutation();
@@ -998,6 +1007,19 @@ impl ContraApp {
             self.active = next;
             self.activate_current_tab(ctx);
         }
+    }
+
+    fn open_settings_about(&mut self, ctx: &egui::Context) {
+        crate::context_menu::close_any(ctx);
+        surrender_focus_and_popups(ctx);
+        self.font_catalog.retry_if_failed(ctx);
+        self.settings_dialog.open_about();
+    }
+
+    fn block_close_for_active_update(&mut self, ctx: &egui::Context) {
+        self.open_settings_about(ctx);
+        self.update_manager.notify_close_blocked();
+        ctx.request_repaint();
     }
 
     fn toggle_settings_dialog(&mut self, ctx: &egui::Context) {
@@ -1182,6 +1204,10 @@ impl ContraApp {
             return;
         }
         if self.tabs.len() == 1 {
+            if self.update_manager.is_updating() {
+                self.block_close_for_active_update(ctx);
+                return;
+            }
             // Closing the last tab exits the application; keep the tab in place
             // until eframe finishes shutting down so closing frames do not flash
             // empty or reset the window title.
@@ -1600,12 +1626,14 @@ impl ContraApp {
         }
     }
 
-    fn show_tab_bar(&mut self, ctx: &egui::Context) {
+    fn show_tab_bar(&mut self, ctx: &egui::Context, palette: &Palette) {
         let mut select_idx = None;
         let mut close_idx = None;
         let mut add_launcher = false;
         let mut toggle_settings = false;
+        let mut open_about = false;
         let modal_open = self.has_modal_open();
+        let update_badge = self.update_manager.tab_bar_badge();
         TopBottomPanel::top("tab_bar").show(ctx, |ui| {
             ui.add_enabled_ui(!modal_open, |ui| {
                 ui.horizontal(|ui| {
@@ -1636,6 +1664,37 @@ impl ContraApp {
                         {
                             toggle_settings = true;
                         }
+                        if let Some(badge) = &update_badge {
+                            let (label, color, tooltip) = match badge {
+                                TabBarUpdateBadge::UpdateAvailable {
+                                    current_short,
+                                    remote_short,
+                                } => (
+                                    "Update available",
+                                    palette.status_modified,
+                                    format!(
+                                        "New version available ({current_short} -> {remote_short}). Click to open About."
+                                    ),
+                                ),
+                                TabBarUpdateBadge::Updating => (
+                                    "Updating...",
+                                    palette.status_modified,
+                                    "In-app update is running. Click to view progress.".to_owned(),
+                                ),
+                                TabBarUpdateBadge::InstalledPendingRestart => (
+                                    "Restart to update",
+                                    palette.status_added,
+                                    "Update installed. Restart contra to use the new version."
+                                        .to_owned(),
+                                ),
+                            };
+                            let btn = Button::new(RichText::new(label).small().color(color))
+                                .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
+                                .corner_radius(3.0);
+                            if ui.add(btn).on_hover_text(tooltip).clicked() {
+                                open_about = true;
+                            }
+                        }
                     });
                 });
             });
@@ -1651,6 +1710,9 @@ impl ContraApp {
             }
             if toggle_settings {
                 self.toggle_settings_dialog(ctx);
+                switched_tab = false;
+            } else if open_about {
+                self.open_settings_about(ctx);
                 switched_tab = false;
             }
             if switched_tab {
@@ -1840,10 +1902,14 @@ impl ContraApp {
         // `begin_pass`, so clear the single-frame hold before polling new events.
         self.pending_font_apply = false;
         self.poll_startup_fonts(ctx, false);
+        self.update_manager.poll(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             self.poll_tab_mutations(ctx);
-            if let Some(idx) = self.tabs.iter().position(|t| t.kind.has_active_mutation()) {
+            if self.update_manager.is_updating() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.block_close_for_active_update(ctx);
+            } else if let Some(idx) = self.tabs.iter().position(|t| t.kind.has_active_mutation()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.active = idx;
                 self.tabs[idx].kind.notify_close_blocked_by_mutation();
@@ -1882,7 +1948,7 @@ impl ContraApp {
         } else {
             None
         };
-        self.show_tab_bar(ctx);
+        self.show_tab_bar(ctx, &palette);
         // Materialize a deferred background tab if `self.active` landed on one.
         self.materialize_active_tab(ctx);
         // Re-evaluate after the tab bar so clicking a dirty tab's close button hides
@@ -2050,6 +2116,7 @@ impl ContraApp {
                 &mut self.settings,
                 &palette,
                 &self.font_catalog,
+                &mut self.update_manager,
             );
             if settings_was_open && !self.settings_dialog.open {
                 self.focus_active_file_tab();
