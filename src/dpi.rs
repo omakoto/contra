@@ -7,7 +7,7 @@ use std::thread;
 
 use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
 
-/// Background GNOME Wayland text-scaling query started before `eframe::run_native()`
+/// Background GNOME Wayland text-scaling query started before the event loop
 /// so the `gsettings` subprocess overlaps with window and OpenGL initialization.
 #[derive(Default)]
 pub struct PrefetchedScale {

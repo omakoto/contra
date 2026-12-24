@@ -54,7 +54,7 @@ pub enum LaunchTarget {
     },
 }
 
-/// Background work started before `eframe::run_native()` so file loading,
+/// Background work started before the event loop so file loading,
 /// directory/Git scanning, and Wayland DPI detection overlap with window and
 /// OpenGL initialization.
 pub struct StartupPrefetch {
@@ -186,7 +186,7 @@ impl StartupPrefetch {
                 }
             }
             LaunchTarget::RepoTop { .. } => {
-                // Start the multi-threaded repo workspace scan after `eframe::run_native()`
+                // Start the multi-threaded repo workspace scan after the event loop
                 // creates the window so Wayland/X11 and software-GL (`llvmpipe`) setup run
                 // without CPU/I/O contention.
                 PrefetchedTargetWork::None

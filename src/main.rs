@@ -7,6 +7,7 @@ mod dir_diff;
 mod dir_view;
 mod dpi;
 mod editor_pane;
+mod event_loop;
 mod external_editor;
 mod filters;
 mod fonts;
@@ -41,7 +42,7 @@ use crate::settings::{Settings, MIN_WINDOW_SIZE};
 /// Lets background workers wake the window that shows their results.
 ///
 /// Clones share one target, which can be attached after workers have started (they start
-/// before `eframe::run_native()` creates the window) and changed later (a tab can move to
+/// before the event loop creates the window) and changed later (a tab can move to
 /// another window while its workers are running).
 #[derive(Clone, Default)]
 pub struct RepaintNotifier {
@@ -1165,7 +1166,7 @@ fn main() -> ExitCode {
     let alt_drag_enabled = parse_alt_drag_env(std::env::var_os("CONTRA_ALT_DRAG").as_deref());
     let loaded_settings = Settings::load();
     // Start background file/dir/git scans and Wayland DPI detection before
-    // `eframe::run_native()` so they overlap with window and OpenGL setup.
+    // the event loop starts so they overlap with window and OpenGL setup.
     let mut prefetch = StartupPrefetch::start(&target, &loaded_settings.settings, may_use_wayland);
     let initial_title = target.window_title();
     let mut viewport = egui::ViewportBuilder::default()
@@ -1186,7 +1187,7 @@ fn main() -> ExitCode {
     };
 
     let creator_ready = ready_notifier.clone();
-    match eframe::run_native(
+    match event_loop::run(
         icon::APP_ID,
         options,
         Box::new(move |cc| {
@@ -1204,7 +1205,7 @@ fn main() -> ExitCode {
             if let Some(notifier) = creator_ready {
                 notifier.notify_ok();
             }
-            Ok(Box::new(app))
+            app
         }),
     ) {
         Ok(()) => ExitCode::SUCCESS,

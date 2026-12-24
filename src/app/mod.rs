@@ -9,6 +9,7 @@ use eframe::egui::{
 use crate::diff_view::{DiffAppearance, FileDiffTab, PaneSource, PaneSpec, PrefetchedFileLoad};
 use crate::dir_view::{DirDiffTab, DirOpenAction};
 use crate::editor_pane::EditorViewOptions;
+use crate::event_loop::WindowGuard;
 use crate::filters::{
     active_file_filter_patterns, active_text_filter_patterns, FileFilterRule, TextFilterRule,
 };
@@ -227,6 +228,8 @@ pub struct ContraApp {
     pending_ctrl_tab_delta: isize,
     last_window_title: String,
     has_presented_first_frame: bool,
+    /// Tells the event loop when this window has closed.
+    _window_guard: Option<WindowGuard>,
 }
 
 impl ContraApp {
@@ -321,6 +324,7 @@ impl ContraApp {
             pending_ctrl_tab_delta: 0,
             last_window_title: String::new(),
             has_presented_first_frame: false,
+            _window_guard: None,
         };
         app.poll_startup_fonts(ctx, true);
         app.open_target_with_prefetch(ctx, initial, prefetch.tab_notifier, prefetch.work);
@@ -330,6 +334,11 @@ impl ContraApp {
 
     pub fn with_custom_titlebar(mut self, enabled: bool) -> Self {
         self.custom_titlebar = enabled;
+        self
+    }
+
+    pub fn with_window_guard(mut self, guard: WindowGuard) -> Self {
+        self._window_guard = Some(guard);
         self
     }
 

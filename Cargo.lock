@@ -439,6 +439,7 @@ dependencies = [
  "eframe",
  "fancy-regex",
  "imara-diff",
+ "log",
  "raw-window-handle",
  "rayon",
  "rfd",
