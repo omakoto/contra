@@ -17,7 +17,7 @@ A fast visual diff and merge tool with `git` and Android `repo` integration, ins
 - **3-way file diff and merge** with concurrent pairwise diffing.
 - **2-way directory comparison**
 - **Integrated Git log**: `contra` inside a Git repository opens the repo root log; `contra <DIR>` opens the log scoped to `<DIR>`.
-- **Android `repo` workspace view**: run `contra` at `$ANDROID_BUILD_TOP`, or specify the top directory like `contra <ANDROID-TOP-DIR>`.
+- **Android `repo` workspace view**: run `contra` at `$ANDROID_BUILD_TOP`, or specify the top directory like `contra <ANDROID-TOP-DIR>`, to list changed Git projects in the workspace.
 - **Integrated editor support with syntax highlighting**
 - **Large-file responsiveness**
 
