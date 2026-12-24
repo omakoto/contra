@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Key, Layout, Modifiers, RichText, TopBottomPanel, Window,
+    self, Align, CentralPanel, Key, Layout, Modifiers, RichText, TopBottomPanel, Window,
 };
 
 use crate::diff_view::{DiffAppearance, FileDiffTab, PaneSource, PaneSpec, PrefetchedFileLoad};
@@ -15,10 +15,10 @@ use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState, St
 use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
 use crate::git_vcs::{spawn_deferred_git_diff_scan, GitDiffRequest};
 use crate::repo_view::{RepoTopOpenAction, RepoTopTab};
-use crate::self_update::{TabBarUpdateBadge, UpdateManager};
+use crate::self_update::UpdateManager;
 use crate::settings::{
     sanitize_ui_zoom, DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings,
-    DEFAULT_UI_ZOOM, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
+    TabBarPosition, DEFAULT_UI_ZOOM, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
 };
 use crate::settings_view::{SettingsDialog, SettingsDialogStatus};
 use crate::syntax::FiletypeMappingRule;
@@ -27,6 +27,7 @@ use crate::vcs_view::{GitOpenAction, GitVcsTab};
 
 mod launch;
 mod launcher;
+mod tab_bar;
 mod titlebar;
 
 #[cfg(test)]
@@ -38,6 +39,7 @@ use launch::{
     window_title_for_files, PrefetchedTargetWork,
 };
 use launcher::{show_launcher, LauncherState};
+use tab_bar::TabDrag;
 use titlebar::{
     alt_drag_resize_direction, paint_titlebar_control_button, resize_cursor_icon,
     window_resize_direction, TitlebarControl, TITLEBAR_BUTTON_WIDTH, TITLEBAR_MIN_HEIGHT,
@@ -158,6 +160,7 @@ struct PrefsSnapshot {
     text_filters: Vec<TextFilterRule>,
     filetype_mappings: Vec<FiletypeMappingRule>,
     check_for_updates: bool,
+    tab_bar_position: TabBarPosition,
     file_diff: FileDiffSettings,
     dir_diff: DirDiffSettings,
     git_vcs: GitVcsSettings,
@@ -173,7 +176,11 @@ pub struct ContraApp {
     next_id: u64,
     tabs: Vec<TabEntry>,
     active: usize,
-    last_tab_bar_active_id: Option<u64>,
+    /// Active tab and orientation the tab bar last rendered, used to scroll the
+    /// active tab into view only when either of them changes.
+    last_tab_bar_state: Option<(u64, TabBarPosition)>,
+    tab_drag: Option<TabDrag>,
+    open_tab_menu_id: Option<egui::Id>,
     settings: Settings,
     saved_settings: Settings,
     applied_file_filter_patterns: Vec<String>,
@@ -264,7 +271,9 @@ impl ContraApp {
             next_id: 1,
             tabs: Vec::new(),
             active: 0,
-            last_tab_bar_active_id: None,
+            last_tab_bar_state: None,
+            tab_drag: None,
+            open_tab_menu_id: None,
             settings: loaded.settings,
             saved_settings,
             applied_file_filter_patterns,
@@ -337,6 +346,7 @@ impl ContraApp {
             text_filters: self.settings.text_filters.clone(),
             filetype_mappings: self.settings.filetype_mappings.clone(),
             check_for_updates: self.settings.check_for_updates,
+            tab_bar_position: self.settings.tab_bar_position,
             file_diff: self.settings.file_diff,
             dir_diff: self.settings.dir_diff,
             git_vcs: self.settings.git_vcs,
@@ -1601,13 +1611,6 @@ impl ContraApp {
         self.dispatch_pending_alt_drag(ctx);
     }
 
-    fn show_tab_bar_loading_chrome(&self, ctx: &egui::Context) {
-        TopBottomPanel::top("tab_bar").show(ctx, |ui| {
-            let h = ui.spacing().interact_size.y;
-            ui.allocate_space(egui::vec2(ui.available_width(), h));
-        });
-    }
-
     fn show_active_tab_loading_chrome(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         let Some(entry) = self.tabs.get_mut(self.active) else {
             return;
@@ -1630,138 +1633,6 @@ impl ContraApp {
             }
             Tab::RepoTop(repo_tab) => {
                 repo_tab.show_loading_chrome(ui, palette, self.settings.git_log_preview_height);
-            }
-        }
-    }
-
-    fn show_tab_bar(&mut self, ctx: &egui::Context, palette: &Palette) {
-        let mut select_idx = None;
-        let mut close_idx = None;
-        let mut add_launcher = false;
-        let mut toggle_settings = false;
-        let mut open_about = false;
-        let modal_open = self.has_modal_open();
-        let update_badge = self.update_manager.tab_bar_badge();
-        let active_tab_id = self.tabs.get(self.active).map(|t| t.id);
-        let active_changed = self.last_tab_bar_active_id != active_tab_id;
-        self.last_tab_bar_active_id = active_tab_id;
-        #[cfg(target_os = "macos")]
-        let settings_tooltip = "Open or close application settings (Cmd+,)";
-        #[cfg(not(target_os = "macos"))]
-        let settings_tooltip = "Open or close application settings (Alt+S)";
-        TopBottomPanel::top("tab_bar").show(ctx, |ui| {
-            ui.add_enabled_ui(!modal_open, |ui| {
-                // Allocate right-pinned controls (Settings, Update badge, and `+`)
-                // first so opening many background tabs never pushes them off-screen.
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .selectable_label(self.settings_dialog.open, "Settings")
-                        .on_hover_text(settings_tooltip)
-                        .clicked()
-                    {
-                        toggle_settings = true;
-                    }
-                    if let Some(badge) = &update_badge {
-                        let (label, color, tooltip) = match badge {
-                            TabBarUpdateBadge::UpdateAvailable {
-                                current_short,
-                                remote_short,
-                            } => (
-                                "Update available",
-                                palette.status_modified,
-                                format!(
-                                    "New version available ({current_short} -> {remote_short}). Click to open About."
-                                ),
-                            ),
-                            TabBarUpdateBadge::Updating => (
-                                "Updating...",
-                                palette.status_modified,
-                                "In-app update is running. Click to view progress.".to_owned(),
-                            ),
-                            TabBarUpdateBadge::InstalledPendingRestart => (
-                                "Restart to update",
-                                palette.status_added,
-                                "Update installed. Restart contra to use the new version."
-                                    .to_owned(),
-                            ),
-                        };
-                        let btn = Button::new(RichText::new(label).small().color(color))
-                            .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
-                            .corner_radius(3.0);
-                        if ui.add(btn).on_hover_text(tooltip).clicked() {
-                            open_about = true;
-                        }
-                    }
-                    if ui.button("+").on_hover_text("New comparison (Ctrl+N)").clicked() {
-                        add_launcher = true;
-                    }
-                    ui.separator();
-                    let strip_width = ui.available_width().max(40.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(strip_width, ui.spacing().interact_size.y),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            egui::ScrollArea::horizontal()
-                                .id_salt("tab_bar_scroll")
-                                .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                                )
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        for (i, entry) in self.tabs.iter().enumerate() {
-                                            let selected = i == self.active;
-                                            let resp = ui.selectable_label(
-                                                selected,
-                                                entry.kind.title(),
-                                            );
-                                            if selected && active_changed {
-                                                resp.scroll_to_me(Some(Align::Center));
-                                            }
-                                            if resp.clicked() {
-                                                select_idx = Some(i);
-                                            }
-                                            if ui
-                                                .add(Button::new("×").frame(false))
-                                                .on_hover_text("Close tab (Ctrl+W)")
-                                                .clicked()
-                                            {
-                                                close_idx = Some(i);
-                                            }
-                                            ui.separator();
-                                        }
-                                    });
-                                });
-                        },
-                    );
-                });
-            });
-        });
-        if !self.allow_close {
-            let mut switched_tab = false;
-            if let Some(idx) = select_idx {
-                if idx != self.active {
-                    surrender_focus_and_popups(ctx);
-                }
-                self.active = idx;
-                switched_tab = true;
-            }
-            if toggle_settings {
-                self.toggle_settings_dialog(ctx);
-                switched_tab = false;
-            } else if open_about {
-                self.open_settings_about(ctx);
-                switched_tab = false;
-            }
-            if switched_tab {
-                self.activate_current_tab(ctx);
-            }
-            if let Some(idx) = close_idx {
-                surrender_focus_and_popups(ctx);
-                self.request_close_tab(ctx, idx);
-            }
-            if add_launcher && !self.allow_close {
-                surrender_focus_and_popups(ctx);
-                self.push_launcher_tab();
             }
         }
     }

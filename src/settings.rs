@@ -38,6 +38,31 @@ pub const MAX_GIT_LOG_PREVIEW_HEIGHT: f32 = 1200.0;
 pub const DEFAULT_UI_ZOOM: f32 = 1.0;
 pub const MIN_UI_ZOOM: f32 = 0.1;
 pub const MAX_UI_ZOOM: f32 = 4.0;
+pub const DEFAULT_VERTICAL_TAB_BAR_WIDTH: f32 = 200.0;
+pub const MIN_VERTICAL_TAB_BAR_WIDTH: f32 = 120.0;
+pub const MAX_VERTICAL_TAB_BAR_WIDTH: f32 = 420.0;
+
+/// Where the tab bar is docked in the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabBarPosition {
+    /// Horizontal strip along the top edge.
+    #[default]
+    Top,
+    /// Vertical list along the left edge.
+    Left,
+}
+
+impl TabBarPosition {
+    pub const ALL: &'static [Self] = &[Self::Top, Self::Left];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Horizontal (top)",
+            Self::Left => "Vertical (left)",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -66,6 +91,8 @@ pub struct Settings {
     pub text_filters: Vec<TextFilterRule>,
     pub filetype_mappings: Vec<FiletypeMappingRule>,
     pub check_for_updates: bool,
+    pub tab_bar_position: TabBarPosition,
+    pub vertical_tab_bar_width: f32,
     pub window_size: [f32; 2],
     pub ui_zoom: f32,
     pub git_log_preview_height: f32,
@@ -102,6 +129,8 @@ impl Default for Settings {
             text_filters: default_text_filters(),
             filetype_mappings: Vec::new(),
             check_for_updates: true,
+            tab_bar_position: TabBarPosition::default(),
+            vertical_tab_bar_width: DEFAULT_VERTICAL_TAB_BAR_WIDTH,
             window_size: DEFAULT_WINDOW_SIZE,
             ui_zoom: DEFAULT_UI_ZOOM,
             git_log_preview_height: DEFAULT_GIT_LOG_PREVIEW_HEIGHT,
@@ -435,6 +464,13 @@ impl Settings {
         } else {
             DEFAULT_GIT_LOG_PREVIEW_HEIGHT
         };
+        settings.vertical_tab_bar_width = if settings.vertical_tab_bar_width.is_finite() {
+            settings
+                .vertical_tab_bar_width
+                .clamp(MIN_VERTICAL_TAB_BAR_WIDTH, MAX_VERTICAL_TAB_BAR_WIDTH)
+        } else {
+            DEFAULT_VERTICAL_TAB_BAR_WIDTH
+        };
         settings.diff_pane_splits = settings.diff_pane_splits.sanitized();
         Ok(settings)
     }
@@ -467,6 +503,8 @@ impl Settings {
             text_filters,
             filetype_mappings,
             check_for_updates,
+            tab_bar_position,
+            vertical_tab_bar_width,
             window_size,
             ui_zoom,
             git_log_preview_height,
@@ -547,6 +585,12 @@ impl Settings {
         }
         if *check_for_updates != before.check_for_updates {
             self.check_for_updates = *check_for_updates;
+        }
+        if *tab_bar_position != before.tab_bar_position {
+            self.tab_bar_position = *tab_bar_position;
+        }
+        if vertical_tab_bar_width.to_bits() != before.vertical_tab_bar_width.to_bits() {
+            self.vertical_tab_bar_width = *vertical_tab_bar_width;
         }
         if window_size[0].to_bits() != before.window_size[0].to_bits()
             || window_size[1].to_bits() != before.window_size[1].to_bits()
@@ -704,6 +748,8 @@ mod tests {
                 syntax: "Python".into(),
             }],
             check_for_updates: false,
+            tab_bar_position: TabBarPosition::Left,
+            vertical_tab_bar_width: 260.0,
             window_size: [1600.0, 950.0],
             ui_zoom: 1.3,
             git_log_preview_height: 320.0,
@@ -779,16 +825,20 @@ mod tests {
         assert_eq!(loaded.file_diff.ignore_whitespace, WhitespaceMode::All);
         assert!(loaded.file_diff.show_inline);
         assert!(loaded.git_vcs.show_conflicted);
+        assert_eq!(loaded.tab_bar_position, TabBarPosition::Top);
+        assert_eq!(loaded.vertical_tab_bar_width, DEFAULT_VERTICAL_TAB_BAR_WIDTH);
 
         let clamped = dir.path().join("clamped.json");
         fs::write(
             &clamped,
-            r#"{"wrap_width": 5, "ui_zoom": 0.02, "file_diff": {"ignore_whitespace": false}}"#,
+            r#"{"wrap_width": 5, "ui_zoom": 0.02, "tab_bar_position": "left", "vertical_tab_bar_width": 5000.0, "file_diff": {"ignore_whitespace": false}}"#,
         )
         .unwrap();
         let loaded = Settings::load_from_path(&clamped).unwrap();
         assert_eq!(loaded.wrap_width, MIN_WRAP_WIDTH);
         assert_eq!(loaded.ui_zoom, MIN_UI_ZOOM);
+        assert_eq!(loaded.tab_bar_position, TabBarPosition::Left);
+        assert_eq!(loaded.vertical_tab_bar_width, MAX_VERTICAL_TAB_BAR_WIDTH);
         assert_eq!(loaded.file_diff.ignore_whitespace, WhitespaceMode::None);
 
         let invalid_zoom = dir.path().join("invalid_zoom.json");
@@ -862,6 +912,8 @@ mod tests {
         instance_b.wrap_lines = true;
         instance_b.window_size = [1500.0, 900.0];
         instance_b.ui_zoom = 1.4;
+        instance_b.tab_bar_position = TabBarPosition::Left;
+        instance_b.vertical_tab_bar_width = 300.0;
         instance_b.save_merged_to_path(&path, &initial).unwrap();
 
         let on_disk = Settings::load_from_path(&path).unwrap();
@@ -871,6 +923,8 @@ mod tests {
         assert!(on_disk.wrap_lines);
         assert_eq!(on_disk.window_size, [1500.0, 900.0]);
         assert_eq!(on_disk.ui_zoom, 1.4);
+        assert_eq!(on_disk.tab_bar_position, TabBarPosition::Left);
+        assert_eq!(on_disk.vertical_tab_bar_width, 300.0);
     }
 
     #[test]

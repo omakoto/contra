@@ -5094,3 +5094,394 @@ fn tab_bar_update_badge_opens_about_and_running_update_blocks_close() {
         Some(crate::self_update::TabBarUpdateBadge::InstalledPendingRestart)
     );
 }
+
+/// Drives a `ContraApp` holding several launcher tabs through its tab bar.
+struct TabBarHarness {
+    ctx: egui::Context,
+    app: ContraApp,
+    size: egui::Vec2,
+    time: f64,
+}
+
+impl TabBarHarness {
+    fn new(tab_count: usize, position: TabBarPosition) -> Self {
+        let ctx = egui::Context::default();
+        let mut loaded = test_loaded_settings();
+        loaded.settings.tab_bar_position = position;
+        let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+        while app.tabs.len() < tab_count {
+            app.push_launcher_tab();
+        }
+        app.active = 0;
+        let mut harness = Self {
+            ctx,
+            app,
+            size: egui::vec2(1000.0, 600.0),
+            time: 0.0,
+        };
+        // The second frame lets hit-testing see the widgets laid out by the first.
+        harness.frame(vec![]);
+        harness.frame(vec![]);
+        harness
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.time += 0.05;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        self.ctx.run(input, |ctx| app.update_ui(ctx))
+    }
+
+    fn button(&mut self, pos: egui::Pos2, button: egui::PointerButton, pressed: bool) {
+        self.frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+
+    fn press(&mut self, pos: egui::Pos2) {
+        self.button(pos, egui::PointerButton::Primary, true);
+    }
+
+    fn release(&mut self, pos: egui::Pos2) {
+        self.button(pos, egui::PointerButton::Primary, false);
+    }
+
+    fn move_to(&mut self, pos: egui::Pos2) -> egui::FullOutput {
+        self.frame(vec![egui::Event::PointerMoved(pos)])
+    }
+
+    fn click(&mut self, pos: egui::Pos2) {
+        self.press(pos);
+        self.release(pos);
+        self.frame(vec![]);
+    }
+
+    fn right_click(&mut self, pos: egui::Pos2) -> egui::FullOutput {
+        self.button(pos, egui::PointerButton::Secondary, true);
+        self.button(pos, egui::PointerButton::Secondary, false);
+        // egui sizes a popup invisibly on its first frame.
+        self.frame(vec![]);
+        self.frame(vec![])
+    }
+
+    fn ids(&self) -> Vec<u64> {
+        self.app.tabs.iter().map(|t| t.id).collect()
+    }
+
+    fn tab_rect(&self, id: u64) -> egui::Rect {
+        self.widget_rect(super::tab_bar::tab_item_id(id))
+    }
+
+    /// Between frames, `prev_pass` is the frame that was just rendered.
+    fn widget_rect(&self, id: egui::Id) -> egui::Rect {
+        self.ctx
+            .viewport(|v| v.prev_pass.widgets.get(id).map(|w| w.rect))
+            .expect("widget should be rendered")
+    }
+
+    fn close_button_pos(&self, id: u64) -> egui::Pos2 {
+        self.widget_rect(super::tab_bar::tab_item_id(id).with("close"))
+            .center()
+    }
+
+    /// Drags tab `id` to `to`, leaving the button held there.
+    fn drag_and_hold(&mut self, id: u64, to: egui::Pos2) -> egui::FullOutput {
+        let from = self.tab_rect(id).left_center() + egui::vec2(12.0, 0.0);
+        self.press(from);
+        self.move_to(from.lerp(to, 0.5));
+        self.move_to(to)
+    }
+}
+
+#[test]
+fn dragging_tabs_reorders_them_in_both_orientations_and_keeps_the_active_tab() {
+    for position in [TabBarPosition::Top, TabBarPosition::Left] {
+        let mut h = TabBarHarness::new(4, position);
+        let ids = h.ids();
+        let (a, b, c, d) = (ids[0], ids[1], ids[2], ids[3]);
+        let inset = egui::vec2(4.0, 4.0);
+
+        // Drop the active first tab past the middle of the third one.
+        let to = h.tab_rect(c).max - inset;
+        h.drag_and_hold(a, to);
+        assert!(h.app.tab_drag.is_some(), "{position:?}");
+        assert_eq!(h.ids(), ids, "order must not change before the drop");
+        h.release(to);
+        assert_eq!(h.ids(), [b, c, a, d], "{position:?}");
+        assert_eq!(h.app.tabs[h.app.active].id, a);
+        assert!(h.app.tab_drag.is_none());
+
+        // Drop an inactive tab at the very start; the active tab stays active.
+        h.frame(vec![]);
+        let to = h.tab_rect(b).min + inset;
+        h.drag_and_hold(d, to);
+        h.release(to);
+        assert_eq!(h.ids(), [d, b, c, a], "{position:?}");
+        assert_eq!(h.app.tabs[h.app.active].id, a);
+
+        // Dropping a tab onto itself, or far away from the tab strip, does nothing.
+        h.frame(vec![]);
+        let itself = h.tab_rect(b).right_center() - egui::vec2(4.0, 0.0);
+        h.drag_and_hold(b, itself);
+        h.release(itself);
+        h.frame(vec![]);
+        let far_away = egui::pos2(900.0, 500.0);
+        h.drag_and_hold(d, far_away);
+        assert!(h.app.tab_drag.is_some());
+        h.release(far_away);
+        assert_eq!(h.ids(), [d, b, c, a], "{position:?}");
+        assert_eq!(h.app.tabs[h.app.active].id, a);
+        assert!(!h.app.allow_close);
+    }
+}
+
+#[test]
+fn tab_drag_is_cancelled_by_escape_focus_loss_and_closing_the_tab() {
+    let mut h = TabBarHarness::new(3, TabBarPosition::Top);
+    let ids = h.ids();
+    let to = h.tab_rect(ids[2]).right_center() - egui::vec2(4.0, 0.0);
+
+    h.drag_and_hold(ids[0], to);
+    h.frame(vec![key_press_event(Key::Escape, Modifiers::NONE)]);
+    assert!(h.app.tab_drag.is_none());
+    h.move_to(to - egui::vec2(20.0, 0.0));
+    assert!(h.app.tab_drag.is_none(), "a cancelled drag must not resume");
+    h.release(to);
+    assert_eq!(h.ids(), ids);
+    assert_eq!(h.app.active, 0, "releasing a cancelled drag is not a click");
+
+    h.frame(vec![]);
+    h.drag_and_hold(ids[0], to);
+    assert!(h.app.tab_drag.is_some());
+    h.frame(vec![egui::Event::WindowFocused(false)]);
+    assert!(h.app.tab_drag.is_none());
+    h.release(to);
+    assert_eq!(h.ids(), ids);
+
+    // Briefly leaving the window keeps the drag going while the button is held.
+    h.frame(vec![]);
+    h.drag_and_hold(ids[0], to);
+    h.frame(vec![egui::Event::PointerGone]);
+    h.frame(vec![]);
+    assert!(h.app.tab_drag.is_some());
+    h.move_to(to);
+    h.frame(vec![key_press_event(Key::Escape, Modifiers::NONE)]);
+    h.release(to);
+    assert_eq!(h.ids(), ids);
+
+    h.frame(vec![]);
+    h.drag_and_hold(ids[0], to);
+    h.frame(vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    h.release(to);
+    assert_eq!(h.ids(), ids[1..]);
+    assert!(h.app.tab_drag.is_none());
+}
+
+#[test]
+fn tab_clicks_still_select_and_close_and_a_single_tab_cannot_be_dragged() {
+    for position in [TabBarPosition::Top, TabBarPosition::Left] {
+        let mut h = TabBarHarness::new(3, position);
+        let ids = h.ids();
+        h.click(h.tab_rect(ids[1]).left_center() + egui::vec2(12.0, 0.0));
+        assert_eq!(h.app.active, 1, "{position:?}");
+
+        // egui no longer reports a press held this long as a click.
+        let pos = h.tab_rect(ids[2]).left_center() + egui::vec2(12.0, 0.0);
+        h.press(pos);
+        h.time += 2.0;
+        h.move_to(pos + egui::vec2(1.0, 0.0));
+        assert!(h.app.tab_drag.is_none());
+        h.release(pos);
+        assert_eq!(h.app.active, 2, "a long press without movement selects the tab");
+
+        // Dragging from the close button neither moves nor closes the tab.
+        h.frame(vec![]);
+        let close = h.close_button_pos(ids[0]);
+        h.press(close);
+        let end = h.tab_rect(ids[2]).center();
+        h.move_to(end);
+        assert!(h.app.tab_drag.is_none());
+        h.release(end);
+        assert_eq!(h.ids(), ids);
+
+        h.frame(vec![]);
+        h.click(h.close_button_pos(ids[0]));
+        assert_eq!(h.ids(), ids[1..]);
+        h.click(h.close_button_pos(ids[1]));
+        assert_eq!(h.ids(), ids[2..]);
+
+        h.drag_and_hold(ids[2], egui::pos2(500.0, 300.0));
+        assert!(h.app.tab_drag.is_none());
+        h.release(egui::pos2(500.0, 300.0));
+        assert_eq!(h.ids(), ids[2..]);
+        assert!(!h.app.allow_close);
+    }
+}
+
+#[test]
+fn tab_context_menu_closes_the_clicked_tab_and_toggles_orientation() {
+    let mut h = TabBarHarness::new(3, TabBarPosition::Top);
+    let ids = h.ids();
+
+    // The menu acts on the tab under the pointer rather than the active one.
+    let out = h.right_click(h.tab_rect(ids[1]).center());
+    assert_eq!(h.app.active, 0, "right-clicking must not switch tabs");
+    let close = find_label_center(&out.shapes, "Close tab").expect("menu should be open");
+    h.click(close);
+    assert_eq!(h.ids(), [ids[0], ids[2]]);
+    assert_eq!(h.app.active, 0);
+
+    let out = h.right_click(h.tab_rect(ids[2]).center());
+    assert!(find_label_center(&out.shapes, "Show tabs horizontally").is_none());
+    let vertical = find_label_center(&out.shapes, "Show tabs vertically").unwrap();
+    h.app.prefs_dirty = false;
+    h.click(vertical);
+    assert_eq!(h.app.settings.tab_bar_position, TabBarPosition::Left);
+    assert_eq!(h.app.active, 0, "using the menu must not switch tabs");
+    let (first, second) = (h.tab_rect(ids[0]), h.tab_rect(ids[2]));
+    assert_eq!(first.left(), second.left());
+    assert!(first.bottom() <= second.top());
+
+    // Right-clicking the close button opens the same menu instead of closing the tab.
+    let out = h.right_click(h.close_button_pos(ids[2]));
+    let horizontal = find_label_center(&out.shapes, "Show tabs horizontally").unwrap();
+    h.click(horizontal);
+    assert_eq!(h.app.settings.tab_bar_position, TabBarPosition::Top);
+    assert_eq!(h.tab_rect(ids[0]).top(), h.tab_rect(ids[2]).top());
+
+    // Keyboard activation runs the menu item without also clicking the tab behind it.
+    h.right_click(h.tab_rect(ids[2]).center());
+    h.frame(vec![key_press_event(Key::End, Modifiers::NONE)]);
+    h.frame(vec![key_press_event(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(h.app.settings.tab_bar_position, TabBarPosition::Left);
+    assert_eq!(h.app.active, 0);
+    let out = h.frame(vec![]);
+    assert!(find_label_center(&out.shapes, "Close tab").is_none());
+}
+
+#[test]
+fn vertical_tab_bar_resizes_and_adapts_to_narrow_windows() {
+    let mut h = TabBarHarness::new(2, TabBarPosition::Left);
+    let initial = h.app.settings.vertical_tab_bar_width;
+    let edge = egui::pos2(initial, 300.0);
+    h.app.prefs_dirty = false;
+    h.press(edge);
+    h.move_to(edge + egui::vec2(60.0, 0.0));
+    h.move_to(edge + egui::vec2(100.0, 0.0));
+    let resized = h.app.settings.vertical_tab_bar_width;
+    assert!((resized - (initial + 100.0)).abs() <= 2.0, "got {resized}");
+    h.release(edge + egui::vec2(100.0, 0.0));
+    h.frame(vec![]);
+    assert_eq!(h.app.settings.vertical_tab_bar_width, resized);
+
+    // A narrow window shrinks the bar on screen, but the chosen width comes back.
+    h.size = egui::vec2(640.0, 400.0);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let narrow = h.tab_rect(h.app.tabs[0].id).right();
+    assert!(narrow <= 256.0, "got {narrow}");
+    assert_eq!(h.app.settings.vertical_tab_bar_width, resized);
+    h.size = egui::vec2(1000.0, 600.0);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let wide = h.tab_rect(h.app.tabs[0].id).right();
+    assert!(wide > narrow && wide <= resized, "got {wide}");
+}
+
+#[test]
+fn tab_bar_loading_chrome_reserves_the_same_space_as_the_real_tab_bar() {
+    for position in [TabBarPosition::Top, TabBarPosition::Left] {
+        let mut h = TabBarHarness::new(2, position);
+        h.app.settings.vertical_tab_bar_width = 280.0;
+        let palette = Palette::for_theme(h.app.settings.theme);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut loading = egui::Rect::NOTHING;
+        let mut real = egui::Rect::NOTHING;
+        let ctx = h.ctx.clone();
+        let _ = ctx.run(input(), |ctx| {
+            h.app.show_tab_bar_loading_chrome(ctx);
+            loading = ctx.available_rect();
+        });
+        let _ = ctx.run(input(), |ctx| {
+            h.app.show_tab_bar(ctx, &palette);
+            real = ctx.available_rect();
+        });
+        assert_eq!(loading, real, "{position:?}");
+    }
+}
+
+#[test]
+fn overflowing_vertical_tabs_keep_the_footer_visible_and_auto_scroll_while_dragging() {
+    let mut h = TabBarHarness::new(60, TabBarPosition::Left);
+    let ids = h.ids();
+    let out = h.frame(vec![]);
+    let settings = find_label_center(&out.shapes, "Settings").expect("footer should be visible");
+    assert!(settings.y < h.size.y);
+    // The close buttons stay clear of the scroll bar at the panel's right edge.
+    assert!(h.tab_rect(ids[0]).right() < h.app.settings.vertical_tab_bar_width - 10.0);
+
+    let bottom = egui::pos2(60.0, settings.y);
+    h.drag_and_hold(ids[0], bottom);
+    let last_top = h.tab_rect(ids[59]).top();
+    for _ in 0..200 {
+        h.frame(vec![]);
+    }
+    assert!(h.tab_rect(ids[59]).top() < last_top, "holding near the edge must scroll");
+    h.release(bottom);
+    assert_eq!(h.ids().last(), Some(&ids[0]), "the tab must reach the end of the list");
+    assert_eq!(h.app.tabs[h.app.active].id, ids[0]);
+
+    // Switching to a tab outside the visible part scrolls it into view.
+    h.frame(vec![key_press_event(Key::Num1, Modifiers::ALT)]);
+    for _ in 0..40 {
+        h.frame(vec![]);
+    }
+    let first = h.tab_rect(ids[1]);
+    assert_eq!(h.app.active, 0);
+    assert!(first.top() >= 0.0 && first.bottom() < settings.y, "got {first:?}");
+}
+
+#[test]
+fn overflowing_horizontal_tabs_stay_draggable_and_clickable_below_their_middle() {
+    let mut h = TabBarHarness::new(20, TabBarPosition::Top);
+    let ids = h.ids();
+    let low = |rect: egui::Rect, x: f32| egui::pos2(rect.left() + x, rect.bottom() - 5.0);
+
+    // Hover first, since the scroll bar only widens under the pointer.
+    let second = h.tab_rect(ids[1]);
+    for _ in 0..10 {
+        h.move_to(low(second, 20.0));
+    }
+    let out = h.right_click(low(second, 20.0));
+    assert!(find_label_center(&out.shapes, "Close tab").is_some());
+    h.click(low(second, 20.0));
+    assert_eq!(h.app.active, 1);
+
+    for _ in 0..20 {
+        h.frame(vec![]);
+    }
+    let from = low(h.tab_rect(ids[1]), 12.0);
+    let to = low(h.tab_rect(ids[2]), h.tab_rect(ids[2]).width() - 4.0);
+    h.press(from);
+    h.move_to(from.lerp(to, 0.5));
+    h.move_to(to);
+    h.release(to);
+    assert_eq!(h.ids()[..3], [ids[0], ids[2], ids[1]]);
+}

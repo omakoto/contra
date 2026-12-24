@@ -19,7 +19,7 @@ use crate::self_update::{
     UpdateManager, UPDATE_CLI_COMMAND,
 };
 use crate::settings::{
-    settings_path, Settings, DEFAULT_FONT_SIZE, DEFAULT_TAB_WIDTH, DEFAULT_UI_FONT_SIZE,
+    settings_path, Settings, TabBarPosition, DEFAULT_FONT_SIZE, DEFAULT_TAB_WIDTH, DEFAULT_UI_FONT_SIZE,
     DEFAULT_WRAP_WIDTH, MAX_FONT_SIZE, MAX_TAB_WIDTH, MAX_WRAP_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
     MIN_WRAP_WIDTH,
 };
@@ -144,11 +144,19 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             },
             ShortcutEntry {
                 keys: "Shift+Ctrl+Alt+PageUp / Shift+Ctrl+PageUp",
-                action: "Move active tab left",
+                action: "Move active tab left (up when tabs are vertical)",
             },
             ShortcutEntry {
                 keys: "Shift+Ctrl+Alt+PageDown / Shift+Ctrl+PageDown",
-                action: "Move active tab right",
+                action: "Move active tab right (down when tabs are vertical)",
+            },
+            ShortcutEntry {
+                keys: "Drag tab",
+                action: "Reorder tabs (Escape cancels)",
+            },
+            ShortcutEntry {
+                keys: "Right-click tab",
+                action: "Open tab menu (close tab, switch vertical / horizontal tabs)",
             },
             ShortcutEntry {
                 keys: "Alt+1..Alt+9, Alt+0",
@@ -996,6 +1004,12 @@ impl SettingsDialog {
                             ui,
                             &mut settings.diff_color_strength,
                             palette,
+                            &mut focus_tracker,
+                        );
+                        ui.add_space(8.0);
+                        show_tab_bar_position_picker(
+                            ui,
+                            &mut settings.tab_bar_position,
                             &mut focus_tracker,
                         );
                         ui.add_space(10.0);
@@ -3523,6 +3537,20 @@ fn show_diff_color_strength_picker(
                 Stroke::new(1.0_f32, preview_palette.gutter_border),
                 StrokeKind::Inside,
             );
+        }
+    });
+}
+
+fn show_tab_bar_position_picker(
+    ui: &mut Ui,
+    selected: &mut TabBarPosition,
+    focus_tracker: &mut FocusTracker,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Tab bar").strong());
+        for &position in TabBarPosition::ALL {
+            let resp = ui.selectable_value(selected, position, position.label());
+            focus_tracker.track(&resp);
         }
     });
 }
