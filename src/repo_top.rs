@@ -36,10 +36,15 @@ pub struct RepoProjectStatus {
     pub abs_path: PathBuf,
     pub branch: Option<String>,
     pub dirty_files: usize,
-    /// `true` when `HEAD` exists and its commit SHA does not match any `refs/remotes/*` ref.
+    /// `true` when `HEAD` exists and its commit SHA does not match the manifest
+    /// tracking ref (or any `refs/remotes/*` ref when no manifest ref exists).
     pub head_not_remote: bool,
-    /// Number of commits reachable from `HEAD` that are not reachable from any `refs/remotes/*` ref.
+    /// Number of commits reachable from `HEAD` ahead of `compare_ref` (or all
+    /// `refs/remotes/*` refs when `compare_ref` is `None`).
     pub local_commits: usize,
+    /// Manifest tracking ref (`refs/remotes/m/<branch>`) used for HEAD comparison
+    /// and local commit counting when present in this project.
+    pub compare_ref: Option<String>,
     pub error: Option<String>,
     pub scanned: bool,
 }
@@ -54,6 +59,7 @@ impl RepoProjectStatus {
             dirty_files: 0,
             head_not_remote: false,
             local_commits: 0,
+            compare_ref: None,
             error: None,
             scanned: false,
         }
@@ -275,6 +281,28 @@ fn kill_single_pid(pid: u32) {
     let _ = pid;
 }
 
+/// Spawns `cmd` while retrying transient `ETXTBSY` (possible on Linux when
+/// another thread briefly `fork()`s while a freshly written script is closed).
+fn spawn_with_etxtbsy_retry(
+    cmd: &mut Command,
+    cancel: &RepoCancelToken,
+) -> io::Result<Option<Child>> {
+    let mut attempts = 0u8;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(Some(child)),
+            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                attempts += 1;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Runs a read-only subprocess using `posix_spawn` (no `pre_exec`/`fork`) while
 /// concurrently draining both stdout and stderr without extra threads on Unix.
 fn run_fast_cancellable_output(
@@ -287,25 +315,8 @@ fn run_fast_cancellable_output(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Retry transient `ETXTBSY` (possible on Linux when another thread in the
-    // process briefly `fork()`s while a freshly written script/executable is closed).
-    let mut child = {
-        let mut attempts = 0u8;
-        loop {
-            match cmd.spawn() {
-                Ok(child) => break child,
-                Err(err)
-                    if err.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 5 =>
-                {
-                    if cancel.is_cancelled() {
-                        return Ok(None);
-                    }
-                    attempts += 1;
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(err) => return Err(err),
-            }
-        }
+    let Some(mut child) = spawn_with_etxtbsy_retry(cmd, cancel)? else {
+        return Ok(None);
     };
     if !cancel.register_pid(child.id()) {
         cancel.terminate_and_clear(&mut child);
@@ -613,11 +624,12 @@ pub fn resolve_android_repo_top(
     }
 }
 
-/// Parses newline-separated project paths from `repo list -p` raw bytes,
-/// preserving non-UTF-8 Unix paths, sorting alphabetically, and deduplicating.
+/// Validates and normalizes one raw project-list line into a repo-relative
+/// `PathBuf`, rejecting empty/whitespace-only lines, interior NUL bytes,
+/// absolute paths, `..` traversals, and `.repo`.
 fn sanitize_repo_project_path(raw_line: &[u8]) -> Option<PathBuf> {
     let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-    if line.is_empty() {
+    if line.is_empty() || line.iter().all(u8::is_ascii_whitespace) || line.contains(&0) {
         return None;
     }
     let path = bytes_to_path_buf(line);
@@ -639,7 +651,7 @@ fn sanitize_repo_project_path(raw_line: &[u8]) -> Option<PathBuf> {
 
 /// Parses raw `repo list -p` or `.repo/project.list` output into a sorted,
 /// deduplicated list of validated repo-relative project paths, rejecting
-/// absolute paths, `..` traversals, and `.repo` itself.
+/// absolute paths, `..` traversals, NUL bytes, and `.repo` itself.
 pub fn parse_repo_list_bytes(stdout: &[u8]) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = stdout
         .split(|&b| b == b'\n')
@@ -656,7 +668,7 @@ fn parse_repo_list_bytes_strict(stdout: &[u8]) -> Option<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for raw_line in stdout.split(|&b| b == b'\n') {
         let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         paths.push(sanitize_repo_project_path(trimmed)?);
@@ -692,10 +704,14 @@ fn parse_porcelain_branch(header: &str) -> Option<String> {
 /// into `(current_branch, dirty_entry_count)`.
 #[cfg(test)]
 pub fn parse_porcelain_z_status(stdout: &[u8]) -> (Option<String>, usize) {
-    parse_porcelain_z_status_in(stdout, None)
+    parse_porcelain_z_status_in(stdout, None, &[])
 }
 
-fn parse_porcelain_z_status_in(stdout: &[u8], project_abs: Option<&Path>) -> (Option<String>, usize) {
+fn parse_porcelain_z_status_in(
+    stdout: &[u8],
+    project_abs: Option<&Path>,
+    nested_projects: &[PathBuf],
+) -> (Option<String>, usize) {
     let mut branch = None;
     let mut dirty_files = 0usize;
     let mut parts = stdout.split(|&b| b == 0);
@@ -713,14 +729,18 @@ fn parse_porcelain_z_status_in(stdout: &[u8], project_abs: Option<&Path>) -> (Op
             continue;
         }
         let is_rename_or_copy = matches!(rec[0], b'R' | b'C') || matches!(rec[1], b'R' | b'C');
-        // Skip untracked nested Git repositories (such as nested `<project>` checkouts
-        // inside a parent project) so parent projects are not falsely flagged dirty.
+        // Skip untracked nested Git repositories (including nested `<project>`
+        // checkouts placed under an untracked intermediate directory) so parent
+        // projects are not falsely flagged dirty.
         if rec.starts_with(b"?? ") && rec.ends_with(b"/") {
-            let rel_bytes = &rec[3..rec.len() - 1];
-            if let Some(root) = project_abs {
-                if root.join(bytes_to_path_buf(rel_bytes)).join(".git").exists() {
-                    continue;
-                }
+            let rel_path = bytes_to_path_buf(&rec[3..rec.len() - 1]);
+            let is_known_nested = nested_projects
+                .iter()
+                .any(|child| child == &rel_path || child.starts_with(&rel_path));
+            let is_direct_nested_git = project_abs
+                .is_some_and(|root| root.join(&rel_path).join(".git").exists());
+            if is_known_nested || is_direct_nested_git {
+                continue;
             }
         }
         dirty_files += 1;
@@ -764,21 +784,23 @@ fn detect_manifest_remote_ref(repo_top: &Path) -> Option<String> {
 /// `(head_sha, head_not_remote)`.
 #[cfg(test)]
 pub fn parse_show_ref_head_remote(stdout: &str) -> (Option<String>, bool) {
-    let (head_sha, head_not_remote, _) = parse_show_ref_head_remote_with_ref(stdout, None);
+    let (head_sha, head_not_remote, _, _) = parse_show_ref_head_remote_with_ref(stdout, None);
     (head_sha, head_not_remote)
 }
 
 /// Parses `git show-ref --head --dereference` output, preferring `manifest_ref`
-/// (e.g. `refs/remotes/m/<branch>`) when present in the project, and otherwise
-/// falling back to any `refs/remotes/*` or dereferenced `refs/tags/*` ref.
-/// Returns `(head_sha, head_not_remote, used_manifest_ref)`.
+/// (including its peeled `^{}` commit SHA when pointing to an annotated tag)
+/// when present in the project, and otherwise falling back to `refs/remotes/*`
+/// (or `refs/tags/*` only when no `refs/remotes/*` refs exist at all).
+/// Returns `(head_sha, head_not_remote, used_manifest_ref, used_tags_fallback)`.
 fn parse_show_ref_head_remote_with_ref(
     stdout: &str,
     manifest_ref: Option<&str>,
-) -> (Option<String>, bool, bool) {
+) -> (Option<String>, bool, bool, bool) {
     let mut head_sha: Option<String> = None;
     let mut manifest_sha: Option<&str> = None;
-    let mut remote_or_tag_shas: HashSet<&str> = HashSet::new();
+    let mut remote_shas: HashSet<&str> = HashSet::new();
+    let mut tag_shas: HashSet<&str> = HashSet::new();
     for line in stdout.lines() {
         let Some((sha, refname)) = line.split_once(' ') else {
             continue;
@@ -786,22 +808,33 @@ fn parse_show_ref_head_remote_with_ref(
         if refname == "HEAD" {
             head_sha = Some(sha.to_owned());
         } else {
-            if manifest_ref.is_some_and(|m| refname == m) {
+            // `git show-ref --dereference` emits `<tag-sha> <ref>` followed by
+            // `<commit-sha> <ref>^{}`; let the peeled commit SHA overwrite.
+            if manifest_ref
+                .is_some_and(|m| refname == m || refname.strip_suffix("^{}") == Some(m))
+            {
                 manifest_sha = Some(sha);
             }
-            if refname.starts_with("refs/remotes/") || refname.starts_with("refs/tags/") {
-                remote_or_tag_shas.insert(sha);
+            if refname.starts_with("refs/remotes/") {
+                remote_shas.insert(sha);
+            } else if refname.starts_with("refs/tags/") {
+                tag_shas.insert(sha);
             }
         }
     }
     if let Some(m_sha) = manifest_sha {
         let head_not_remote = head_sha.as_deref().is_some_and(|sha| sha != m_sha);
-        (head_sha, head_not_remote, true)
+        (head_sha, head_not_remote, true, false)
+    } else if !remote_shas.is_empty() {
+        let head_not_remote = head_sha
+            .as_deref()
+            .is_some_and(|sha| !remote_shas.contains(sha));
+        (head_sha, head_not_remote, false, false)
     } else {
         let head_not_remote = head_sha
             .as_deref()
-            .is_some_and(|sha| !remote_or_tag_shas.contains(sha));
-        (head_sha, head_not_remote, false)
+            .is_some_and(|sha| !tag_shas.contains(sha));
+        (head_sha, head_not_remote, false, !tag_shas.is_empty())
     }
 }
 
@@ -812,13 +845,14 @@ pub fn inspect_repo_project(
     rel_path: &Path,
     cancel: &RepoCancelToken,
 ) -> Option<RepoProjectStatus> {
-    inspect_repo_project_with_manifest_ref(repo_top, rel_path, None, cancel)
+    inspect_repo_project_with_manifest_ref(repo_top, rel_path, None, &[], cancel)
 }
 
 fn inspect_repo_project_with_manifest_ref(
     repo_top: &Path,
     rel_path: &Path,
     manifest_remote_ref: Option<&str>,
+    nested_projects: &[PathBuf],
     cancel: &RepoCancelToken,
 ) -> Option<RepoProjectStatus> {
     if cancel.is_cancelled() {
@@ -833,6 +867,7 @@ fn inspect_repo_project_with_manifest_ref(
             dirty_files: 0,
             head_not_remote: false,
             local_commits: 0,
+            compare_ref: None,
             error: Some("Directory missing".into()),
             scanned: true,
         });
@@ -843,20 +878,20 @@ fn inspect_repo_project_with_manifest_ref(
     // 1. Check whether HEAD matches the manifest remote ref (or any remote/tag ref).
     let mut show_ref_cmd = git_command(&abs_path);
     show_ref_cmd.args(["show-ref", "--head", "--dereference"]);
-    let (head_not_remote, used_manifest_ref) =
+    let (head_not_remote, used_manifest_ref, used_tags_fallback) =
         match run_fast_cancellable_output(&mut show_ref_cmd, cancel) {
             Ok(Some(out)) => {
                 if out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
-                    let (_, not_remote, used_manifest) =
+                    let (_, not_remote, used_manifest, used_tags) =
                         parse_show_ref_head_remote_with_ref(&stdout, manifest_remote_ref);
-                    (not_remote, used_manifest)
+                    (not_remote, used_manifest, used_tags)
                 } else if out.status.code() == Some(1)
                     && out.stdout.is_empty()
                     && out.stderr.is_empty()
                 {
                     // Newly initialized repository with no refs / unborn HEAD.
-                    (false, false)
+                    (false, false, false)
                 } else {
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                     error = Some(if err.is_empty() {
@@ -864,13 +899,13 @@ fn inspect_repo_project_with_manifest_ref(
                     } else {
                         err
                     });
-                    (false, false)
+                    (false, false, false)
                 }
             }
             Ok(None) => return None,
             Err(err) => {
                 error = Some(format!("git show-ref failed: {err}"));
-                (false, false)
+                (false, false, false)
             }
         };
 
@@ -901,7 +936,7 @@ fn inspect_repo_project_with_manifest_ref(
     let (branch, dirty_files) = match run_fast_cancellable_output(&mut status_cmd, cancel) {
         Ok(Some(out)) => {
             if out.status.success() {
-                parse_porcelain_z_status_in(&out.stdout, Some(&abs_path))
+                parse_porcelain_z_status_in(&out.stdout, Some(&abs_path), nested_projects)
             } else {
                 if error.is_none() {
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -924,15 +959,16 @@ fn inspect_repo_project_with_manifest_ref(
     };
 
     // 3. Only when HEAD differs from the manifest/remote ref, count commits ahead.
+    let compare_ref = if used_manifest_ref {
+        manifest_remote_ref.map(str::to_owned)
+    } else {
+        None
+    };
     let local_commits = if head_not_remote && error.is_none() {
         let mut rev_list_cmd = git_command(&abs_path);
-        if used_manifest_ref {
-            if let Some(mref) = manifest_remote_ref {
-                rev_list_cmd.args(["rev-list", "--count", "HEAD", "--not", mref, "--"]);
-            } else {
-                rev_list_cmd.args(["rev-list", "--count", "HEAD", "--not", "--remotes", "--"]);
-            }
-        } else {
+        if let Some(mref) = compare_ref.as_deref() {
+            rev_list_cmd.args(["rev-list", "--count", "HEAD", "--not", mref, "--"]);
+        } else if used_tags_fallback {
             rev_list_cmd.args([
                 "rev-list",
                 "--count",
@@ -942,6 +978,8 @@ fn inspect_repo_project_with_manifest_ref(
                 "--tags",
                 "--",
             ]);
+        } else {
+            rev_list_cmd.args(["rev-list", "--count", "HEAD", "--not", "--remotes", "--"]);
         }
         match run_fast_cancellable_output(&mut rev_list_cmd, cancel) {
             Ok(Some(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout)
@@ -962,6 +1000,7 @@ fn inspect_repo_project_with_manifest_ref(
         dirty_files,
         head_not_remote,
         local_commits,
+        compare_ref,
         error,
         scanned: true,
     })
@@ -980,9 +1019,12 @@ fn manifest_dir_is_strictly_older(
         return false;
     }
     let Ok(dir_meta) = fs::metadata(dir) else {
-        return true;
+        return false;
     };
-    if dir_meta.modified().is_ok_and(|t| t >= list_mtime) {
+    let Ok(dir_mtime) = dir_meta.modified() else {
+        return false;
+    };
+    if dir_mtime >= list_mtime {
         return false;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1003,13 +1045,19 @@ fn manifest_dir_is_strictly_older(
         let Ok(sym_meta) = fs::symlink_metadata(&path) else {
             return false;
         };
-        if sym_meta.modified().is_ok_and(|t| t >= list_mtime) {
+        let Ok(sym_mtime) = sym_meta.modified() else {
+            return false;
+        };
+        if sym_mtime >= list_mtime {
             return false;
         }
         let Ok(meta) = fs::metadata(&path) else {
             return false;
         };
-        if meta.modified().is_ok_and(|t| t >= list_mtime) {
+        let Ok(meta_mtime) = meta.modified() else {
+            return false;
+        };
+        if meta_mtime >= list_mtime {
             return false;
         }
         if meta.is_dir() && !manifest_dir_is_strictly_older(&path, list_mtime, depth + 1, visited)
@@ -1190,7 +1238,9 @@ fn run_group_cancellable_output(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
+    let Some(mut child) = spawn_with_etxtbsy_retry(cmd, cancel)? else {
+        return Ok(None);
+    };
     if !cancel.register_pid_with_mode(child.id(), true) {
         kill_process_group(child.id());
         cancel.terminate_and_clear(&mut child);
@@ -1208,7 +1258,19 @@ fn run_group_cancellable_output(
                 Ok(0) => break,
                 Ok(n) => stdout.extend_from_slice(&chunk[..n]),
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(err) => {
+                    drop(out);
+                    cancel.terminate_and_clear(&mut child);
+                    let _ = finish_stderr(
+                        stderr_collector,
+                        SUBPROCESS_STDERR_CAP,
+                        SUBPROCESS_STDERR_DRAIN_WAIT,
+                    );
+                    if cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    return Err(err);
+                }
             }
             if cancel.is_cancelled() {
                 break;
@@ -1353,10 +1415,22 @@ fn run_repo_scan_worker(
         last_repaint: Instant::now(),
     });
     let scan_one = |idx: usize| {
+        let parent = &paths[idx];
+        let mut nested_children = Vec::new();
+        for other in &paths[idx + 1..] {
+            if let Ok(rel) = other.strip_prefix(parent) {
+                if !rel.as_os_str().is_empty() {
+                    nested_children.push(rel.to_path_buf());
+                }
+            } else {
+                break;
+            }
+        }
         let Some(status) = inspect_repo_project_with_manifest_ref(
             &repo_top,
-            &paths[idx],
+            parent,
             manifest_remote_ref.as_deref(),
+            &nested_children,
             &cancel,
         ) else {
             return;
@@ -1526,6 +1600,34 @@ fn run_command_bounded_stdout(
             err
         });
     }
+    if truncated {
+        // Trim any trailing incomplete UTF-8 codepoint split at `max_bytes`.
+        let mut len = buf.len();
+        if len > 0 {
+            let mut start = len - 1;
+            let mut cont = 0usize;
+            while cont < 3 && start > 0 && (buf[start] & 0b1100_0000) == 0b1000_0000 {
+                start -= 1;
+                cont += 1;
+            }
+            let first = buf[start];
+            let expected = if first < 0x80 {
+                1
+            } else if (first & 0b1110_0000) == 0b1100_0000 {
+                2
+            } else if (first & 0b1111_0000) == 0b1110_0000 {
+                3
+            } else if (first & 0b1111_1000) == 0b1111_0000 {
+                4
+            } else {
+                0
+            };
+            if expected > 0 && len - start < expected {
+                len = start;
+            }
+        }
+        buf.truncate(len);
+    }
     let mut text = String::from_utf8_lossy(&buf).into_owned();
     if truncated {
         trim_incomplete_ansi_escape(&mut text);
@@ -1564,6 +1666,7 @@ fn build_repo_project_preview(
     project_path: &Path,
     head_not_remote: bool,
     local_commits: usize,
+    compare_ref: Option<&str>,
     cancel: &RepoCancelToken,
 ) -> Option<String> {
     if cancel.is_cancelled() {
@@ -1610,23 +1713,25 @@ fn build_repo_project_preview(
 
     if local_commits > 0 {
         let local_limit = MAX_LOCAL_COMMITS_PREVIEW.to_string();
-        if let Ok((text, truncated)) = run_git_bounded_stdout(
-            project_path,
-            &[
-                "log",
-                "--color=always",
-                "--no-show-signature",
-                LOG_PREVIEW_FORMAT,
-                "-n",
-                &local_limit,
-                "HEAD",
-                "--not",
-                "--remotes",
-                "--",
-            ],
-            MAX_PREVIEW_BYTES / 3,
-            cancel,
-        ) {
+        let mut local_args = vec![
+            "log",
+            "--color=always",
+            "--no-show-signature",
+            LOG_PREVIEW_FORMAT,
+            "-n",
+            &local_limit,
+            "HEAD",
+            "--not",
+        ];
+        if let Some(mref) = compare_ref {
+            local_args.push(mref);
+        } else {
+            local_args.push("--remotes");
+        }
+        local_args.push("--");
+        if let Ok((text, truncated)) =
+            run_git_bounded_stdout(project_path, &local_args, MAX_PREVIEW_BYTES / 3, cancel)
+        {
             let trimmed = text.trim_end();
             if !trimmed.is_empty() {
                 out.push_str(&format!(
@@ -1641,9 +1746,15 @@ fn build_repo_project_preview(
             return None;
         }
     } else if head_not_remote {
-        out.push_str(
-            "\n\x1b[33mHEAD does not match any remote ref (0 commits ahead of remotes).\x1b[0m\n",
-        );
+        if let Some(mref) = compare_ref {
+            out.push_str(&format!(
+                "\n\x1b[33mHEAD differs from {mref} (0 commits ahead).\x1b[0m\n"
+            ));
+        } else {
+            out.push_str(
+                "\n\x1b[33mHEAD does not match any remote ref (0 commits ahead of remotes).\x1b[0m\n",
+            );
+        }
     }
 
     let recent_limit = MAX_RECENT_COMMITS_PREVIEW.to_string();
@@ -1702,6 +1813,7 @@ pub fn spawn_repo_project_preview(
     project_path: PathBuf,
     head_not_remote: bool,
     local_commits: usize,
+    compare_ref: Option<String>,
 ) -> RepoPreviewHandle {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(RepoCancelToken::new());
@@ -1713,6 +1825,7 @@ pub fn spawn_repo_project_preview(
                 &project_path,
                 head_not_remote,
                 local_commits,
+                compare_ref.as_deref(),
                 &worker_cancel,
             ) {
                 let _ = tx.send(RepoPreviewResult { generation, text });
@@ -2078,7 +2191,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         init_repo_with_remote(tmp.path());
         let proj = tmp.path().join("proj");
-        let preview = build_repo_project_preview(&proj, true, 0, &RepoCancelToken::new()).unwrap();
+        let preview =
+            build_repo_project_preview(&proj, true, 0, None, &RepoCancelToken::new()).unwrap();
         assert!(preview.contains("HEAD does not match any remote ref"));
         assert!(preview.contains("\x1b[36mRecent commits:\x1b[0m"));
 
@@ -2313,5 +2427,44 @@ mod tests {
         killer.join().unwrap();
         assert!(res.is_none());
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn show_ref_dereferences_annotated_manifest_tags_and_validates_project_list_paths() {
+        // Annotated tag pointed to by `refs/remotes/m/main` emits `<tag> ref` followed by `<commit> ref^{}`.
+        let annotated = "\
+1111111111111111111111111111111111111111 HEAD
+2222222222222222222222222222222222222222 refs/remotes/m/main
+1111111111111111111111111111111111111111 refs/remotes/m/main^{}
+";
+        let (_, head_not_remote, used_manifest, _) =
+            parse_show_ref_head_remote_with_ref(annotated, Some("refs/remotes/m/main"));
+        assert!(used_manifest);
+        assert!(
+            !head_not_remote,
+            "HEAD matching peeled annotated tag refs/remotes/m/main^{{}} must be clean"
+        );
+
+        // When `refs/remotes/*` exists (without manifest ref), local tags must not hide a diverged HEAD.
+        let with_remotes_and_tag = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/remotes/aosp/main
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
+";
+        let (_, head_not_remote, used_manifest, used_tags) =
+            parse_show_ref_head_remote_with_ref(with_remotes_and_tag, None);
+        assert!(!used_manifest);
+        assert!(!used_tags);
+        assert!(head_not_remote);
+
+        // Path validation rejects traversal, absolute paths, `.repo`, and NUL bytes; skips blank/whitespace lines.
+        assert_eq!(
+            parse_repo_list_bytes_strict(b"art\n   \n\t\r\nframeworks/base\n"),
+            Some(vec![PathBuf::from("art"), PathBuf::from("frameworks/base")])
+        );
+        assert_eq!(parse_repo_list_bytes_strict(b"../escape\n"), None);
+        assert_eq!(parse_repo_list_bytes_strict(b"/abs/repo\n"), None);
+        assert_eq!(parse_repo_list_bytes_strict(b".repo/manifests\n"), None);
+        assert_eq!(parse_repo_list_bytes_strict(b"foo\0bar\n"), None);
     }
 }

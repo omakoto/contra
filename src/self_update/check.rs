@@ -84,7 +84,6 @@ pub enum StartupUpdateCheck {
 pub struct UpdateCheckHandle {
     rx: Receiver<Result<UpdateCheckOutcome, String>>,
     cancel: Arc<LfsCancelToken>,
-    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl UpdateCheckHandle {
@@ -95,10 +94,9 @@ impl UpdateCheckHandle {
 
 impl Drop for UpdateCheckHandle {
     fn drop(&mut self) {
+        // Cancel asynchronously without joining so dropping on the UI thread
+        // never blocks on subprocess termination or pipe draining.
         self.cancel.cancel();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
@@ -155,11 +153,12 @@ pub fn save_cache_to_path(path: &Path, cache: &UpdateCheckCache) -> io::Result<(
     })
 }
 
-/// Removes the cached update check file so the next launch performs a fresh
-/// check rather than comparing a newly installed binary against a stale SHA.
+/// Removes the cached update check file and any failure backoff marker so the
+/// next launch performs a fresh check rather than reusing stale state.
 pub fn invalidate_cache() {
     if let Some(path) = update_check_cache_path() {
         let _ = invalidate_cache_at_path(&path);
+        clear_failure_backoff(&path);
     }
 }
 
@@ -334,6 +333,42 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+const TEMP_DIR_PREFIX: &str = "contra-update-check-";
+const STALE_TEMP_DIR_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Lazily removes abandoned `contra-update-check-*` temp dirs older than an
+/// hour (for example from a prior process that exited mid-check).
+fn sweep_stale_temp_dirs(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with(TEMP_DIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= STALE_TEMP_DIR_AGE);
+        if is_stale && fs::remove_dir_all(&path).is_err() {
+            clear_readonly_recursive(&path);
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Owned temporary bare repository directory cleaned up automatically on drop.
 struct TempBareRepo {
     path: PathBuf,
@@ -341,7 +376,15 @@ struct TempBareRepo {
 
 impl TempBareRepo {
     fn create() -> Result<Self, String> {
-        let base = env::temp_dir();
+        let raw_base = env::temp_dir();
+        let base = if raw_base.is_absolute() {
+            raw_base
+        } else if let Ok(cwd) = env::current_dir() {
+            cwd.join(raw_base)
+        } else {
+            raw_base
+        };
+        sweep_stale_temp_dirs(&base);
         let pid = std::process::id();
         for _ in 0..64 {
             let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -349,7 +392,7 @@ impl TempBareRepo {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.subsec_nanos())
                 .unwrap_or(0);
-            let candidate = base.join(format!("contra-update-check-{pid}-{seq}-{nanos}"));
+            let candidate = base.join(format!("{TEMP_DIR_PREFIX}{pid}-{seq}-{nanos}"));
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -357,7 +400,12 @@ impl TempBareRepo {
                 builder.mode(0o700);
             }
             match builder.create(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
+                Ok(()) => {
+                    let canonical = fs::canonicalize(&candidate)
+                        .map(crate::git_vcs::normalize_canonical_path)
+                        .unwrap_or(candidate);
+                    return Ok(Self { path: canonical });
+                }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => {
                     return Err(format!(
@@ -470,8 +518,8 @@ fn run_git_with_timeout(
     sanitize_git_env(&mut cmd);
     // Run inside an owned temporary directory with GIT_CEILING_DIRECTORIES so
     // Git never discovers or executes `.git/config` from `contra`'s launch cwd.
-    cmd.current_dir(cwd).arg("-C").arg(cwd);
-    if let Some(ceiling) = cwd.parent() {
+    cmd.current_dir(cwd);
+    if let Some(ceiling) = cwd.parent().filter(|p| p.is_absolute()) {
         cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
@@ -480,6 +528,10 @@ fn run_git_with_timeout(
         .env_remove("GIT_ASKPASS")
         .env_remove("SSH_ASKPASS")
         .args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "core.askPass=",
             "-c",
             "protocol.allow=never",
             "-c",
@@ -496,7 +548,7 @@ fn run_git_with_timeout(
     configure_isolated_process_group(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|err| {
-        if err.kind() == io::ErrorKind::NotFound {
+        if err.kind() == io::ErrorKind::NotFound && cwd.is_dir() {
             "Failed to run `git` (not found in PATH).".into()
         } else {
             format!("Failed to run `{action}`: {err}")
@@ -539,14 +591,15 @@ fn run_git_with_timeout(
         }
     };
 
+    let drain_deadline = Instant::now() + SUBPROCESS_STDERR_DRAIN_WAIT;
     let stdout = stdout_handle
-        .and_then(|rx| rx.recv_timeout(SUBPROCESS_STDERR_DRAIN_WAIT).ok())
+        .and_then(|rx| {
+            let rem = drain_deadline.saturating_duration_since(Instant::now());
+            rx.recv_timeout(rem).ok()
+        })
         .unwrap_or_default();
-    let stderr = finish_stderr(
-        stderr_handle,
-        SUBPROCESS_STDERR_CAP,
-        SUBPROCESS_STDERR_DRAIN_WAIT,
-    );
+    let stderr_rem = drain_deadline.saturating_duration_since(Instant::now());
+    let stderr = finish_stderr(stderr_handle, SUBPROCESS_STDERR_CAP, stderr_rem);
 
     Ok(GitCommandOutput {
         status,
@@ -810,12 +863,17 @@ fn check_for_update_now_with(
     // Reserve half the timeout budget for stage 2 (`git fetch`) when a commit
     // timestamp comparison may be needed, so a slow `ls-remote` cannot starve it.
     let stage1_timeout = if may_need_stage2 {
-        (timeout / 2).max(Duration::from_secs(1))
+        (timeout / 2).max(Duration::from_secs(1)).min(timeout)
     } else {
         timeout
     };
-    let ls_remote_commit =
-        match fetch_remote_head_in_dir(scratch.path(), repo_url, stage1_timeout, timeout, cancel) {
+    let ls_remote_commit = match fetch_remote_head_in_dir(
+        scratch.path(),
+        repo_url,
+        stage1_timeout,
+        stage1_timeout,
+        cancel,
+    ) {
             Ok(commit) => commit,
             Err(err) => {
                 if !cancel.is_cancelled() {
@@ -902,16 +960,12 @@ pub fn spawn_update_check(notifier: RepaintNotifier, timeout: Duration) -> Updat
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(LfsCancelToken::new());
     let worker_cancel = Arc::clone(&cancel);
-    let worker = thread::spawn(move || {
+    thread::spawn(move || {
         let result = check_for_update_now(timeout, &worker_cancel);
         let _ = tx.send(result);
         notifier.request_repaint();
     });
-    UpdateCheckHandle {
-        rx,
-        cancel,
-        worker: Some(worker),
-    }
+    UpdateCheckHandle { rx, cancel }
 }
 
 fn cache_can_evaluate(info: &BuildInfo, cache: &UpdateCheckCache) -> bool {

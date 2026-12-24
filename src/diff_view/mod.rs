@@ -1006,6 +1006,7 @@ impl FileDiffTab {
                         };
                         match item.outcome {
                             Ok(outcome) => {
+                                let mut still_absent_file = false;
                                 if let Some(wt_path) = item.bound_worktree {
                                     if pane.save_path.is_none() {
                                         pane.label.push_str(" (Worktree)");
@@ -1014,16 +1015,40 @@ impl FileDiffTab {
                                     pane.save_path = Some(wt_path.clone());
                                     self.sources[item.index] = Some(PaneSource::File(wt_path));
                                     any_bound_worktree = true;
+                                } else if pane.path.is_none() {
+                                    if let Some(PaneSource::File(file_path)) =
+                                        self.sources.get(item.index).and_then(Option::as_ref)
+                                    {
+                                        if matches!(outcome.disk_stamp, DiskStamp::Missing) {
+                                            still_absent_file = true;
+                                        } else {
+                                            if let Some(stripped) =
+                                                pane.label.strip_suffix(" (absent)")
+                                            {
+                                                pane.label = stripped.to_owned();
+                                            }
+                                            pane.path = Some(file_path.clone());
+                                            pane.save_path = Some(file_path.clone());
+                                        }
+                                    }
                                 }
-                                pane.read_only = item.force_read_only || outcome.read_only;
-                                pane.notice = outcome.notice;
-                                pane.disk_stamp = if pane.save_path.as_ref() == pane.path.as_ref() {
-                                    outcome.disk_stamp
-                                } else if let Some(save_p) = &pane.save_path {
-                                    DiskStamp::from_path(save_p)
+                                if still_absent_file {
+                                    pane.read_only = true;
+                                    pane.notice =
+                                        Some("File only exists on the other side.".into());
+                                    pane.disk_stamp = DiskStamp::Untracked;
                                 } else {
-                                    DiskStamp::Untracked
-                                };
+                                    pane.read_only = item.force_read_only || outcome.read_only;
+                                    pane.notice = outcome.notice;
+                                    pane.disk_stamp =
+                                        if pane.save_path.as_ref() == pane.path.as_ref() {
+                                            outcome.disk_stamp
+                                        } else if let Some(save_p) = &pane.save_path {
+                                            DiskStamp::from_path(save_p)
+                                        } else {
+                                            DiskStamp::Untracked
+                                        };
+                                }
                                 pane.set_buffer(
                                     outcome.buffer,
                                     item.syntax_hint.as_ref(),

@@ -1,6 +1,4 @@
-use std::path::PathBuf;
-#[cfg(any(test, windows))]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::mpsc::TryRecvError;
 use std::sync::OnceLock;
@@ -460,7 +458,7 @@ fn cargo_exe_name() -> &'static str {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(any(not(test), windows))]
 fn contra_exe_name() -> &'static str {
     if cfg!(windows) {
         "contra.exe"
@@ -469,11 +467,59 @@ fn contra_exe_name() -> &'static str {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn non_empty_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+fn absolutize_dir(dir: PathBuf) -> Option<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    if dir.is_absolute() {
+        Some(dir)
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(dir))
+    }
+}
+
 fn find_program_in_path(program: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(program);
-        if candidate.is_file() {
+        let Some(abs_dir) = absolutize_dir(dir) else {
+            continue;
+        };
+        let candidate = abs_dir.join(program);
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -496,19 +542,17 @@ fn resolve_cargo_program() -> (PathBuf, Option<PathBuf>) {
         }
     }
     if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
-        fallback_dirs.push(PathBuf::from(cargo_home).join("bin"));
+        if let Some(abs) = absolutize_dir(PathBuf::from(cargo_home)) {
+            fallback_dirs.push(abs.join("bin"));
+        }
     }
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME");
-    if let Some(home) = home.filter(|v| !v.is_empty()) {
-        fallback_dirs.push(PathBuf::from(home).join(".cargo").join("bin"));
+    if let Some(home) = non_empty_home_dir() {
+        fallback_dirs.push(home.join(".cargo").join("bin"));
     }
 
     for dir in fallback_dirs {
         let candidate = dir.join(cargo_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return (candidate, Some(dir));
         }
     }
@@ -517,7 +561,7 @@ fn resolve_cargo_program() -> (PathBuf, Option<PathBuf>) {
 }
 
 /// Returns the bin directory where `cargo install` places binaries.
-#[cfg(not(test))]
+#[cfg(any(not(test), windows))]
 pub fn cargo_install_bin_dir() -> Option<PathBuf> {
     if let Some(root) = std::env::var_os("CARGO_INSTALL_ROOT").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(root).join("bin"));
@@ -525,37 +569,39 @@ pub fn cargo_install_bin_dir() -> Option<PathBuf> {
     if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(cargo_home).join("bin"));
     }
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME");
-    home.filter(|v| !v.is_empty())
-        .map(|h| PathBuf::from(h).join(".cargo").join("bin"))
+    non_empty_home_dir().map(|h| h.join(".cargo").join("bin"))
 }
 
 /// Returns `Some((running_exe, cargo_install_exe))` when the currently running
-/// executable resides outside Cargo's install bin directory.
+/// executable resides outside Cargo's install bin directory. Cached once so
+/// in-place binary replacement on Linux does not trigger false `(deleted)`
+/// mismatches or per-frame syscalls.
 #[cfg(not(test))]
-pub fn non_cargo_install_path_mismatch() -> Option<(PathBuf, PathBuf)> {
-    let running = std::env::current_exe().ok()?;
-    let install_dir = cargo_install_bin_dir()?;
-    let expected = install_dir.join(contra_exe_name());
-    let running_canon = running.canonicalize().unwrap_or_else(|_| running.clone());
-    let expected_canon = expected.canonicalize().unwrap_or_else(|_| expected.clone());
-    if running_canon == expected_canon {
-        None
-    } else {
-        Some((running, expected))
-    }
+pub fn non_cargo_install_path_mismatch() -> Option<&'static (PathBuf, PathBuf)> {
+    static MISMATCH: std::sync::OnceLock<Option<(PathBuf, PathBuf)>> = std::sync::OnceLock::new();
+    MISMATCH
+        .get_or_init(|| {
+            let running = std::env::current_exe().ok()?;
+            let install_dir = cargo_install_bin_dir()?;
+            let expected = install_dir.join(contra_exe_name());
+            let running_canon = running.canonicalize().unwrap_or_else(|_| running.clone());
+            let expected_canon = expected.canonicalize().unwrap_or_else(|_| expected.clone());
+            (running_canon != expected_canon).then_some((running, expected))
+        })
+        .as_ref()
 }
 
 pub(crate) fn build_cargo_command() -> Command {
     let (program, prepend_bin_dir) = resolve_cargo_program();
     let mut cmd = Command::new(&program);
     cmd.args(update_command_args());
-    // Run in a neutral directory so `rustup` does not inherit an unrelated
-    // project's `rust-toolchain.toml` and a deleted launch cwd cannot fail spawn.
-    cmd.current_dir(std::env::temp_dir());
+    // Run in a neutral existing directory so `rustup` does not inherit an
+    // unrelated project's `rust-toolchain.toml` and a deleted launch cwd cannot
+    // fail spawn.
+    let temp_dir = std::env::temp_dir();
+    if temp_dir.is_dir() {
+        cmd.current_dir(temp_dir);
+    }
     if let Some(bin_dir) = prepend_bin_dir {
         let mut dirs = vec![bin_dir];
         if let Some(existing) = std::env::var_os("PATH") {
@@ -617,6 +663,16 @@ pub(crate) fn prepare_windows_exe_backup() -> Result<Option<(PathBuf, PathBuf)>,
     let Ok(exe_path) = std::env::current_exe() else {
         return Ok(None);
     };
+    // Only rename `current_exe()` when it lives at Cargo's install destination;
+    // running from a read-only external directory does not block `cargo install`.
+    if let Some(install_dir) = cargo_install_bin_dir() {
+        let expected = install_dir.join(contra_exe_name());
+        let running_canon = exe_path.canonicalize().unwrap_or_else(|_| exe_path.clone());
+        let expected_canon = expected.canonicalize().unwrap_or_else(|_| expected.clone());
+        if running_canon != expected_canon {
+            return Ok(None);
+        }
+    }
     let mut last_err = None;
     for idx in 0..10 {
         let backup_path = backup_exe_path_numbered(&exe_path, idx);

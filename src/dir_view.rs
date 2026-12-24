@@ -1224,9 +1224,15 @@ impl DirDiffTab {
         let mut out = ToolbarOutcome::default();
         let busy = self.action_rx.is_some();
         let target_rows = self.selected_action_rows();
-        let can_copy_left = !busy && target_rows.iter().any(|&i| row_can_copy_left(&self.flat_rows[i]));
-        let can_copy_right =
-            !busy && target_rows.iter().any(|&i| row_can_copy_right(&self.flat_rows[i]));
+        let is_multi = target_rows.len() > 1;
+        let can_copy_left = !busy
+            && target_rows
+                .iter()
+                .any(|&i| row_can_copy_left_in_batch(&self.flat_rows[i], is_multi));
+        let can_copy_right = !busy
+            && target_rows
+                .iter()
+                .any(|&i| row_can_copy_right_in_batch(&self.flat_rows[i], is_multi));
         let can_delete = !busy && target_rows.iter().any(|&i| row_can_delete(&self.flat_rows[i]));
 
         ui.horizontal_wrapped(|ui| {
@@ -1747,11 +1753,11 @@ impl DirDiffTab {
         menu.separator();
         let copy_left_count = selected_rows
             .iter()
-            .filter(|&&i| row_can_copy_left(&self.flat_rows[i]))
+            .filter(|&&i| row_can_copy_left_in_batch(&self.flat_rows[i], true))
             .count();
         let copy_right_count = selected_rows
             .iter()
-            .filter(|&&i| row_can_copy_right(&self.flat_rows[i]))
+            .filter(|&&i| row_can_copy_right_in_batch(&self.flat_rows[i], true))
             .count();
         let delete_count = selected_rows
             .iter()
@@ -2200,13 +2206,17 @@ impl DirDiffTab {
             self.list
                 .rescale_scroll(row_stride, item_spacing_y, self.flat_rows.len());
 
+        let tree_focus_id = self.id.with("tree_focus");
+        let focus_on_tree = ui
+            .ctx()
+            .memory(|m| m.focused().is_none_or(|id| id == tree_focus_id));
         let keys_active = ui.is_enabled()
             && shortcuts_enabled
             && !toolbar.filter_focused
+            && focus_on_tree
             && !self.has_modal_open()
             && !popup_open;
         if keys_active {
-            let tree_focus_id = self.id.with("tree_focus");
             ui.ctx().memory_mut(|m| {
                 if m.focused().is_none() {
                     m.request_focus(tree_focus_id);
@@ -2295,6 +2305,13 @@ impl DirDiffTab {
                 ));
             }
         });
+        // Register `tree_focus_id` in egui's `used_ids` every frame so its
+        // arrow-key `EventFilter` persists across `Focus::end_pass`.
+        let _ = ui.interact(
+            scroll_out.inner_rect,
+            tree_focus_id,
+            egui::Sense::focusable_noninteractive(),
+        );
         pending_kb_menu.finish_frame(ui.ctx());
         self.list.pending_keyboard_menu = pending_kb_menu;
         menu_tracker.finish(ui.ctx(), &mut self.list.open_context_menu_id);
@@ -2409,6 +2426,14 @@ fn row_can_copy_left(row: &FlatDirRow) -> bool {
 
 fn row_can_copy_right(row: &FlatDirRow) -> bool {
     !matches!(row.status, EntryStatus::RightOnly | EntryStatus::Error(_))
+}
+
+fn row_can_copy_left_in_batch(row: &FlatDirRow, is_multi: bool) -> bool {
+    row_can_copy_left(row) && !(is_multi && matches!(row.status, EntryStatus::Same))
+}
+
+fn row_can_copy_right_in_batch(row: &FlatDirRow, is_multi: bool) -> bool {
+    row_can_copy_right(row) && !(is_multi && matches!(row.status, EntryStatus::Same))
 }
 
 fn row_can_delete(row: &FlatDirRow) -> bool {

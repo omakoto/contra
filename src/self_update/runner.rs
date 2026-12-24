@@ -113,14 +113,72 @@ const MAX_STREAMED_LINE_BYTES: usize = 32 * 1024;
 const TRUNCATED_LINE_HEAD_BYTES: usize = 4 * 1024;
 const TRUNCATED_LINE_TAIL_BYTES: usize = 24 * 1024;
 
-fn format_streamed_line(pending: &[u8], truncated: bool, tail: &[u8]) -> String {
-    if !truncated {
-        return String::from_utf8_lossy(pending).into_owned();
+fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    if len == 0 {
+        return bytes;
     }
-    let head_len = pending.len().min(TRUNCATED_LINE_HEAD_BYTES);
-    let head = String::from_utf8_lossy(&pending[..head_len]);
-    let tail_str = String::from_utf8_lossy(tail);
-    format!("{head} ... (truncated) ... {tail_str}")
+    // Walk back past up to 3 trailing continuation bytes (10xxxxxx) to inspect
+    // the leading byte of the final codepoint.
+    let mut start = len - 1;
+    let mut cont = 0usize;
+    while cont < 3 && start > 0 && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+        cont += 1;
+    }
+    let first = bytes[start];
+    let expected = if first < 0x80 {
+        1
+    } else if (first & 0b1110_0000) == 0b1100_0000 {
+        2
+    } else if (first & 0b1111_0000) == 0b1110_0000 {
+        3
+    } else if (first & 0b1111_1000) == 0b1111_0000 {
+        4
+    } else {
+        return bytes;
+    };
+    if len - start < expected {
+        &bytes[..start]
+    } else {
+        bytes
+    }
+}
+
+fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    &bytes[start..]
+}
+
+fn emit_streamed_line(
+    pending: &[u8],
+    truncated: bool,
+    tail: &[u8],
+    tx: &Sender<InAppUpdateEvent>,
+    notifier: &RepaintNotifier,
+) {
+    if !truncated {
+        let line = String::from_utf8_lossy(pending);
+        send_clean_line(&line, tx, notifier);
+        return;
+    }
+    // Strip ANSI escapes separately on head and tail so a truncated CSI/OSC
+    // sequence in `head` cannot swallow the truncation marker or the tail.
+    let head_slice = trim_trailing_incomplete_utf8(&pending[..pending.len().min(TRUNCATED_LINE_HEAD_BYTES)]);
+    let tail_slice = trim_leading_utf8_continuations(tail);
+    let head_clean = strip_ansi_escapes(&String::from_utf8_lossy(head_slice));
+    let tail_clean = strip_ansi_escapes(&String::from_utf8_lossy(tail_slice));
+    let combined = format!(
+        "{} ... (truncated) ... {}",
+        head_clean.trim_end(),
+        tail_clean.trim_start()
+    );
+    if !combined.trim().is_empty() && tx.send(InAppUpdateEvent::OutputLine(combined)).is_ok() {
+        notifier.request_repaint();
+    }
 }
 
 fn spawn_line_streamer<R: Read + Send + 'static>(
@@ -142,8 +200,7 @@ fn spawn_line_streamer<R: Read + Send + 'static>(
                         if byte == b'\n' || byte == b'\r' {
                             if !pending.is_empty() {
                                 let tail_bytes: Vec<u8> = tail.iter().copied().collect();
-                                let line = format_streamed_line(&pending, truncated, &tail_bytes);
-                                send_clean_line(&line, &tx, &notifier);
+                                emit_streamed_line(&pending, truncated, &tail_bytes, &tx, &notifier);
                                 pending.clear();
                                 tail.clear();
                                 truncated = false;
@@ -171,8 +228,7 @@ fn spawn_line_streamer<R: Read + Send + 'static>(
         }
         if !pending.is_empty() {
             let tail_bytes: Vec<u8> = tail.iter().copied().collect();
-            let line = format_streamed_line(&pending, truncated, &tail_bytes);
-            send_clean_line(&line, &tx, &notifier);
+            emit_streamed_line(&pending, truncated, &tail_bytes, &tx, &notifier);
         }
         let _ = done_tx.send(());
     });
@@ -215,6 +271,7 @@ fn run_in_app_update_worker(
     crate::clear_inherited_gl_fallback(&mut cmd);
     cmd.env("CARGO_TERM_COLOR", "never")
         .env("CARGO_TERM_PROGRESS_WHEN", "never")
+        .env("CARGO_TERM_HYPERLINKS", "false")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -352,5 +409,26 @@ mod tests {
         assert!(lines[0].starts_with("error: linking with `cc` failed:"));
         assert!(lines[0].contains("... (truncated) ..."));
         assert!(lines[0].ends_with("/usr/bin/ld: cannot find -lxkbcommon"));
+
+        // Truncation across an unclosed OSC 8 hyperlink in the head must not
+        // swallow the truncation marker or the trailing linker diagnostic.
+        let (tx2, rx2) = mpsc::channel();
+        let mut osc_input = Vec::new();
+        osc_input.extend(std::iter::repeat_n(b'a', TRUNCATED_LINE_HEAD_BYTES - 5));
+        osc_input.extend_from_slice(b"\x1b]8;;https://example.com/very-long-url");
+        osc_input.extend(std::iter::repeat_n(b'z', 34 * 1024));
+        osc_input.extend_from_slice(b"\x07 /usr/bin/ld: cannot find -lGL\n");
+        let done_rx2 = spawn_line_streamer(io::Cursor::new(osc_input), tx2, RepaintNotifier::new());
+        done_rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+        let osc_lines: Vec<String> = rx2
+            .try_iter()
+            .filter_map(|ev| match ev {
+                InAppUpdateEvent::OutputLine(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(osc_lines.len(), 1);
+        assert!(osc_lines[0].contains("... (truncated) ..."));
+        assert!(osc_lines[0].ends_with("/usr/bin/ld: cannot find -lGL"));
     }
 }

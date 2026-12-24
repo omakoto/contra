@@ -1483,13 +1483,17 @@ impl GitVcsTab {
         self.show_header(ui, palette);
         ui.separator();
 
+        let tree_focus_id = self.id.with("tree_focus");
+        let focus_on_tree = ui
+            .ctx()
+            .memory(|m| m.focused().is_none_or(|id| id == tree_focus_id));
         let keys_active = ui.is_enabled()
             && shortcuts_enabled
             && !toolbar.filter_focused
+            && focus_on_tree
             && !self.has_modal_open()
             && !popup_open;
         if keys_active {
-            let tree_focus_id = self.id.with("tree_focus");
             ui.ctx().memory_mut(|m| {
                 if m.focused().is_none() {
                     m.request_focus(tree_focus_id);
@@ -1633,6 +1637,13 @@ impl GitVcsTab {
                 ));
             }
         });
+        // Register `tree_focus_id` in egui's `used_ids` every frame so its
+        // arrow-key `EventFilter` persists across `Focus::end_pass`.
+        let _ = ui.interact(
+            scroll_out.inner_rect,
+            tree_focus_id,
+            egui::Sense::focusable_noninteractive(),
+        );
         pending_kb_menu.finish_frame(ui.ctx());
         self.list.pending_keyboard_menu = pending_kb_menu;
         menu_tracker.finish(ui.ctx(), &mut self.list.open_context_menu_id);

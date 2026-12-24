@@ -2731,8 +2731,8 @@ fn dir_action_pane_specs(action: &DirOpenAction) -> Vec<PaneSpec> {
             }
             Some(path) => PaneSpec {
                 label: format!("{side_tag}: {rel} (absent)"),
-                path: Some(path.clone()),
-                save_path: Some(path.clone()),
+                path: None,
+                save_path: None,
                 source: PaneSource::Empty {
                     notice: Some("File only exists on the other side.".into()),
                     read_only: true,

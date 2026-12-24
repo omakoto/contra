@@ -150,6 +150,8 @@ fn emit_rerun_for_git_metadata(manifest_dir: &Path) {
     for watched in [
         "src",
         "assets",
+        "docs",
+        "screenshots",
         "Cargo.lock",
         "README.md",
         "01-install.sh",

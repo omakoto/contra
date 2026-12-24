@@ -4473,6 +4473,7 @@ fn repo_top_tab_opens_git_log_foreground_and_deferred_background_tabs() {
                 dirty_files: 1,
                 head_not_remote: false,
                 local_commits: 0,
+                compare_ref: None,
                 error: None,
                 scanned: true,
             },
@@ -4752,41 +4753,49 @@ fn alt_s_toggles_settings_without_leaking_text_and_respects_blockers() {
     assert!(!app.settings_dialog.open);
     assert!(ctx.memory(|m| m.focused()).is_some());
 
-    // Shift+Alt+S and Ctrl+Alt+S must not open Settings.
-    run_eframe(
-        &ctx,
-        &mut app,
-        vec![key_press_event(Key::S, Modifiers::ALT.plus(Modifiers::SHIFT))],
-    );
-    assert!(!app.settings_dialog.open);
-    run_eframe(
-        &ctx,
-        &mut app,
-        vec![key_press_event(Key::S, Modifiers::ALT.plus(Modifiers::COMMAND))],
-    );
-    assert!(!app.settings_dialog.open);
+    #[cfg(target_os = "macos")]
+    let (settings_key, settings_mods, settings_char) = (Key::Comma, Modifiers::COMMAND, ",");
+    #[cfg(not(target_os = "macos"))]
+    let (settings_key, settings_mods, settings_char) = (Key::S, Modifiers::ALT, "s");
 
-    // Alt+S (with companion Text("s") as emitted by egui-winit) opens Settings without
+    // Extra modifiers on the Settings shortcut must not open Settings.
+    run_eframe(
+        &ctx,
+        &mut app,
+        vec![key_press_event(settings_key, settings_mods.plus(Modifiers::SHIFT))],
+    );
+    assert!(!app.settings_dialog.open);
+    #[cfg(not(target_os = "macos"))]
+    {
+        run_eframe(
+            &ctx,
+            &mut app,
+            vec![key_press_event(settings_key, settings_mods.plus(Modifiers::COMMAND))],
+        );
+        assert!(!app.settings_dialog.open);
+    }
+
+    // Settings shortcut (with companion Text as emitted by egui-winit) opens Settings without
     // inserting text into the focused editor pane and surrenders editor focus.
     run_eframe(
         &ctx,
         &mut app,
         vec![
-            key_press_event(Key::S, Modifiers::ALT),
-            egui::Event::Text("s".into()),
+            key_press_event(settings_key, settings_mods),
+            egui::Event::Text(settings_char.into()),
         ],
     );
     assert!(app.settings_dialog.open);
     assert!(!app.tabs[0].kind.has_unsaved());
     assert_eq!(ctx.memory(|m| m.focused()), None);
 
-    // Alt+S again closes Settings and restores focus to the active FileDiff pane.
+    // Pressing the Settings shortcut again closes Settings and restores focus to the active FileDiff pane.
     run_eframe(
         &ctx,
         &mut app,
         vec![
-            key_press_event(Key::S, Modifiers::ALT),
-            egui::Event::Text("s".into()),
+            key_press_event(settings_key, settings_mods),
+            egui::Event::Text(settings_char.into()),
         ],
     );
     assert!(!app.settings_dialog.open);
@@ -4794,9 +4803,9 @@ fn alt_s_toggles_settings_without_leaking_text_and_respects_blockers() {
     run_eframe(&ctx, &mut app, vec![]);
     assert!(ctx.memory(|m| m.focused()).is_some());
 
-    // Alt+S is blocked behind modals and active IME preedit.
+    // Settings shortcut is blocked behind modals and active IME preedit.
     app.pending_quit = true;
-    run_eframe(&ctx, &mut app, vec![key_press_event(Key::S, Modifiers::ALT)]);
+    run_eframe(&ctx, &mut app, vec![key_press_event(settings_key, settings_mods)]);
     assert!(!app.settings_dialog.open);
     app.pending_quit = false;
 
@@ -4804,8 +4813,8 @@ fn alt_s_toggles_settings_without_leaking_text_and_respects_blockers() {
         &ctx,
         &mut app,
         vec![
-            egui::Event::Ime(egui::ImeEvent::Preedit("s".into())),
-            key_press_event(Key::S, Modifiers::ALT),
+            egui::Event::Ime(egui::ImeEvent::Preedit(settings_char.into())),
+            key_press_event(settings_key, settings_mods),
         ],
     );
     assert!(!app.settings_dialog.open);
@@ -4851,8 +4860,12 @@ fn settings_dialog_traps_tab_and_shift_tab_focus_within_dialog_over_main_window(
     };
 
     run_eframe(&ctx, &mut app, vec![]);
-    // Open Settings via Alt+S.
-    run_eframe(&ctx, &mut app, vec![key_press_event(Key::S, Modifiers::ALT)]);
+    #[cfg(target_os = "macos")]
+    let settings_shortcut = key_press_event(Key::Comma, Modifiers::COMMAND);
+    #[cfg(not(target_os = "macos"))]
+    let settings_shortcut = key_press_event(Key::S, Modifiers::ALT);
+    // Open Settings via platform shortcut.
+    run_eframe(&ctx, &mut app, vec![settings_shortcut]);
     assert!(app.settings_dialog.open);
 
     // Cycle Ctrl+Tab across all 7 Settings tabs and wrap back to Ui without changing app.active.

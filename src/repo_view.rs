@@ -436,6 +436,15 @@ impl RepoTopTab {
             return self.clear_preview();
         };
         if !project.scanned && self.scan.is_some() {
+            self.preview_handle = None;
+            self.preview_loaded_key = None;
+            self.preview_debounce = None;
+            self.preview_generation = self.preview_generation.wrapping_add(1);
+            if self.preview_text != "Scanning project..." {
+                self.preview_text = "Scanning project...".into();
+                self.preview_galley_cache = None;
+                return true;
+            }
             return false;
         }
         let key: PreviewKey = (
@@ -478,6 +487,7 @@ impl RepoTopTab {
             project.abs_path,
             project.head_not_remote,
             project.local_commits,
+            project.compare_ref,
         ));
         true
     }
@@ -1250,6 +1260,7 @@ mod tests {
             dirty_files,
             head_not_remote,
             local_commits,
+            compare_ref: None,
             error: None,
             scanned: true,
         }
@@ -1554,6 +1565,7 @@ mod tests {
                         dirty_files: 0,
                         head_not_remote: false,
                         local_commits: 0,
+                        compare_ref: None,
                         error: Some("Directory missing".into()),
                         scanned: true,
                     },

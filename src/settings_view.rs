@@ -122,6 +122,9 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ShortcutEntry { keys: "Ctrl+Q", action: "Quit application" },
             ShortcutEntry { keys: "F11", action: "Toggle fullscreen" },
             ShortcutEntry { keys: "Alt+X", action: "Toggle maximize" },
+            #[cfg(target_os = "macos")]
+            ShortcutEntry { keys: "Cmd+,", action: "Open or close Settings dialog" },
+            #[cfg(not(target_os = "macos"))]
             ShortcutEntry { keys: "Alt+S", action: "Open or close Settings dialog" },
             ShortcutEntry {
                 keys: "Ctrl+Tab",
@@ -510,13 +513,24 @@ impl SectionInteraction {
 struct FocusTracker {
     focus_order: Vec<Id>,
     just_focused: Option<Id>,
+    leaving_focus_ids: Vec<Id>,
 }
 
 impl FocusTracker {
-    fn new(just_focused: Option<Id>) -> Self {
+    fn new(just_focused: Option<Id>, leaving_focus_ids: Vec<Id>) -> Self {
         Self {
             focus_order: Vec::new(),
             just_focused,
+            leaving_focus_ids,
+        }
+    }
+
+    fn take_leaving_focus(&mut self, id: Id) -> bool {
+        if let Some(pos) = self.leaving_focus_ids.iter().position(|&x| x == id) {
+            self.leaving_focus_ids.swap_remove(pos);
+            true
+        } else {
+            false
         }
     }
 
@@ -571,8 +585,10 @@ pub struct SettingsDialog {
     close_btn_id: Option<Id>,
     pending_focus: Option<PendingFocus>,
     just_focused_id: Option<Id>,
+    leaving_focus_ids: Vec<Id>,
+    pending_tab_delta: isize,
     stashed_nav_events: Vec<egui::Event>,
-    any_widget_focused_before_pass: bool,
+    non_settings_widget_focused_before_pass: bool,
     body_scroll_metrics: [BodyScrollMetrics; SettingsTab::ALL.len()],
     pending_body_scroll: Option<f32>,
 }
@@ -616,8 +632,10 @@ impl Default for SettingsDialog {
             close_btn_id: None,
             pending_focus: None,
             just_focused_id: None,
+            leaving_focus_ids: Vec::new(),
+            pending_tab_delta: 0,
             stashed_nav_events: Vec::new(),
-            any_widget_focused_before_pass: false,
+            non_settings_widget_focused_before_pass: false,
             body_scroll_metrics: [BodyScrollMetrics::default(); SettingsTab::ALL.len()],
             pending_body_scroll: None,
         }
@@ -625,38 +643,92 @@ impl Default for SettingsDialog {
 }
 
 impl SettingsDialog {
-    pub fn open(&mut self) {
-        self.open = true;
+    fn reset_transient_focus_state(&mut self) {
         self.focus_order.clear();
         self.pending_focus = None;
         self.just_focused_id = None;
+        self.leaving_focus_ids.clear();
+        self.pending_tab_delta = 0;
+        self.stashed_nav_events.clear();
+        self.non_settings_widget_focused_before_pass = false;
         self.pending_body_scroll = None;
+    }
+
+    fn record_leaving_focus(&mut self, id: Option<Id>) {
+        if let Some(id) = id {
+            if !self.leaving_focus_ids.contains(&id) {
+                self.leaving_focus_ids.push(id);
+            }
+        }
+    }
+
+    pub fn open(&mut self) {
+        self.open = true;
+        self.reset_transient_focus_state();
     }
 
     pub fn open_shortcuts(&mut self) {
         self.open = true;
         self.active_tab = SettingsTab::Shortcuts;
-        self.focus_order.clear();
-        self.pending_focus = None;
-        self.just_focused_id = None;
-        self.pending_body_scroll = None;
+        self.reset_transient_focus_state();
     }
 
     pub fn open_about(&mut self) {
         self.open = true;
         self.active_tab = SettingsTab::About;
-        self.focus_order.clear();
-        self.pending_focus = None;
-        self.just_focused_id = None;
-        self.pending_body_scroll = None;
+        self.reset_transient_focus_state();
     }
 
     pub fn close(&mut self) {
         self.open = false;
-        self.focus_order.clear();
-        self.pending_focus = None;
-        self.just_focused_id = None;
-        self.pending_body_scroll = None;
+        self.reset_transient_focus_state();
+    }
+
+    fn advance_tab_focus(&mut self, ctx: &egui::Context, focused: Option<Id>, tab_delta: isize) {
+        if tab_delta == 0 {
+            return;
+        }
+        // Close any foreign (background) popup when tabbing within Settings.
+        if ctx.memory(|m| m.any_popup_open()) {
+            ctx.memory_mut(|m| m.close_popup());
+        }
+
+        let first_id = Id::new(SETTINGS_ACTIVE_TAB_ID);
+        if self.focus_order.is_empty() {
+            if tab_delta > 0 {
+                cleanup_widget_focus_target(ctx, first_id);
+                self.record_leaving_focus(focused);
+                self.pending_focus = Some(PendingFocus::ActiveTab);
+                self.just_focused_id = Some(first_id);
+                ctx.memory_mut(|m| m.request_focus(first_id));
+            } else {
+                self.pending_focus = Some(PendingFocus::CloseButton);
+                if let Some(id) = self.close_btn_id {
+                    cleanup_widget_focus_target(ctx, id);
+                    self.record_leaving_focus(focused);
+                    self.just_focused_id = Some(id);
+                    ctx.memory_mut(|m| m.request_focus(id));
+                } else if let Some(id) = focused {
+                    cleanup_widget_focus_target(ctx, first_id);
+                    self.record_leaving_focus(Some(id));
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+            }
+            return;
+        }
+
+        let len = self.focus_order.len() as isize;
+        let target_idx = match focused.and_then(|id| self.focus_order.iter().position(|&x| x == id))
+        {
+            Some(cur) => (cur as isize + tab_delta.rem_euclid(len)).rem_euclid(len) as usize,
+            None if tab_delta > 0 => ((tab_delta - 1).rem_euclid(len)) as usize,
+            None => (len - 1 + (tab_delta + 1).rem_euclid(len)).rem_euclid(len) as usize,
+        };
+        let target_id = self.focus_order[target_idx];
+        cleanup_widget_focus_target(ctx, target_id);
+        self.record_leaving_focus(focused);
+        self.just_focused_id = Some(target_id);
+        ctx.memory_mut(|m| m.request_focus(target_id));
     }
 
     /// Cycles the active Settings tab by `delta` (wrapping around), closing any
@@ -674,7 +746,8 @@ impl SettingsDialog {
         clear_combo_kb_state(ctx);
         let active_tab_id = Id::new(SETTINGS_ACTIVE_TAB_ID);
         let prev_focused = ctx.memory(|m| m.focused());
-        cleanup_widget_focus_transition(ctx, prev_focused, active_tab_id);
+        cleanup_widget_focus_target(ctx, active_tab_id);
+        self.record_leaving_focus(prev_focused);
         ctx.memory_mut(|m| {
             m.close_popup();
             m.request_focus(active_tab_id);
@@ -710,7 +783,8 @@ impl SettingsDialog {
 
         self.stashed_nav_events.clear();
         let focused = ctx.memory(|m| m.focused());
-        self.any_widget_focused_before_pass = focused.is_some();
+        self.non_settings_widget_focused_before_pass =
+            focused.is_some_and(|id| !self.focus_order.contains(&id));
 
         let settings_combo_open = ctx.memory(|m| m.any_popup_open())
             && ctx.data(|d| {
@@ -774,18 +848,12 @@ impl SettingsDialog {
             }
         }
 
-        // If text input precedes a Tab key in the same `RawInput` batch, let the
-        // currently focused `TextEdit` process the text first instead of moving
-        // focus before `begin_pass`.
         let has_preceding_text = raw_input.events.iter().any(|e| {
             matches!(
                 e,
                 egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_)
             )
         });
-        if has_preceding_text {
-            return;
-        }
 
         let mut tab_delta = 0isize;
         raw_input.events.retain(|event| {
@@ -813,47 +881,14 @@ impl SettingsDialog {
         if tab_delta == 0 {
             return;
         }
-        // Close any foreign (background) popup when tabbing within Settings.
-        if ctx.memory(|m| m.any_popup_open()) {
-            ctx.memory_mut(|m| m.close_popup());
-        }
-
-        let first_id = Id::new(SETTINGS_ACTIVE_TAB_ID);
-        if self.focus_order.is_empty() {
-            if tab_delta > 0 {
-                cleanup_widget_focus_transition(ctx, focused, first_id);
-                self.pending_focus = Some(PendingFocus::ActiveTab);
-                self.just_focused_id = Some(first_id);
-                ctx.memory_mut(|m| m.request_focus(first_id));
-            } else {
-                self.pending_focus = Some(PendingFocus::CloseButton);
-                if let Some(id) = self.close_btn_id {
-                    cleanup_widget_focus_transition(ctx, focused, id);
-                    self.just_focused_id = Some(id);
-                    ctx.memory_mut(|m| m.request_focus(id));
-                } else if let Some(id) = focused {
-                    cleanup_widget_focus_transition(ctx, Some(id), first_id);
-                    ctx.memory_mut(|m| m.surrender_focus(id));
-                }
-            }
+        // When text input precedes Tab in the same `RawInput` batch, keep `Key::Tab`
+        // stripped so `Focus::begin_pass` neither blurs the `TextEdit` nor escapes
+        // Settings, and apply the focus hop at the end of `show()`.
+        if has_preceding_text {
+            self.pending_tab_delta = self.pending_tab_delta.saturating_add(tab_delta);
             return;
         }
-
-        let len = self.focus_order.len() as isize;
-        let target_idx = match focused.and_then(|id| self.focus_order.iter().position(|&x| x == id))
-        {
-            Some(cur) => (cur as isize + tab_delta.rem_euclid(len)).rem_euclid(len) as usize,
-            None if tab_delta > 0 => ((tab_delta - 1).rem_euclid(len)) as usize,
-            None => (len - 1 + (tab_delta + 1).rem_euclid(len)).rem_euclid(len) as usize,
-        };
-        let target_id = self.focus_order[target_idx];
-        // Request focus before `begin_pass` so `had_focus_last_frame(target_id)`
-        // becomes true immediately on this pass and `set_focus_lock_filter` takes
-        // effect without a one-frame delay; `just_focused_id` preserves newly-focused
-        // side effects (row selection, cursor sync, scroll-into-view).
-        cleanup_widget_focus_transition(ctx, focused, target_id);
-        self.just_focused_id = Some(target_id);
-        ctx.memory_mut(|m| m.request_focus(target_id));
+        self.advance_tab_focus(ctx, focused, tab_delta);
     }
 
     #[cfg(test)]
@@ -910,7 +945,10 @@ impl SettingsDialog {
         let max_win_w = (ctx.screen_rect().width() - 40.0).max(360.0);
         let mut keep_open = true;
         let mut interaction = SectionInteraction::default();
-        let mut focus_tracker = FocusTracker::new(self.just_focused_id.take());
+        let mut focus_tracker = FocusTracker::new(
+            self.just_focused_id.take(),
+            std::mem::take(&mut self.leaving_focus_ids),
+        );
         let mut pending_focus = self.pending_focus.take();
         let mut next_pending_focus: Option<PendingFocus> = None;
         let pending_body_scroll = self.pending_body_scroll.take();
@@ -1077,6 +1115,13 @@ impl SettingsDialog {
                 });
             });
 
+        if !focus_tracker.leaving_focus_ids.is_empty() {
+            ctx.data_mut(|d| {
+                for unconsumed_old in focus_tracker.leaving_focus_ids {
+                    d.remove::<String>(unconsumed_old);
+                }
+            });
+        }
         if let Some(next_pf) = next_pending_focus {
             self.pending_focus = Some(next_pf);
             ctx.request_repaint();
@@ -1085,6 +1130,12 @@ impl SettingsDialog {
         let requested_focus_id = focus_tracker.just_focused;
         self.focus_order = focus_tracker.focus_order;
         let mut current_focused = ctx.memory(|m| m.focused());
+        let deferred_tab = std::mem::take(&mut self.pending_tab_delta);
+        if deferred_tab != 0 && !popup_is_open {
+            self.advance_tab_focus(ctx, current_focused, deferred_tab);
+            current_focused = ctx.memory(|m| m.focused());
+            ctx.request_repaint();
+        }
         // If a control requested in `preprocess_raw_input` disappeared this frame
         // (for example an async update state transition hid an About button),
         // fall forward to Close or the first enabled control instead of dropping focus.
@@ -1123,8 +1174,8 @@ impl SettingsDialog {
         }
 
         let blurred_non_settings_widget =
-            self.any_widget_focused_before_pass && current_focused.is_none();
-        self.any_widget_focused_before_pass = false;
+            self.non_settings_widget_focused_before_pass && current_focused.is_none();
+        self.non_settings_widget_focused_before_pass = false;
         let close_via_esc = !popup_was_open
             && !interaction.escape_blocked
             && !blurred_non_settings_widget
@@ -3539,7 +3590,7 @@ fn show_slider_with_drag_value<Num: egui::emath::Numeric>(
     focus_tracker.track(&slider_resp);
 
     let mut drag = egui::DragValue::new(value)
-        .range(range)
+        .range(range.clone())
         .update_while_editing(false);
     if let Some(step) = step_by {
         drag = drag.speed(step);
@@ -3548,6 +3599,32 @@ fn show_slider_with_drag_value<Num: egui::emath::Numeric>(
         drag = drag.suffix(suffix);
     }
     let drag_resp = ui.add(drag);
+    // When pre-`begin_pass` Tab/Shift+Tab moved focus off this `DragValue`,
+    // `egui`'s `lost_focus()` is suppressed; commit any buffered edit text now.
+    if focus_tracker.take_leaving_focus(drag_resp.id) {
+        let buffered = ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<String>(drag_resp.id));
+        if let Some(raw_text) = buffered {
+            let trimmed = raw_text.trim();
+            let without_suffix = if !suffix.is_empty() {
+                trimmed
+                    .strip_suffix(suffix)
+                    .or_else(|| trimmed.strip_suffix(suffix.trim()))
+                    .unwrap_or(trimmed)
+                    .trim()
+            } else {
+                trimmed
+            };
+            if let Ok(parsed) = without_suffix.parse::<f64>() {
+                if parsed.is_finite() {
+                    let clamped = parsed.clamp(range.start().to_f64(), range.end().to_f64());
+                    *value = Num::from_f64(clamped);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    }
     focus_tracker.track(&drag_resp);
 
     let has_focus = slider_resp.has_focus() || drag_resp.has_focus();
@@ -3563,14 +3640,11 @@ fn show_slider_with_drag_value<Num: egui::emath::Numeric>(
     )
 }
 
-/// Clears transient `DragValue` edit buffers across a pre-`begin_pass` focus
-/// transfer so `DragValue` never shows stale cached text after another control
-/// updates the underlying value.
-fn cleanup_widget_focus_transition(ctx: &egui::Context, old_focused: Option<Id>, target_id: Id) {
+/// Clears any stale transient `DragValue` edit buffer on `target_id` before a
+/// pre-`begin_pass` focus transfer so newly focused `DragValue`s render their
+/// current value rather than cached text from an earlier edit.
+fn cleanup_widget_focus_target(ctx: &egui::Context, target_id: Id) {
     ctx.data_mut(|d| {
-        if let Some(old_id) = old_focused {
-            d.remove::<String>(old_id);
-        }
         d.remove::<String>(target_id);
     });
 }
@@ -5519,6 +5593,46 @@ mod tests {
             ctx.memory(|m| m.focused()),
             Some(plus_id),
             "removing the last filter row with '-' must hand focus to '+'"
+        );
+
+        // 5. Pressing Escape while a non-text Settings control is focused closes
+        // Settings on the first press (not blocked by `non_settings_widget_focused_before_pass`).
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(
+            !dialog.open,
+            "single Escape from a focused Settings button must close Settings"
+        );
+
+        // 6. Editing a DragValue (`update_while_editing(false)`) and pressing Tab
+        // commits the typed value instead of discarding it.
+        dialog.open();
+        dialog.active_tab = SettingsTab::Ui;
+        settings.font_size = 13.0;
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        // Focus order on Ui tab ends with Slider, DragValue, Close -> DragValue is second from end.
+        let drag_id = dialog.focus_order[dialog.focus_order.len() - 2];
+        ctx.memory_mut(|m| m.request_focus(drag_id));
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        ctx.data_mut(|d| d.insert_temp(drag_id, "22".to_owned()));
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        assert!(
+            (settings.font_size - 22.0).abs() < 0.01,
+            "Tabbing out of a DragValue must commit its buffered edit, got {}",
+            settings.font_size
         );
     }
 }
