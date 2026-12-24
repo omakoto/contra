@@ -63,6 +63,8 @@ pub struct StartupPrefetch {
     /// Wakes the window for `work`, and is then owned by the tab showing it. It is separate
     /// from `notifier` because a tab can outlive the window it was opened in.
     pub(super) tab_notifier: crate::RepaintNotifier,
+    /// Wakes a window for `update_check`, which belongs to all windows.
+    pub(super) update_notifier: crate::RepaintNotifier,
     pub(crate) dpi: crate::dpi::PrefetchedScale,
     pub(super) fonts: Option<Receiver<StartupFontEvent>>,
     pub(super) update_check: StartupUpdateCheck,
@@ -99,11 +101,11 @@ pub(super) enum PrefetchedTargetWork {
 }
 
 impl StartupPrefetch {
-    #[cfg(test)]
     pub fn empty() -> Self {
         Self {
             notifier: crate::RepaintNotifier::new(),
             tab_notifier: crate::RepaintNotifier::new(),
+            update_notifier: crate::RepaintNotifier::new(),
             dpi: crate::dpi::PrefetchedScale::default(),
             fonts: None,
             update_check: StartupUpdateCheck::Disabled,
@@ -114,6 +116,7 @@ impl StartupPrefetch {
     pub fn start(target: &LaunchTarget, settings: &Settings, may_use_wayland: bool) -> Self {
         let notifier = crate::RepaintNotifier::new();
         let tab_notifier = crate::RepaintNotifier::new();
+        let update_notifier = crate::RepaintNotifier::new();
         let dpi = crate::dpi::spawn_wayland_scale_prefetch(may_use_wayland);
         let fonts = spawn_startup_font_load(
             notifier.clone(),
@@ -124,7 +127,7 @@ impl StartupPrefetch {
             ],
         );
         let update_check =
-            start_startup_update_check(settings.check_for_updates, notifier.clone());
+            start_startup_update_check(settings.check_for_updates, update_notifier.clone());
         let work = match target {
             LaunchTarget::Empty => PrefetchedTargetWork::None,
             LaunchTarget::Files {
@@ -213,6 +216,7 @@ impl StartupPrefetch {
         Self {
             notifier,
             tab_notifier,
+            update_notifier,
             dpi,
             fonts,
             update_check,

@@ -200,11 +200,18 @@ pub struct UpdateManager {
     install_handle: Option<InAppUpdateHandle>,
     close_blocked_warning: bool,
     copied_command_until: Option<Instant>,
+    /// Wakes a window when a worker has news. It can be redirected because the window that
+    /// started the worker may close first.
+    notifier: RepaintNotifier,
 }
 
 impl UpdateManager {
-    pub fn from_startup(startup: StartupUpdateCheck) -> Self {
-        let mut mgr = Self::default();
+    /// `notifier` is the one that a pending startup check was started with.
+    pub fn from_startup(startup: StartupUpdateCheck, notifier: RepaintNotifier) -> Self {
+        let mut mgr = Self {
+            notifier,
+            ..Self::default()
+        };
         match startup {
             StartupUpdateCheck::Disabled => {}
             StartupUpdateCheck::Cached(outcome) => {
@@ -216,6 +223,15 @@ impl UpdateManager {
             }
         }
         mgr
+    }
+
+    /// Makes the workers wake the window that `ctx` belongs to.
+    pub fn notify_through(&self, ctx: egui::Context) {
+        self.notifier.attach(ctx.clone());
+        if self.is_checking() || self.is_updating() {
+            // A worker may have woken the previous window just before this.
+            ctx.request_repaint();
+        }
     }
 
     pub fn check_state(&self) -> &UpdateCheckState {
@@ -290,7 +306,8 @@ impl UpdateManager {
         if self.is_checking() || self.is_updating() {
             return;
         }
-        let notifier = RepaintNotifier::from_ctx(ctx.clone());
+        self.notifier.attach(ctx.clone());
+        let notifier = self.notifier.clone();
         self.check_state = UpdateCheckState::Checking;
         self.check_handle = Some(check::spawn_update_check(
             notifier,
@@ -309,7 +326,8 @@ impl UpdateManager {
             output_lines: Vec::new(),
             cancelling: false,
         };
-        let notifier = RepaintNotifier::from_ctx(ctx.clone());
+        self.notifier.attach(ctx.clone());
+        let notifier = self.notifier.clone();
         self.install_handle = Some(runner::spawn_in_app_update(notifier));
         ctx.request_repaint();
     }
@@ -323,7 +341,8 @@ impl UpdateManager {
         }
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    /// Takes in the workers' news and returns whether anything has changed.
+    pub fn poll(&mut self) -> bool {
         let mut changed = false;
 
         if let Some(handle) = &self.check_handle {
@@ -414,9 +433,7 @@ impl UpdateManager {
             };
         }
 
-        if changed {
-            ctx.request_repaint();
-        }
+        changed
     }
 
     #[cfg(test)]

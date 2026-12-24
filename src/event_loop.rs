@@ -5,7 +5,7 @@
 //! them can be closed first. [`Dispatcher`] owns those applications and passes winit's
 //! events on to them.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Mutex;
 
@@ -16,86 +16,115 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
 use winit::window::WindowId;
 
-use crate::app::ContraApp;
+use crate::app::{WindowHub, WindowRequest};
 
-/// Creates the contents of a window once its OpenGL context is ready.
-pub type CreateApp = Box<dyn FnOnce(&eframe::CreationContext<'_>) -> ContraApp>;
+/// How many windows can be opened during the lifetime of the process.
+///
+/// eframe applications can only be created before the event loop starts, so this many are
+/// prepared in advance. They have no window or OpenGL context yet and cost almost nothing.
+const MAX_WINDOWS: usize = 256;
 
-/// Owned by a window's [`ContraApp`]. Dropping it tells the dispatcher that the window has
-/// closed, because eframe drops the app at that point.
-pub struct WindowGuard {
-    closed: Rc<Cell<bool>>,
-}
-
-impl Drop for WindowGuard {
-    fn drop(&mut self) {
-        self.closed.set(true);
-    }
-}
-
-/// Opens a window and runs the event loop until every window has closed.
-pub fn run(app_id: &str, mut options: eframe::NativeOptions, create: CreateApp) -> Result<(), String> {
+/// Runs the event loop until every window has closed. `hub` must already hold the request
+/// for the first window.
+pub fn run(
+    app_id: &str,
+    event_loop_builder: Option<eframe::EventLoopBuilderHook>,
+    hub: WindowHub,
+) -> Result<(), String> {
     capture_eframe_errors();
     let mut builder = EventLoop::<UserEvent>::with_user_event();
-    if let Some(hook) = options.event_loop_builder.take() {
+    if let Some(hook) = event_loop_builder {
         hook(&mut builder);
     }
     let mut event_loop = builder
         .build()
         .map_err(|err| eframe::Error::from(err).to_string())?;
 
+    let opening = Opening::default();
     let mut dispatcher = Dispatcher {
-        windows: vec![AppWindow::new(app_id, options, create, &event_loop)],
-        failed: false,
+        spare: (0..MAX_WINDOWS)
+            .map(|_| spare_app(app_id, &opening, &event_loop))
+            .collect(),
+        opening,
+        hub,
+        windows: Vec::new(),
+        outcome: Outcome::Finished,
     };
-    event_loop
-        .run_app_on_demand(&mut dispatcher)
-        .map_err(|err| eframe::Error::from(err).to_string())?;
-
-    if dispatcher.failed {
-        return Err(take_eframe_error().unwrap_or_else(|| "unknown eframe error".into()));
+    loop {
+        event_loop
+            .run_app_on_demand(&mut dispatcher)
+            .map_err(|err| eframe::Error::from(err).to_string())?;
+        match std::mem::replace(&mut dispatcher.outcome, Outcome::Finished) {
+            Outcome::Finished => return Ok(()),
+            Outcome::Failed => {
+                return Err(take_eframe_error().unwrap_or_else(|| "unknown eframe error".into()));
+            }
+            // eframe has stopped the event loop, but the other windows are unaffected and
+            // may have unsaved changes, so carry on with them.
+            Outcome::WindowNotOpened => {
+                let error = take_eframe_error().unwrap_or_default();
+                eprintln!("contra: warning: failed to open a new window: {error}");
+            }
+        }
     }
-    Ok(())
+}
+
+/// The request for the window being opened right now, from which a spare application gets
+/// its window properties and contents.
+type Opening = Rc<RefCell<Option<WindowRequest>>>;
+
+/// Creates an application that has no window until it receives its first `resumed` event.
+fn spare_app(
+    app_id: &str,
+    opening: &Opening,
+    event_loop: &EventLoop<UserEvent>,
+) -> EframeWinitApplication<'static> {
+    let for_viewport = Rc::clone(opening);
+    let for_contents = Rc::clone(opening);
+    let options = eframe::NativeOptions {
+        window_builder: Some(Box::new(move |default| {
+            let request = for_viewport.borrow();
+            request.as_ref().map_or(default, |r| r.viewport.clone())
+        })),
+        ..Default::default()
+    };
+    eframe::create_native(
+        app_id,
+        options,
+        Box::new(move |cc| {
+            let request = for_contents.borrow_mut().take();
+            let request = request.ok_or("no window was requested")?;
+            Ok(Box::new((request.create)(cc)))
+        }),
+        event_loop,
+    )
 }
 
 /// One window, together with the eframe application that owns it.
 struct AppWindow {
+    /// The window's id in the [`WindowHub`], which knows it for as long as it is open.
+    id: u64,
     app: EframeWinitApplication<'static>,
-    closed: Rc<Cell<bool>>,
     /// When this application wants to be woken up next. eframe assumes it is alone and
     /// overwrites the event loop's value, so each application's value is kept here.
     control_flow: ControlFlow,
 }
 
-impl AppWindow {
-    fn new(
-        app_id: &str,
-        options: eframe::NativeOptions,
-        create: CreateApp,
-        event_loop: &EventLoop<UserEvent>,
-    ) -> Self {
-        let closed = Rc::new(Cell::new(false));
-        let guard = WindowGuard {
-            closed: Rc::clone(&closed),
-        };
-        let app = eframe::create_native(
-            app_id,
-            options,
-            Box::new(move |cc| Ok(Box::new(create(cc).with_window_guard(guard)))),
-            event_loop,
-        );
-        Self {
-            app,
-            closed,
-            control_flow: ControlFlow::Wait,
-        }
-    }
+/// Why the event loop has stopped.
+enum Outcome {
+    Finished,
+    /// An open window, or the only one, had a fatal error.
+    Failed,
+    /// A further window could not be opened. The others are still there.
+    WindowNotOpened,
 }
 
 struct Dispatcher {
+    hub: WindowHub,
+    spare: Vec<EframeWinitApplication<'static>>,
+    opening: Opening,
     windows: Vec<AppWindow>,
-    /// Whether an application stopped the event loop because of an error.
-    failed: bool,
+    outcome: Outcome,
 }
 
 impl Dispatcher {
@@ -116,16 +145,52 @@ impl Dispatcher {
             // Only a fatal error makes an application stop the loop, because a closed one
             // is removed below before it can receive another event and do so.
             if event_loop.exiting() {
-                self.failed = true;
+                self.outcome = Outcome::Failed;
                 return;
             }
         }
-        self.windows.retain(|window| !window.closed.get());
-        if self.windows.is_empty() {
+        self.windows.retain(|window| self.hub.contains(window.id));
+        if self.windows.is_empty() && !self.hub.has_requests() {
             event_loop.exit();
-        } else {
-            event_loop.set_control_flow(earliest(self.windows.iter().map(|w| w.control_flow)));
         }
+        self.update_control_flow(event_loop);
+    }
+
+    fn update_control_flow(&self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(earliest(self.windows.iter().map(|w| w.control_flow)));
+    }
+
+    fn open_requested_windows(&mut self, event_loop: &ActiveEventLoop) {
+        while !event_loop.exiting() {
+            self.hub.set_free_slots(self.spare.len());
+            let Some(request) = self.hub.take_request() else {
+                break;
+            };
+            // Dropping a request gives its tab back to the window it came from.
+            let Some(mut app) = self.spare.pop() else {
+                continue;
+            };
+            let id = request.id;
+            *self.opening.borrow_mut() = Some(request);
+            event_loop.set_control_flow(ControlFlow::Wait);
+            app.resumed(event_loop);
+            let unopened = self.opening.borrow_mut().take();
+            drop(unopened);
+            if event_loop.exiting() {
+                self.outcome = if self.windows.is_empty() {
+                    Outcome::Failed
+                } else {
+                    Outcome::WindowNotOpened
+                };
+                return;
+            }
+            self.windows.push(AppWindow {
+                id,
+                app,
+                control_flow: event_loop.control_flow(),
+            });
+        }
+        self.update_control_flow(event_loop);
     }
 }
 
@@ -136,6 +201,7 @@ impl ApplicationHandler<UserEvent> for Dispatcher {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.dispatch(event_loop, |app| app.resumed(event_loop));
+        self.open_requested_windows(event_loop);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -164,6 +230,7 @@ impl ApplicationHandler<UserEvent> for Dispatcher {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.dispatch(event_loop, |app| app.about_to_wait(event_loop));
+        self.open_requested_windows(event_loop);
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
@@ -177,6 +244,9 @@ impl ApplicationHandler<UserEvent> for Dispatcher {
     /// Lets windows that are still open save their settings, such as when macOS quits the
     /// process with Cmd+Q.
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        if matches!(self.outcome, Outcome::WindowNotOpened) {
+            return;
+        }
         for window in &mut self.windows {
             window.app.exiting(event_loop);
         }
@@ -287,27 +357,5 @@ mod tests {
         assert_eq!(send(log::Level::Error, "eframe::native::run", "Failed to save"), None);
         assert_eq!(send(log::Level::Error, "winit", fatal), None);
         assert_eq!(send(log::Level::Warn, "eframe::native::run", fatal), None);
-    }
-
-    #[test]
-    fn closing_a_window_drops_its_guard() {
-        let closed = Rc::new(Cell::new(false));
-        let guard = WindowGuard {
-            closed: Rc::clone(&closed),
-        };
-        let ctx = eframe::egui::Context::default();
-        let app = ContraApp::new(
-            &ctx,
-            crate::app::LaunchTarget::Empty,
-            crate::settings::LoadedSettings {
-                settings: Default::default(),
-                load_failed: true,
-            },
-            1.0,
-        )
-        .with_window_guard(guard);
-        assert!(!closed.get());
-        drop(app);
-        assert!(closed.get());
     }
 }

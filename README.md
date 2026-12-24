@@ -21,6 +21,7 @@ A fast visual diff and merge tool with `git` and Android `repo` integration, ins
 - **Integrated editor support with syntax highlighting**
 - **Large-file responsiveness**
 - **Horizontal / Vertical tab support**
+- **Multiple windows**: drag a tab out of the tab bar to give it its own window
 
 ## How to install
 
@@ -69,14 +70,14 @@ Options:
   -C, --git-repo <DIR>    With `--git-diff`, run Git inside `<DIR>` instead of cwd (`-C` must appear before `--git-diff`)
       --repo              Open an Android `repo` workspace overview (uses `--repo-top`, `$ANDROID_BUILD_TOP`, or walks up from cwd to find `.repo/`)
       --repo-top <DIR>    Android `repo` workspace directory (implies `--repo`)
-      --wait              Stay attached to the terminal until the window closes (default detaches after startup)
+      --wait              Stay attached to the terminal until all windows close (default detaches after startup)
       --update            Update `contra` to the latest version using `cargo install`
       --check-update      Check whether a newer version of `contra` is available
   -h, --help              Print help
   -V, --version           Print version (includes the built Git commit hash)
 ```
 
-By default, `contra` validates CLI arguments, launches the GUI window in a detached session, and returns control to the terminal as soon as window initialization succeeds (display/startup errors are still printed with a non-zero exit code). Pass `--wait` to stay attached to the terminal until the window closes (required by tools such as `git difftool` and `git mergetool` that clean up temporary files or continue once the command exits).
+By default, `contra` validates CLI arguments, launches the GUI window in a detached session, and returns control to the terminal as soon as window initialization succeeds (display/startup errors are still printed with a non-zero exit code). Pass `--wait` to stay attached to the terminal until all windows opened by that command have closed (required by tools such as `git difftool` and `git mergetool` that clean up temporary files or continue once the command exits).
 
 Examples:
 
@@ -114,7 +115,7 @@ Ensure `contra` is installed on your `PATH` (for example via `./01-install.sh` i
 
 ### 1. `git difftool` (recommended)
 
-Keeps plain `git diff` in the terminal and registers `contra` for `git difftool` (passing `--wait` so Git keeps temporary diff files alive until you close the window):
+Keeps plain `git diff` in the terminal and registers `contra` for `git difftool` (passing `--wait` so Git keeps temporary diff files alive until you close all of its windows):
 
 ```bash
 git config --global diff.tool contra
@@ -162,7 +163,7 @@ git config --global diff.external 'sh -c '\''exec contra --wait -L "a/$1" -L "b/
 
 Matches Meld's default accelerators for implemented actions:
 
-- **Window / tabs**: `Ctrl+N` new comparison tab, `Ctrl+W` close active tab, `Ctrl+Q` quit, `F11` toggle fullscreen, `Alt+X` toggle maximize, `Alt+S` open or close Settings, `Ctrl+?` (`Shift+Ctrl+/`) open keyboard shortcuts, `Ctrl++` / `Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom in/out/reset (`0.1×`–`4.0×`, persisted in settings), `Ctrl+Tab` / `Shift+Ctrl+Tab` next/previous tab or Settings tab (wrapping around), `Tab` / `Shift+Tab` move focus inside Settings, `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` (or `Ctrl+PageUp` / `Ctrl+PageDown`) previous/next tab, `Shift+Ctrl+Alt+PageUp` / `Shift+Ctrl+Alt+PageDown` (or `Shift+Ctrl+PageUp` / `Shift+Ctrl+PageDown`) move tab left/right (up/down with vertical tabs), `Alt+1`–`Alt+9` and `Alt+0` jump to tabs 1–10. Drag a tab to reorder it (`Escape` cancels), or right-click it for **Close tab** and **Show tabs vertically** / **Show tabs horizontally**.
+- **Window / tabs**: `Ctrl+N` new comparison tab, `Ctrl+W` close active tab, `Ctrl+Q` close window (quits after the last one), `F11` toggle fullscreen, `Alt+X` toggle maximize, `Alt+S` open or close Settings, `Ctrl+?` (`Shift+Ctrl+/`) open keyboard shortcuts, `Ctrl++` / `Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom in/out/reset (`0.1×`–`4.0×`, persisted in settings), `Ctrl+Tab` / `Shift+Ctrl+Tab` next/previous tab or Settings tab (wrapping around), `Tab` / `Shift+Tab` move focus inside Settings, `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` (or `Ctrl+PageUp` / `Ctrl+PageDown`) previous/next tab, `Shift+Ctrl+Alt+PageUp` / `Shift+Ctrl+Alt+PageDown` (or `Shift+Ctrl+PageUp` / `Shift+Ctrl+PageDown`) move tab left/right (up/down with vertical tabs), `Alt+1`–`Alt+9` and `Alt+0` jump to tabs 1–10. Drag a tab to reorder it (`Escape` cancels), drag it away from the tab bar to move it to a new window, or right-click it for **Close tab**, **Move to new window**, **Move to window …** (another open window), and **Show tabs vertically** / **Show tabs horizontally**.
 - **View actions**: `Ctrl+R` / `F5` reload or refresh, `Alt+E` open focused editor pane / Amend message in external editor (`Shift+Ctrl+O` in directory & Git trees), `F10` open context menu for the focused editor pane or selected tree/log row (with arrow-key navigation and `Enter`/`Space` activation), `Escape` stop current action (close Go to Line / find/replace bar or Settings dialog, cancel modal, cancel running scan/reload, or clear search highlights/status messages), `Alt+\` swap left and right panes (file diff) or directory roots (directory diff), `F9` toggle outer diffmap overview strips (file diff).
 - **File navigation & search**: `Alt+Up` / `Ctrl+E` previous change, `Alt+Down` / `Ctrl+D` next change, `Ctrl+I` (or `Ctrl+J`) / `Ctrl+K` previous/next conflict (3-way), `Alt+PageUp` / `Alt+PageDown` previous/next pane, `Ctrl+G` jump to line number (`line` or `line:col`), `Ctrl+F` find (`Enter` / `Shift+Enter` inside find bar), `Ctrl+H` find & replace (`Enter` inside replace bar replaces current match and advances), `F3` find next, `Shift+F3` find previous.
 - **Editing & chunk actions**: `Ctrl+S` save focused pane, `Shift+Ctrl+S` save focused pane to new path (native OS file dialog), `Shift+Ctrl+L` save all dirty panes, `Ctrl+Z` undo, `Shift+Ctrl+Z` (or `Ctrl+Y`) redo, `Ctrl+A` / `Alt+W` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` select all / select current word / clipboard, `Tab` / `Shift+Tab` indent selected lines / unindent line(s), `Ctrl+Left` / `Ctrl+Right` and `Ctrl+Backspace` / `Ctrl+Delete` word navigation/deletion, `Alt+Left` / `Alt+Right` push chunk left/right, `Shift+Alt+Left` / `Shift+Alt+Right` pull chunk from left/right pane into the focused pane, `Alt+[` / `Alt+]` copy chunk left/right above target, `Alt+;` / `Alt+'` copy chunk left/right below target, `Alt+Delete` delete chunk in focused pane.
@@ -178,10 +179,11 @@ No external syntax files are required. `syntect` (with pure-Rust `regex-fancy`) 
 
 - `build.rs` — Embeds the built Git commit hash, committer timestamp, and dirty state (supporting both local Git worktrees and `cargo install --git` checkouts).
 - `src/main.rs` — CLI parsing (`clap`), Linux X11/Wayland & WSLg software-GL startup selection, and `eframe` bootstrap.
+- `src/event_loop.rs` — Runs every window as its own `eframe` application on one shared `winit` event loop.
 - `src/detach.rs` — Terminal detachment (`setsid` + readiness-pipe startup handoff on Unix; detached process creation on Windows) when `--wait` is not specified.
 - `src/self_update/` — Build commit metadata, self-update (`--update`) via `cargo install --git ... --locked` (`exec` on Unix; rename-and-wait with Ctrl+C restore on Windows), version availability checks (`--check-update` and cached 24h background `git ls-remote` + commit-date checks so newer local builds are not flagged as updates), and cancellable streaming in-app updater.
 - `src/dpi.rs` — Wayland GNOME `text-scaling-factor` DPI detection (`gsettings` with `xdg-desktop-portal` fallback) so high-DPI text scaling applies consistently alongside X11's `Xft.dpi`.
-- `src/app/` — Tab management, Settings & theme/font wiring, DPI-aware zoom shortcuts, and close/quit dialogs (`mod.rs`), horizontal/vertical tab bar with drag-and-drop reordering (`tab_bar.rs`), custom Wayland/WSLg borderless titlebar (`titlebar.rs`), launcher tab (`launcher.rs`), and `LaunchTarget`/pane-spec builders (`launch.rs`).
+- `src/app/` — Tab management, Settings & theme/font wiring, DPI-aware zoom shortcuts, and close/quit dialogs (`mod.rs`), horizontal/vertical tab bar with drag-and-drop reordering (`tab_bar.rs`), moving tabs between windows and sharing settings and the updater among them (`windows.rs`), custom Wayland/WSLg borderless titlebar (`titlebar.rs`), launcher tab (`launcher.rs`), and `LaunchTarget`/pane-spec builders (`launch.rs`).
 - `src/text_buf.rs` — `ropey` wrapper (`cr_lines`), probing/loading, atomic saving, undo/redo history, and wrapping text search.
 - `src/diff_engine.rs` — `imara-diff` line diffing, 3-way conflict detection/cluster counting, background worker, scroll mapping, and inline token diffing.
 - `src/move_detect.rs` — Post-diff exact, indent-insensitive, and fuzzy move detection with chunk splitting.

@@ -29,9 +29,9 @@ const VERTICAL_PANEL_ID: &str = "tab_bar_left";
 const MAX_VERTICAL_WINDOW_FRACTION: f32 = 0.4;
 
 const CLOSE_BUTTON_SIZE: f32 = 16.0;
-/// How far the pointer may stray sideways from the tab strip during a drag before
-/// the drop target is dropped, which makes releasing there a no-op.
-const DRAG_CROSS_AXIS_TOLERANCE: f32 = 48.0;
+/// How far the pointer may stray sideways from the tab strip, or beyond the edge of the
+/// window, before a dragged tab is no longer dropped into the strip.
+const DRAG_STRAY_TOLERANCE: f32 = 48.0;
 const AUTO_SCROLL_EDGE: f32 = 24.0;
 const AUTO_SCROLL_MAX_SPEED: f32 = 700.0;
 
@@ -58,6 +58,10 @@ struct TabBarActions {
     close: Option<usize>,
     /// `(from, to)` tab indices.
     reorder: Option<(usize, usize)>,
+    /// A tab to move to a new window, and where it was dropped if it was dragged.
+    detach: Option<(usize, Option<Pos2>)>,
+    /// A tab to move to the window with this id.
+    send_to: Option<(usize, u64)>,
     set_position: Option<TabBarPosition>,
     new_tab: bool,
     toggle_settings: bool,
@@ -292,7 +296,7 @@ impl ContraApp {
     }
 
     fn show_update_badge(&self, ui: &mut Ui, palette: &Palette, actions: &mut TabBarActions) {
-        let Some(badge) = self.update_manager.tab_bar_badge() else {
+        let Some(badge) = self.update_manager.borrow().tab_bar_badge() else {
             return;
         };
         let (label, color, tooltip) = match badge {
@@ -388,6 +392,7 @@ impl ContraApp {
         let vertical = position.is_vertical();
         let dragged_tab = self.tab_drag.as_ref().map(|d| d.tab_id);
         let mut menu_tracker = RowMenuFrameTracker::default();
+        let can_detach = self.can_detach_tab();
         for (i, entry) in self.tabs.iter().enumerate() {
             let selected = i == self.active;
             let item = show_tab_item(
@@ -450,6 +455,18 @@ impl ContraApp {
                         actions.close = Some(i);
                     }
                     menu.separator();
+                    let other_windows = self.window.others();
+                    if can_detach && menu.button("Move to new window") {
+                        actions.detach = Some((i, None));
+                    }
+                    for window in &other_windows {
+                        if menu.button(format!("Move to window {}", window.label)) {
+                            actions.send_to = Some((i, window.id));
+                        }
+                    }
+                    if can_detach || !other_windows.is_empty() {
+                        menu.separator();
+                    }
                     let (label, target) = if vertical {
                         ("Show tabs horizontally", TabBarPosition::Top)
                     } else {
@@ -505,8 +522,8 @@ impl ContraApp {
         self.tab_drag = Some(drag);
     }
 
-    /// Turns a released tab drag into a reorder action, or paints the feedback for
-    /// one still in progress.
+    /// Turns a released tab drag into a reorder, or into a move to a new window if the tab
+    /// was dropped away from the tab bar. Paints the feedback for a drag in progress.
     fn finish_tab_drag_frame(
         &mut self,
         ui: &Ui,
@@ -522,7 +539,8 @@ impl ContraApp {
         };
         let pointer = drag.pointer;
         let position = self.settings.tab_bar_position;
-        let near_strip = is_near_strip(position, strip_rect, pointer);
+        let near_strip = is_near_strip(ui, position, strip_rect, pointer);
+        let detach = !near_strip && self.can_detach_tab();
         let view = position.main_span(strip_rect);
         let spans: Vec<Rangef> = tab_rects.iter().map(|r| position.main_span(*r)).collect();
         // Clamp to the visible part so tabs scrolled out of view are never targets.
@@ -531,6 +549,7 @@ impl ContraApp {
 
         if tab_drag_released(ui, &drag) {
             actions.reorder = target.map(|to| (from, to));
+            actions.detach = detach.then_some((from, Some(pointer)));
             return;
         }
 
@@ -538,7 +557,7 @@ impl ContraApp {
         if target.is_some() {
             paint_drop_indicator(ui, position, strip_rect, &spans, gap);
         }
-        paint_drag_ghost(ui, &drag, &self.tabs[from].kind.title());
+        paint_drag_ghost(ui, &drag, &self.tabs[from].kind.title(), detach);
         self.tab_drag = Some(drag);
     }
 
@@ -586,6 +605,11 @@ impl ContraApp {
             surrender_focus_and_popups(ctx);
             self.push_launcher_tab();
         }
+        if let Some((idx, drop_pos)) = actions.detach {
+            self.detach_tab(ctx, idx, drop_pos);
+        } else if let Some((idx, window)) = actions.send_to {
+            self.send_tab(ctx, idx, window);
+        }
     }
 
     /// Moves the tab at `from` so that it ends up at index `to`, keeping the same
@@ -614,13 +638,16 @@ fn tab_drag_released(ui: &Ui, drag: &TabDrag) -> bool {
         && ui.input(|i| i.pointer.primary_released())
 }
 
-/// Whether `pointer` is close enough to the tab strip, measured across it, for a
-/// dragged tab to be dropped there.
-fn is_near_strip(position: TabBarPosition, strip_rect: Rect, pointer: Pos2) -> bool {
-    position
-        .cross_span(strip_rect)
-        .expand(DRAG_CROSS_AXIS_TOLERANCE)
-        .contains(position.cross_pos(pointer))
+/// Whether `pointer` is close enough to the tab strip for a dragged tab to be dropped
+/// there. Along the strip, anywhere in the window counts, so that a tab can be dropped at
+/// either end without aiming.
+fn is_near_strip(ui: &Ui, position: TabBarPosition, strip_rect: Rect, pointer: Pos2) -> bool {
+    let window = ui.ctx().content_rect().expand(DRAG_STRAY_TOLERANCE);
+    window.contains(pointer)
+        && position
+            .cross_span(strip_rect)
+            .expand(DRAG_STRAY_TOLERANCE)
+            .contains(position.cross_pos(pointer))
 }
 
 /// Returns the press and current positions of a held pointer once it has moved
@@ -734,7 +761,7 @@ fn auto_scroll_during_drag(ui: &Ui, position: TabBarPosition, pointer: Pos2, tab
     let (Some(first), Some(last)) = (tab_rects.first(), tab_rects.last()) else {
         return;
     };
-    if !is_near_strip(position, ui.clip_rect(), pointer) {
+    if !is_near_strip(ui, position, ui.clip_rect(), pointer) {
         return;
     }
     let view = position.main_span(ui.clip_rect());
@@ -787,8 +814,9 @@ fn paint_drop_indicator(
     }
 }
 
-/// Paints a translucent copy of the dragged tab under the pointer.
-fn paint_drag_ghost(ui: &Ui, drag: &TabDrag, title: &str) {
+/// Paints a translucent copy of the dragged tab under the pointer. `detach` tells whether
+/// dropping it would open a new window, which is then spelled out below the tab.
+fn paint_drag_ghost(ui: &Ui, drag: &TabDrag, title: &str, detach: bool) {
     let rect = Rect::from_min_size(drag.pointer - drag.grab_offset, drag.size);
     let mut painter = ui.ctx().layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
@@ -810,6 +838,15 @@ fn paint_drag_ghost(ui: &Ui, drag: &TabDrag, title: &str) {
         rect.center().y - galley.size().y / 2.0,
     );
     painter.galley(title_pos, galley, ui.visuals().text_color());
+    if detach {
+        let hint = title_galley(ui, "Move to new window", f32::INFINITY);
+        let hint_rect = Rect::from_min_size(
+            rect.left_bottom() + egui::vec2(0.0, 4.0),
+            hint.size() + padding * 2.0,
+        );
+        painter.rect_filled(hint_rect, visuals.corner_radius, ui.visuals().extreme_bg_color);
+        painter.galley(hint_rect.min + padding, hint, ui.visuals().text_color());
+    }
 }
 
 #[cfg(test)]

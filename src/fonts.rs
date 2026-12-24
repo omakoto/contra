@@ -153,7 +153,7 @@ pub enum StartupFontEvent {
 /// Holds the currently validated user font faces for the editor, tree views, and
 /// UI chrome plus an optional system CJK/Unicode fallback so changing (or failing
 /// to load) one slot leaves the others untouched without re-reading font files.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct FontState {
     editor: Option<LoadedFontFace>,
     tree: Option<LoadedFontFace>,

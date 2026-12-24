@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 
@@ -6,10 +8,10 @@ use eframe::egui::{
     self, Align, CentralPanel, Key, Layout, Modifiers, RichText, TopBottomPanel, Window,
 };
 
+use crate::diff_engine::WhitespaceMode;
 use crate::diff_view::{DiffAppearance, FileDiffTab, PaneSource, PaneSpec, PrefetchedFileLoad};
 use crate::dir_view::{DirDiffTab, DirOpenAction};
 use crate::editor_pane::EditorViewOptions;
-use crate::event_loop::WindowGuard;
 use crate::filters::{
     active_file_filter_patterns, active_text_filter_patterns, FileFilterRule, TextFilterRule,
 };
@@ -17,7 +19,7 @@ use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState, St
 use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
 use crate::git_vcs::{spawn_deferred_git_diff_scan, GitDiffRequest};
 use crate::repo_view::{RepoTopOpenAction, RepoTopTab};
-use crate::self_update::UpdateManager;
+use crate::self_update::{StartupUpdateCheck, UpdateManager};
 use crate::settings::{
     sanitize_ui_zoom, DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings,
     TabBarPosition, DEFAULT_UI_ZOOM, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
@@ -31,6 +33,7 @@ mod launch;
 mod launcher;
 mod tab_bar;
 mod titlebar;
+mod windows;
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +45,7 @@ use launch::{
 };
 use launcher::{show_launcher, LauncherState};
 use tab_bar::TabDrag;
+pub use windows::{window_viewport, WindowHandle, WindowHub, WindowRequest};
 use titlebar::{
     alt_drag_resize_direction, paint_titlebar_control_button, resize_cursor_icon,
     window_resize_direction, TitlebarControl, TITLEBAR_BUTTON_WIDTH, TITLEBAR_MIN_HEIGHT,
@@ -199,13 +203,19 @@ pub struct ContraApp {
     open_tab_menu_id: Option<egui::Id>,
     settings: Settings,
     saved_settings: Settings,
+    /// The settings all windows have agreed on. Whatever differs from it was changed in
+    /// this window and has not been sent to the others yet.
+    shared_settings: Settings,
+    /// A whitespace mode picked in Settings that has not been sent to other windows yet.
+    whitespace_for_open_tabs: Option<WhitespaceMode>,
     applied_file_filter_patterns: Vec<String>,
     applied_text_filter_patterns: Vec<String>,
     applied_trim_blank_lines: bool,
     applied_filetype_mappings: Vec<FiletypeMappingRule>,
     settings_read_only: bool,
     settings_dialog: SettingsDialog,
-    update_manager: UpdateManager,
+    /// Shared by all windows, so that there is only one check and one update at a time.
+    update_manager: Rc<RefCell<UpdateManager>>,
     font_catalog: FontCatalogState,
     font_state: FontState,
     startup_fonts_rx: Option<Receiver<StartupFontEvent>>,
@@ -228,8 +238,7 @@ pub struct ContraApp {
     pending_ctrl_tab_delta: isize,
     last_window_title: String,
     has_presented_first_frame: bool,
-    /// Tells the event loop when this window has closed.
-    _window_guard: Option<WindowGuard>,
+    window: WindowHandle,
 }
 
 impl ContraApp {
@@ -243,6 +252,7 @@ impl ContraApp {
         Self::new_with_prefetch(ctx, initial, loaded, base_scale, StartupPrefetch::empty())
     }
 
+    #[cfg(test)]
     pub fn new_with_prefetch(
         ctx: &egui::Context,
         initial: LaunchTarget,
@@ -250,6 +260,25 @@ impl ContraApp {
         base_scale: f32,
         prefetch: StartupPrefetch,
     ) -> Self {
+        let window = WindowHub::default().add_window(None);
+        Self::new_in_window(window, ctx, initial, loaded, base_scale, prefetch)
+    }
+
+    pub fn new_in_window(
+        window: WindowHandle,
+        ctx: &egui::Context,
+        initial: LaunchTarget,
+        loaded: LoadedSettings,
+        base_scale: f32,
+        prefetch: StartupPrefetch,
+    ) -> Self {
+        window.attach(ctx.clone());
+        let update_manager = window.updates();
+        if !matches!(prefetch.update_check, StartupUpdateCheck::Disabled) {
+            prefetch.update_notifier.attach(ctx.clone());
+            *update_manager.borrow_mut() =
+                UpdateManager::from_startup(prefetch.update_check, prefetch.update_notifier);
+        }
         prefetch.notifier.attach(ctx.clone());
         prefetch.tab_notifier.attach(ctx.clone());
         let base_scale = if base_scale.is_finite() && base_scale > 0.0 {
@@ -295,14 +324,16 @@ impl ContraApp {
             tab_drag: None,
             open_tab_menu_id: None,
             settings: loaded.settings,
+            shared_settings: saved_settings.clone(),
             saved_settings,
+            whitespace_for_open_tabs: None,
             applied_file_filter_patterns,
             applied_text_filter_patterns,
             applied_trim_blank_lines,
             applied_filetype_mappings,
             settings_read_only: loaded.load_failed,
             settings_dialog,
-            update_manager: UpdateManager::from_startup(prefetch.update_check),
+            update_manager,
             font_catalog: FontCatalogState::default(),
             font_state,
             startup_fonts_rx: prefetch.fonts,
@@ -324,7 +355,7 @@ impl ContraApp {
             pending_ctrl_tab_delta: 0,
             last_window_title: String::new(),
             has_presented_first_frame: false,
-            _window_guard: None,
+            window,
         };
         app.poll_startup_fonts(ctx, true);
         app.open_target_with_prefetch(ctx, initial, prefetch.tab_notifier, prefetch.work);
@@ -334,11 +365,6 @@ impl ContraApp {
 
     pub fn with_custom_titlebar(mut self, enabled: bool) -> Self {
         self.custom_titlebar = enabled;
-        self
-    }
-
-    pub fn with_window_guard(mut self, guard: WindowGuard) -> Self {
-        self._window_guard = Some(guard);
         self
     }
 
@@ -536,7 +562,8 @@ impl ContraApp {
 
     fn persist_settings(&mut self) {
         self.prefs_dirty = false;
-        if self.settings_read_only {
+        // Nothing is left to save after taking over a change that another window saved.
+        if self.settings_read_only || self.settings == self.saved_settings {
             return;
         }
         match self.settings.save_merged(&self.saved_settings) {
@@ -667,6 +694,10 @@ impl ContraApp {
     }
 
     fn sync_window_title(&mut self, ctx: &egui::Context) {
+        // A window whose last tab has moved away is about to close.
+        if self.tabs.is_empty() {
+            return;
+        }
         let title = self.active_window_title();
         if title != self.last_window_title {
             let owned = title.to_owned();
@@ -996,7 +1027,7 @@ impl ContraApp {
             return;
         }
         self.poll_tab_mutations(ctx);
-        if self.tabs.len() == 1 && self.update_manager.is_updating() {
+        if self.tabs.len() == 1 && self.update_blocks_closing() {
             self.block_close_for_active_update(ctx);
             return;
         }
@@ -1018,6 +1049,14 @@ impl ContraApp {
             self.pending_close_id = Some(entry.id);
         } else {
             self.force_close_tab(ctx, index);
+        }
+    }
+
+    fn set_whitespace_mode_of_open_tabs(&mut self, mode: WhitespaceMode) {
+        for entry in &mut self.tabs {
+            if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                file_tab.set_whitespace_mode(mode);
+            }
         }
     }
 
@@ -1055,9 +1094,14 @@ impl ContraApp {
         self.settings_dialog.open_about();
     }
 
+    /// Whether closing this window would end the process and with it a running update.
+    fn update_blocks_closing(&self) -> bool {
+        self.update_manager.borrow().is_updating() && !self.window.has_others()
+    }
+
     fn block_close_for_active_update(&mut self, ctx: &egui::Context) {
         self.open_settings_about(ctx);
-        self.update_manager.notify_close_blocked();
+        self.update_manager.borrow_mut().notify_close_blocked();
         ctx.request_repaint();
     }
 
@@ -1241,6 +1285,7 @@ impl ContraApp {
         self.pending_close_id = None;
         self.pending_quit = false;
         self.allow_close = true;
+        self.window.set_closing();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -1249,13 +1294,13 @@ impl ContraApp {
             return;
         }
         if self.tabs.len() == 1 {
-            if self.update_manager.is_updating() {
+            if self.update_blocks_closing() {
                 self.block_close_for_active_update(ctx);
                 return;
             }
-            // Closing the last tab exits the application; keep the tab in place
-            // until eframe finishes shutting down so closing frames do not flash
-            // empty or reset the window title.
+            // Closing the last tab closes the window; keep the tab in place until
+            // eframe has closed it so its last frames do not flash empty or reset the
+            // window title.
             self.close_window(ctx);
             return;
         }
@@ -1840,11 +1885,14 @@ impl ContraApp {
         // `begin_pass`, so clear the single-frame hold before polling new events.
         self.pending_font_apply = false;
         self.poll_startup_fonts(ctx, false);
-        self.update_manager.poll(ctx);
+        if self.update_manager.borrow_mut().poll() {
+            self.window.hub().request_repaint();
+        }
+        self.receive_tabs(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             self.poll_tab_mutations(ctx);
-            if self.update_manager.is_updating() {
+            if self.update_blocks_closing() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.block_close_for_active_update(ctx);
             } else if let Some(idx) = self.tabs.iter().position(|t| t.kind.has_active_mutation()) {
@@ -1879,6 +1927,7 @@ impl ContraApp {
         }
 
         let prefs_before = self.prefs_snapshot();
+        let received_settings = self.receive_settings(ctx);
         self.capture_window_size(ctx);
 
         let titlebar_controls_rect = if self.custom_titlebar {
@@ -2060,7 +2109,7 @@ impl ContraApp {
                 &mut self.settings,
                 &palette,
                 &self.font_catalog,
-                &mut self.update_manager,
+                &mut self.update_manager.borrow_mut(),
             );
             if settings_was_open && !self.settings_dialog.open {
                 self.focus_active_file_tab();
@@ -2071,11 +2120,8 @@ impl ContraApp {
         };
         if self.settings.file_diff.ignore_whitespace != ws_before_dialog {
             let mode = self.settings.file_diff.ignore_whitespace;
-            for entry in &mut self.tabs {
-                if let Tab::FileDiff(file_tab) = &mut entry.kind {
-                    file_tab.set_whitespace_mode(mode);
-                }
-            }
+            self.set_whitespace_mode_of_open_tabs(mode);
+            self.whitespace_for_open_tabs = Some(mode);
         }
         if !dialog_status.defer_text_filters {
             let current_text_patterns = active_text_filter_patterns(&self.settings.text_filters);
@@ -2128,6 +2174,9 @@ impl ContraApp {
         self.sync_font_slot(ctx, FontSlot::Editor, &prefs_before.font_family);
         self.sync_font_slot(ctx, FontSlot::Tree, &prefs_before.tree_font_family);
         self.sync_font_slot(ctx, FontSlot::Ui, &prefs_before.ui_font_family);
+        if received_settings {
+            self.accept_font_differences();
+        }
         if self.settings.ui_font_size.to_bits() != prefs_before.ui_font_size_bits {
             apply_ui_font_size(ctx, self.settings.ui_font_size);
         }
@@ -2201,9 +2250,11 @@ impl ContraApp {
             self.handle_zoom_shortcuts(ctx);
         }
         if self.prefs_dirty && !dialog_status.defer_persist {
+            self.publish_settings();
             self.persist_settings();
         }
         self.sync_window_title(ctx);
+        self.sync_window_label();
         if self.custom_titlebar {
             self.handle_window_resize_borders(ctx, titlebar_controls_rect);
         }

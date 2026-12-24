@@ -35,9 +35,11 @@ use std::sync::{Arc, Mutex};
 use clap::Parser;
 use eframe::egui;
 
-use crate::app::{ContraApp, LaunchTarget, StartupPrefetch};
+use crate::app::{
+    window_viewport, ContraApp, LaunchTarget, StartupPrefetch, WindowHub, WindowRequest,
+};
 use crate::git_vcs::GitDiffCliSpec;
-use crate::settings::{Settings, MIN_WINDOW_SIZE};
+use crate::settings::Settings;
 
 /// Lets background workers wake the window that shows their results.
 ///
@@ -488,7 +490,7 @@ struct Cli {
     #[arg(long = "repo-top", value_name = "DIR")]
     repo_top: Option<PathBuf>,
 
-    /// Stay attached to the terminal until the window closes (default detaches after startup).
+    /// Stay attached to the terminal until all windows close (default detaches after startup).
     #[arg(long = "wait")]
     wait: bool,
 
@@ -1169,31 +1171,23 @@ fn main() -> ExitCode {
     // the event loop starts so they overlap with window and OpenGL setup.
     let mut prefetch = StartupPrefetch::start(&target, &loaded_settings.settings, may_use_wayland);
     let initial_title = target.window_title();
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_app_id(icon::APP_ID)
-        .with_title(initial_title)
-        .with_inner_size(loaded_settings.settings.window_size)
-        .with_min_inner_size(MIN_WINDOW_SIZE);
-    if use_custom_titlebar {
-        viewport = viewport.with_decorations(false);
-    }
-    if let Some(app_icon) = icon::window_icon() {
-        viewport = viewport.with_icon(app_icon);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        event_loop_builder,
-        ..Default::default()
-    };
+    let viewport = window_viewport(
+        initial_title,
+        loaded_settings.settings.window_size,
+        use_custom_titlebar,
+    );
 
     let creator_ready = ready_notifier.clone();
-    match event_loop::run(
-        icon::APP_ID,
-        options,
-        Box::new(move |cc| {
+    let hub = WindowHub::default();
+    let window = hub.add_window(None);
+    hub.request_window(WindowRequest {
+        id: window.id(),
+        viewport,
+        create: Box::new(move |cc| {
             let prefetched_dpi = std::mem::take(&mut prefetch.dpi);
             let base_scale = dpi::detect_base_scale(cc, prefetched_dpi);
-            let app = ContraApp::new_with_prefetch(
+            let app = ContraApp::new_in_window(
+                window,
                 &cc.egui_ctx,
                 target,
                 loaded_settings,
@@ -1207,7 +1201,8 @@ fn main() -> ExitCode {
             }
             app
         }),
-    ) {
+    });
+    match event_loop::run(icon::APP_ID, event_loop_builder, hub) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let msg = format!("failed to start window: {err}");

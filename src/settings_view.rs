@@ -119,7 +119,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
         entries: &[
             ShortcutEntry { keys: "Ctrl+N", action: "Open new comparison tab" },
             ShortcutEntry { keys: "Ctrl+W", action: "Close active tab" },
-            ShortcutEntry { keys: "Ctrl+Q", action: "Quit application" },
+            ShortcutEntry { keys: "Ctrl+Q", action: "Close window (quits after the last one)" },
             ShortcutEntry { keys: "F11", action: "Toggle fullscreen" },
             ShortcutEntry { keys: "Alt+X", action: "Toggle maximize" },
             #[cfg(target_os = "macos")]

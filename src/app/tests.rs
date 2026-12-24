@@ -4486,6 +4486,7 @@ fn repo_top_tab_opens_git_log_foreground_and_deferred_background_tabs() {
     let prefetch = StartupPrefetch {
         notifier: crate::RepaintNotifier::new(),
         tab_notifier: crate::RepaintNotifier::new(),
+        update_notifier: crate::RepaintNotifier::new(),
         dpi: crate::dpi::PrefetchedScale::default(),
         fonts: None,
         update_check: crate::self_update::StartupUpdateCheck::Disabled,
@@ -4993,6 +4994,7 @@ fn tab_bar_update_badge_opens_about_and_running_update_blocks_close() {
         1.0,
     );
     app.update_manager
+        .borrow_mut()
         .set_check_state_for_test(UpdateCheckState::UpdateAvailable {
             current_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
             remote_commit: "ff3a86d1234567890abcdef1234567890abcdef1".into(),
@@ -5075,23 +5077,23 @@ fn tab_bar_update_badge_opens_about_and_running_update_blocks_close() {
 
     // Close Settings, start a running update, and verify closing the last tab is blocked.
     app.settings_dialog.close();
-    let tx = app.update_manager.start_dummy_update_for_test();
+    let tx = app.update_manager.borrow_mut().start_dummy_update_for_test();
     tx.send(InAppUpdateEvent::OutputLine("Compiling contra".into()))
         .unwrap();
     app.request_close_tab(&ctx, 0);
     assert!(!app.allow_close);
     assert!(app.settings_dialog.open);
     assert_eq!(app.settings_dialog.active_tab(), SettingsTab::About);
-    assert!(app.update_manager.close_blocked_warning());
+    assert!(app.update_manager.borrow_mut().close_blocked_warning());
 
     // Finish the update and verify streaming output + post-install state.
     tx.send(InAppUpdateEvent::Finished(InAppUpdateResult::Succeeded))
         .unwrap();
-    app.update_manager.poll(&ctx);
-    assert!(!app.update_manager.is_updating());
-    assert!(!app.update_manager.close_blocked_warning());
+    app.update_manager.borrow_mut().poll();
+    assert!(!app.update_manager.borrow_mut().is_updating());
+    assert!(!app.update_manager.borrow_mut().close_blocked_warning());
     assert_eq!(
-        app.update_manager.tab_bar_badge(),
+        app.update_manager.borrow_mut().tab_bar_badge(),
         Some(crate::self_update::TabBarUpdateBadge::InstalledPendingRestart)
     );
 }
@@ -5118,6 +5120,18 @@ impl TabBarHarness {
             app.push_launcher_tab();
         }
         app.active = 0;
+        Self::with_app(ctx, app)
+    }
+
+    /// Opens the window that another one has requested, like the event loop does.
+    fn open_requested(hub: &super::WindowHub) -> Self {
+        let request = hub.take_request().expect("a window should be requested");
+        let ctx = egui::Context::default();
+        let app = (request.create)(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        Self::with_app(ctx, app)
+    }
+
+    fn with_app(ctx: egui::Context, app: ContraApp) -> Self {
         let mut harness = Self {
             ctx,
             app,
@@ -5762,4 +5776,341 @@ fn tab_ids_and_font_generations_are_unique_across_windows() {
     let [a, b] = &windows;
     assert!(a.tabs.iter().all(|x| b.tabs.iter().all(|y| x.id != y.id)));
     assert_ne!(a.font_generation, b.font_generation);
+}
+
+/// Returns the hub of a window, prepared to open more windows.
+fn hub_with_free_slots(h: &TabBarHarness) -> super::WindowHub {
+    let hub = h.app.window.hub().clone();
+    hub.set_free_slots(8);
+    hub
+}
+
+fn click_tab_menu_item(h: &mut TabBarHarness, tab: u64, label: &str) {
+    let out = h.right_click(h.tab_rect(tab).left_center() + egui::vec2(12.0, 0.0));
+    let item = find_label_center(&out.shapes, label)
+        .unwrap_or_else(|| panic!("menu item {label:?} should be shown"));
+    h.click(item);
+}
+
+/// Opens a file diff, types into it, and adds a second tab next to it.
+fn window_with_edited_diff(dir: &Path) -> TabBarHarness {
+    let paths: Vec<PathBuf> = ["left.txt", "right.txt"].map(|n| dir.join(n)).into();
+    for path in &paths {
+        std::fs::write(path, "same\n").unwrap();
+    }
+    let target = LaunchTarget::Files {
+        paths,
+        labels: Vec::new(),
+        output: None,
+    };
+    let mut h = TabBarHarness::with_first_tab(target, 2, TabBarPosition::Top);
+    for _ in 0..200 {
+        h.frame(vec![egui::Event::Text("edited ".into())]);
+        if h.app.tabs[0].kind.has_unsaved() {
+            return h;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the diff should accept typing once it has loaded");
+}
+
+#[test]
+fn moving_a_tab_to_a_new_window_keeps_its_edits_and_wakes_the_new_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = window_with_edited_diff(dir.path());
+    let hub = hub_with_free_slots(&first);
+    let ids = first.ids();
+
+    click_tab_menu_item(&mut first, ids[0], "Move to new window");
+    assert_eq!(first.ids(), ids[1..]);
+    assert!(!first.app.allow_close, "the other tab stays open");
+
+    let mut second = TabBarHarness::open_requested(&hub);
+    assert_eq!(second.ids(), ids[..1], "the tab keeps its id and is the only one");
+    assert!(second.app.tabs[0].kind.has_unsaved());
+
+    // Results of the tab's workers now have to wake the new window.
+    let Tab::FileDiff(tab) = &second.app.tabs[0].kind else {
+        panic!("expected the file diff");
+    };
+    let woken_window = tab.notifier.state.lock().unwrap().ctx.clone();
+    assert!(woken_window == Some(second.ctx.clone()));
+
+    // Closing the new window still asks about the edits, and undo still works.
+    second.app.request_close_tab(&second.ctx.clone(), 0);
+    assert_eq!(second.app.pending_close_id, Some(ids[0]));
+    second.app.pending_close_id = None;
+    second.app.focus_active_file_tab();
+    for _ in 0..200 {
+        if !second.app.tabs[0].kind.has_unsaved() {
+            break;
+        }
+        second.frame(vec![key_press_event(Key::Z, Modifiers::COMMAND)]);
+    }
+    assert!(!second.app.tabs[0].kind.has_unsaved(), "undo history moves with the tab");
+
+    // The only tab of a window has no reason to move to a new one.
+    let out = second.right_click(second.tab_rect(ids[0]).left_center() + egui::vec2(12.0, 0.0));
+    assert!(find_label_center(&out.shapes, "Close tab").is_some());
+    assert!(find_label_center(&out.shapes, "Move to new window").is_none());
+}
+
+#[test]
+fn dropping_a_tab_away_from_the_tab_bar_opens_a_new_window() {
+    for position in [TabBarPosition::Top, TabBarPosition::Left] {
+        let mut h = TabBarHarness::new(3, position);
+        let hub = hub_with_free_slots(&h);
+        let ids = h.ids();
+        let far_away = egui::pos2(700.0, 500.0);
+
+        let out = h.drag_and_hold(ids[1], far_away);
+        assert!(find_label_center(&out.shapes, "Move to new window").is_some());
+        h.frame(vec![key_press_event(Key::Escape, Modifiers::NONE)]);
+        h.release(far_away);
+        assert!(!hub.has_requests(), "Escape cancels the drag");
+        assert_eq!(h.ids(), ids);
+
+        // Overshooting the end of the tab bar a little still drops the tab there.
+        h.frame(vec![]);
+        let beyond_end = match position {
+            TabBarPosition::Top => egui::pos2(1020.0, h.tab_rect(ids[0]).center().y),
+            TabBarPosition::Left => egui::pos2(h.tab_rect(ids[0]).center().x, 620.0),
+        };
+        let out = h.drag_and_hold(ids[0], beyond_end);
+        assert!(find_label_center(&out.shapes, "Move to new window").is_none());
+        h.release(beyond_end);
+        assert_eq!(h.ids(), [ids[1], ids[2], ids[0]], "{position:?}");
+
+        h.frame(vec![]);
+        h.drag_and_hold(ids[2], far_away);
+        h.release(far_away);
+        assert_eq!(h.ids(), [ids[1], ids[0]]);
+        assert_eq!(TabBarHarness::open_requested(&hub).ids(), [ids[2]]);
+    }
+}
+
+#[test]
+fn a_dropped_tab_opens_its_window_at_the_pointer_where_positions_are_known() {
+    let mut h = TabBarHarness::new(2, TabBarPosition::Top);
+    let hub = hub_with_free_slots(&h);
+    h.app.settings.window_size = [800.0, 600.0];
+    let mut input = h.raw_input(vec![]);
+    let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+    viewport.inner_rect =
+        Some(egui::Rect::from_min_size(egui::pos2(100.0, 200.0), h.size));
+    let app = &mut h.app;
+    let _ = h.ctx.run(input, |ctx| {
+        app.detach_tab(ctx, 1, Some(egui::pos2(500.0, 400.0)));
+    });
+    let viewport = hub.take_request().unwrap().viewport;
+    let position = viewport.position.unwrap();
+    // The pointer is at (600, 600) on the screen, which is inside the new window's top edge.
+    let new_window = egui::Rect::from_min_size(position, egui::vec2(800.0, 40.0));
+    assert!(new_window.contains(egui::pos2(600.0, 600.0)), "{position:?}");
+    assert_eq!(viewport.inner_size, Some(egui::vec2(800.0, 600.0)));
+}
+
+#[test]
+fn a_tab_can_move_to_another_open_window_and_the_emptied_window_closes() {
+    let mut first = TabBarHarness::new(3, TabBarPosition::Top);
+    let hub = hub_with_free_slots(&first);
+    let ids = first.ids();
+    click_tab_menu_item(&mut first, ids[2], "Move to new window");
+    let mut second = TabBarHarness::open_requested(&hub);
+    first.frame(vec![]);
+
+    // Move the remaining tabs over one by one.
+    let label = "Move to window \"New Comparison\"";
+    click_tab_menu_item(&mut first, ids[0], label);
+    assert_eq!(first.ids(), [ids[1]]);
+    let out = second.frame(vec![]);
+    assert_eq!(second.ids(), [ids[2], ids[0]]);
+    assert_eq!(second.app.active, 1, "the tab that arrived is shown");
+    assert!(root_viewport_cmds(&out).contains(&egui::ViewportCommand::Focus));
+
+    second.frame(vec![]);
+    click_tab_menu_item(&mut first, ids[1], &format!("{label} (2 tabs)"));
+    assert!(first.app.tabs.is_empty());
+    assert!(first.app.allow_close, "a window without tabs closes");
+    first.frame(vec![]);
+    second.frame(vec![]);
+    assert_eq!(second.ids(), [ids[2], ids[0], ids[1]]);
+
+    // A closing window is not offered as a target, and does not count as open.
+    assert!(second.app.window.others().is_empty());
+    let first_id = first.app.window.id();
+    assert!(hub.contains(first_id));
+    drop(first);
+    assert!(!hub.contains(first_id), "the event loop sees that the window has closed");
+}
+
+#[test]
+fn tabs_are_not_lost_when_their_new_window_fails_to_open_or_closes_early() {
+    let oldest = TabBarHarness::new(1, TabBarPosition::Top);
+    let hub = hub_with_free_slots(&oldest);
+    let ctx = egui::Context::default();
+    let app = ContraApp::new_in_window(
+        hub.add_window(None),
+        &ctx,
+        LaunchTarget::Empty,
+        test_loaded_settings(),
+        1.0,
+        StartupPrefetch::empty(),
+    );
+    let mut origin = TabBarHarness::with_app(ctx, app);
+    origin.app.push_launcher_tab();
+    origin.frame(vec![]);
+    let ids = origin.ids();
+
+    // The event loop drops the request if the window cannot be opened.
+    click_tab_menu_item(&mut origin, ids[0], "Move to new window");
+    assert_eq!(origin.ids(), ids[1..]);
+    drop(hub.take_request().unwrap());
+    origin.frame(vec![]);
+    assert_eq!(origin.ids(), [ids[1], ids[0]], "the tab returns to its own window");
+
+    // The target closes before it has taken the tab.
+    let target = oldest.app.window.id();
+    origin.app.send_tab(&origin.ctx.clone(), 0, target);
+    assert_eq!(origin.ids(), [ids[0]]);
+    drop(oldest);
+    origin.frame(vec![]);
+    assert_eq!(origin.ids(), [ids[0], ids[1]]);
+
+    // Without a free slot, no window is requested and the tab stays.
+    hub.set_free_slots(0);
+    origin.app.detach_tab(&origin.ctx.clone(), 0, None);
+    assert_eq!(origin.app.tabs.len(), 2);
+}
+
+#[test]
+fn settings_changes_apply_to_all_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = window_with_edited_diff(dir.path());
+    let hub = hub_with_free_slots(&first);
+    let ids = first.ids();
+    click_tab_menu_item(&mut first, ids[0], "Move to new window");
+    let mut second = TabBarHarness::open_requested(&hub);
+    let custom_theme = ThemeId::SolarizedLight;
+    assert_ne!(first.app.settings.theme, custom_theme);
+    first.app.settings.theme = custom_theme;
+    first.app.settings.wrap_lines = true;
+    first.app.settings.tab_bar_position = TabBarPosition::Left;
+    first.app.settings.trim_blank_lines = true;
+    first.app.settings.ui_zoom = 1.5;
+    first.app.whitespace_for_open_tabs = Some(WhitespaceMode::All);
+    first.app.settings.file_diff.ignore_whitespace = WhitespaceMode::All;
+    first.app.prefs_dirty = true;
+    first.frame(vec![]);
+    second.frame(vec![]);
+
+    let settings = &second.app.settings;
+    assert_eq!(settings.theme, custom_theme);
+    assert!(settings.wrap_lines);
+    assert_eq!(settings.tab_bar_position, TabBarPosition::Left);
+    second.frame(vec![]);
+    assert_eq!(second.ctx.zoom_factor(), 1.5);
+    let expected = Palette::for_theme(custom_theme);
+    assert_eq!(second.ctx.style().visuals.dark_mode, expected.dark);
+    assert!(second.app.applied_trim_blank_lines, "open tabs use the new filter options");
+    let Tab::FileDiff(tab) = &second.app.tabs[0].kind else {
+        panic!("expected the file diff");
+    };
+    assert_eq!(tab.whitespace_mode_for_test(), WhitespaceMode::All);
+
+    // Both windows agree now, so nothing goes back and forth between them.
+    let quiet = |h: &TabBarHarness| {
+        h.app.shared_settings.theme == h.app.settings.theme && !h.app.prefs_dirty
+    };
+    assert!(quiet(&first) && quiet(&second));
+    assert!(!first.app.receive_settings(&first.ctx.clone()));
+
+    // A change to something else in the second window leaves the first change alone.
+    second.app.settings.tab_width = 3;
+    second.app.prefs_dirty = true;
+    second.frame(vec![]);
+    first.frame(vec![]);
+    assert_eq!(first.app.settings.tab_width, 3);
+    assert_eq!(first.app.settings.theme, custom_theme);
+
+    // Each window has its own size.
+    let size = second.app.settings.window_size;
+    first.app.settings.window_size = [size[0] + 100.0, size[1]];
+    first.app.settings.tab_width = 5;
+    first.app.publish_settings();
+    assert!(second.app.receive_settings(&second.ctx.clone()));
+    assert_eq!(second.app.settings.tab_width, 5);
+    assert_eq!(second.app.settings.window_size, size);
+}
+
+#[test]
+fn an_update_wakes_a_remaining_window_after_the_window_that_started_it_has_closed() {
+    use crate::self_update::{InAppUpdateEvent, InAppUpdateResult};
+
+    let hub = super::WindowHub::default();
+    let (first, second) = (hub.add_window(None), hub.add_window(None));
+    first.attach(egui::Context::default());
+    let ctx = egui::Context::default();
+    let (woken_tx, woken) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |_| {
+        let _ = woken_tx.send(());
+    });
+    second.attach(ctx);
+
+    let tx = second.updates().borrow_mut().start_dummy_update_for_test();
+    tx.send(InAppUpdateEvent::Finished(InAppUpdateResult::Succeeded)).unwrap();
+    assert!(woken.try_recv().is_err());
+    drop(first);
+    assert!(woken.try_recv().is_ok());
+    assert!(second.updates().borrow_mut().poll());
+}
+
+#[test]
+fn a_font_that_fails_in_one_window_is_not_undone_in_the_others() {
+    let mut first = TabBarHarness::new(2, TabBarPosition::Top);
+    let hub = hub_with_free_slots(&first);
+    let ids = first.ids();
+    click_tab_menu_item(&mut first, ids[0], "Move to new window");
+    let mut second = TabBarHarness::open_requested(&hub);
+
+    // Publish directly, as if the font had loaded in the first window.
+    first.app.settings.ui_font_family = Some("No Such Font Family 123".into());
+    first.app.publish_settings();
+    second.frame(vec![]);
+    assert_eq!(second.app.settings.ui_font_family, None, "the second window keeps its font");
+    second.app.settings.wrap_lines = true;
+    second.app.prefs_dirty = true;
+    second.frame(vec![]);
+    assert!(first.app.receive_settings(&first.ctx.clone()));
+    assert!(first.app.settings.wrap_lines);
+    assert!(first.app.settings.ui_font_family.is_some());
+}
+
+#[test]
+fn a_running_update_only_keeps_the_last_window_open() {
+    use crate::self_update::{InAppUpdateEvent, InAppUpdateResult};
+
+    let mut first = TabBarHarness::new(2, TabBarPosition::Top);
+    let hub = hub_with_free_slots(&first);
+    let ids = first.ids();
+    click_tab_menu_item(&mut first, ids[0], "Move to new window");
+    let mut second = TabBarHarness::open_requested(&hub);
+
+    let tx = first.app.update_manager.borrow_mut().start_dummy_update_for_test();
+    second.frame(vec![]);
+    assert!(second.app.update_manager.borrow().is_updating(), "windows share the updater");
+
+    let first_ctx = first.ctx.clone();
+    first.app.request_close_tab(&first_ctx, 0);
+    assert!(first.app.allow_close, "the update can go on in the other window");
+    // The first window is still there, but on its way out.
+    let second_ctx = second.ctx.clone();
+    second.app.request_close_tab(&second_ctx, 0);
+    assert!(!second.app.allow_close, "the last window has to wait for the update");
+
+    drop(first);
+    tx.send(InAppUpdateEvent::Finished(InAppUpdateResult::Succeeded)).unwrap();
+    second.frame(vec![]);
+    second.app.request_close_tab(&second_ctx, 0);
+    assert!(second.app.allow_close);
 }
