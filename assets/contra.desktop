@@ -7,5 +7,5 @@ Exec=contra --wait %F
 Icon=contra
 Terminal=false
 Categories=Development;RevisionControl;
-Keywords=diff;merge;git;compare;meld;
+Keywords=diff;merge;git;compare;
 StartupWMClass=contra

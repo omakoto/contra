@@ -6,7 +6,7 @@ resolver = "3"
 rust-version = "1.86"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/omakoto/contra"
-description = "Fast native Meld-inspired file, directory, and Git diff/merge viewer in Rust"
+description = "Fast GUI diff/merge with git/repo integration"
 
 [dependencies]
 ab_glyph = "0.2"
