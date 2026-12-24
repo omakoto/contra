@@ -1994,3 +1994,70 @@ fn space_toggles_base_and_tab_moves_focus_freely_in_git_log_view() {
         "Right-click context menu must keep its own focus lock instead of list_focus_id"
     );
 }
+
+#[test]
+fn preview_splitter_is_draggable_when_commit_list_scrolls_horizontally() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut tab = GitLogTab::new_with_stream(
+        102,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx),
+    );
+    tx.send(GitLogEvent::Meta {
+        main_dirty: false,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    let commits = (0..60)
+        .map(|i| GitLogCommit {
+            full_hash: format!("{i:040x}"),
+            short_hash: format!("{i:07x}"),
+            subject: format!("Subject {i} {}", "wide ".repeat(60)),
+            ..sample_commit()
+        })
+        .collect();
+    tx.send(GitLogEvent::CommitsBatch(commits)).unwrap();
+    tx.send(GitLogEvent::Done { elapsed_ms: 1.0 }).unwrap();
+
+    let panel_id = tab.id.with("preview_panel");
+    let mut preview_h = 200.0;
+    crate::tree_list::test_support::assert_splitter_and_scroll_bar_draggable(
+        &ctx,
+        panel_id,
+        "Subject 0 ",
+        |input| {
+            ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+                });
+            })
+        },
+    );
+
+    // The list keeps its minimum height, less the margin reserved for grabbing the splitter,
+    // both after dragging the splitter to the top and when the window gets shorter.
+    let min_viewport_h = 32.0 - ctx.style().interaction.resize_grab_radius_side;
+    assert!((tab.viewport_h - min_viewport_h).abs() <= 1.0, "{}", tab.viewport_h);
+    for _ in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 170.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+            });
+        });
+    }
+    assert!((tab.viewport_h - min_viewport_h).abs() <= 1.0, "{}", tab.viewport_h);
+}

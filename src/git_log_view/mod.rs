@@ -950,7 +950,7 @@ impl GitLogTab {
         // `PanelState` for `preview_panel` is untouched until the real view runs.
         let preview_h = preview_height
             .clamp(MIN_GIT_LOG_PREVIEW_HEIGHT, MAX_GIT_LOG_PREVIEW_HEIGHT)
-            .min(ui.available_height().max(0.0));
+            .min(crate::max_preview_panel_height(ui));
         TopBottomPanel::bottom(self.id.with("preview_panel_loading"))
             .resizable(false)
             .exact_height(preview_h)
@@ -1010,7 +1010,7 @@ impl GitLogTab {
             .resizable(true)
             .default_height(clamped_default)
             .min_height(MIN_GIT_LOG_PREVIEW_HEIGHT)
-            .max_height(MAX_GIT_LOG_PREVIEW_HEIGHT)
+            .max_height(crate::max_preview_panel_height(ui))
             .frame(egui::Frame::NONE.fill(palette.gutter_bg).inner_margin(6.0))
             .show_inside(ui, |ui| {
                 self.show_preview_pane(ui, palette, &metrics, font_generation);
@@ -1194,7 +1194,7 @@ impl GitLogTab {
         let mut trigger: Option<RowTrigger> = None;
         let list_focus_id = self.id.with("log_list_focus");
         CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(palette.editor_bg))
+            .frame(crate::list_above_splitter_frame(ui, palette.editor_bg))
             .show_inside(ui, |ui| {
                 let row_height = metrics.row_height;
                 let spacing_y = ui.spacing().item_spacing.y;
@@ -1341,7 +1341,10 @@ impl GitLogTab {
 
                 let mut scroll = ScrollArea::both()
                     .id_salt(self.id.with("log_scroll"))
-                    .auto_shrink([false, false]);
+                    .auto_shrink([false, false])
+                    // egui's default minimum would make the list overflow a short pane and
+                    // cover the splitter below it.
+                    .min_scrolled_height(0.0);
                 if let Some(y) = scroll_to {
                     scroll = scroll.vertical_scroll_offset(y);
                 }

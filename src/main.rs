@@ -367,6 +367,35 @@ pub fn handle_list_keyboard_nav(
     scroll_row_into_view(next, scroll_y, viewport_h, row_stride)
 }
 
+/// Minimum height of a list pane that sits above a resizable bottom panel, measured from the
+/// top of the pane to the splitter.
+const MIN_LIST_PANE_HEIGHT: f32 = 32.0;
+
+/// Returns the tallest a bottom preview panel may be while leaving `MIN_LIST_PANE_HEIGHT` for
+/// the list above it. Call this right before showing the panel, while `ui` still has the
+/// height of both panes available.
+///
+/// In a very short window this can be less than the preview's own minimum height, because the
+/// list is the primary content.
+pub fn max_preview_panel_height(ui: &egui::Ui) -> f32 {
+    (ui.available_height() - MIN_LIST_PANE_HEIGHT)
+        .clamp(0.0, settings::MAX_GIT_LOG_PREVIEW_HEIGHT)
+}
+
+/// Frame for a list that sits directly above a resizable bottom panel.
+///
+/// The panel's splitter can be grabbed within `resize_grab_radius_side` of its line, but egui
+/// gives the pointer to whichever widget was added last, so list rows and the horizontal
+/// scroll bar would take over any part of that area they overlap. The bottom margin ends the
+/// list where the grab area begins.
+pub fn list_above_splitter_frame(ui: &egui::Ui, fill: egui::Color32) -> egui::Frame {
+    let grab_radius = ui.style().interaction.resize_grab_radius_side;
+    egui::Frame::NONE.fill(fill).inner_margin(egui::Margin {
+        bottom: grab_radius.ceil() as i8,
+        ..egui::Margin::ZERO
+    })
+}
+
 /// Reserves the two-row toolbar/header strip and separator used by list views
 /// while custom startup fonts are still loading so the lower panel keeps its
 /// vertical position without drawing text.

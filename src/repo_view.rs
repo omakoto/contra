@@ -502,7 +502,7 @@ impl RepoTopTab {
         // `PanelState` for `preview_panel` is untouched until the real view runs.
         let preview_h = preview_height
             .clamp(MIN_GIT_LOG_PREVIEW_HEIGHT, MAX_GIT_LOG_PREVIEW_HEIGHT)
-            .min(ui.available_height().max(0.0));
+            .min(crate::max_preview_panel_height(ui));
         TopBottomPanel::bottom(self.id.with("preview_panel_loading"))
             .resizable(false)
             .exact_height(preview_h)
@@ -570,7 +570,7 @@ impl RepoTopTab {
             .resizable(true)
             .default_height(clamped_default)
             .min_height(MIN_GIT_LOG_PREVIEW_HEIGHT)
-            .max_height(MAX_GIT_LOG_PREVIEW_HEIGHT)
+            .max_height(crate::max_preview_panel_height(ui))
             .frame(egui::Frame::NONE.fill(palette.gutter_bg).inner_margin(6.0))
             .show_inside(ui, |ui| {
                 self.show_preview_pane(ui, palette, &metrics, font_generation);
@@ -820,7 +820,7 @@ impl RepoTopTab {
     ) -> Option<RepoRowTrigger> {
         let mut trigger: Option<RepoRowTrigger> = None;
         CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(palette.editor_bg))
+            .frame(crate::list_above_splitter_frame(ui, palette.editor_bg))
             .show_inside(ui, |ui| {
                 let row_height = metrics.row_height;
                 let spacing_y = ui.spacing().item_spacing.y;
@@ -873,7 +873,10 @@ impl RepoTopTab {
 
                 let mut scroll = ScrollArea::both()
                     .id_salt(self.id.with("repo_scroll"))
-                    .auto_shrink([false, false]);
+                    .auto_shrink([false, false])
+                    // egui's default minimum would make the list overflow a short pane and
+                    // cover the splitter below it.
+                    .min_scrolled_height(0.0);
                 if let Some(y) = scroll_to {
                     scroll = scroll.vertical_scroll_offset(y);
                 }
@@ -1750,5 +1753,67 @@ mod tests {
             Some(fake_menu_id),
             "secondary-click Select must preserve the newly opened context menu's focus lock"
         );
+    }
+
+    #[test]
+    fn preview_splitter_is_draggable_when_project_list_scrolls_horizontally() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path();
+        let paths: Vec<String> = (0..60)
+            .map(|i| format!("project{i:02}/{}", "wide/".repeat(30)))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        tx.send(RepoScanEvent::ProjectsListed {
+            paths: paths.iter().map(PathBuf::from).collect(),
+        })
+        .unwrap();
+        tx.send(RepoScanEvent::Batch {
+            updates: paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, make_project(top, p, Some("topic"), 1, false, 0)))
+                .collect(),
+        })
+        .unwrap();
+        tx.send(RepoScanEvent::Finished { elapsed_ms: 1.0 }).unwrap();
+
+        let ctx = test_ctx();
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let mut tab = RepoTopTab::new_with_scan(1, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let panel_id = tab.id.with("preview_panel");
+        let mut preview_h = 200.0;
+        crate::tree_list::test_support::assert_splitter_and_scroll_bar_draggable(
+            &ctx,
+            panel_id,
+            // The preview pane shows the path of the selected (first) project as well.
+            "project01",
+            |input| {
+                ctx.run(input, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+                    });
+                })
+            },
+        );
+
+        // The list keeps its minimum height, less the margin reserved for grabbing the splitter,
+        // both after dragging the splitter to the top and when the window gets shorter.
+        let min_viewport_h = 32.0 - ctx.style().interaction.resize_grab_radius_side;
+        assert!((tab.viewport_h - min_viewport_h).abs() <= 1.0, "{}", tab.viewport_h);
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 170.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+                });
+            });
+        }
+        assert!((tab.viewport_h - min_viewport_h).abs() <= 1.0, "{}", tab.viewport_h);
     }
 }

@@ -1183,6 +1183,79 @@ pub(crate) mod test_support {
         });
         copied_texts(&copy_out)
     }
+
+    /// Drags the splitter above the bottom panel `panel_id` from every offset within its
+    /// grab radius, and asserts that it follows the pointer each time. Then drags the
+    /// horizontal scroll bar just above it and asserts that this scrolls the row containing
+    /// `row_text` without moving the splitter. Finally drags the splitter to the top of the
+    /// window and leaves it there, so callers can check the list's minimum height.
+    ///
+    /// The list above the splitter must be wider than the 400pt test window.
+    pub(crate) fn assert_splitter_and_scroll_bar_draggable(
+        ctx: &egui::Context,
+        panel_id: egui::Id,
+        row_text: &str,
+        mut frame: impl FnMut(egui::RawInput) -> egui::FullOutput,
+    ) {
+        use egui::{pos2, vec2, Event, PointerButton, Pos2, RawInput, Rect};
+
+        let input = |events: Vec<Event>| RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let line_y = || {
+            egui::containers::panel::PanelState::load(ctx, panel_id)
+                .expect("panel should have been shown")
+                .rect
+                .top()
+        };
+        let mut drag = |from: Pos2, to: Pos2| {
+            // Hover long enough for a floating scroll bar under the pointer to expand.
+            for _ in 0..30 {
+                frame(input(vec![Event::PointerMoved(from)]));
+            }
+            frame(pointer_button_input(from, PointerButton::Primary, true));
+            for step in 1..=4 {
+                let pos = from + (to - from) * (step as f32 / 4.0);
+                frame(input(vec![Event::PointerMoved(pos)]));
+            }
+            frame(pointer_button_input(to, PointerButton::Primary, false));
+            frame(input(vec![Event::PointerGone]))
+        };
+
+        // Lay out the panels before reading the splitter's position.
+        drag(pos2(200.0, 1.0), pos2(200.0, 1.0));
+
+        let radius = ctx.style().interaction.resize_grab_radius_side;
+        for offset in -4..=4 {
+            let from = pos2(60.0, line_y() + offset as f32);
+            let target = if from.y > 350.0 { 320.0 } else { 380.0 };
+            drag(from, pos2(60.0, target));
+            assert!(
+                (line_y() - target).abs() <= 1.0,
+                "splitter grabbed at offset {offset} should move to {target}, but is at {}",
+                line_y()
+            );
+        }
+
+        let before_y = line_y();
+        let bar_y = before_y - radius - 1.0;
+        let row_x = |out: &egui::FullOutput| {
+            find_text_center(&out.shapes, &|t| t.contains(row_text))
+                .expect("row should be rendered")
+                .x
+        };
+        let before_x = row_x(&drag(pos2(60.0, 1.0), pos2(60.0, 1.0)));
+        let after_x = row_x(&drag(pos2(60.0, bar_y), pos2(160.0, bar_y)));
+        assert!(
+            after_x < before_x - 10.0,
+            "dragging the scroll bar should scroll the list ({before_x} -> {after_x})"
+        );
+        assert_eq!(line_y(), before_y, "scrolling must not move the splitter");
+
+        drag(pos2(60.0, before_y), pos2(60.0, 0.0));
+    }
 }
 
 #[cfg(test)]
