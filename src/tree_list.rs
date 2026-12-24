@@ -1,16 +1,35 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, Modifiers, Ui};
 use rayon::prelude::*;
 
-/// Runs `f` over every item in `items` on a bounded Rayon worker pool (sized to
-/// leave CPU headroom for the UI thread and software OpenGL), executing inline
-/// when `items.len() <= 1` and falling back sequentially if pool creation fails.
-pub fn run_bounded_par_for_each<T, F>(items: &[T], thread_prefix: &'static str, f: F)
+/// Maximum number of external editor or system file-manager processes launched
+/// in a single batch action to prevent accidental process/window floods.
+pub const MAX_BATCH_EXTERNAL_LAUNCHES: usize = 16;
+
+fn shared_delta_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| (n.get() / 2).clamp(2, 16));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|idx| format!("contra-delta-{idx}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Runs `f` over every item in `items` on a shared bounded Rayon worker pool
+/// (sized to leave CPU headroom for the UI thread and software OpenGL),
+/// executing inline when `items.len() <= 1` and falling back sequentially if
+/// pool creation fails.
+pub fn run_bounded_par_for_each<T, F>(items: &[T], _thread_prefix: &'static str, f: F)
 where
     T: Sync,
     F: Fn(&T) + Sync,
@@ -22,18 +41,11 @@ where
         f(&items[0]);
         return;
     }
-    let workers = std::thread::available_parallelism()
-        .map_or(4, |n| (n.get() / 2).clamp(2, 16))
-        .min(items.len());
-    match rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .thread_name(move |idx| format!("{thread_prefix}-{idx}"))
-        .build()
-    {
-        Ok(pool) => pool.install(|| {
+    match shared_delta_pool() {
+        Some(pool) => pool.install(|| {
             items.par_iter().for_each(&f);
         }),
-        Err(_) => {
+        None => {
             for item in items {
                 f(item);
             }
@@ -428,6 +440,12 @@ pub fn unique_existing_dirs_for_rows<'a>(
 /// Opens each existing directory in `dirs` using the operating system's default
 /// application and returns a user-facing status message summarizing the outcome.
 pub fn open_directories_with_system_default(dirs: &[PathBuf], none_exist_msg: &str) -> String {
+    let existing_count = dirs.iter().filter(|d| d.is_dir()).count();
+    if existing_count > MAX_BATCH_EXTERNAL_LAUNCHES {
+        return format!(
+            "Refusing to open {existing_count} directories at once (limit: {MAX_BATCH_EXTERNAL_LAUNCHES}); narrow your selection."
+        );
+    }
     let mut opened: Vec<&Path> = Vec::new();
     let mut missing = 0usize;
     let mut errors = Vec::new();
@@ -707,19 +725,55 @@ impl TreeListState {
         self.set_single_selection_key(idx, (path.to_path_buf(), is_dir));
     }
 
+    /// Returns `true` when files are selected in `selected_keys` but currently
+    /// hidden by a filter or collapsed folder.
+    pub fn has_hidden_selected_files(&self) -> bool {
+        self.selected_rows.is_empty() && !self.selected_keys.is_empty()
+    }
+
+    /// Prunes hidden entries from `selected_keys` before additive selection edits
+    /// so filtered or collapsed selections cannot silently merge into new actions.
+    fn prune_hidden_selected_keys<'a>(
+        &mut self,
+        len: usize,
+        row_info: &impl Fn(usize) -> (&'a Path, bool),
+    ) {
+        if self.selected_keys.len() == self.selected_rows.len() {
+            return;
+        }
+        let visible_keys: HashSet<PathBuf> = self
+            .selected_rows
+            .iter()
+            .filter(|&&idx| idx < len)
+            .filter_map(|&idx| {
+                let (p, is_dir) = row_info(idx);
+                (!is_dir).then(|| p.to_path_buf())
+            })
+            .collect();
+        self.selected_keys = visible_keys;
+    }
+
     /// Toggles membership of file row `idx` in the multi-selection set and
     /// updates focus/anchor to it. Directories are ignored.
-    fn toggle_file_row(&mut self, idx: usize, path: &Path, is_dir: bool) {
+    fn toggle_file_row<'a>(
+        &mut self,
+        idx: usize,
+        len: usize,
+        row_info: &impl Fn(usize) -> (&'a Path, bool),
+    ) {
+        let (path, is_dir) = row_info(idx);
         if is_dir {
             return;
         }
+        let path_owned = path.to_path_buf();
+        self.prune_hidden_selected_keys(len, row_info);
         if !self.selected_rows.remove(&idx) {
             self.selected_rows.insert(idx);
-            self.selected_keys.insert(path.to_path_buf());
+            self.selected_keys.insert(path_owned.clone());
         } else {
-            self.selected_keys.remove(path);
+            self.selected_keys.remove(&path_owned);
         }
-        let key = (path.to_path_buf(), false);
+        let key = (path_owned, false);
         self.selected_row = Some(idx);
         self.selected_key = Some(key.clone());
         self.anchor_row = Some(idx);
@@ -747,6 +801,8 @@ impl TreeListState {
         if !preserve_existing {
             self.selected_rows.clear();
             self.selected_keys.clear();
+        } else {
+            self.prune_hidden_selected_keys(len, row_info);
         }
         for idx in start.min(target)..=start.max(target) {
             let (path, is_dir) = row_info(idx);
@@ -789,8 +845,7 @@ impl TreeListState {
         if shift {
             self.select_file_range(click.row, len, ctrl, &row_info);
         } else if ctrl {
-            let (path, is_dir) = row_info(click.row);
-            self.toggle_file_row(click.row, path, is_dir);
+            self.toggle_file_row(click.row, len, &row_info);
         } else {
             self.select_single_row(click.row, &row_info);
         }
@@ -935,9 +990,9 @@ impl TreeListState {
         ];
         if let Some(toggle) = ui.input_mut(|i| crate::consume_exact_binding(i, SPACE_BINDINGS)) {
             if let Some(idx) = self.selected_row.filter(|&i| i < len) {
-                let (path, is_dir) = row_info(idx);
+                let (_, is_dir) = row_info(idx);
                 if toggle {
-                    self.toggle_file_row(idx, path, is_dir);
+                    self.toggle_file_row(idx, len, &row_info);
                 } else if !is_dir && !self.selected_rows.contains(&idx) {
                     self.select_single_row(idx, &row_info);
                 }
@@ -947,11 +1002,12 @@ impl TreeListState {
 
         let page = (self.viewport_h / row_stride).floor().max(1.0) as usize;
         let last = len - 1;
-        let cur = self.selected_row;
-        // Inspect each `Event::Key`'s own modifiers rather than frame-level `i.modifiers`
-        // so modifier changes within the same frame cannot degrade Shift/Ctrl navigation.
-        let nav = ui.input(|i| {
-            i.events.iter().find_map(|event| {
+        // Consume handled navigation events and apply all queued steps in order
+        // so key repeats within a single frame are not dropped and cannot leak
+        // into egui's spatial widget focus traversal.
+        let mut nav_steps: Vec<(Key, bool, bool)> = Vec::new();
+        ui.input_mut(|i| {
+            i.events.retain(|event| {
                 let egui::Event::Key {
                     key,
                     pressed: true,
@@ -959,38 +1015,53 @@ impl TreeListState {
                     ..
                 } = *event
                 else {
-                    return None;
+                    return true;
                 };
                 if modifiers.alt {
-                    return None;
+                    return true;
                 }
                 let ctrl = modifiers.ctrl || modifiers.command;
                 let shift = modifiers.shift;
-                let next = match key {
-                    Key::ArrowDown => cur.map_or(0, |c| (c + 1).min(last)),
-                    Key::ArrowUp => cur.map_or(last, |c| c.saturating_sub(1)),
-                    Key::PageDown if !ctrl => cur.map_or(page.min(last), |c| (c + page).min(last)),
-                    Key::PageUp if !ctrl => cur.map_or(0, |c| c.saturating_sub(page)),
-                    Key::Home => 0,
-                    Key::End => last,
-                    _ => return None,
-                };
-                Some((next, ctrl, shift))
-            })
-        })?;
-
-        let (next, ctrl, shift) = nav;
-        if shift {
-            self.select_file_range(next, len, ctrl, &row_info);
-        } else if ctrl {
-            let (path, is_dir) = row_info(next);
-            self.selected_row = Some(next);
-            self.selected_key = Some((path.to_path_buf(), is_dir));
-            self.pending_keyboard_menu.clear();
-        } else {
-            self.select_single_row(next, &row_info);
+                let handled = matches!(key, Key::ArrowDown | Key::ArrowUp | Key::Home | Key::End)
+                    || (!ctrl && matches!(key, Key::PageDown | Key::PageUp));
+                if handled {
+                    nav_steps.push((key, ctrl, shift));
+                    false
+                } else {
+                    true
+                }
+            });
+        });
+        if nav_steps.is_empty() {
+            return None;
         }
-        crate::scroll_row_into_view(next, self.scroll_y, self.viewport_h, row_stride)
+        let mut last_target = None;
+        for (key, ctrl, shift) in nav_steps {
+            let cur = self.selected_row;
+            let next = match key {
+                Key::ArrowDown => cur.map_or(0, |c| (c + 1).min(last)),
+                Key::ArrowUp => cur.map_or(last, |c| c.saturating_sub(1)),
+                Key::PageDown => cur.map_or(page.min(last), |c| (c + page).min(last)),
+                Key::PageUp => cur.map_or(0, |c| c.saturating_sub(page)),
+                Key::Home => 0,
+                Key::End => last,
+                _ => continue,
+            };
+            if shift {
+                self.select_file_range(next, len, ctrl, &row_info);
+            } else if ctrl {
+                let (path, is_dir) = row_info(next);
+                self.selected_row = Some(next);
+                self.selected_key = Some((path.to_path_buf(), is_dir));
+                self.pending_keyboard_menu.clear();
+            } else {
+                self.select_single_row(next, &row_info);
+            }
+            last_target = Some(next);
+        }
+        last_target.and_then(|next| {
+            crate::scroll_row_into_view(next, self.scroll_y, self.viewport_h, row_stride)
+        })
     }
 
     pub fn sync_viewport(&mut self, offset_y: f32, inner_height: f32, min_viewport_h: f32) {

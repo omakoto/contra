@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -10,7 +10,7 @@ use eframe::egui::{
 use crate::fonts::{tree_font_metrics, TreeFontMetrics};
 use crate::git_log_view::{cached_preview_galley, PreviewGalleyCache};
 use crate::repo_top::{
-    spawn_repo_project_preview, spawn_repo_scan, RepoPreviewResult, RepoProjectStatus,
+    spawn_repo_project_preview, spawn_repo_scan, RepoPreviewHandle, RepoProjectStatus,
     RepoScanEvent, RepoScanHandle,
 };
 use crate::settings::{MAX_GIT_LOG_PREVIEW_HEIGHT, MIN_GIT_LOG_PREVIEW_HEIGHT};
@@ -87,7 +87,7 @@ pub struct RepoTopTab {
     preview_debounce: Option<(PreviewKey, Instant)>,
     preview_text: String,
     preview_galley_cache: PreviewGalleyCache,
-    preview_rx: Option<Receiver<RepoPreviewResult>>,
+    preview_handle: Option<RepoPreviewHandle>,
     open_context_menu_id: Option<Id>,
     pending_keyboard_menu: crate::context_menu::PendingKeyboardMenu,
 }
@@ -136,7 +136,7 @@ impl RepoTopTab {
             preview_debounce: None,
             preview_text: String::new(),
             preview_galley_cache: None,
-            preview_rx: None,
+            preview_handle: None,
             open_context_menu_id: None,
             pending_keyboard_menu: crate::context_menu::PendingKeyboardMenu::default(),
         }
@@ -156,7 +156,7 @@ impl RepoTopTab {
         self.preview_debounce = None;
         self.preview_text.clear();
         self.preview_galley_cache = None;
-        self.preview_rx = None;
+        self.preview_handle = None;
         had_text
     }
 
@@ -271,6 +271,7 @@ impl RepoTopTab {
         }
 
         let mut restored = false;
+        let mut restored_pending = false;
         if let Some(restore_path) = self.pending_restore_path.clone() {
             if let Some(pos) = self
                 .visible_indices
@@ -281,6 +282,7 @@ impl RepoTopTab {
                 self.user_selected = true;
                 self.set_selected_row(Some(pos));
                 restored = true;
+                restored_pending = true;
             }
         }
 
@@ -312,26 +314,21 @@ impl RepoTopTab {
             self.set_selected_row(Some(fallback));
         }
 
-        match scroll_mode {
-            RebuildScrollMode::KeepViewport => {
-                if let Some((anchor_proj, sub_offset, stride)) = viewport_anchor {
-                    let new_top = self.visible_indices.partition_point(|&i| i < anchor_proj);
-                    let next_y = (new_top as f32 * stride + sub_offset).max(0.0);
-                    if (next_y - self.scroll_y).abs() >= 0.5 {
-                        self.scroll_y = next_y;
-                        self.pending_scroll_to = Some(next_y);
-                    }
+        if scroll_mode == RebuildScrollMode::RevealSelected || restored_pending {
+            if let (Some(sel), Some(stride)) = (self.selected_row, self.last_row_stride) {
+                if let Some(y) =
+                    crate::scroll_row_into_view(sel, self.scroll_y, self.viewport_h, stride)
+                {
+                    self.scroll_y = y;
+                    self.pending_scroll_to = Some(y);
                 }
             }
-            RebuildScrollMode::RevealSelected => {
-                if let (Some(sel), Some(stride)) = (self.selected_row, self.last_row_stride) {
-                    if let Some(y) =
-                        crate::scroll_row_into_view(sel, self.scroll_y, self.viewport_h, stride)
-                    {
-                        self.scroll_y = y;
-                        self.pending_scroll_to = Some(y);
-                    }
-                }
+        } else if let Some((anchor_proj, sub_offset, stride)) = viewport_anchor {
+            let new_top = self.visible_indices.partition_point(|&i| i < anchor_proj);
+            let next_y = (new_top as f32 * stride + sub_offset).max(0.0);
+            if (next_y - self.scroll_y).abs() >= 0.5 {
+                self.scroll_y = next_y;
+                self.pending_scroll_to = Some(next_y);
             }
         }
     }
@@ -415,10 +412,10 @@ impl RepoTopTab {
             self.pending_restore_path = None;
         }
 
-        if let Some(rx) = &self.preview_rx {
-            match rx.try_recv() {
+        if let Some(handle) = &self.preview_handle {
+            match handle.rx.try_recv() {
                 Ok(result) => {
-                    self.preview_rx = None;
+                    self.preview_handle = None;
                     if result.generation == self.preview_generation {
                         self.preview_text = result.text;
                         self.preview_galley_cache = None;
@@ -426,7 +423,7 @@ impl RepoTopTab {
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
-                    self.preview_rx = None;
+                    self.preview_handle = None;
                 }
             }
         }
@@ -438,6 +435,9 @@ impl RepoTopTab {
         let Some(project) = self.selected_project().cloned() else {
             return self.clear_preview();
         };
+        if !project.scanned && self.scan.is_some() {
+            return false;
+        }
         let key: PreviewKey = (
             project.abs_path.clone(),
             project.dirty_files,
@@ -472,7 +472,7 @@ impl RepoTopTab {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.preview_text = "Loading preview...".into();
         self.preview_galley_cache = None;
-        self.preview_rx = Some(spawn_repo_project_preview(
+        self.preview_handle = Some(spawn_repo_project_preview(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
             self.preview_generation,
             project.abs_path,
@@ -610,9 +610,8 @@ impl RepoTopTab {
                     out.cancel = true;
                 }
                 if !self.projects.is_empty() {
-                    // Use a non-animated progress bar instead of `ui.spinner()` so
-                    // software-GL (`llvmpipe`) sessions only repaint on throttled
-                    // scan progress updates rather than spinning at 60 FPS.
+                    // Display a non-animated progress bar so software-GL (`llvmpipe`)
+                    // sessions only repaint on throttled scan progress updates.
                     let frac = (self.scanned_count as f32 / self.projects.len() as f32)
                         .clamp(0.0, 1.0);
                     ui.add(
@@ -1177,7 +1176,7 @@ fn paint_repo_row(
         } else {
             None
         }
-    } else if resp.clicked() || resp.secondary_clicked() {
+    } else if resp.clicked_by(egui::PointerButton::Primary) || resp.secondary_clicked() {
         Some(RepoRowTrigger::Select(vis_idx))
     } else {
         None
@@ -1185,8 +1184,8 @@ fn paint_repo_row(
 
     let open_at =
         open_context_menu.then(|| crate::context_menu::row_menu_anchor(ui, rect, 24.0));
-    let can_open_local_diff = project.dirty_files > 0 && project.abs_path.is_dir();
     let menu_outcome = crate::context_menu::show_context_menu(ui, &resp, open_at, |menu| {
+        let can_open_local_diff = project.dirty_files > 0 && project.abs_path.is_dir();
         if menu.add_button(
             true,
             Button::new("Open Git Log").shortcut_text("Enter"),

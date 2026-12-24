@@ -18,7 +18,7 @@
 # of `branch_point`/`fail` and multi-pop `pop: N` + `set:`) for syntect compatibility.
 ---
 name: Android.bp
-file_extensions: [bp]
+file_extensions: [bp, Blueprints]
 scope: source.bp
 
 variables:
@@ -139,6 +139,9 @@ contexts:
           set: expression-continuation
         - match: '\\.'
           scope: constant.character.escape.bp
+        - match: '$'
+          scope: invalid.illegal.unclosed-string.bp
+          set: expression-continuation
 
   ref-property-value-colon:
     - match: ':'
@@ -156,6 +159,22 @@ contexts:
     - include: expression
 
   ref-string:
+    - match: '(")(:)'
+      captures:
+        1: punctuation.definition.string.begin.bp
+        2: punctuation.definition.variable.bp
+      set:
+        - meta_include_prototype: false
+        - meta_scope: string.quoted.double.bp
+        - meta_content_scope: variable.other.module.bp
+        - match: '"'
+          scope: punctuation.definition.string.end.bp
+          set: ref-property-expression-continuation
+        - match: '\\.'
+          scope: constant.character.escape.bp
+        - match: '$'
+          scope: invalid.illegal.unclosed-string.bp
+          set: ref-property-expression-continuation
     - match: '"'
       scope: punctuation.definition.string.begin.bp
       set:
@@ -166,13 +185,9 @@ contexts:
           set: ref-property-expression-continuation
         - match: '\\.'
           scope: constant.character.escape.bp
-        - match: ':'
-          scope: punctuation.definition.variable.bp
-          push:
-            - meta_include_prototype: false
-            - meta_content_scope: variable.other.module.bp
-            - match: '(?=")'
-              pop: true
+        - match: '$'
+          scope: invalid.illegal.unclosed-string.bp
+          set: ref-property-expression-continuation
 
   ref-list:
     - match: '\['
@@ -245,6 +260,9 @@ contexts:
           set: expression-continuation
         - match: '\\.'
           scope: constant.character.escape.bp
+        - match: '$'
+          scope: invalid.illegal.unclosed-string.bp
+          set: expression-continuation
     - include: expression
 
   # Self-popping expression context: callers push `expression`, and each value
@@ -282,6 +300,9 @@ contexts:
       set: expression-continuation
     - match: '\\.'
       scope: constant.character.escape.bp
+    - match: '$'
+      scope: invalid.illegal.unclosed-string.bp
+      set: expression-continuation
 
   string-body-raw:
     - meta_include_prototype: false
@@ -291,7 +312,7 @@ contexts:
       set: expression-continuation
 
   number:
-    - match: '-?\b[0-9]+\b'
+    - match: '-?\b(?:0[xX][0-9a-fA-F]+|[0-9]+)\b'
       scope: constant.numeric.integer.bp
       set: expression-continuation
 
@@ -443,6 +464,9 @@ contexts:
     - match: '"'
       scope: punctuation.definition.string.begin.bp
       set: select-string-body
+    - match: '`'
+      scope: punctuation.definition.string.begin.bp
+      set: select-string-body-raw
     - match: '\('
       scope: punctuation.section.parens.begin.bp
       set:
@@ -489,3 +513,13 @@ contexts:
       set: select-property-colon
     - match: '\\.'
       scope: constant.character.escape.bp
+    - match: '$'
+      scope: invalid.illegal.unclosed-string.bp
+      set: select-property-colon
+
+  select-string-body-raw:
+    - meta_include_prototype: false
+    - meta_scope: string.quoted.raw.bp
+    - match: '`'
+      scope: punctuation.definition.string.end.bp
+      set: select-property-colon

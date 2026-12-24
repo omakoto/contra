@@ -437,6 +437,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Rescan Android repo projects",
             },
             ShortcutEntry {
+                keys: "F10",
+                action: "Open context menu for selected project",
+            },
+            ShortcutEntry {
                 keys: "Escape",
                 action: "Cancel running scan, clear status message, or clear filter",
             },
@@ -534,6 +538,7 @@ impl FocusTracker {
 enum PendingFocus {
     ActiveTab,
     CloseButton,
+    AboutCancelButton,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -566,6 +571,8 @@ pub struct SettingsDialog {
     close_btn_id: Option<Id>,
     pending_focus: Option<PendingFocus>,
     just_focused_id: Option<Id>,
+    stashed_nav_events: Vec<egui::Event>,
+    any_widget_focused_before_pass: bool,
     body_scroll_metrics: [BodyScrollMetrics; SettingsTab::ALL.len()],
     pending_body_scroll: Option<f32>,
 }
@@ -609,6 +616,8 @@ impl Default for SettingsDialog {
             close_btn_id: None,
             pending_focus: None,
             just_focused_id: None,
+            stashed_nav_events: Vec::new(),
+            any_widget_focused_before_pass: false,
             body_scroll_metrics: [BodyScrollMetrics::default(); SettingsTab::ALL.len()],
             pending_body_scroll: None,
         }
@@ -699,7 +708,82 @@ impl SettingsDialog {
             self.step_tab(ctx, ctrl_tab_delta);
         }
 
-        if ctx.memory(|m| m.any_popup_open()) {
+        self.stashed_nav_events.clear();
+        let focused = ctx.memory(|m| m.focused());
+        self.any_widget_focused_before_pass = focused.is_some();
+
+        let settings_combo_open = ctx.memory(|m| m.any_popup_open())
+            && ctx.data(|d| {
+                d.get_temp::<KeyboardComboState>(Id::new(SETTINGS_COMBO_STATE_ID))
+                    .is_some_and(|kb| kb.owner_combo_id.is_some())
+            });
+        if settings_combo_open {
+            // Stash Tab/arrow keys before `Focus::begin_pass` so a newly opened
+            // ComboBox popup whose `EventFilter` is not yet armed cannot lose
+            // focus to spatial navigation; `SettingsDialog::show` re-injects them.
+            let stashed = &mut self.stashed_nav_events;
+            raw_input.events.retain(|event| {
+                let intercept = matches!(
+                    event,
+                    egui::Event::Key {
+                        key: Key::Tab
+                            | Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::ArrowLeft
+                            | Key::ArrowRight,
+                        pressed: true,
+                        ..
+                    }
+                );
+                if intercept {
+                    stashed.push(event.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            return;
+        }
+
+        // If a Settings widget gained focus mid-frame on the previous pass, its
+        // `EventFilter` is not armed yet during `Focus::begin_pass`. Stash
+        // cardinal arrows now and re-inject them in `show()` so `Focus::begin_pass`
+        // cannot trigger spatial focus jumps out of the widget.
+        if let Some(id) = focused {
+            if self.focus_order.contains(&id) && !ctx.memory(|m| m.had_focus_last_frame(id)) {
+                let stashed = &mut self.stashed_nav_events;
+                raw_input.events.retain(|event| {
+                    let intercept = matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::ArrowUp
+                                | Key::ArrowDown
+                                | Key::ArrowLeft
+                                | Key::ArrowRight,
+                            pressed: true,
+                            ..
+                        }
+                    );
+                    if intercept {
+                        stashed.push(event.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+
+        // If text input precedes a Tab key in the same `RawInput` batch, let the
+        // currently focused `TextEdit` process the text first instead of moving
+        // focus before `begin_pass`.
+        let has_preceding_text = raw_input.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_)
+            )
+        });
+        if has_preceding_text {
             return;
         }
 
@@ -729,8 +813,11 @@ impl SettingsDialog {
         if tab_delta == 0 {
             return;
         }
+        // Close any foreign (background) popup when tabbing within Settings.
+        if ctx.memory(|m| m.any_popup_open()) {
+            ctx.memory_mut(|m| m.close_popup());
+        }
 
-        let focused = ctx.memory(|m| m.focused());
         let first_id = Id::new(SETTINGS_ACTIVE_TAB_ID);
         if self.focus_order.is_empty() {
             if tab_delta > 0 {
@@ -801,6 +888,10 @@ impl SettingsDialog {
         if !self.open {
             return SettingsDialogStatus::default();
         }
+        if !self.stashed_nav_events.is_empty() {
+            let stashed = std::mem::take(&mut self.stashed_nav_events);
+            ctx.input_mut(|i| i.events.extend(stashed));
+        }
         // Handle Ctrl+Tab / Shift+Ctrl+Tab directly when SettingsDialog::show is
         // driven standalone without ContraApp::raw_input_hook.
         let standalone_ctrl_tab = ctx.input_mut(|i| crate::drain_ctrl_tab_delta(&mut i.events));
@@ -820,7 +911,8 @@ impl SettingsDialog {
         let mut keep_open = true;
         let mut interaction = SectionInteraction::default();
         let mut focus_tracker = FocusTracker::new(self.just_focused_id.take());
-        let pending_focus = self.pending_focus.take();
+        let mut pending_focus = self.pending_focus.take();
+        let mut next_pending_focus: Option<PendingFocus> = None;
         let pending_body_scroll = self.pending_body_scroll.take();
 
         Window::new("Settings")
@@ -936,6 +1028,8 @@ impl SettingsDialog {
                             update_manager,
                             palette,
                             Some(&mut focus_tracker),
+                            &mut pending_focus,
+                            &mut next_pending_focus,
                         );
                     }
                 });
@@ -956,8 +1050,13 @@ impl SettingsDialog {
                             )
                             .inner;
                         self.close_btn_id = Some(close_resp.id);
-                        if pending_focus == Some(PendingFocus::CloseButton) {
+                        if pending_focus == Some(PendingFocus::CloseButton)
+                            || next_pending_focus == Some(PendingFocus::CloseButton)
+                        {
                             close_resp.request_focus();
+                            if next_pending_focus == Some(PendingFocus::CloseButton) {
+                                next_pending_focus = None;
+                            }
                         }
                         focus_tracker.track(&close_resp);
                         if close_resp.clicked() {
@@ -978,10 +1077,32 @@ impl SettingsDialog {
                 });
             });
 
+        if let Some(next_pf) = next_pending_focus {
+            self.pending_focus = Some(next_pf);
+            ctx.request_repaint();
+        }
         let popup_is_open = ctx.memory(|m| m.any_popup_open());
+        let requested_focus_id = focus_tracker.just_focused;
         self.focus_order = focus_tracker.focus_order;
-        let current_focused = ctx.memory(|m| m.focused());
-        if !popup_was_open && !popup_is_open && !interaction.owns_vertical_arrows {
+        let mut current_focused = ctx.memory(|m| m.focused());
+        // If a control requested in `preprocess_raw_input` disappeared this frame
+        // (for example an async update state transition hid an About button),
+        // fall forward to Close or the first enabled control instead of dropping focus.
+        if let Some(req_id) = requested_focus_id {
+            if current_focused == Some(req_id) && !self.focus_order.contains(&req_id) {
+                if let Some(fallback) = self.close_btn_id.or_else(|| self.focus_order.first().copied()) {
+                    ctx.memory_mut(|m| m.request_focus(fallback));
+                    current_focused = Some(fallback);
+                    ctx.request_repaint();
+                }
+            }
+        }
+        let focus_in_settings = current_focused.is_none_or(|id| self.focus_order.contains(&id));
+        if !popup_was_open
+            && !popup_is_open
+            && !interaction.owns_vertical_arrows
+            && focus_in_settings
+        {
             if let Some(target_y) =
                 poll_body_keyboard_scroll(ctx, self.body_scroll_metrics[self.active_tab.index()])
             {
@@ -1001,8 +1122,12 @@ impl SettingsDialog {
             }
         }
 
+        let blurred_non_settings_widget =
+            self.any_widget_focused_before_pass && current_focused.is_none();
+        self.any_widget_focused_before_pass = false;
         let close_via_esc = !popup_was_open
             && !interaction.escape_blocked
+            && !blurred_non_settings_widget
             && current_focused.is_none()
             && ctx.input_mut(crate::escape_shortcut_pressed);
         if !keep_open || close_via_esc {
@@ -2013,6 +2138,8 @@ fn show_about_tab(
     update_manager: &mut UpdateManager,
     palette: &Palette,
 ) -> Vec<(egui::Rect, egui::Rect, egui::Rect)> {
+    let mut pending_focus = None;
+    let mut next_pending_focus = None;
     show_about_tab_tracked(
         ui,
         config_path_label,
@@ -2020,6 +2147,8 @@ fn show_about_tab(
         update_manager,
         palette,
         None,
+        &mut pending_focus,
+        &mut next_pending_focus,
     )
 }
 
@@ -2077,7 +2206,7 @@ fn show_about_update_check_status(ui: &mut Ui, check_state: &UpdateCheckState, p
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
-                        "Up to date ({current_label} is newer than remote {}).",
+                        "Local build ({current_label}) has a newer commit date than remote ({}).",
                         short_commit(remote_commit)
                     ))
                     .color(palette.status_added),
@@ -2134,6 +2263,7 @@ fn show_about_update_actions(
     update_manager: &mut UpdateManager,
     palette: &Palette,
     focus_tracker: &mut Option<&mut FocusTracker>,
+    next_pending_focus: &mut Option<PendingFocus>,
 ) {
     let is_checking = update_manager.is_checking();
     let is_updating = update_manager.is_updating();
@@ -2142,6 +2272,8 @@ fn show_about_update_actions(
     let mut trigger_check = false;
     let mut trigger_update = false;
     let mut trigger_copy_cmd = false;
+    let mut handoff_to_close = false;
+    let mut handoff_to_cancel = false;
 
     ui.horizontal_wrapped(|ui| {
         let check_label = match check_state {
@@ -2149,22 +2281,31 @@ fn show_about_update_actions(
             UpdateCheckState::Failed(_) => "Retry check",
             _ => "Check again",
         };
-        let check_resp = ui.add_enabled(!is_checking && !is_updating, Button::new(check_label));
+        let check_resp = ui.add_enabled(
+            !is_checking && !is_updating && !installed_pending_restart,
+            Button::new(check_label),
+        );
         if let Some(tracker) = focus_tracker.as_deref_mut() {
             tracker.track(&check_resp);
         }
         if check_resp.clicked() {
             trigger_check = true;
+            if check_resp.has_focus() {
+                handoff_to_close = true;
+            }
         }
 
         let show_update_actions = matches!(
             check_state,
             UpdateCheckState::UpdateAvailable { .. }
+                | UpdateCheckState::LocalNewer { .. }
                 | UpdateCheckState::UnknownCurrentCommit { .. }
         );
         if show_update_actions && !installed_pending_restart {
             let update_label = if matches!(install_state, InAppUpdateState::Failed { .. }) {
                 "Retry update"
+            } else if matches!(check_state, UpdateCheckState::LocalNewer { .. }) {
+                "Install remote version"
             } else {
                 "Update now"
             };
@@ -2176,6 +2317,9 @@ fn show_about_update_actions(
             }
             if update_resp.clicked() {
                 trigger_update = true;
+                if update_resp.has_focus() {
+                    handoff_to_cancel = true;
+                }
             }
 
             let copy_label = if recently_copied {
@@ -2194,22 +2338,30 @@ fn show_about_update_actions(
             }
         }
 
-        if let UpdateCheckState::UpdateAvailable {
-            current_commit,
-            remote_commit,
-            ..
-        } = check_state
-        {
-            let url = compare_url(current_commit, remote_commit);
-            show_about_hyperlink(ui, Some("Compare changes"), &url, palette, focus_tracker);
+        if !installed_pending_restart {
+            if let UpdateCheckState::UpdateAvailable {
+                current_commit,
+                remote_commit,
+                ..
+            } = check_state
+            {
+                let url = compare_url(current_commit, remote_commit);
+                show_about_hyperlink(ui, Some("Compare changes"), &url, palette, focus_tracker);
+            }
         }
     });
 
     if trigger_check {
         update_manager.start_manual_check(ui.ctx());
+        if handoff_to_close {
+            *next_pending_focus = Some(PendingFocus::CloseButton);
+        }
     }
     if trigger_update {
         update_manager.start_in_app_update(ui.ctx());
+        if handoff_to_cancel {
+            *next_pending_focus = Some(PendingFocus::AboutCancelButton);
+        }
     }
     if trigger_copy_cmd {
         ui.ctx().copy_text(UPDATE_CLI_COMMAND.to_owned());
@@ -2223,6 +2375,8 @@ fn show_about_install_status(
     update_manager: &mut UpdateManager,
     palette: &Palette,
     focus_tracker: &mut Option<&mut FocusTracker>,
+    pending_focus: &mut Option<PendingFocus>,
+    next_pending_focus: &mut Option<PendingFocus>,
 ) {
     if matches!(install_state, InAppUpdateState::Idle) {
         return;
@@ -2257,12 +2411,24 @@ fn show_about_install_status(
                     egui::Label::new(RichText::new(status_text).color(palette.status_modified))
                         .wrap(),
                 );
-                let cancel_resp = ui.add_enabled(!*cancelling, Button::new("Cancel"));
+                let cancel_resp = ui
+                    .scope_builder(
+                        egui::UiBuilder::new().id_salt("about_update_cancel_btn"),
+                        |ui| ui.add_enabled(!*cancelling, Button::new("Cancel")),
+                    )
+                    .inner;
+                if *pending_focus == Some(PendingFocus::AboutCancelButton) && cancel_resp.enabled() {
+                    cancel_resp.request_focus();
+                    *pending_focus = None;
+                }
                 if let Some(tracker) = focus_tracker.as_deref_mut() {
                     tracker.track(&cancel_resp);
                 }
                 if cancel_resp.clicked() {
                     trigger_cancel = true;
+                    if cancel_resp.has_focus() {
+                        *next_pending_focus = Some(PendingFocus::CloseButton);
+                    }
                 }
             });
             output_lines
@@ -2336,6 +2502,8 @@ fn show_about_updates_section(
     update_manager: &mut UpdateManager,
     palette: &Palette,
     focus_tracker: &mut Option<&mut FocusTracker>,
+    pending_focus: &mut Option<PendingFocus>,
+    next_pending_focus: &mut Option<PendingFocus>,
 ) {
     ui.label(RichText::new("Updates").strong());
     ui.add_space(4.0);
@@ -2352,8 +2520,10 @@ fn show_about_updates_section(
     let check_state = update_manager.check_state().clone();
     let install_state = update_manager.install_state().clone();
 
-    show_about_update_check_status(ui, &check_state, palette);
-    ui.add_space(4.0);
+    if !matches!(install_state, InAppUpdateState::Succeeded { .. }) {
+        show_about_update_check_status(ui, &check_state, palette);
+        ui.add_space(4.0);
+    }
     show_about_update_actions(
         ui,
         &check_state,
@@ -2361,10 +2531,36 @@ fn show_about_updates_section(
         update_manager,
         palette,
         focus_tracker,
+        next_pending_focus,
     );
-    show_about_install_status(ui, &install_state, update_manager, palette, focus_tracker);
+    show_about_install_status(
+        ui,
+        &install_state,
+        update_manager,
+        palette,
+        focus_tracker,
+        pending_focus,
+        next_pending_focus,
+    );
+    #[cfg(not(test))]
+    if let Some((running, expected)) = crate::self_update::non_cargo_install_path_mismatch() {
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "Note: running from {}; Cargo installs updates to {}.",
+                    running.display(),
+                    expected.display()
+                ))
+                .small()
+                .color(palette.muted),
+            )
+            .wrap(),
+        );
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_about_tab_tracked(
     ui: &mut Ui,
     config_path_label: &str,
@@ -2372,6 +2568,8 @@ fn show_about_tab_tracked(
     update_manager: &mut UpdateManager,
     palette: &Palette,
     mut focus_tracker: Option<&mut FocusTracker>,
+    pending_focus: &mut Option<PendingFocus>,
+    next_pending_focus: &mut Option<PendingFocus>,
 ) -> Vec<(egui::Rect, egui::Rect, egui::Rect)> {
     let info = build_info();
     let build_profile = if cfg!(debug_assertions) {
@@ -2509,6 +2707,8 @@ fn show_about_tab_tracked(
         update_manager,
         palette,
         &mut focus_tracker,
+        pending_focus,
+        next_pending_focus,
     );
 
     ui.add_space(10.0);
@@ -2551,7 +2751,16 @@ fn show_filter_table(
         }
     }
     let total_w = ui.available_width().max(360.0);
-    let active_w = 46.0;
+    let body_font = TextStyle::Body.resolve(ui.style());
+    let header_h = ui.text_style_height(&TextStyle::Body).max(18.0);
+    let active_w = ui
+        .painter()
+        .layout_no_wrap("Active".into(), body_font, ui.visuals().text_color())
+        .size()
+        .x
+        .ceil()
+        .max(46.0)
+        + 6.0;
     let spacing = ui.spacing().item_spacing.x;
     let name_w = ((total_w - active_w - spacing * 2.0 - 24.0) * 0.34).clamp(110.0, 175.0);
     let pattern_w = (total_w - active_w - name_w - spacing * 2.0 - 24.0).max(160.0);
@@ -2561,8 +2770,8 @@ fn show_filter_table(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(2.0);
-                ui.add_sized([active_w, 18.0], egui::Label::new(RichText::new("Active").strong()));
-                ui.add_sized([name_w, 18.0], egui::Label::new(RichText::new("Name").strong()));
+                ui.add_sized([active_w, header_h], egui::Label::new(RichText::new("Active").strong()));
+                ui.add_sized([name_w, header_h], egui::Label::new(RichText::new("Name").strong()));
                 ui.label(RichText::new("Pattern").strong());
             });
             ui.separator();
@@ -3329,7 +3538,9 @@ fn show_slider_with_drag_value<Num: egui::emath::Numeric>(
     }
     focus_tracker.track(&slider_resp);
 
-    let mut drag = egui::DragValue::new(value).range(range);
+    let mut drag = egui::DragValue::new(value)
+        .range(range)
+        .update_while_editing(false);
     if let Some(step) = step_by {
         drag = drag.speed(step);
     }

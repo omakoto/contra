@@ -17,9 +17,8 @@ fn main() {
     emit_rerun_if_exists(&manifest_dir.join("build.rs"));
     emit_rerun_if_exists(&manifest_dir.join("Cargo.toml"));
 
-    // Prefer Cargo's `git/checkouts/<repo>/<rev>` layout before probing `git`
-    // so an unrelated enclosing repository above `CARGO_HOME` cannot hijack
-    // commit detection during `cargo install --git`.
+    // Check Cargo's `git/checkouts/<repo>/<rev>` layout first so `cargo install --git`
+    // builds skip `rerun-if-changed` watches and always mark the checkout clean.
     let info = detect_cargo_git_checkout_info(&manifest_dir)
         .or_else(|| detect_git_repo_info(&manifest_dir));
 
@@ -107,6 +106,61 @@ fn resolve_git_path(manifest_dir: &Path, rel_or_abs: &str) -> PathBuf {
     }
 }
 
+fn emit_rerun_for_git_metadata(manifest_dir: &Path) {
+    if let Some(head_rel) = run_git_stdout(manifest_dir, &["rev-parse", "--git-path", "HEAD"]) {
+        let head_path = resolve_git_path(manifest_dir, &head_rel);
+        emit_rerun_if_exists(&head_path);
+        if let Ok(head_contents) = fs::read_to_string(&head_path) {
+            if let Some(ref_name) = head_contents.trim().strip_prefix("ref:") {
+                let ref_name = ref_name.trim();
+                if !ref_name.is_empty() {
+                    if let Some(ref_rel) =
+                        run_git_stdout(manifest_dir, &["rev-parse", "--git-path", ref_name])
+                    {
+                        let ref_path = resolve_git_path(manifest_dir, &ref_rel);
+                        if ref_path.exists() {
+                            emit_rerun_if_exists(&ref_path);
+                        } else {
+                            // When a branch currently lives only in `packed-refs`
+                            // (including hierarchical names whose pruned parent
+                            // dir does not exist yet), watch the nearest existing
+                            // ancestor directory so the first materialized loose
+                            // ref triggers a rebuild.
+                            for ancestor in ref_path.ancestors().skip(1) {
+                                if ancestor.exists() {
+                                    emit_rerun_if_exists(ancestor);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for meta in ["packed-refs", "index", "logs/HEAD", "reftable"] {
+        if let Some(rel) = run_git_stdout(manifest_dir, &["rev-parse", "--git-path", meta]) {
+            emit_rerun_if_exists(&resolve_git_path(manifest_dir, &rel));
+        }
+    }
+
+    // Watch tracked source, embedded assets, and top-level files so dirty status
+    // updates when tracked files are edited without staging.
+    for watched in [
+        "src",
+        "assets",
+        "Cargo.lock",
+        "README.md",
+        "01-install.sh",
+        "02-start.sh",
+        "LICENSE",
+        ".gitignore",
+    ] {
+        emit_rerun_if_exists(&manifest_dir.join(watched));
+    }
+}
+
 fn detect_git_repo_info(manifest_dir: &Path) -> Option<BuildGitInfo> {
     // Require the package root itself to own a `.git` directory or worktree
     // gitfile so builds unpacked inside an unrelated enclosing repo do not
@@ -114,6 +168,10 @@ fn detect_git_repo_info(manifest_dir: &Path) -> Option<BuildGitInfo> {
     if !manifest_dir.join(".git").exists() {
         return None;
     }
+
+    // Register Git and workspace watches before querying HEAD so repositories
+    // with an unborn HEAD still rebuild after their first commit.
+    emit_rerun_for_git_metadata(manifest_dir);
 
     let (head_sha, commit_timestamp) = run_git_stdout(
         manifest_dir,
@@ -128,44 +186,16 @@ fn detect_git_repo_info(manifest_dir: &Path) -> Option<BuildGitInfo> {
     )
     .and_then(|s| parse_commit_and_timestamp(&s))?;
 
-    if let Some(head_rel) = run_git_stdout(manifest_dir, &["rev-parse", "--git-path", "HEAD"]) {
-        let head_path = resolve_git_path(manifest_dir, &head_rel);
-        emit_rerun_if_exists(&head_path);
-        if let Ok(head_contents) = fs::read_to_string(&head_path) {
-            if let Some(ref_name) = head_contents.trim().strip_prefix("ref:") {
-                let ref_name = ref_name.trim();
-                if !ref_name.is_empty() {
-                    if let Some(ref_rel) =
-                        run_git_stdout(manifest_dir, &["rev-parse", "--git-path", ref_name])
-                    {
-                        let ref_path = resolve_git_path(manifest_dir, &ref_rel);
-                        if ref_path.exists() {
-                            emit_rerun_if_exists(&ref_path);
-                        } else if let Some(parent) = ref_path.parent() {
-                            // When a branch currently lives only in `packed-refs`,
-                            // watching its loose-ref parent directory catches the
-                            // first commit/amend/reset that materializes the file.
-                            emit_rerun_if_exists(parent);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for meta in ["packed-refs", "index", "logs/HEAD"] {
-        if let Some(rel) = run_git_stdout(manifest_dir, &["rev-parse", "--git-path", meta]) {
-            emit_rerun_if_exists(&resolve_git_path(manifest_dir, &rel));
-        }
-    }
-    // Watch `src` so dirty status updates when tracked source files are edited
-    // without staging.
-    emit_rerun_if_exists(&manifest_dir.join("src"));
-
     let dirty = git_cmd()
         .arg("-C")
         .arg(manifest_dir)
-        .args(["status", "--porcelain", "--untracked-files=no"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ])
         .output()
         .ok()
         .is_some_and(|out| out.status.success() && !out.stdout.is_empty());
@@ -178,9 +208,9 @@ fn detect_git_repo_info(manifest_dir: &Path) -> Option<BuildGitInfo> {
 }
 
 /// Detects the commit hash and committer timestamp when built via
-/// `cargo install --git <url>`, where Cargo extracts source into
-/// `<CARGO_HOME>/git/checkouts/<repo>-<hash>/<rev>/` without a `.git` directory
-/// and keeps the bare repository under `<CARGO_HOME>/git/db/<repo>-<hash>/`.
+/// `cargo install --git <url>`, where Cargo checks out the source into
+/// `<CARGO_HOME>/git/checkouts/<repo>-<hash>/<rev>/` and keeps the bare
+/// repository under `<CARGO_HOME>/git/db/<repo>-<hash>/`.
 fn detect_cargo_git_checkout_info(manifest_dir: &Path) -> Option<BuildGitInfo> {
     let rev_name = manifest_dir.file_name()?.to_str()?;
     let short_rev = normalize_hex_commit(rev_name, 7, 64)?;
@@ -193,6 +223,30 @@ fn detect_cargo_git_checkout_info(manifest_dir: &Path) -> Option<BuildGitInfo> {
     let git_dir = checkouts_dir.parent()?;
     if git_dir.file_name()?.to_str()? != "git" {
         return None;
+    }
+
+    // Prefer the checkout's own `.git` metadata when present so HEAD resolves
+    // unambiguously without risking a 7-char prefix collision in `git/db`.
+    if manifest_dir.join(".git").exists() {
+        if let Some((full, commit_timestamp)) = run_git_stdout(
+            manifest_dir,
+            &[
+                "log",
+                "-1",
+                "--no-patch",
+                "--no-show-signature",
+                "--format=%H%n%ct",
+                "HEAD",
+            ],
+        )
+        .and_then(|s| parse_commit_and_timestamp(&s))
+        {
+            return Some(BuildGitInfo {
+                commit: full,
+                commit_timestamp,
+                dirty: false,
+            });
+        }
     }
 
     let db_dir = git_dir.join("db").join(repo_name);

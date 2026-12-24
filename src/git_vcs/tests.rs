@@ -1750,8 +1750,11 @@ fn spawn_git_line_deltas_handles_rd_ad_mm_conflicts_and_all_submodules() {
     );
     assert_eq!(
         status_deltas.get(Path::new("sim_old.txt")),
-        None,
-        "deleted file paired into a separate staged add must not fabricate (+0, -0)"
+        Some(&FileLineDelta::Lines {
+            added: 0,
+            removed: 5,
+        }),
+        "deleted file with a separate staged add should report its full deleted line count"
     );
 
     // 2. AllSubmodules mode: superproject + nested submodule tracked and untracked deltas.

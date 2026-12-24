@@ -712,6 +712,8 @@ fn sync_window_title_updates_viewport_only_when_active_tab_title_changes() {
             rel_path: PathBuf::from("sub/f.txt"),
             left: Some(sub_a.join("f.txt")),
             right: Some(sub_b.join("f.txt")),
+            left_root: None,
+            right_root: None,
         },
     );
     assert_eq!(
@@ -724,6 +726,8 @@ fn sync_window_title_updates_viewport_only_when_active_tab_title_changes() {
             rel_path: PathBuf::from("sub/only.txt"),
             left: Some(sub_a.join("only.txt")),
             right: None,
+            left_root: None,
+            right_root: None,
         },
     );
     assert_eq!(
@@ -4317,6 +4321,8 @@ fn tree_background_tabs_stay_deferred_until_first_activation() {
         DirOpenAction {
             left: Some(left_dir.join("c.txt")),
             right: Some(right_dir.join("c.txt")),
+            left_root: None,
+            right_root: None,
             rel_path: PathBuf::from("c.txt"),
         },
         false,

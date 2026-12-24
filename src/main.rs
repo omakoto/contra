@@ -337,24 +337,31 @@ pub fn handle_list_keyboard_nav(
     let page = (viewport_h / row_stride).floor().max(1.0) as usize;
     let last = len - 1;
     let next = ui.input(|i| {
-        if i.modifiers.command || i.modifiers.alt {
-            return None;
-        }
-        if i.key_pressed(egui::Key::ArrowDown) {
-            Some(selected.map_or(0, |cur| (cur + 1).min(last)))
-        } else if i.key_pressed(egui::Key::ArrowUp) {
-            Some(selected.map_or(last, |cur| cur.saturating_sub(1)))
-        } else if i.key_pressed(egui::Key::PageDown) {
-            Some(selected.map_or(page.min(last), |cur| (cur + page).min(last)))
-        } else if i.key_pressed(egui::Key::PageUp) {
-            Some(selected.map_or(0, |cur| cur.saturating_sub(page)))
-        } else if i.key_pressed(egui::Key::Home) {
-            Some(0)
-        } else if i.key_pressed(egui::Key::End) {
-            Some(last)
-        } else {
-            None
-        }
+        i.events.iter().find_map(|event| {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = *event
+            else {
+                return None;
+            };
+            if modifiers.ctrl || modifiers.command || modifiers.alt || modifiers.shift {
+                return None;
+            }
+            match key {
+                egui::Key::ArrowDown => Some(selected.map_or(0, |cur| (cur + 1).min(last))),
+                egui::Key::ArrowUp => Some(selected.map_or(last, |cur| cur.saturating_sub(1))),
+                egui::Key::PageDown => {
+                    Some(selected.map_or(page.min(last), |cur| (cur + page).min(last)))
+                }
+                egui::Key::PageUp => Some(selected.map_or(0, |cur| cur.saturating_sub(page))),
+                egui::Key::Home => Some(0),
+                egui::Key::End => Some(last),
+                _ => None,
+            }
+        })
     })?;
     *selected = Some(next);
     scroll_row_into_view(next, scroll_y, viewport_h, row_stride)
@@ -459,6 +466,7 @@ fn contra_opt_consumes_next(arg: &OsStr, before_git_diff: bool) -> bool {
         || arg == "-o"
         || arg == "--output"
         || arg == "--git-repo"
+        || arg == "--repo-top"
         || (before_git_diff && arg == "-C")
 }
 
@@ -1044,6 +1052,9 @@ fn parse_cli_with_env(
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    self_update::cleanup_stale_windows_exe_backups();
+
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     // Must run before any background threads are spawned because it removes the
     // internal handoff env var on detached child startup.

@@ -17,7 +17,7 @@ A fast visual diff and merge tool with `git` and Android `repo` integration, ins
 - **3-way file diff and merge** with concurrent pairwise diffing.
 - **2-way directory comparison**
 - **Integrated Git log**: `contra` inside a Git repository opens the repo root log; `contra <DIR>` opens the log scoped to `<DIR>`.
-- **Android `repo` workspace view**: run `contra` at `$ANDROID_BUILD_TOP`, or specify the top directory like `contra <ANDROID-TOP-DIR>`, to list changed Git projects in the workspace.
+- **Android `repo` workspace view**: run `contra` at `$ANDROID_BUILD_TOP`, `contra --repo`, or `contra <ANDROID-TOP-DIR>` to list changed Git projects in the workspace.
 - **Integrated editor support with syntax highlighting**
 - **Large-file responsiveness**
 
@@ -196,7 +196,7 @@ No external syntax files are required. `syntect` (with pure-Rust `regex-fancy`) 
 - `src/git_vcs/` — Async cancellable `git` status/diff/blob helpers (`mod.rs`), `--git-diff` CLI parser (`cli.rs`), tree builder (`tree.rs`), porcelain/raw parsers (`parse.rs`), Git LFS pointer/cache/smudge & process-group cancellation (`lfs.rs`), and revert/delete actions (`actions.rs`).
 - `src/vcs_view.rs` — Virtualized Git status/diff tree UI.
 - `src/git_log.rs` / `src/git_log_view/` — Async streaming `git log` / submodule / bounded preview / rewrite workers (`git_log.rs`), commit log tab UI (`mod.rs`), ANSI SGR preview/row renderer (`ansi.rs`), and Amend/Inject/Mutation/SubmodulePicker modals (`modals.rs`).
-- `src/repo_top.rs` / `src/repo_view.rs` — Android `repo` workspace discovery (`repo list -p`), multi-threaded project status & HEAD-vs-remote scanner, bounded ANSI preview worker (`repo_top.rs`), and virtualized project list UI (`repo_view.rs`).
+- `src/repo_top.rs` / `src/repo_view.rs` — Android `repo` workspace discovery (`.repo/project.list` fast path with `repo list -p` fallback), multi-threaded project status & HEAD-vs-remote scanner, bounded ANSI preview worker (`repo_top.rs`), and virtualized project list UI (`repo_view.rs`).
 - `src/settings.rs` / `src/settings_view.rs` — XDG JSON settings load/save (`$XDG_CONFIG_HOME/contra/settings.json`, fallback `~/.config/contra/settings.json`) and live 7-tab Settings dialog.
 - `src/theme.rs` — Pre-made color themes and harmonized `egui` visuals.
 
@@ -223,13 +223,13 @@ No external syntax files are required. `syntect` (with pure-Rust `regex-fancy`) 
 ## Settings
 
 Open the **Settings** dialog from the top-right tab bar (organized into 7 tabs):
-- **UI**: Pre-made themes (`Dark`, `Light`, `Ocean Light`, `Solarized Dark`, `Solarized Light`, `Eighties Dark`, `Mocha Dark`, `High Contrast Dark`), configurable diff highlight color strength (`Subtle`, `Medium`, `Strong`), and separate font families and sizes (`8–32 pt`) for the **Editor** (monospace), **Tree view** (directory diff and Git status lists), and **UI** (tabs, toolbars, buttons, dialogs) with live previews. Theme, diff color strength, editor font, font size, and syntax highlighting are also selectable from an expandable `UI` toolbar in the diff view.
+- **UI**: Pre-made themes (`Dark`, `Light`, `Ocean Light`, `Solarized Dark`, `Solarized Light`, `Eighties Dark`, `Mocha Dark`, `High Contrast Dark`), configurable diff highlight color strength (`Subtle`, `Medium`, `Strong`), and separate font families and sizes (`8–32 pt`) for the **Editor** (monospace), **Tree view** (directory diff, Git status, Git commit log, and Android `repo` workspace lists), and **UI** (tabs, toolbars, buttons, dialogs) with live previews. Theme, diff color strength, editor font, font size, and syntax highlighting are also selectable from an expandable `UI` toolbar in the diff view.
 - **Editor**: Line numbers on/off (default on), highlight current line (default on), syntax highlighting on/off (default on), show whitespace (`·` for spaces, `→` for tabs; default off), hard line wrapping on/off (default off) with dynamic "Wrap at window width" or configurable fixed wrap width (`10–1000` cols, default `100` — also selectable from the main diff toolbar), tab width (`1–32`, default `8`), insert spaces instead of tabs (default on), and external editor configuration ("Use default system editor" via `xdg-open`, or custom GUI command defaulting to `$VISUAL` / `$EDITOR` with optional `{file}`/`{line}` placeholders, falling back to the system default opener if only a terminal editor is set). Files can be opened externally from each pane header's `Ext` button or the diff toolbar's `Open External` menu.
 - **File Filters**: Configurable Meld-style shell wildcard + brace-expansion filename filter list (`Backups`, `OS-specific metadata`, `Version Control`, `Binaries`, `Media`) applied to directory comparisons and toggleable live from the directory toolbar's `Filters` menu.
 - **Text Filters**: 6 whitespace-ignore modes (`Don't ignore whitespace`, `Ignore trailing whitespace`, `Ignore leading whitespace`, `Ignore leading & trailing whitespace`, `Ignore whitespace changes`, `Ignore all whitespace` — also selectable per tab from the diff toolbar), blank-line change trimming ("Trim blank line differences from the start and end of changes"), and configurable regex text filters with Meld-style capture-group replacement (`CVS/SVN keywords`, `C++ comment`, `C comment`, `All whitespace`, `Leading whitespace`, `Trailing whitespace`, `Script comment`).
 - **Supported filetypes**: Searchable list of built-in syntaxes and configurable custom filename/glob-to-syntax mappings (persisted in `settings.json`).
-- **Shortcuts**: Searchable reference list of all keyboard shortcuts (including File Diff, Directory/Git Trees, and Git Commit Log).
-- **About**: Application version/commit/build profile, automatic & manual update availability checks (`git ls-remote`, cached for 24 hours) with an in-app `Update now` progress runner, license, repository link, platform info, settings file path, and core crate credits.
+- **Shortcuts**: Searchable reference list of all keyboard shortcuts (including File Diff, Directory/Git Trees, Git Commit Log, and Android Repo Workspace).
+- **About**: Application version/commit/build profile, automatic & manual update availability checks (`git ls-remote` + commit-date comparison, cached for 24 hours) with an in-app `Update now` progress runner, license, repository link, platform info, settings file path, and core crate credits.
 
 Preferences are stored automatically at `$XDG_CONFIG_HOME/contra/settings.json` (falling back to `~/.config/contra/settings.json`).
 

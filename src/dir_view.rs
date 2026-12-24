@@ -32,6 +32,8 @@ use crate::tree_list::{
 pub struct DirOpenAction {
     pub left: Option<PathBuf>,
     pub right: Option<PathBuf>,
+    pub left_root: Option<PathBuf>,
+    pub right_root: Option<PathBuf>,
     pub rel_path: PathBuf,
 }
 
@@ -299,6 +301,11 @@ impl DirDiffTab {
         if !files.is_empty() {
             return files;
         }
+        // Do not silently escalate hidden selected files (e.g. after collapsing
+        // a folder or filtering) into a whole-directory action.
+        if self.list.has_hidden_selected_files() {
+            return Vec::new();
+        }
         self.list
             .selected_row
             .filter(|&idx| self.flat_rows.get(idx).is_some_and(|r| r.is_dir))
@@ -322,11 +329,17 @@ impl DirDiffTab {
         };
         let mut items = Vec::new();
         let mut path_error = None;
+        let skip_identical = row_indices.len() > 1;
+        let mut skipped_identical = 0usize;
         for &row_idx in row_indices {
             let Some(row) = self.flat_rows.get(row_idx) else {
                 continue;
             };
             if matches!(row.status, EntryStatus::Error(_)) {
+                continue;
+            }
+            if skip_identical && matches!(row.status, EntryStatus::Same) {
+                skipped_identical += 1;
                 continue;
             }
             let (src, dst) = match (
@@ -356,7 +369,9 @@ impl DirDiffTab {
         }
         if items.is_empty() {
             self.status_message = Some(path_error.unwrap_or_else(|| {
-                if to_right {
+                if skipped_identical > 0 {
+                    "Selected files are already identical.".into()
+                } else if to_right {
                     "Nothing on left side to copy.".into()
                 } else {
                     "Nothing on right side to copy.".into()
@@ -520,7 +535,7 @@ impl DirDiffTab {
     }
 
     fn open_selected_external(&mut self, external_editor: &ExternalEditorConfig) {
-        let rows = self.selected_action_rows();
+        let rows = self.selected_file_row_indices();
         self.open_rows_external(&rows, external_editor);
     }
 
@@ -533,34 +548,46 @@ impl DirDiffTab {
             return;
         }
         let mut row_targets: Vec<Vec<PathBuf>> = Vec::new();
+        let mut total_targets = 0usize;
         let mut missing_rows = 0usize;
         for &row_idx in row_indices {
             let Some(row) = self.flat_rows.get(row_idx) else {
                 continue;
             };
+            if row.is_dir {
+                continue;
+            }
             let mut paths = Vec::new();
             if let Ok(lp) = checked_child_path(&self.left_root, &row.rel_path) {
-                if lp.exists() {
+                if is_openable_regular_file(&lp) {
                     paths.push(lp);
                 }
             }
             if let Ok(rp) = checked_child_path(&self.right_root, &row.rel_path) {
-                if rp.exists() {
+                if is_openable_regular_file(&rp) {
                     paths.push(rp);
                 }
             }
             if paths.is_empty() {
                 missing_rows += 1;
             } else {
+                total_targets += paths.len();
                 row_targets.push(paths);
             }
         }
         if row_targets.is_empty() {
             self.status_message = Some(if row_indices.len() > 1 {
-                "None of the selected files exist on disk (or they are dangling symlinks).".into()
+                "None of the selected files are regular files on disk.".into()
             } else {
-                "Selected entry does not exist on disk (or is a dangling symlink).".into()
+                "Selected entry is not an existing regular file on disk.".into()
             });
+            return;
+        }
+        if total_targets > crate::tree_list::MAX_BATCH_EXTERNAL_LAUNCHES {
+            self.status_message = Some(format!(
+                "Refusing to open {total_targets} files in external editor at once (limit: {}); narrow your selection.",
+                crate::tree_list::MAX_BATCH_EXTERNAL_LAUNCHES
+            ));
             return;
         }
         let mut opened_sides = 0usize;
@@ -582,7 +609,14 @@ impl DirDiffTab {
             }
         }
         if !errors.is_empty() {
-            self.status_message = Some(errors.join("; "));
+            self.status_message = Some(if opened_sides > 0 {
+                format!(
+                    "Opened {opened_files} file(s) ({opened_sides} side(s)); errors: {}",
+                    errors.join("; ")
+                )
+            } else {
+                errors.join("; ")
+            });
         } else if row_indices.len() == 1 {
             if let Some(row) = self.flat_rows.get(row_indices[0]) {
                 self.status_message = Some(format!(
@@ -628,6 +662,8 @@ impl DirDiffTab {
             items.push(DirOpenAction {
                 left,
                 right,
+                left_root: Some(self.left_root.clone()),
+                right_root: Some(self.right_root.clone()),
                 rel_path: row.rel_path.clone(),
             });
         }
@@ -1569,25 +1605,33 @@ impl DirDiffTab {
             DirRowAction::OpenBackground(selected_rows.clone()),
             row_action,
         );
-        let external_count = selected_rows
-            .iter()
-            .filter(|&&i| {
-                let rel = &self.flat_rows[i].rel_path;
-                checked_child_path(&self.left_root, rel)
-                    .ok()
-                    .is_some_and(|p| p.exists())
-                    || checked_child_path(&self.right_root, rel)
-                        .ok()
-                        .is_some_and(|p| p.exists())
-            })
-            .count();
+        let mut external_files = 0usize;
+        let mut external_sides = 0usize;
+        for &i in &selected_rows {
+            let rel = &self.flat_rows[i].rel_path;
+            let l = checked_child_path(&self.left_root, rel)
+                .ok()
+                .is_some_and(|p| is_openable_regular_file(&p));
+            let r = checked_child_path(&self.right_root, rel)
+                .ok()
+                .is_some_and(|p| is_openable_regular_file(&p));
+            if l || r {
+                external_files += 1;
+                external_sides += usize::from(l) + usize::from(r);
+            }
+        }
+        let external_label = if external_sides > external_files {
+            format!("Open in External Editor ({external_sides} files)")
+        } else {
+            format_file_count_label("Open in External Editor", external_files)
+        };
         add_dir_menu_item(
             menu,
-            external_count > 0,
-            &format_file_count_label("Open in External Editor", external_count),
+            external_files > 0,
+            &external_label,
             Some("Shift+Ctrl+O"),
             None,
-            Some("Selected files do not exist on disk"),
+            Some("Selected files do not exist as regular files on disk"),
             DirRowAction::OpenExternal(selected_rows.clone()),
             row_action,
         );
@@ -1822,10 +1866,10 @@ impl DirDiffTab {
             );
             let any_exists = checked_child_path(&self.left_root, &row.rel_path)
                 .ok()
-                .is_some_and(|p| p.exists())
+                .is_some_and(|p| is_openable_regular_file(&p))
                 || checked_child_path(&self.right_root, &row.rel_path)
                     .ok()
-                    .is_some_and(|p| p.exists());
+                    .is_some_and(|p| is_openable_regular_file(&p));
             add_dir_menu_item(
                 menu,
                 any_exists,
@@ -2161,6 +2205,25 @@ impl DirDiffTab {
             && !toolbar.filter_focused
             && !self.has_modal_open()
             && !popup_open;
+        if keys_active {
+            let tree_focus_id = self.id.with("tree_focus");
+            ui.ctx().memory_mut(|m| {
+                if m.focused().is_none() {
+                    m.request_focus(tree_focus_id);
+                }
+                if m.focused() == Some(tree_focus_id) {
+                    m.set_focus_lock_filter(
+                        tree_focus_id,
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            tab: false,
+                            escape: false,
+                        },
+                    );
+                }
+            });
+        }
         let nav_scroll_y = {
             let rows = &self.flat_rows;
             self.list.handle_keyboard_nav(
@@ -2245,6 +2308,8 @@ impl DirDiffTab {
             let rows = &self.flat_rows;
             self.list
                 .handle_click(click, rows.len(), |i| (rows[i].rel_path.as_path(), rows[i].is_dir));
+            let tree_focus_id = self.id.with("tree_focus");
+            ui.ctx().memory_mut(|m| m.request_focus(tree_focus_id));
             // Repaint immediately so selection highlights and toolbar buttons reflect the click.
             ui.ctx().request_repaint();
         }
@@ -2302,6 +2367,8 @@ impl DirDiffTab {
         Some(DirOpenAction {
             left,
             right,
+            left_root: Some(self.left_root.clone()),
+            right_root: Some(self.right_root.clone()),
             rel_path: row.rel_path.clone(),
         })
     }
@@ -3950,7 +4017,7 @@ mod tests {
         );
         for expected in [
             "Open in Background (4 files)",
-            "Open in External Editor (4 files)",
+            "Open in External Editor (6 files)",
             "Open Left Directories (2)",
             "Open Right Directories (2)",
             "Copy Filenames (4)",

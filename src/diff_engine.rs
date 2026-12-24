@@ -1224,9 +1224,14 @@ impl<'a> Iterator for ByteLineIter<'a> {
         if self.0.is_empty() {
             return None;
         }
-        match self.0.iter().position(|&b| b == b'\n') {
+        match self.0.iter().position(|&b| b == b'\n' || b == b'\r') {
             Some(pos) => {
-                let (line, rest) = self.0.split_at(pos + 1);
+                let end = if self.0[pos] == b'\r' && self.0.get(pos + 1) == Some(&b'\n') {
+                    pos + 2
+                } else {
+                    pos + 1
+                };
+                let (line, rest) = self.0.split_at(end);
                 self.0 = rest;
                 Some(line)
             }
@@ -1263,12 +1268,7 @@ fn count_bytes_lines(bytes: &[u8]) -> usize {
     if bytes.is_empty() {
         return 0;
     }
-    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
-    if bytes.last() == Some(&b'\n') {
-        newlines
-    } else {
-        newlines + 1
-    }
+    ByteLineIter(bytes).count()
 }
 
 /// Computes `(added, removed)` line counts (or `Binary`) between two raw byte
@@ -1390,7 +1390,21 @@ pub fn count_single_file_delta(
     }
 
     let mut total_bytes = probe_len as u64;
-    let mut newlines = probe[..probe_len].iter().filter(|&&b| b == b'\n').count();
+    let mut line_breaks = 0usize;
+    let mut prev_was_cr = false;
+    for &b in &probe[..probe_len] {
+        if b == b'\n' {
+            if !prev_was_cr {
+                line_breaks += 1;
+            }
+            prev_was_cr = false;
+        } else if b == b'\r' {
+            line_breaks += 1;
+            prev_was_cr = true;
+        } else {
+            prev_was_cr = false;
+        }
+    }
     let mut last_byte = if probe_len > 0 {
         probe[probe_len - 1]
     } else {
@@ -1410,7 +1424,19 @@ pub fn count_single_file_delta(
                     if total_bytes > MAX_COUNT_DELTA_BYTES {
                         return None;
                     }
-                    newlines += chunk[..n].iter().filter(|&&b| b == b'\n').count();
+                    for &b in &chunk[..n] {
+                        if b == b'\n' {
+                            if !prev_was_cr {
+                                line_breaks += 1;
+                            }
+                            prev_was_cr = false;
+                        } else if b == b'\r' {
+                            line_breaks += 1;
+                            prev_was_cr = true;
+                        } else {
+                            prev_was_cr = false;
+                        }
+                    }
                     last_byte = chunk[n - 1];
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1421,10 +1447,10 @@ pub fn count_single_file_delta(
 
     let lines = if total_bytes == 0 {
         0
-    } else if last_byte == b'\n' {
-        newlines
+    } else if last_byte == b'\n' || last_byte == b'\r' {
+        line_breaks
     } else {
-        newlines + 1
+        line_breaks + 1
     };
     Some(if is_added {
         FileLineDelta::Lines {

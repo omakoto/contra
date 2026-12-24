@@ -39,23 +39,53 @@ pub fn open_with_system_default(path: &Path) -> Result<(), String> {
     }
 }
 
+fn shared_process_reaper_tx() -> &'static std::sync::mpsc::Sender<std::process::Child> {
+    use std::sync::{mpsc, OnceLock};
+    use std::time::Duration;
+    static TX: OnceLock<mpsc::Sender<std::process::Child>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<std::process::Child>();
+        let _ = std::thread::Builder::new()
+            .name("external-launcher-reaper".into())
+            .spawn(move || {
+                let mut children: Vec<std::process::Child> = Vec::new();
+                loop {
+                    if children.is_empty() {
+                        match rx.recv() {
+                            Ok(child) => children.push(child),
+                            Err(_) => break,
+                        }
+                    } else {
+                        match rx.recv_timeout(Duration::from_millis(250)) {
+                            Ok(child) => children.push(child),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    while let Ok(child) = rx.try_recv() {
+                        children.push(child);
+                    }
+                    children.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+                }
+            });
+        tx
+    })
+}
+
 fn spawn_detached_launcher(program: &OsString, args: &[OsString]) -> Result<(), String> {
     let mut cmd = Command::new(program);
     crate::clear_inherited_gl_fallback(&mut cmd);
-    let mut child = cmd
+    crate::git_vcs::configure_isolated_process_group(&mut cmd);
+    let child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| format!("Failed to launch '{}': {err}", program.to_string_lossy()))?;
-    // Reap the spawned process in a background thread so short-lived launchers
-    // (such as xdg-open or code) do not remain as defunct zombie processes.
-    let _ = std::thread::Builder::new()
-        .name("external-launcher-reaper".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
+    // Hand off the child to a single shared reaper thread so short-lived launchers
+    // (such as xdg-open or code) never become zombies without spawning 1 thread/child.
+    let _ = shared_process_reaper_tx().send(child);
     Ok(())
 }
 
@@ -182,12 +212,28 @@ fn is_terminal_only_command(program: &OsString, args: &[OsString]) -> bool {
 #[cfg(unix)]
 fn safe_unix_path_arg(path: &Path) -> OsString {
     use std::os::unix::ffi::OsStrExt;
-    // Prefix relative paths starting with '-' with "./" so launchers like
-    // `xdg-open` or `open` cannot interpret the filename as a CLI flag.
-    if path.is_relative() && path.as_os_str().as_bytes().starts_with(b"-") {
-        return Path::new(".").join(path).into_os_string();
+    // Prefix relative paths starting with '-' or containing ':' before the first '/'
+    // with "./" so launchers like `xdg-open` or editors cannot misinterpret the
+    // filename as a CLI flag or URI scheme.
+    if path.is_relative() {
+        let bytes = path.as_os_str().as_bytes();
+        let first_segment = bytes.split(|&b| b == b'/').next().unwrap_or(bytes);
+        if bytes.starts_with(b"-") || first_segment.contains(&b':') {
+            return Path::new(".").join(path).into_os_string();
+        }
     }
     path.as_os_str().to_os_string()
+}
+
+fn safe_path_arg(path: &Path) -> OsString {
+    #[cfg(unix)]
+    {
+        safe_unix_path_arg(path)
+    }
+    #[cfg(not(unix))]
+    {
+        path.as_os_str().to_os_string()
+    }
 }
 
 #[cfg(all(not(test), target_os = "windows"))]
@@ -252,6 +298,44 @@ fn system_default_command(path: &Path) -> (OsString, Vec<OsString>) {
     }
 }
 
+fn expand_command_token(
+    tok: &str,
+    safe_file: &OsString,
+    line_str: &str,
+) -> (OsString, bool) {
+    let mut out = OsString::with_capacity(tok.len() + safe_file.len());
+    let mut rest = tok;
+    let mut saw_file = false;
+    while !rest.is_empty() {
+        let next_file = rest.find("{file}");
+        let next_line = rest.find("{line}");
+        match (next_file, next_line) {
+            (Some(fi), Some(li)) if fi <= li => {
+                out.push(&rest[..fi]);
+                out.push(safe_file);
+                saw_file = true;
+                rest = &rest[fi + "{file}".len()..];
+            }
+            (Some(fi), None) => {
+                out.push(&rest[..fi]);
+                out.push(safe_file);
+                saw_file = true;
+                rest = &rest[fi + "{file}".len()..];
+            }
+            (_, Some(li)) => {
+                out.push(&rest[..li]);
+                out.push(line_str);
+                rest = &rest[li + "{line}".len()..];
+            }
+            (None, None) => {
+                out.push(rest);
+                break;
+            }
+        }
+    }
+    (out, saw_file)
+}
+
 fn build_custom_command(
     cmd_line: &str,
     path: &Path,
@@ -264,27 +348,24 @@ fn build_custom_command(
     if prog_raw.is_empty() {
         return Err("External editor command is empty.".into());
     }
+    let safe_file = safe_path_arg(path);
     let line_str = line_one_based.max(1).to_string();
     let mut saw_file_placeholder = false;
     let mut args = Vec::with_capacity(arg_tokens.len() + 1);
     for tok in arg_tokens {
         if tok == "{file}" {
             saw_file_placeholder = true;
-            args.push(path.as_os_str().to_os_string());
+            args.push(safe_file.clone());
         } else if tok.contains("{file}") || tok.contains("{line}") {
-            if tok.contains("{file}") {
-                saw_file_placeholder = true;
-            }
-            let replaced = tok
-                .replace("{file}", &path.to_string_lossy())
-                .replace("{line}", &line_str);
-            args.push(OsString::from(replaced));
+            let (expanded, had_file) = expand_command_token(tok, &safe_file, &line_str);
+            saw_file_placeholder |= had_file;
+            args.push(expanded);
         } else {
             args.push(OsString::from(tok));
         }
     }
     if !saw_file_placeholder {
-        args.push(path.as_os_str().to_os_string());
+        args.push(safe_file);
     }
     Ok((OsString::from(prog_raw), args))
 }
@@ -310,7 +391,11 @@ fn split_command_line(input: &str) -> Result<Vec<String>, String> {
                     quote = None;
                 } else if ch == '\\' {
                     if let Some(&next) = chars.peek() {
-                        if matches!(next, '"' | '\\' | '$' | '`') {
+                        #[cfg(windows)]
+                        let is_escaped = next == '"';
+                        #[cfg(not(windows))]
+                        let is_escaped = matches!(next, '"' | '\\' | '$' | '`');
+                        if is_escaped {
                             current.push(chars.next().unwrap());
                         } else {
                             current.push(ch);
@@ -459,6 +544,27 @@ mod tests {
         assert_eq!(args, vec![OsString::from("./-notes.txt")]);
         let (_, abs_args) = system_default_command(Path::new("/tmp/-notes.txt"));
         assert_eq!(abs_args, vec![OsString::from("/tmp/-notes.txt")]);
+
+        // Relative paths with ':' in the first segment receive "./" so xdg-open
+        // does not treat them as a URI scheme.
+        let (_, colon_args) = system_default_command(Path::new("foo:bar.txt"));
+        assert_eq!(colon_args, vec![OsString::from("./foo:bar.txt")]);
+
+        // Single-pass placeholder substitution preserves `{line}` in filenames
+        // and prefixes leading-dash relative paths with "./".
+        let (_, custom_args) = build_custom_command(
+            "code -g {file}:{line}",
+            Path::new("-src/{line}_fmt.rs"),
+            17,
+        )
+        .unwrap();
+        assert_eq!(
+            custom_args,
+            vec![
+                OsString::from("-g"),
+                OsString::from("./-src/{line}_fmt.rs:17"),
+            ]
+        );
 
         // Non-UTF-8 relative paths starting with '-' also receive the "./" prefix.
         let non_utf8 = Path::new(OsStr::from_bytes(b"-dir-\xff"));

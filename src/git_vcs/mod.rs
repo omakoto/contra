@@ -797,6 +797,12 @@ fn append_untracked_entries(
         return Ok(false);
     };
     for (rel_path, is_dir_entry) in untracked {
+        if is_dir_entry
+            || std::fs::symlink_metadata(repo_root.join(&rel_path))
+                .is_ok_and(|m| m.file_type().is_dir())
+        {
+            continue;
+        }
         if existing.contains(&rel_path) {
             continue;
         }
@@ -814,7 +820,7 @@ fn append_untracked_entries(
             similarity: None,
             kind: GitStatusKind::Untracked,
             left_present: false,
-            right_present: !is_dir_entry,
+            right_present: true,
             right_is_symlink: false,
         });
     }
@@ -1231,9 +1237,24 @@ pub fn spawn_git_line_deltas(
                 GitDiffMode::Status => {
                     let (tracked, untracked) = partition_tracked_untracked(&entries);
                     if !tracked.is_empty() && !cancel_worker.is_cancelled() {
-                        if let Some(numstat) =
-                            run_status_numstat(&request.repo_root, false, &cancel_worker)
+                        // Use `--no-renames` for one-sided status entries so an unstaged
+                        // deletion + staged addition are never paired into a bogus rename
+                        // delta that disagrees with `git status` and `FileDiffTab`.
+                        let has_staged_renames = tracked.iter().any(|e| e.orig_path.is_some());
+                        if let Some(mut numstat) =
+                            run_status_numstat(&request.repo_root, true, &cancel_worker)
                         {
+                            if has_staged_renames && !cancel_worker.is_cancelled() {
+                                if let Some(renamed_numstat) =
+                                    run_status_numstat(&request.repo_root, false, &cancel_worker)
+                                {
+                                    for entry in tracked.iter().filter(|e| e.orig_path.is_some()) {
+                                        if let Some(&delta) = renamed_numstat.get(&entry.rel_path) {
+                                            numstat.insert(entry.rel_path.clone(), delta);
+                                        }
+                                    }
+                                }
+                            }
                             let batch = map_tracked_numstat(&tracked, &numstat, true);
                             if !batcher.push_many(batch) {
                                 cancel_worker.cancel();

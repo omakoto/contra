@@ -96,6 +96,7 @@ pub struct GitVcsTab {
     elapsed_ms: f32,
     scan: Option<GitScanHandle>,
     delta_scan: Option<GitLineDeltaHandle>,
+    line_deltas_complete: bool,
     line_deltas: HashMap<PathBuf, FileLineDelta>,
     action_rx: Option<(GitConfirmKind, Receiver<GitActionOutcome>)>,
     show_modified: bool,
@@ -146,6 +147,7 @@ impl GitVcsTab {
             elapsed_ms: 0.0,
             scan: Some(scan),
             delta_scan: None,
+            line_deltas_complete: false,
             line_deltas: HashMap::new(),
             action_rx: None,
             show_modified: prefs.show_modified,
@@ -217,6 +219,7 @@ impl GitVcsTab {
 
     fn poll_line_deltas(&mut self) {
         let mut finished = false;
+        let mut completed = false;
         if let Some(handle) = &self.delta_scan {
             loop {
                 match handle.rx.try_recv() {
@@ -225,7 +228,12 @@ impl GitVcsTab {
                             self.line_deltas.insert(path, delta);
                         }
                     }
-                    Ok(LineDeltaMsg::Finished) | Err(TryRecvError::Disconnected) => {
+                    Ok(LineDeltaMsg::Finished) => {
+                        finished = true;
+                        completed = true;
+                        break;
+                    }
+                    Err(TryRecvError::Disconnected) => {
                         finished = true;
                         break;
                     }
@@ -235,6 +243,9 @@ impl GitVcsTab {
         }
         if finished {
             self.delta_scan = None;
+            if completed {
+                self.line_deltas_complete = true;
+            }
         }
     }
 
@@ -273,6 +284,9 @@ impl GitVcsTab {
         if !files.is_empty() {
             return files;
         }
+        if self.list.has_hidden_selected_files() {
+            return Vec::new();
+        }
         self.list
             .selected_row
             .filter(|&idx| self.flat_rows.get(idx).is_some_and(|r| r.is_dir))
@@ -302,9 +316,9 @@ impl GitVcsTab {
                 return;
             };
             let path = entry.abs_worktree_path();
-            if !path.exists() {
+            if !is_openable_regular_file(&path) {
                 self.status_message = Some(format!(
-                    "{} does not exist in the working tree.",
+                    "{} is not an existing regular file in the working tree.",
                     entry.tree_path.display()
                 ));
                 return;
@@ -323,25 +337,44 @@ impl GitVcsTab {
             return;
         }
 
-        let mut opened = 0usize;
+        let mut targets = Vec::new();
         let mut missing = 0usize;
-        let mut errors = Vec::new();
         for &entry_idx in entry_indices {
             let Some(entry) = self.entries.get(entry_idx) else {
                 continue;
             };
             let path = entry.abs_worktree_path();
-            if !path.exists() {
+            if is_openable_regular_file(&path) {
+                targets.push(path);
+            } else {
                 missing += 1;
-                continue;
             }
+        }
+        if targets.len() > crate::tree_list::MAX_BATCH_EXTERNAL_LAUNCHES {
+            self.status_message = Some(format!(
+                "Refusing to open {} files in external editor at once (limit: {}); narrow your selection.",
+                targets.len(),
+                crate::tree_list::MAX_BATCH_EXTERNAL_LAUNCHES
+            ));
+            return;
+        }
+        let mut opened = 0usize;
+        let mut errors = Vec::new();
+        for path in targets {
             match external_editor.open_file(&path, 1) {
                 Ok(()) => opened += 1,
                 Err(err) => errors.push(err),
             }
         }
         if !errors.is_empty() {
-            self.status_message = Some(errors.join("; "));
+            self.status_message = Some(if opened > 0 {
+                format!(
+                    "Opened {opened} file(s); errors: {}",
+                    errors.join("; ")
+                )
+            } else {
+                errors.join("; ")
+            });
         } else if opened == 0 {
             self.status_message =
                 Some("None of the selected files exist in the working tree.".into());
@@ -657,7 +690,7 @@ impl GitVcsTab {
                 self.scan = None;
                 if result.cancelled {
                     if !self.entries.is_empty()
-                        && self.line_deltas.len() < self.entries.len()
+                        && !self.line_deltas_complete
                         && self.delta_scan.is_none()
                     {
                         self.delta_scan = Some(spawn_git_line_deltas(
@@ -692,6 +725,7 @@ impl GitVcsTab {
                         self.rebuild_flat();
                         self.cancel_delta_scan();
                         self.line_deltas.clear();
+                        self.line_deltas_complete = self.entries.is_empty();
                         if !self.entries.is_empty() {
                             self.delta_scan = Some(spawn_git_line_deltas(
                                 ctx.clone(),
@@ -1126,7 +1160,7 @@ impl GitVcsTab {
             .filter(|&&idx| {
                 self.entries
                     .get(idx)
-                    .is_some_and(|e| e.abs_worktree_path().exists())
+                    .is_some_and(|e| is_openable_regular_file(&e.abs_worktree_path()))
             })
             .count();
         if menu.add_button(
@@ -1279,7 +1313,8 @@ impl GitVcsTab {
             ) {
                 *row_action = Some(RowAction::OpenBackground(vec![entry_idx]));
             }
-            let worktree_exists = entry.is_some_and(|e| e.abs_worktree_path().exists());
+            let worktree_exists =
+                entry.is_some_and(|e| is_openable_regular_file(&e.abs_worktree_path()));
             if menu.add_button(
                 worktree_exists,
                 Button::new("Open in External Editor").shortcut_text("Shift+Ctrl+O"),
@@ -1453,6 +1488,25 @@ impl GitVcsTab {
             && !toolbar.filter_focused
             && !self.has_modal_open()
             && !popup_open;
+        if keys_active {
+            let tree_focus_id = self.id.with("tree_focus");
+            ui.ctx().memory_mut(|m| {
+                if m.focused().is_none() {
+                    m.request_focus(tree_focus_id);
+                }
+                if m.focused() == Some(tree_focus_id) {
+                    m.set_focus_lock_filter(
+                        tree_focus_id,
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            tab: false,
+                            escape: false,
+                        },
+                    );
+                }
+            });
+        }
         if keys_active && ui.input_mut(crate::escape_shortcut_pressed) {
             if let Some(handle) = self.scan.take() {
                 handle.cancel();
@@ -1589,6 +1643,8 @@ impl GitVcsTab {
             let rows = &self.flat_rows;
             self.list
                 .handle_click(click, rows.len(), |i| (rows[i].tree_path.as_path(), rows[i].is_dir));
+            let tree_focus_id = self.id.with("tree_focus");
+            ui.ctx().memory_mut(|m| m.request_focus(tree_focus_id));
             // Repaint immediately so selection highlights and toolbar buttons reflect the click.
             ui.ctx().request_repaint();
         }
@@ -1696,6 +1752,10 @@ fn build_delete_prompt(target_label: &str, is_dir: bool, entries: &[GitEntry]) -
     } else {
         format!("Permanently delete {target_label} from the working tree?")
     }
+}
+
+fn is_openable_regular_file(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
 fn worktree_context_button(

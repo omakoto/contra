@@ -23,6 +23,9 @@ use super::{build_info, normalize_hex_commit, BuildInfo, REPO_URL};
 
 /// Automatic startup update checks reuse a cached remote HEAD for 24 hours.
 pub const UPDATE_CHECK_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+/// Failed automatic startup update checks back off for 15 minutes so offline
+/// sessions do not repeatedly hang on network timeouts.
+const UPDATE_CHECK_FAILURE_BACKOFF_SECS: u64 = 15 * 60;
 pub(crate) const BACKGROUND_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MANUAL_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -81,6 +84,7 @@ pub enum StartupUpdateCheck {
 pub struct UpdateCheckHandle {
     rx: Receiver<Result<UpdateCheckOutcome, String>>,
     cancel: Arc<LfsCancelToken>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl UpdateCheckHandle {
@@ -92,6 +96,9 @@ impl UpdateCheckHandle {
 impl Drop for UpdateCheckHandle {
     fn drop(&mut self) {
         self.cancel.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -154,6 +161,43 @@ pub fn invalidate_cache() {
     if let Some(path) = update_check_cache_path() {
         let _ = invalidate_cache_at_path(&path);
     }
+}
+
+fn update_check_backoff_path(cache_path: &Path) -> PathBuf {
+    cache_path.with_file_name("update-check-backoff.json")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct UpdateCheckFailureBackoff {
+    failed_at_unix: u64,
+}
+
+fn is_in_failure_backoff(cache_path: &Path, now_unix: u64) -> bool {
+    let path = update_check_backoff_path(cache_path);
+    let Ok(content) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_str::<UpdateCheckFailureBackoff>(&content) else {
+        return false;
+    };
+    now_unix >= record.failed_at_unix
+        && now_unix - record.failed_at_unix < UPDATE_CHECK_FAILURE_BACKOFF_SECS
+}
+
+fn record_failure_backoff(cache_path: &Path, now_unix: u64) {
+    use io::Write as _;
+    let path = update_check_backoff_path(cache_path);
+    let record = UpdateCheckFailureBackoff {
+        failed_at_unix: now_unix,
+    };
+    let _ = write_file_atomic(&path, true, |writer| {
+        serde_json::to_writer(&mut *writer, &record)?;
+        writer.write_all(b"\n")
+    });
+}
+
+fn clear_failure_backoff(cache_path: &Path) {
+    let _ = invalidate_cache_at_path(&update_check_backoff_path(cache_path));
 }
 
 pub fn invalidate_cache_at_path(path: &Path) -> io::Result<()> {
@@ -410,7 +454,7 @@ fn remaining_timeout(
 }
 
 fn run_git_with_timeout(
-    cwd: Option<&Path>,
+    cwd: &Path,
     args: &[&str],
     timeout: Duration,
     reported_timeout: Duration,
@@ -424,13 +468,28 @@ fn run_git_with_timeout(
 
     let mut cmd = Command::new("git");
     sanitize_git_env(&mut cmd);
-    if let Some(dir) = cwd {
-        cmd.arg("-C").arg(dir);
+    // Run inside an owned temporary directory with GIT_CEILING_DIRECTORIES so
+    // Git never discovers or executes `.git/config` from `contra`'s launch cwd.
+    cmd.current_dir(cwd).arg("-C").arg(cwd);
+    if let Some(ceiling) = cwd.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("GCM_INTERACTIVE", "never")
         .env_remove("GIT_ASKPASS")
         .env_remove("SSH_ASKPASS")
-        .args(args)
+        .args([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "protocol.ssh.allow=always",
+        ]);
+    #[cfg(test)]
+    cmd.args(["-c", "protocol.file.allow=always"]);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -496,15 +555,15 @@ fn run_git_with_timeout(
     })
 }
 
-/// Runs `git ls-remote -- <repo_url> HEAD` with non-interactive settings,
-/// process-group isolation, cancellation support, and a hard timeout.
-pub fn fetch_remote_head(
+fn fetch_remote_head_in_dir(
+    work_dir: &Path,
     repo_url: &str,
     timeout: Duration,
+    reported_timeout: Duration,
     cancel: &LfsCancelToken,
 ) -> Result<String, String> {
     let output = run_git_with_timeout(
-        None,
+        work_dir,
         &[
             "-c",
             "credential.helper=",
@@ -514,7 +573,7 @@ pub fn fetch_remote_head(
             "HEAD",
         ],
         timeout,
-        timeout,
+        reported_timeout,
         cancel,
         "git ls-remote",
         Some(repo_url),
@@ -532,24 +591,37 @@ pub fn fetch_remote_head(
     parse_ls_remote_head(&stdout_text)
 }
 
+/// Runs `git ls-remote -- <repo_url> HEAD` in an isolated temporary directory
+/// with non-interactive settings, process-group isolation, cancellation, and a
+/// hard timeout.
+#[cfg(test)]
+pub fn fetch_remote_head(
+    repo_url: &str,
+    timeout: Duration,
+    cancel: &LfsCancelToken,
+) -> Result<String, String> {
+    let scratch = TempBareRepo::create()?;
+    fetch_remote_head_in_dir(scratch.path(), repo_url, timeout, timeout, cancel)
+}
+
 fn is_filter_unsupported_error(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("filter") || lower.contains("unknown option")
 }
 
-fn init_temp_bare_repo(
+fn init_bare_repo_in(
+    repo: &TempBareRepo,
     deadline: Instant,
     total_timeout: Duration,
     repo_url: &str,
     cancel: &LfsCancelToken,
-) -> Result<TempBareRepo, String> {
+) -> Result<(), String> {
     if cancel.is_cancelled() {
         return Err("Update check cancelled.".into());
     }
-    let repo = TempBareRepo::create()?;
     let remaining = remaining_timeout(deadline, total_timeout, Some(repo_url), "git init")?;
     let init_out = run_git_with_timeout(
-        Some(repo.path()),
+        repo.path(),
         &[
             "-c",
             "init.defaultBranch=main",
@@ -573,13 +645,24 @@ fn init_temp_bare_repo(
             &init_out.stderr,
         ));
     }
+    Ok(())
+}
+
+fn init_temp_bare_repo(
+    deadline: Instant,
+    total_timeout: Duration,
+    repo_url: &str,
+    cancel: &LfsCancelToken,
+) -> Result<TempBareRepo, String> {
+    let repo = TempBareRepo::create()?;
+    init_bare_repo_in(&repo, deadline, total_timeout, repo_url, cancel)?;
     Ok(repo)
 }
 
 fn fetch_head_into_bare_repo(
     repo: &TempBareRepo,
     repo_url: &str,
-    use_tree_filter: bool,
+    filter: Option<&str>,
     deadline: Instant,
     total_timeout: Duration,
     cancel: &LfsCancelToken,
@@ -595,8 +678,8 @@ fn fetch_head_into_bare_repo(
         "fetch",
         "--depth=1",
     ];
-    if use_tree_filter {
-        args.push("--filter=tree:0");
+    if let Some(filter_arg) = filter {
+        args.push(filter_arg);
     }
     args.extend([
         "--no-tags",
@@ -607,7 +690,7 @@ fn fetch_head_into_bare_repo(
         "HEAD",
     ]);
     run_git_with_timeout(
-        Some(repo.path()),
+        repo.path(),
         &args,
         remaining,
         total_timeout,
@@ -618,57 +701,74 @@ fn fetch_head_into_bare_repo(
 }
 
 /// Fetches only the remote HEAD commit object into a temporary bare repository
-/// (`--depth=1 --filter=tree:0`, falling back to `--depth=1` if filtering is
-/// rejected) and extracts its commit hash and committer Unix timestamp.
+/// (`--depth=1 --filter=tree:0`, falling back to `--filter=blob:none` and then
+/// `--depth=1` if filtering is rejected) and extracts its commit hash and
+/// committer Unix timestamp.
 #[cfg(test)]
 pub fn fetch_remote_head_with_timestamp(
     repo_url: &str,
     timeout: Duration,
     cancel: &LfsCancelToken,
 ) -> Result<RemoteHeadCommit, String> {
-    fetch_remote_head_with_timestamp_until(repo_url, Instant::now() + timeout, timeout, cancel)
+    let scratch = TempBareRepo::create()?;
+    fetch_remote_head_with_timestamp_until(
+        scratch,
+        repo_url,
+        Instant::now() + timeout,
+        timeout,
+        cancel,
+    )
 }
 
 fn fetch_remote_head_with_timestamp_until(
+    mut repo: TempBareRepo,
     repo_url: &str,
     deadline: Instant,
     reported_timeout: Duration,
     cancel: &LfsCancelToken,
 ) -> Result<RemoteHeadCommit, String> {
-    let mut repo = init_temp_bare_repo(deadline, reported_timeout, repo_url, cancel)?;
-    let fetch_out =
-        fetch_head_into_bare_repo(&repo, repo_url, true, deadline, reported_timeout, cancel)?;
-    if !fetch_out.status.success() {
-        let stderr_text = String::from_utf8_lossy(&fetch_out.stderr);
-        if is_filter_unsupported_error(&stderr_text) && !cancel.is_cancelled() {
+    init_bare_repo_in(&repo, deadline, reported_timeout, repo_url, cancel)?;
+    let filter_attempts = [Some("--filter=tree:0"), Some("--filter=blob:none"), None];
+    let mut last_err: Option<String> = None;
+    for (idx, filter) in filter_attempts.iter().enumerate() {
+        if idx > 0 {
             repo = init_temp_bare_repo(deadline, reported_timeout, repo_url, cancel)?;
-            let retry_out = fetch_head_into_bare_repo(
-                &repo,
-                repo_url,
-                false,
-                deadline,
-                reported_timeout,
-                cancel,
-            )?;
-            if !retry_out.status.success() {
-                return Err(format_git_failure(
-                    "git fetch",
-                    retry_out.status,
-                    &retry_out.stderr,
-                ));
-            }
-        } else {
+        }
+        let fetch_out = fetch_head_into_bare_repo(
+            &repo,
+            repo_url,
+            *filter,
+            deadline,
+            reported_timeout,
+            cancel,
+        )?;
+        if fetch_out.status.success() {
+            last_err = None;
+            break;
+        }
+        let stderr_text = String::from_utf8_lossy(&fetch_out.stderr);
+        let can_retry =
+            filter.is_some() && is_filter_unsupported_error(&stderr_text) && !cancel.is_cancelled();
+        if !can_retry {
             return Err(format_git_failure(
                 "git fetch",
                 fetch_out.status,
                 &fetch_out.stderr,
             ));
         }
+        last_err = Some(format_git_failure(
+            "git fetch",
+            fetch_out.status,
+            &fetch_out.stderr,
+        ));
+    }
+    if let Some(err) = last_err {
+        return Err(err);
     }
 
     let remaining = remaining_timeout(deadline, reported_timeout, Some(repo_url), "git log")?;
     let log_out = run_git_with_timeout(
-        Some(repo.path()),
+        repo.path(),
         &[
             "-c",
             "promisor.quiet=true",
@@ -705,7 +805,27 @@ fn check_for_update_now_with(
     cancel: &LfsCancelToken,
 ) -> Result<UpdateCheckOutcome, String> {
     let deadline = Instant::now() + timeout;
-    let ls_remote_commit = fetch_remote_head(repo_url, timeout, cancel)?;
+    let scratch = TempBareRepo::create()?;
+    let may_need_stage2 = info.commit.is_some() && info.commit_timestamp.is_some();
+    // Reserve half the timeout budget for stage 2 (`git fetch`) when a commit
+    // timestamp comparison may be needed, so a slow `ls-remote` cannot starve it.
+    let stage1_timeout = if may_need_stage2 {
+        (timeout / 2).max(Duration::from_secs(1))
+    } else {
+        timeout
+    };
+    let ls_remote_commit =
+        match fetch_remote_head_in_dir(scratch.path(), repo_url, stage1_timeout, timeout, cancel) {
+            Ok(commit) => commit,
+            Err(err) => {
+                if !cancel.is_cancelled() {
+                    if let Some(path) = cache_path {
+                        record_failure_backoff(path, now_unix_secs());
+                    }
+                }
+                return Err(err);
+            }
+        };
 
     let current_lower = info.commit.map(|c| c.to_ascii_lowercase());
     let matched_exact = current_lower
@@ -724,16 +844,29 @@ fn check_for_update_now_with(
             None
         };
         (ls_remote_commit, ts)
-    } else if info.commit.is_some() && info.commit_timestamp.is_some() {
+    } else if may_need_stage2 {
         // Only fetch the remote HEAD commit object when hashes differ and the
         // running build has a commit timestamp to compare against.
-        let fetched = fetch_remote_head_with_timestamp_until(repo_url, deadline, timeout, cancel)?;
+        let fetched = match fetch_remote_head_with_timestamp_until(
+            scratch, repo_url, deadline, timeout, cancel,
+        ) {
+            Ok(fetched) => fetched,
+            Err(err) => {
+                if !cancel.is_cancelled() {
+                    if let Some(path) = cache_path {
+                        record_failure_backoff(path, now_unix_secs());
+                    }
+                }
+                return Err(err);
+            }
+        };
         (fetched.commit, Some(fetched.commit_timestamp))
     } else {
         (ls_remote_commit, None)
     };
 
     if let Some(path) = cache_path {
+        clear_failure_backoff(path);
         let cache = UpdateCheckCache {
             checked_at_unix: now_unix_secs(),
             remote_commit: remote_commit.clone(),
@@ -769,12 +902,16 @@ pub fn spawn_update_check(notifier: RepaintNotifier, timeout: Duration) -> Updat
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(LfsCancelToken::new());
     let worker_cancel = Arc::clone(&cancel);
-    thread::spawn(move || {
+    let worker = thread::spawn(move || {
         let result = check_for_update_now(timeout, &worker_cancel);
         let _ = tx.send(result);
         notifier.request_repaint();
     });
-    UpdateCheckHandle { rx, cancel }
+    UpdateCheckHandle {
+        rx,
+        cancel,
+        worker: Some(worker),
+    }
 }
 
 fn cache_can_evaluate(info: &BuildInfo, cache: &UpdateCheckCache) -> bool {
@@ -816,6 +953,9 @@ pub fn start_startup_update_check(enabled: bool, notifier: RepaintNotifier) -> S
     if let Some(cache_path) = update_check_cache_path() {
         if let Some(outcome) = try_evaluate_cached_check(&info, &cache_path, now) {
             return StartupUpdateCheck::Cached(outcome);
+        }
+        if is_in_failure_backoff(&cache_path, now) {
+            return StartupUpdateCheck::Disabled;
         }
     }
     StartupUpdateCheck::Pending(spawn_update_check(notifier, BACKGROUND_CHECK_TIMEOUT))

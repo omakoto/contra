@@ -173,6 +173,7 @@ pub struct ContraApp {
     next_id: u64,
     tabs: Vec<TabEntry>,
     active: usize,
+    last_tab_bar_active_id: Option<u64>,
     settings: Settings,
     saved_settings: Settings,
     applied_file_filter_patterns: Vec<String>,
@@ -263,6 +264,7 @@ impl ContraApp {
             next_id: 1,
             tabs: Vec::new(),
             active: 0,
+            last_tab_bar_active_id: None,
             settings: loaded.settings,
             saved_settings,
             applied_file_filter_patterns,
@@ -1003,7 +1005,7 @@ impl ContraApp {
             (self.active as isize).saturating_add(delta).clamp(0, max_idx) as usize
         };
         if next != self.active {
-            crate::context_menu::close_any(ctx);
+            surrender_focus_and_popups(ctx);
             self.active = next;
             self.activate_current_tab(ctx);
         }
@@ -1064,13 +1066,19 @@ impl ContraApp {
         const CMD_ALT_SHIFT: Modifiers = Modifiers::COMMAND
             .plus(Modifiers::ALT)
             .plus(Modifiers::SHIFT);
+        #[cfg(target_os = "macos")]
+        const SETTINGS_SHORTCUT: (Modifiers, Key, WinAction) =
+            (CMD, Key::Comma, WinAction::ToggleSettings);
+        #[cfg(not(target_os = "macos"))]
+        const SETTINGS_SHORTCUT: (Modifiers, Key, WinAction) =
+            (ALT, Key::S, WinAction::ToggleSettings);
         const BINDINGS: &[(Modifiers, Key, WinAction)] = &[
             (CMD, Key::Q, WinAction::Quit),
             (CMD, Key::N, WinAction::NewTab),
             (CMD, Key::W, WinAction::CloseTab),
             (NONE, Key::F11, WinAction::ToggleFullscreen),
             (ALT, Key::X, WinAction::ToggleMaximize),
-            (ALT, Key::S, WinAction::ToggleSettings),
+            SETTINGS_SHORTCUT,
             (CMD_SHIFT, Key::Slash, WinAction::OpenShortcuts),
             (CMD_SHIFT, Key::Questionmark, WinAction::OpenShortcuts),
             (CMD, Key::Questionmark, WinAction::OpenShortcuts),
@@ -1096,7 +1104,7 @@ impl ContraApp {
         const SETTINGS_OPEN_BINDINGS: &[(Modifiers, Key, WinAction)] = &[
             (CMD, Key::Q, WinAction::Quit),
             (NONE, Key::F11, WinAction::ToggleFullscreen),
-            (ALT, Key::S, WinAction::ToggleSettings),
+            SETTINGS_SHORTCUT,
             (CMD_SHIFT, Key::Slash, WinAction::OpenShortcuts),
             (CMD_SHIFT, Key::Questionmark, WinAction::OpenShortcuts),
             (CMD, Key::Questionmark, WinAction::OpenShortcuts),
@@ -1110,11 +1118,11 @@ impl ContraApp {
         match action {
             Some(WinAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Some(WinAction::NewTab) => {
-                crate::context_menu::close_any(ctx);
+                surrender_focus_and_popups(ctx);
                 self.push_launcher_tab();
             }
             Some(WinAction::CloseTab) => {
-                crate::context_menu::close_any(ctx);
+                surrender_focus_and_popups(ctx);
                 self.request_close_tab(ctx, self.active);
             }
             Some(WinAction::ToggleFullscreen) => {
@@ -1139,7 +1147,7 @@ impl ContraApp {
                 }
             }
             Some(WinAction::SelectTab(idx)) if idx < self.tabs.len() && idx != self.active => {
-                crate::context_menu::close_any(ctx);
+                surrender_focus_and_popups(ctx);
                 self.active = idx;
                 self.activate_current_tab(ctx);
             }
@@ -1634,68 +1642,97 @@ impl ContraApp {
         let mut open_about = false;
         let modal_open = self.has_modal_open();
         let update_badge = self.update_manager.tab_bar_badge();
+        let active_tab_id = self.tabs.get(self.active).map(|t| t.id);
+        let active_changed = self.last_tab_bar_active_id != active_tab_id;
+        self.last_tab_bar_active_id = active_tab_id;
+        #[cfg(target_os = "macos")]
+        let settings_tooltip = "Open or close application settings (Cmd+,)";
+        #[cfg(not(target_os = "macos"))]
+        let settings_tooltip = "Open or close application settings (Alt+S)";
         TopBottomPanel::top("tab_bar").show(ctx, |ui| {
             ui.add_enabled_ui(!modal_open, |ui| {
-                ui.horizontal(|ui| {
-                    for (i, entry) in self.tabs.iter().enumerate() {
-                        let selected = i == self.active;
-                        if ui.selectable_label(selected, entry.kind.title()).clicked() {
-                            select_idx = Some(i);
+                // Allocate right-pinned controls (Settings, Update badge, and `+`)
+                // first so opening many background tabs never pushes them off-screen.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .selectable_label(self.settings_dialog.open, "Settings")
+                        .on_hover_text(settings_tooltip)
+                        .clicked()
+                    {
+                        toggle_settings = true;
+                    }
+                    if let Some(badge) = &update_badge {
+                        let (label, color, tooltip) = match badge {
+                            TabBarUpdateBadge::UpdateAvailable {
+                                current_short,
+                                remote_short,
+                            } => (
+                                "Update available",
+                                palette.status_modified,
+                                format!(
+                                    "New version available ({current_short} -> {remote_short}). Click to open About."
+                                ),
+                            ),
+                            TabBarUpdateBadge::Updating => (
+                                "Updating...",
+                                palette.status_modified,
+                                "In-app update is running. Click to view progress.".to_owned(),
+                            ),
+                            TabBarUpdateBadge::InstalledPendingRestart => (
+                                "Restart to update",
+                                palette.status_added,
+                                "Update installed. Restart contra to use the new version."
+                                    .to_owned(),
+                            ),
+                        };
+                        let btn = Button::new(RichText::new(label).small().color(color))
+                            .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
+                            .corner_radius(3.0);
+                        if ui.add(btn).on_hover_text(tooltip).clicked() {
+                            open_about = true;
                         }
-                        if ui
-                            .add(Button::new("×").frame(false))
-                            .on_hover_text("Close tab (Ctrl+W)")
-                            .clicked()
-                        {
-                            close_idx = Some(i);
-                        }
-                        ui.separator();
                     }
                     if ui.button("+").on_hover_text("New comparison (Ctrl+N)").clicked() {
                         add_launcher = true;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .selectable_label(self.settings_dialog.open, "Settings")
-                            .on_hover_text(
-                                "Open or close application settings (Alt+S)",
-                            )
-                            .clicked()
-                        {
-                            toggle_settings = true;
-                        }
-                        if let Some(badge) = &update_badge {
-                            let (label, color, tooltip) = match badge {
-                                TabBarUpdateBadge::UpdateAvailable {
-                                    current_short,
-                                    remote_short,
-                                } => (
-                                    "Update available",
-                                    palette.status_modified,
-                                    format!(
-                                        "New version available ({current_short} -> {remote_short}). Click to open About."
-                                    ),
-                                ),
-                                TabBarUpdateBadge::Updating => (
-                                    "Updating...",
-                                    palette.status_modified,
-                                    "In-app update is running. Click to view progress.".to_owned(),
-                                ),
-                                TabBarUpdateBadge::InstalledPendingRestart => (
-                                    "Restart to update",
-                                    palette.status_added,
-                                    "Update installed. Restart contra to use the new version."
-                                        .to_owned(),
-                                ),
-                            };
-                            let btn = Button::new(RichText::new(label).small().color(color))
-                                .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
-                                .corner_radius(3.0);
-                            if ui.add(btn).on_hover_text(tooltip).clicked() {
-                                open_about = true;
-                            }
-                        }
-                    });
+                    ui.separator();
+                    let strip_width = ui.available_width().max(40.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(strip_width, ui.spacing().interact_size.y),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("tab_bar_scroll")
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                )
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        for (i, entry) in self.tabs.iter().enumerate() {
+                                            let selected = i == self.active;
+                                            let resp = ui.selectable_label(
+                                                selected,
+                                                entry.kind.title(),
+                                            );
+                                            if selected && active_changed {
+                                                resp.scroll_to_me(Some(Align::Center));
+                                            }
+                                            if resp.clicked() {
+                                                select_idx = Some(i);
+                                            }
+                                            if ui
+                                                .add(Button::new("×").frame(false))
+                                                .on_hover_text("Close tab (Ctrl+W)")
+                                                .clicked()
+                                            {
+                                                close_idx = Some(i);
+                                            }
+                                            ui.separator();
+                                        }
+                                    });
+                                });
+                        },
+                    );
                 });
             });
         });
@@ -1703,7 +1740,7 @@ impl ContraApp {
             let mut switched_tab = false;
             if let Some(idx) = select_idx {
                 if idx != self.active {
-                    crate::context_menu::close_any(ctx);
+                    surrender_focus_and_popups(ctx);
                 }
                 self.active = idx;
                 switched_tab = true;
@@ -1719,11 +1756,11 @@ impl ContraApp {
                 self.activate_current_tab(ctx);
             }
             if let Some(idx) = close_idx {
-                crate::context_menu::close_any(ctx);
+                surrender_focus_and_popups(ctx);
                 self.request_close_tab(ctx, idx);
             }
             if add_launcher && !self.allow_close {
-                crate::context_menu::close_any(ctx);
+                surrender_focus_and_popups(ctx);
                 self.push_launcher_tab();
             }
         }
@@ -2677,14 +2714,30 @@ impl PointerButtonsDown {
 
 fn dir_action_pane_specs(action: &DirOpenAction) -> Vec<PaneSpec> {
     let rel = action.rel_path.display().to_string();
-    let make_spec = |opt: &Option<PathBuf>, side_tag: &str| -> PaneSpec {
-        match opt {
+    let make_spec = |opt: &Option<PathBuf>, root: &Option<PathBuf>, side_tag: &str| -> PaneSpec {
+        let candidate = opt.clone().or_else(|| {
+            root.as_deref()
+                .and_then(|r| crate::dir_diff::checked_child_path(r, &action.rel_path).ok())
+        });
+        match candidate {
+            Some(path) if std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_file()) => {
+                PaneSpec {
+                    label: format!("{side_tag}: {rel}"),
+                    path: Some(path.clone()),
+                    save_path: Some(path.clone()),
+                    source: PaneSource::File(path),
+                    reload_source: None,
+                }
+            }
             Some(path) => PaneSpec {
-                label: format!("{side_tag}: {rel}"),
+                label: format!("{side_tag}: {rel} (absent)"),
                 path: Some(path.clone()),
                 save_path: Some(path.clone()),
-                source: PaneSource::File(path.clone()),
-                reload_source: None,
+                source: PaneSource::Empty {
+                    notice: Some("File only exists on the other side.".into()),
+                    read_only: true,
+                },
+                reload_source: Some(PaneSource::File(path)),
             },
             None => PaneSpec {
                 label: format!("{side_tag}: {rel} (absent)"),
@@ -2698,7 +2751,10 @@ fn dir_action_pane_specs(action: &DirOpenAction) -> Vec<PaneSpec> {
             },
         }
     };
-    vec![make_spec(&action.left, "L"), make_spec(&action.right, "R")]
+    vec![
+        make_spec(&action.left, &action.left_root, "L"),
+        make_spec(&action.right, &action.right_root, "R"),
+    ]
 }
 
 fn surrender_focus_and_popups(ctx: &egui::Context) {

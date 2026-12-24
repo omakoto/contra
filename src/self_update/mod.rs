@@ -1,5 +1,6 @@
+use std::path::PathBuf;
 #[cfg(any(test, windows))]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::sync::mpsc::TryRecvError;
 use std::sync::OnceLock;
@@ -288,7 +289,7 @@ impl UpdateManager {
     }
 
     pub fn start_manual_check(&mut self, ctx: &egui::Context) {
-        if self.is_checking() {
+        if self.is_checking() || self.is_updating() {
             return;
         }
         let notifier = RepaintNotifier::from_ctx(ctx.clone());
@@ -304,6 +305,7 @@ impl UpdateManager {
         if self.is_updating() {
             return;
         }
+        self.check_handle = None;
         self.close_blocked_warning = false;
         self.install_state = InAppUpdateState::Running {
             output_lines: Vec::new(),
@@ -450,9 +452,119 @@ fn update_command_args() -> [&'static str; 4] {
     ["install", "--git", REPO_URL, "--locked"]
 }
 
+fn cargo_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "cargo.exe"
+    } else {
+        "cargo"
+    }
+}
+
+#[cfg(not(test))]
+fn contra_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "contra.exe"
+    } else {
+        "contra"
+    }
+}
+
+fn find_program_in_path(program: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolves the `cargo` binary, falling back to the running executable's
+/// directory, `$CARGO_HOME/bin`, and `~/.cargo/bin` so desktop launchers
+/// (whose `PATH` omits `~/.cargo/bin`) can still run in-app updates.
+fn resolve_cargo_program() -> (PathBuf, Option<PathBuf>) {
+    let cargo_name = cargo_exe_name();
+    if let Some(found) = find_program_in_path(cargo_name) {
+        return (found, None);
+    }
+
+    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            fallback_dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        fallback_dirs.push(PathBuf::from(cargo_home).join("bin"));
+    }
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        fallback_dirs.push(PathBuf::from(home).join(".cargo").join("bin"));
+    }
+
+    for dir in fallback_dirs {
+        let candidate = dir.join(cargo_name);
+        if candidate.is_file() {
+            return (candidate, Some(dir));
+        }
+    }
+
+    (PathBuf::from(cargo_name), None)
+}
+
+/// Returns the bin directory where `cargo install` places binaries.
+#[cfg(not(test))]
+pub fn cargo_install_bin_dir() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("CARGO_INSTALL_ROOT").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(root).join("bin"));
+    }
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(cargo_home).join("bin"));
+    }
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    home.filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".cargo").join("bin"))
+}
+
+/// Returns `Some((running_exe, cargo_install_exe))` when the currently running
+/// executable resides outside Cargo's install bin directory.
+#[cfg(not(test))]
+pub fn non_cargo_install_path_mismatch() -> Option<(PathBuf, PathBuf)> {
+    let running = std::env::current_exe().ok()?;
+    let install_dir = cargo_install_bin_dir()?;
+    let expected = install_dir.join(contra_exe_name());
+    let running_canon = running.canonicalize().unwrap_or_else(|_| running.clone());
+    let expected_canon = expected.canonicalize().unwrap_or_else(|_| expected.clone());
+    if running_canon == expected_canon {
+        None
+    } else {
+        Some((running, expected))
+    }
+}
+
 pub(crate) fn build_cargo_command() -> Command {
-    let mut cmd = Command::new("cargo");
+    let (program, prepend_bin_dir) = resolve_cargo_program();
+    let mut cmd = Command::new(&program);
     cmd.args(update_command_args());
+    // Run in a neutral directory so `rustup` does not inherit an unrelated
+    // project's `rust-toolchain.toml` and a deleted launch cwd cannot fail spawn.
+    cmd.current_dir(std::env::temp_dir());
+    if let Some(bin_dir) = prepend_bin_dir {
+        let mut dirs = vec![bin_dir];
+        if let Some(existing) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            cmd.env("PATH", joined);
+        }
+    }
     cmd
 }
 
@@ -479,16 +591,48 @@ fn backup_exe_path(exe: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-pub(crate) fn prepare_windows_exe_backup() -> Option<(PathBuf, PathBuf)> {
+fn backup_exe_path_numbered(exe: &Path, idx: usize) -> PathBuf {
+    if idx == 0 {
+        return backup_exe_path(exe);
+    }
+    let mut name = exe.as_os_str().to_os_string();
+    name.push(format!(".old.{idx}"));
+    PathBuf::from(name)
+}
+
+#[cfg(windows)]
+pub(crate) fn cleanup_stale_windows_exe_backups() {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    for idx in 0..10 {
+        let _ = std::fs::remove_file(backup_exe_path_numbered(&exe_path, idx));
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn prepare_windows_exe_backup() -> Result<Option<(PathBuf, PathBuf)>, String> {
     // Windows locks the image file of a running executable against overwrite or
     // deletion, but allows renaming it within the same directory.
-    std::env::current_exe().ok().and_then(|exe_path| {
-        let backup_path = backup_exe_path(&exe_path);
+    let Ok(exe_path) = std::env::current_exe() else {
+        return Ok(None);
+    };
+    let mut last_err = None;
+    for idx in 0..10 {
+        let backup_path = backup_exe_path_numbered(&exe_path, idx);
         let _ = std::fs::remove_file(&backup_path);
-        std::fs::rename(&exe_path, &backup_path)
-            .ok()
-            .map(|()| (exe_path, backup_path))
-    })
+        match std::fs::rename(&exe_path, &backup_path) {
+            Ok(()) => return Ok(Some((exe_path, backup_path))),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(format!(
+        "Cannot move running executable '{}' aside before update (close other contra windows and retry): {}",
+        exe_path.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".into())
+    ))
 }
 
 #[cfg(windows)]
@@ -645,7 +789,13 @@ mod win_ctrl {
 
 #[cfg(windows)]
 fn run_update_impl() -> ExitCode {
-    let renamed = prepare_windows_exe_backup();
+    let renamed = match prepare_windows_exe_backup() {
+        Ok(renamed) => renamed,
+        Err(err) => {
+            eprintln!("contra: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let _ctrl_c_guard = win_ctrl::IgnoreCtrlCGuard::install();
     let status_result = build_cargo_command().status();

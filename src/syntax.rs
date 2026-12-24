@@ -1079,5 +1079,51 @@ cc_library {
         assert!(!needs_more);
         assert!(rows[5].len() > 1, "expected cc_library header to have multiple spans");
         assert!(rows[6].len() > 1, "expected name property to have multiple spans");
+
+        // Regression tests: `Blueprints` filename matching, ref-string `:` followed
+        // by escaped `\"`, non-leading `:` URLs, hex numbers, and EOL string recovery.
+        let blueprints_cache = SyntaxCache::new(
+            Some(Path::new("build/blueprint/Blueprints")),
+            None,
+            &empty,
+            ThemeId::Dark,
+        );
+        assert_eq!(blueprints_cache.syntax_name(), "Android.bp");
+
+        let edge_sample = "\
+cc_library {
+    key: \"a: \\\" }\",
+    data: [\"https://example.com/resource\"],
+    min_sdk_version: 0x22,
+}
+";
+        let mut edge_state = ParseState::new(syntax);
+        let mut edge_stack = ScopeStack::new();
+        for (line_no, line) in edge_sample.lines().enumerate() {
+            let line_nl = format!("{line}\n");
+            let ops = edge_state.parse_line(&line_nl, ss).unwrap();
+            let mut prev = 0usize;
+            for (pos, op) in ops {
+                if pos > prev {
+                    let scopes = format!("{edge_stack:?}");
+                    let token = &line_nl[prev..pos];
+                    assert!(
+                        !scopes.contains("invalid.illegal"),
+                        "unexpected invalid.illegal on edge line {}: {:?} ({})",
+                        line_no + 1,
+                        token,
+                        scopes
+                    );
+                    if token.contains("example.com") {
+                        assert!(
+                            !scopes.contains("variable.other.module.bp"),
+                            "URL colon should not scope as module ref: {scopes}"
+                        );
+                    }
+                }
+                edge_stack.apply(&op).unwrap();
+                prev = pos;
+            }
+        }
     }
 }

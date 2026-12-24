@@ -40,6 +40,7 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
     }
 
     let mut total = 0usize;
+    let mut errors = Vec::new();
     for (repo_root, group) in by_repo {
         let mut restore_paths: Vec<&Path> = Vec::new();
         let mut restore_set: HashSet<&Path> = HashSet::new();
@@ -61,6 +62,7 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
 
         // Force literal pathspecs so filenames containing glob characters (`*`, `?`,
         // `[...]`) or leading `:` match only exact paths, and chunk to avoid argv limits.
+        let mut group_failed = false;
         for chunk in chunk_paths_for_argv(&restore_paths) {
             let mut cmd = git_literal_command(repo_root);
             cmd.arg("restore");
@@ -80,13 +82,23 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
             for p in chunk {
                 cmd.arg(p);
             }
-            let output = cmd
-                .output()
-                .map_err(|err| format!("Failed to run git restore: {err}"))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("git restore failed: {}", stderr.trim()));
+            match cmd.output() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    errors.push(format!("git restore failed: {}", stderr.trim()));
+                    group_failed = true;
+                    break;
+                }
+                Err(err) => {
+                    errors.push(format!("Failed to run git restore: {err}"));
+                    group_failed = true;
+                    break;
+                }
             }
+        }
+        if group_failed {
+            continue;
         }
 
         // Remove destination files created by renames from both index (when reverting
@@ -99,21 +111,33 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
                     for p in chunk {
                         rm_cmd.arg(p);
                     }
-                    let rm_out = rm_cmd
-                        .output()
-                        .map_err(|err| format!("Failed to unstage renamed path: {err}"))?;
-                    if !rm_out.status.success() {
-                        let stderr = String::from_utf8_lossy(&rm_out.stderr);
-                        return Err(format!("git rm --cached failed: {}", stderr.trim()));
+                    match rm_cmd.output() {
+                        Ok(rm_out) if rm_out.status.success() => {}
+                        Ok(rm_out) => {
+                            let stderr = String::from_utf8_lossy(&rm_out.stderr);
+                            errors.push(format!("git rm --cached failed: {}", stderr.trim()));
+                        }
+                        Err(err) => {
+                            errors.push(format!("Failed to unstage renamed path: {err}"));
+                        }
                     }
                 }
             }
             for dest in renamed_dests {
                 let abs_dest = repo_root.join(dest);
-                let _ = remove_worktree_file_only(&abs_dest)?;
+                if let Err(err) = remove_worktree_file_only(&abs_dest) {
+                    errors.push(err);
+                }
             }
         }
         total += group.len();
+    }
+    if !errors.is_empty() {
+        return Err(if total > 0 {
+            format!("Reverted {total} file(s); errors: {}", errors.join("; "))
+        } else {
+            errors.join("; ")
+        });
     }
     Ok(total)
 }

@@ -109,6 +109,20 @@ fn send_clean_line(raw: &str, tx: &Sender<InAppUpdateEvent>, notifier: &RepaintN
     notifier.request_repaint();
 }
 
+const MAX_STREAMED_LINE_BYTES: usize = 32 * 1024;
+const TRUNCATED_LINE_HEAD_BYTES: usize = 4 * 1024;
+const TRUNCATED_LINE_TAIL_BYTES: usize = 24 * 1024;
+
+fn format_streamed_line(pending: &[u8], truncated: bool, tail: &[u8]) -> String {
+    if !truncated {
+        return String::from_utf8_lossy(pending).into_owned();
+    }
+    let head_len = pending.len().min(TRUNCATED_LINE_HEAD_BYTES);
+    let head = String::from_utf8_lossy(&pending[..head_len]);
+    let tail_str = String::from_utf8_lossy(tail);
+    format!("{head} ... (truncated) ... {tail_str}")
+}
+
 fn spawn_line_streamer<R: Read + Send + 'static>(
     mut reader: R,
     tx: Sender<InAppUpdateEvent>,
@@ -117,6 +131,8 @@ fn spawn_line_streamer<R: Read + Send + 'static>(
     let (done_tx, done_rx) = mpsc::channel();
     thread::spawn(move || {
         let mut pending = Vec::<u8>::new();
+        let mut tail = std::collections::VecDeque::<u8>::new();
+        let mut truncated = false;
         let mut chunk = [0u8; 4096];
         loop {
             match reader.read(&mut chunk) {
@@ -125,12 +141,27 @@ fn spawn_line_streamer<R: Read + Send + 'static>(
                     for &byte in &chunk[..n] {
                         if byte == b'\n' || byte == b'\r' {
                             if !pending.is_empty() {
-                                let line = String::from_utf8_lossy(&pending);
+                                let tail_bytes: Vec<u8> = tail.iter().copied().collect();
+                                let line = format_streamed_line(&pending, truncated, &tail_bytes);
                                 send_clean_line(&line, &tx, &notifier);
                                 pending.clear();
+                                tail.clear();
+                                truncated = false;
                             }
-                        } else if pending.len() < 4096 {
+                        } else if !truncated && pending.len() < MAX_STREAMED_LINE_BYTES {
                             pending.push(byte);
+                        } else {
+                            if !truncated {
+                                truncated = true;
+                                let tail_start =
+                                    pending.len().saturating_sub(TRUNCATED_LINE_TAIL_BYTES);
+                                tail.extend(&pending[tail_start..]);
+                                pending.truncate(TRUNCATED_LINE_HEAD_BYTES);
+                            }
+                            if tail.len() == TRUNCATED_LINE_TAIL_BYTES {
+                                tail.pop_front();
+                            }
+                            tail.push_back(byte);
                         }
                     }
                 }
@@ -139,7 +170,8 @@ fn spawn_line_streamer<R: Read + Send + 'static>(
             }
         }
         if !pending.is_empty() {
-            let line = String::from_utf8_lossy(&pending);
+            let tail_bytes: Vec<u8> = tail.iter().copied().collect();
+            let line = format_streamed_line(&pending, truncated, &tail_bytes);
             send_clean_line(&line, &tx, &notifier);
         }
         let _ = done_tx.send(());
@@ -174,7 +206,10 @@ fn run_in_app_update_worker(
     }
 
     #[cfg(windows)]
-    let renamed = super::prepare_windows_exe_backup();
+    let renamed = match super::prepare_windows_exe_backup() {
+        Ok(renamed) => renamed,
+        Err(err) => return InAppUpdateResult::Failed(err),
+    };
 
     let mut cmd = build_cargo_command();
     crate::clear_inherited_gl_fallback(&mut cmd);
@@ -283,7 +318,7 @@ mod tests {
     fn line_streamer_splits_cr_and_lf_and_skips_blank_lines() {
         let (tx, rx) = mpsc::channel();
         let input = b"line one\r\n\x1b[32mprogress 1\x1b[0m\rprogress 2\n\ntrailing";
-        let done_rx = spawn_line_streamer(&input[..], tx, RepaintNotifier::new());
+        let done_rx = spawn_line_streamer(io::Cursor::new(input), tx, RepaintNotifier::new());
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let lines: Vec<String> = rx
@@ -294,5 +329,28 @@ mod tests {
             })
             .collect();
         assert_eq!(lines, vec!["line one", "progress 1", "progress 2", "trailing"]);
+    }
+
+    #[test]
+    fn line_streamer_preserves_head_and_tail_for_huge_linker_lines() {
+        let (tx, rx) = mpsc::channel();
+        let mut input = Vec::new();
+        input.extend_from_slice(b"error: linking with `cc` failed: ");
+        input.extend(std::iter::repeat_n(b'x', 40 * 1024));
+        input.extend_from_slice(b" /usr/bin/ld: cannot find -lxkbcommon\n");
+        let done_rx = spawn_line_streamer(io::Cursor::new(input), tx, RepaintNotifier::new());
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let lines: Vec<String> = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                InAppUpdateEvent::OutputLine(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("error: linking with `cc` failed:"));
+        assert!(lines[0].contains("... (truncated) ..."));
+        assert!(lines[0].ends_with("/usr/bin/ld: cannot find -lxkbcommon"));
     }
 }

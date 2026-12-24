@@ -68,7 +68,7 @@ pub(super) fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter:
                         )
                         .clicked();
                     mode_clicked |= ui
-                        .selectable_value(&mut state.mode, LauncherMode::GitRepo, "Git Log")
+                        .selectable_value(&mut state.mode, LauncherMode::GitRepo, "Git / Repo")
                         .clicked();
                 });
                 ui.add_space(12.0);
