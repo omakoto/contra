@@ -1082,7 +1082,7 @@ impl GitLogTab {
             let is_preparing_inject = self.inject_prep_rx.is_some();
             let edit_state = self.commit_edit_action_state(self.selected_commit());
             if ui
-                .add_enabled(!is_mutating, egui::Button::new("Refresh"))
+                .add_enabled(!is_mutating, egui::Button::new("Refresh (F5)"))
                 .on_hover_text("Reload git log (Ctrl+R / F5)")
                 .clicked()
             {
@@ -1175,7 +1175,7 @@ impl GitLogTab {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(
-                    "Enter: Open diff  |  Space: Toggle base  |  Esc: Clear base  |  Ctrl+R / F5: Refresh",
+                    "Enter: Open diff  |  Space: Toggle base  |  Esc: Clear base",
                 )
                 .small()
                 .color(palette.muted),
