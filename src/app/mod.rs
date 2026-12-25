@@ -52,6 +52,11 @@ use titlebar::{
 
 const MAIN_TITLEBAR_SCOPE_ID: &str = "custom_title_bar";
 
+#[cfg(target_os = "macos")]
+pub(super) const SETTINGS_SHORTCUT_LABEL: &str = "Cmd+,";
+#[cfg(not(target_os = "macos"))]
+pub(super) const SETTINGS_SHORTCUT_LABEL: &str = "Alt+S";
+
 struct TabEntry {
     id: u64,
     kind: Tab,

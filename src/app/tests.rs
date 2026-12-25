@@ -859,17 +859,29 @@ fn root_viewport_cmds(output: &egui::FullOutput) -> &[egui::ViewportCommand] {
         .unwrap_or(&[])
 }
 
-fn find_label_center(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<egui::Pos2> {
-    fn visit(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+fn find_all_label_centers(shapes: &[egui::epaint::ClippedShape], label: &str) -> Vec<egui::Pos2> {
+    fn visit(shape: &egui::epaint::Shape, label: &str, out: &mut Vec<egui::Pos2>) {
         match shape {
             egui::epaint::Shape::Text(ts) if ts.galley.text() == label => {
-                Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+                out.push(ts.galley.rect.translate(ts.pos.to_vec2()).center());
             }
-            egui::epaint::Shape::Vec(list) => list.iter().find_map(|s| visit(s, label)),
-            _ => None,
+            egui::epaint::Shape::Vec(list) => {
+                for s in list {
+                    visit(s, label, out);
+                }
+            }
+            _ => {}
         }
     }
-    shapes.iter().find_map(|cs| visit(&cs.shape, label))
+    let mut out = Vec::new();
+    for cs in shapes {
+        visit(&cs.shape, label, &mut out);
+    }
+    out
+}
+
+fn find_label_center(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<egui::Pos2> {
+    find_all_label_centers(shapes, label).into_iter().next()
 }
 
 #[test]
@@ -5392,8 +5404,64 @@ fn tab_context_menu_closes_the_clicked_tab_and_toggles_orientation() {
     // Keyboard activation runs the menu item without also clicking the tab behind it.
     h.right_click(h.tab_rect(ids[2]).center());
     h.frame(vec![key_press_event(Key::End, Modifiers::NONE)]);
+    h.frame(vec![key_press_event(Key::ArrowUp, Modifiers::NONE)]);
     h.frame(vec![key_press_event(Key::Enter, Modifiers::NONE)]);
     assert_eq!(h.app.settings.tab_bar_position, TabBarPosition::Left);
+    assert_eq!(h.app.active, 0);
+    let out = h.frame(vec![]);
+    assert!(find_label_center(&out.shapes, "Close tab").is_none());
+}
+
+#[test]
+fn tab_context_menu_opens_settings_via_click_and_keyboard() {
+    let mut h = TabBarHarness::new(2, TabBarPosition::Top);
+    let ids = h.ids();
+    assert!(!h.app.settings_dialog.open);
+
+    // The tab bar button and Settings window title also use the label "Settings";
+    // search in reverse paint order and near the open menu's column to target the menu item itself.
+    let find_menu_settings = |out: &egui::FullOutput| {
+        let close_pos = find_label_center(&out.shapes, "Close tab").expect("menu should be open");
+        assert!(
+            find_label_center(&out.shapes, SETTINGS_SHORTCUT_LABEL).is_some(),
+            "tab context menu Settings item should show its shortcut"
+        );
+        find_all_label_centers(&out.shapes, "Settings")
+            .into_iter()
+            .rev()
+            .find(|pos| (pos.x - close_pos.x).abs() < 40.0 && pos.y > close_pos.y)
+            .expect("tab context menu should include Settings below Close tab")
+    };
+
+    // Click the context menu's "Settings" item.
+    let out = h.right_click(h.tab_rect(ids[1]).center());
+    let menu_settings = find_menu_settings(&out);
+    h.click(menu_settings);
+    assert!(h.app.settings_dialog.open);
+    assert_eq!(h.ids(), ids);
+    assert_eq!(h.app.active, 0, "opening Settings must not switch tabs");
+    let out = h.frame(vec![]);
+    assert!(find_label_center(&out.shapes, "Close tab").is_none());
+
+    // Clicking "Settings" while Settings is already open keeps it open (does not toggle closed).
+    let out = h.right_click(h.tab_rect(ids[1]).center());
+    let menu_settings = find_menu_settings(&out);
+    h.click(menu_settings);
+    assert!(h.app.settings_dialog.open);
+    assert_eq!(h.ids(), ids);
+    assert_eq!(h.app.active, 0);
+    let out = h.frame(vec![]);
+    assert!(find_label_center(&out.shapes, "Close tab").is_none());
+
+    // Keyboard activation (End -> Enter) also opens Settings without switching tabs.
+    h.app.settings_dialog.close();
+    h.frame(vec![]);
+    assert!(!h.app.settings_dialog.open);
+    h.right_click(h.tab_rect(ids[1]).center());
+    h.frame(vec![key_press_event(Key::End, Modifiers::NONE)]);
+    h.frame(vec![key_press_event(Key::Enter, Modifiers::NONE)]);
+    assert!(h.app.settings_dialog.open);
+    assert_eq!(h.ids(), ids);
     assert_eq!(h.app.active, 0);
     let out = h.frame(vec![]);
     assert!(find_label_center(&out.shapes, "Close tab").is_none());
@@ -5584,8 +5652,8 @@ fn tab_menu_keyboard_navigation_works_while_settings_is_open() {
     h.hooked_frame(vec![]);
     h.hooked_frame(vec![]);
     h.right_click(h.tab_rect(ids[1]).center());
-    // Step through all 3 menu items ("Detach to new window", "Close tab",
-    // "Show tabs vertically") to land on the last item.
+    // Step through the first 3 menu items ("Detach to new window", "Close tab",
+    // "Show tabs vertically") to land on "Show tabs vertically".
     for _ in 0..3 {
         h.hooked_frame(vec![key_press_event(Key::Tab, Modifiers::NONE)]);
     }

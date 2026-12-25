@@ -391,13 +391,9 @@ fn show_system_menu_items(
 
     menu.separator();
 
-    #[cfg(target_os = "macos")]
-    let settings_shortcut = "Cmd+,";
-    #[cfg(not(target_os = "macos"))]
-    let settings_shortcut = "Alt+S";
     if menu.add_button(
         cfg.allow_settings,
-        egui::Button::new("Settings").shortcut_text(settings_shortcut),
+        egui::Button::new("Settings").shortcut_text(super::SETTINGS_SHORTCUT_LABEL),
         None,
         None,
     ) {

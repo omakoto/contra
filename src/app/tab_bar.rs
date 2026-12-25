@@ -17,7 +17,7 @@ use crate::self_update::TabBarUpdateBadge;
 use crate::settings::{TabBarPosition, MAX_VERTICAL_TAB_BAR_WIDTH, MIN_VERTICAL_TAB_BAR_WIDTH};
 use crate::theme::Palette;
 
-use super::{surrender_focus_and_popups, ContraApp};
+use super::{surrender_focus_and_popups, ContraApp, SETTINGS_SHORTCUT_LABEL};
 
 /// The panel ids must differ between orientations because egui remembers each
 /// panel's size by id, and a full-width strip's size is meaningless for a sidebar.
@@ -61,6 +61,7 @@ struct TabBarActions {
     reorder: Option<(usize, usize)>,
     set_position: Option<TabBarPosition>,
     new_tab: bool,
+    open_settings: bool,
     toggle_settings: bool,
     open_about: bool,
     menu_dismissed_by_keyboard: bool,
@@ -279,13 +280,11 @@ impl ContraApp {
     }
 
     fn show_settings_button(&self, ui: &mut Ui, actions: &mut TabBarActions) {
-        #[cfg(target_os = "macos")]
-        let tooltip = "Open or close application settings (Cmd+,)";
-        #[cfg(not(target_os = "macos"))]
-        let tooltip = "Open or close application settings (Alt+S)";
         if ui
             .selectable_label(self.settings_dialog.open, "Settings")
-            .on_hover_text(tooltip)
+            .on_hover_text(format!(
+                "Open or close application settings ({SETTINGS_SHORTCUT_LABEL})"
+            ))
             .clicked()
         {
             actions.toggle_settings = true;
@@ -468,6 +467,15 @@ impl ContraApp {
                     if menu.button(label) {
                         actions.set_position = Some(target);
                     }
+                    menu.separator();
+                    if menu.add_button(
+                        true,
+                        Button::new("Settings").shortcut_text(SETTINGS_SHORTCUT_LABEL),
+                        None,
+                        None,
+                    ) {
+                        actions.open_settings = true;
+                    }
                 });
                 actions.menu_dismissed_by_keyboard |= outcome.dismissed_by_keyboard();
                 menu_tracker.record(outcome);
@@ -564,12 +572,17 @@ impl ContraApp {
             self.active = idx;
             switched_tab = true;
         }
-        if actions.toggle_settings {
-            self.toggle_settings_dialog(ctx);
-            switched_tab = false;
-        } else if actions.open_about {
-            self.open_settings_about(ctx);
-            switched_tab = false;
+        if !self.has_modal_open() {
+            if actions.open_settings {
+                self.open_settings_dialog(ctx);
+                switched_tab = false;
+            } else if actions.toggle_settings {
+                self.toggle_settings_dialog(ctx);
+                switched_tab = false;
+            } else if actions.open_about {
+                self.open_settings_about(ctx);
+                switched_tab = false;
+            }
         }
         if switched_tab {
             self.activate_current_tab(ctx);
