@@ -43,10 +43,14 @@ use launch::{
 use launcher::{show_launcher, LauncherState};
 use tab_bar::TabDrag;
 use titlebar::{
-    alt_drag_resize_direction, handle_window_resize_borders as render_window_resize_borders,
-    resize_cursor_icon, show_custom_title_bar as render_custom_title_bar, CustomTitlebarConfig,
-    TitlebarAction,
+    alt_drag_resize_direction, handle_system_menu_shortcut,
+    handle_window_resize_borders as render_window_resize_borders,
+    is_system_menu_open as is_titlebar_system_menu_open, resize_cursor_icon,
+    show_custom_title_bar as render_custom_title_bar, CustomTitlebarConfig, TitlebarAction,
+    TitlebarControlRects,
 };
+
+const MAIN_TITLEBAR_SCOPE_ID: &str = "custom_title_bar";
 
 struct TabEntry {
     id: u64,
@@ -1365,19 +1369,28 @@ impl ContraApp {
         ctx.request_repaint();
     }
 
+    fn open_settings_dialog(&mut self, ctx: &egui::Context) {
+        surrender_focus_and_popups(ctx);
+        self.font_catalog.retry_if_failed(ctx);
+        self.settings_dialog.open();
+    }
+
     fn toggle_settings_dialog(&mut self, ctx: &egui::Context) {
         if self.settings_dialog.open {
             surrender_focus_and_popups(ctx);
             self.settings_dialog.close();
             self.activate_current_tab(ctx);
         } else {
-            surrender_focus_and_popups(ctx);
-            self.font_catalog.retry_if_failed(ctx);
-            self.settings_dialog.open();
+            self.open_settings_dialog(ctx);
         }
     }
 
-    fn handle_window_shortcuts(&mut self, ctx: &egui::Context) {
+    fn is_system_menu_open(&self, ctx: &egui::Context) -> bool {
+        self.custom_titlebar
+            && is_titlebar_system_menu_open(ctx, egui::Id::new(MAIN_TITLEBAR_SCOPE_ID))
+    }
+
+    fn handle_window_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let mut ctrl_tab_delta = std::mem::take(&mut self.pending_ctrl_tab_delta);
         // Also consume Ctrl+Tab / Shift+Ctrl+Tab directly from InputState for
         // callers that invoke `handle_window_shortcuts` without `raw_input_hook`.
@@ -1385,6 +1398,12 @@ impl ContraApp {
             ctrl_tab_delta =
                 ctrl_tab_delta.saturating_add(crate::drain_ctrl_tab_delta(&mut i.events));
         });
+
+        if self.custom_titlebar
+            && handle_system_menu_shortcut(ctx, egui::Id::new(MAIN_TITLEBAR_SCOPE_ID))
+        {
+            return true;
+        }
 
         #[derive(Clone, Copy)]
         enum WinAction {
@@ -1467,10 +1486,13 @@ impl ContraApp {
                 self.request_close_tab(ctx, self.active);
             }
             Some(WinAction::ToggleFullscreen) => {
-                self.is_fullscreen = !self.is_fullscreen(ctx);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+                crate::context_menu::close_any(ctx);
+                self.toggle_fullscreen(ctx);
             }
-            Some(WinAction::ToggleMaximize) => self.toggle_maximize(ctx),
+            Some(WinAction::ToggleMaximize) => {
+                crate::context_menu::close_any(ctx);
+                self.toggle_maximize(ctx);
+            }
             Some(WinAction::ToggleSettings) => self.toggle_settings_dialog(ctx),
             Some(WinAction::OpenShortcuts) => {
                 surrender_focus_and_popups(ctx);
@@ -1492,7 +1514,10 @@ impl ContraApp {
                 self.active = idx;
                 self.activate_current_tab(ctx);
             }
-            None if ctrl_tab_delta != 0 => {
+            None if ctrl_tab_delta != 0
+                && !self.is_system_menu_open(ctx)
+                && !self.is_tab_menu_open(ctx) =>
+            {
                 if self.settings_dialog.open {
                     self.settings_dialog.step_tab(ctx, ctrl_tab_delta);
                 } else {
@@ -1501,6 +1526,7 @@ impl ContraApp {
             }
             _ => {}
         }
+        false
     }
 
     fn handle_zoom_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1598,49 +1624,93 @@ impl ContraApp {
             .unwrap_or(self.is_maximized)
     }
 
-    fn toggle_maximize(&mut self, ctx: &egui::Context) {
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.is_fullscreen = !self.is_fullscreen(ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+    }
+
+    fn restore_window(&mut self, ctx: &egui::Context) {
         if self.is_fullscreen(ctx) {
             self.is_fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            self.is_maximized = true;
-        } else {
-            self.is_maximized = !self.is_maximized(ctx);
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+        if self.is_maximized(ctx) {
+            self.is_maximized = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        }
     }
 
-    fn show_custom_title_bar(&mut self, ctx: &egui::Context, hide_text: bool) -> Option<egui::Rect> {
+    fn maximize_window(&mut self, ctx: &egui::Context) {
+        if self.is_fullscreen(ctx) {
+            self.is_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        self.is_maximized = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+    }
+
+    fn toggle_maximize(&mut self, ctx: &egui::Context) {
+        if self.is_fullscreen(ctx) {
+            self.maximize_window(ctx);
+        } else {
+            self.is_maximized = !self.is_maximized(ctx);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+        }
+    }
+
+    fn show_custom_title_bar(
+        &mut self,
+        ctx: &egui::Context,
+        hide_text: bool,
+        open_system_menu: bool,
+    ) -> TitlebarControlRects {
         let title = self.active_window_title().to_owned();
+        #[cfg(target_os = "macos")]
+        let close_shortcut = "Cmd+Q";
+        #[cfg(not(target_os = "macos"))]
+        let close_shortcut = "Ctrl+Q";
         let outcome = render_custom_title_bar(
             ctx,
             CustomTitlebarConfig {
-                scope_id: egui::Id::new("custom_title_bar"),
+                scope_id: egui::Id::new(MAIN_TITLEBAR_SCOPE_ID),
                 title: &title,
                 is_fullscreen: self.is_fullscreen(ctx),
                 is_maximized: self.is_maximized(ctx),
                 hide_text,
+                open_system_menu,
+                allow_settings: !self.has_modal_open(),
                 close_tooltip: "Close (Ctrl+Q)",
+                close_menu_label: "Close",
+                close_menu_shortcut: Some(close_shortcut),
             },
         );
         if !self.allow_close {
             match outcome.action {
-                Some(TitlebarAction::Close) => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                Some(TitlebarAction::Restore) => self.restore_window(ctx),
                 Some(TitlebarAction::Minimize) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
+                Some(TitlebarAction::Maximize) => self.maximize_window(ctx),
                 Some(TitlebarAction::ToggleMaximize) => {
                     self.toggle_maximize(ctx);
+                }
+                Some(TitlebarAction::ToggleFullscreen) => {
+                    self.toggle_fullscreen(ctx);
+                }
+                Some(TitlebarAction::OpenSettings) if !self.has_modal_open() => {
+                    self.open_settings_dialog(ctx);
+                }
+                Some(TitlebarAction::Close) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Some(TitlebarAction::StartDrag) => {
                     self.alt_drag.on_compositor_drag_started();
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-                None => {}
+                Some(TitlebarAction::OpenSettings) | None => {}
             }
         }
-        outcome.controls_rect
+        outcome.controls_rects
     }
 
     /// Pre-filters root-viewport input before `egui`'s `begin_pass`:
@@ -1665,10 +1735,11 @@ impl ContraApp {
             return;
         }
         self.pending_ctrl_tab_delta = crate::drain_ctrl_tab_delta(&mut raw_input.events);
-        // An open tab menu handles its own navigation keys, so keep Settings from
-        // claiming them first.
+        // An open tab or system menu handles its own navigation keys, so keep Settings
+        // from claiming them first.
         if self.settings_dialog.open
             && !self.is_tab_menu_open(ctx)
+            && !self.is_system_menu_open(ctx)
             && !self.has_modal_open()
             && !self.has_active_ime_preedit()
             && !crate::editor_pane::ctx_has_ime_activity(ctx)
@@ -1730,15 +1801,15 @@ impl ContraApp {
     fn handle_window_resize_borders(
         &mut self,
         ctx: &egui::Context,
-        controls_rect: Option<egui::Rect>,
+        controls_rects: TitlebarControlRects,
     ) {
         if render_window_resize_borders(
             ctx,
-            egui::Id::new("custom_title_bar"),
+            egui::Id::new(MAIN_TITLEBAR_SCOPE_ID),
             self.is_maximized(ctx),
             self.is_fullscreen(ctx),
             self.allow_close,
-            controls_rect,
+            controls_rects,
         ) {
             self.alt_drag.on_compositor_drag_started();
         }
@@ -1746,10 +1817,10 @@ impl ContraApp {
 
     fn show_startup_loading_frame(&mut self, ctx: &egui::Context, palette: &Palette) {
         self.capture_window_size(ctx);
-        let titlebar_controls_rect = if self.custom_titlebar {
-            self.show_custom_title_bar(ctx, true)
+        let titlebar_controls_rects = if self.custom_titlebar {
+            self.show_custom_title_bar(ctx, true, false)
         } else {
-            None
+            TitlebarControlRects::default()
         };
         self.show_tab_bar_loading_chrome(ctx);
         CentralPanel::default().show(ctx, |ui| {
@@ -1758,7 +1829,7 @@ impl ContraApp {
         self.has_presented_first_frame = true;
         self.sync_window_title(ctx);
         if self.custom_titlebar {
-            self.handle_window_resize_borders(ctx, titlebar_controls_rect);
+            self.handle_window_resize_borders(ctx, titlebar_controls_rects);
         }
         self.dispatch_pending_alt_drag(ctx);
     }
@@ -2121,20 +2192,22 @@ impl ContraApp {
 
         let ime_active_before =
             self.has_active_ime_preedit() || crate::editor_pane::ctx_has_ime_activity(ctx);
-        if !self.has_modal_open() && !self.allow_close && !ime_active_before {
-            self.handle_window_shortcuts(ctx);
-        } else {
-            self.pending_ctrl_tab_delta = 0;
-        }
+        let open_system_menu =
+            if !self.has_modal_open() && !self.allow_close && !ime_active_before {
+                self.handle_window_shortcuts(ctx)
+            } else {
+                self.pending_ctrl_tab_delta = 0;
+                false
+            };
 
         let prefs_before = self.prefs_snapshot();
         let text_gamma_before: TextGammaSettings = self.settings.text_gamma;
         self.capture_window_size(ctx);
 
-        let titlebar_controls_rect = if self.custom_titlebar {
-            self.show_custom_title_bar(ctx, false)
+        let titlebar_controls_rects = if self.custom_titlebar {
+            self.show_custom_title_bar(ctx, false, open_system_menu)
         } else {
-            None
+            TitlebarControlRects::default()
         };
         self.show_tab_bar(ctx, &palette);
         // Materialize a deferred background tab if `self.active` landed on one.
@@ -2149,12 +2222,13 @@ impl ContraApp {
             self.font_catalog.ensure_scan_started(ctx);
         }
         self.font_catalog.poll();
-        // Keys pressed while a tab's menu is open or a tab is being dragged must not
-        // act on the active tab's content behind it.
+        // Keys pressed while a tab or system menu is open or a tab is being dragged
+        // must not act on the active tab's content behind it.
         let tab_shortcuts_enabled = !modal_open
             && !settings_was_open
             && !self.allow_close
             && !self.is_tab_menu_open(ctx)
+            && !self.is_system_menu_open(ctx)
             && self.tab_drag.is_none();
 
         // Defer syntect highlighting on Frame 0 so the initial top-level window
@@ -2357,7 +2431,10 @@ impl ContraApp {
                 focus_main_window(ctx);
             }
             if allow_main_activate {
-                if detached_summary.toggle_settings {
+                if detached_summary.open_settings {
+                    self.open_settings_dialog(ctx);
+                    focus_main_window(ctx);
+                } else if detached_summary.toggle_settings {
                     self.toggle_settings_dialog(ctx);
                     if self.settings_dialog.open {
                         focus_main_window(ctx);
@@ -2382,7 +2459,7 @@ impl ContraApp {
         }
         self.sync_window_title(ctx);
         if self.custom_titlebar {
-            self.handle_window_resize_borders(ctx, titlebar_controls_rect);
+            self.handle_window_resize_borders(ctx, titlebar_controls_rects);
         }
         self.dispatch_pending_alt_drag(ctx);
     }

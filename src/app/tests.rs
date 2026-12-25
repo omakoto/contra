@@ -6,7 +6,10 @@ use crate::normalize_path;
 
 use super::launch::format_window_title;
 use super::launcher::LauncherMode;
-use super::titlebar::{window_resize_direction, TITLEBAR_BUTTON_WIDTH, TITLEBAR_RESIZE_INSET};
+use super::titlebar::{
+    window_resize_direction, TITLEBAR_BUTTON_WIDTH, TITLEBAR_ICON_BUTTON_WIDTH,
+    TITLEBAR_RESIZE_INSET,
+};
 use super::*;
 
 #[test]
@@ -6879,6 +6882,332 @@ fn text_gamma_updates_visuals_and_font_generation_per_theme_polarity() {
         gamma_dark.editor_text
     );
     assert_eq!(dark_vis.extreme_bg_color, base_dark.editor_bg);
+}
+
+fn find_shape_text_center(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+    match shape {
+        egui::epaint::Shape::Vec(children) => children
+            .iter()
+            .find_map(|c| find_shape_text_center(c, needle)),
+        egui::epaint::Shape::Text(text) if text.galley.text() == needle => {
+            Some(shape.visual_bounding_rect().center())
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn custom_titlebar_system_menu_handles_icon_right_click_alt_space_and_actions() {
+    use eframe::App as _;
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0)
+        .with_custom_titlebar(true);
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let sim_time = std::cell::Cell::new(1.0_f64);
+    let run_events = |app: &mut ContraApp, events: Vec<egui::Event>| {
+        let t = sim_time.get();
+        sim_time.set(t + 0.05);
+        let mut raw = egui::RawInput {
+            time: Some(t),
+            screen_rect: Some(screen),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        app.raw_input_hook(&ctx, &mut raw);
+        ctx.run(raw, |ctx| app.update_ui(ctx))
+    };
+    let click_btn = |app: &mut ContraApp, pos: egui::Pos2, button: egui::PointerButton| {
+        let _ = run_events(app, vec![egui::Event::PointerMoved(pos)]);
+        let press_out = run_events(
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        // Simulate an intervening repaint while the mouse button is still held down
+        // before release so held-press menu regressions are caught.
+        let held_out = run_events(app, vec![]);
+        let release_out = run_events(
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let mut cmds = root_viewport_cmds(&press_out).to_vec();
+        cmds.extend_from_slice(root_viewport_cmds(&held_out));
+        cmds.extend_from_slice(root_viewport_cmds(&release_out));
+        (release_out, cmds)
+    };
+
+    // Initial layout frame.
+    let _ = run_events(&mut app, vec![]);
+
+    // 1. Clicking the top-left app icon (even in the 3..4pt overlap zone) opens the
+    // system menu without BeginResize, stays open while the button is held across
+    // repaint frames, and closes on a second click without reopening on release.
+    let icon_overlap_pos = egui::pos2(TITLEBAR_RESIZE_INSET + 0.5, TITLEBAR_RESIZE_INSET + 0.5);
+    let (open_out, open_cmds) =
+        click_btn(&mut app, icon_overlap_pos, egui::PointerButton::Primary);
+    assert!(app.is_system_menu_open(&ctx));
+    assert!(
+        !open_cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))),
+        "clicking icon button in 3..4pt overlap zone must not trigger BeginResize"
+    );
+    for label in [
+        "Restore",
+        "Minimize",
+        "Maximize",
+        "Fullscreen",
+        "Settings",
+        "Close",
+    ] {
+        assert!(
+            open_out
+                .shapes
+                .iter()
+                .any(|s| find_shape_text_center(&s.shape, label).is_some()),
+            "system menu should display '{label}'"
+        );
+    }
+    let icon_pos = egui::pos2(
+        TITLEBAR_RESIZE_INSET + TITLEBAR_ICON_BUTTON_WIDTH * 0.5,
+        14.0,
+    );
+    let _ = click_btn(&mut app, icon_pos, egui::PointerButton::Primary);
+    assert!(
+        !app.is_system_menu_open(&ctx),
+        "second click on icon must toggle the system menu closed"
+    );
+
+    // Outer 0..3pt top-left border still initiates NorthWest resize.
+    let (_, nw_cmds) = click_btn(&mut app, egui::pos2(2.0, 2.0), egui::PointerButton::Primary);
+    assert!(nw_cmds.contains(&egui::ViewportCommand::BeginResize(
+        egui::viewport::ResizeDirection::NorthWest
+    )));
+
+    // Right-clicking the icon button also opens the system menu.
+    let _ = click_btn(&mut app, icon_pos, egui::PointerButton::Secondary);
+    assert!(app.is_system_menu_open(&ctx));
+    let _ = run_events(&mut app, vec![key_press_event(Key::Escape, Modifiers::NONE)]);
+    assert!(!app.is_system_menu_open(&ctx));
+
+    // 2. Right-clicking the titlebar opens the menu; Maximize -> Restore updates window state.
+    let bar_pos = egui::pos2(240.0, 14.0);
+    let (rclick_out, _) = click_btn(&mut app, bar_pos, egui::PointerButton::Secondary);
+    assert!(app.is_system_menu_open(&ctx));
+    let max_item_pos = rclick_out
+        .shapes
+        .iter()
+        .find_map(|s| find_shape_text_center(&s.shape, "Maximize"))
+        .expect("Maximize item should be visible");
+    let (_, max_cmds) = click_btn(&mut app, max_item_pos, egui::PointerButton::Primary);
+    assert!(max_cmds.contains(&egui::ViewportCommand::Maximized(true)));
+    assert!(app.is_maximized);
+    assert!(!app.is_system_menu_open(&ctx));
+
+    let (restore_menu_out, _) = click_btn(&mut app, bar_pos, egui::PointerButton::Secondary);
+    let restore_item_pos = restore_menu_out
+        .shapes
+        .iter()
+        .find_map(|s| find_shape_text_center(&s.shape, "Restore"))
+        .expect("Restore item should be visible");
+    let (_, restore_cmds) = click_btn(&mut app, restore_item_pos, egui::PointerButton::Primary);
+    assert!(restore_cmds.contains(&egui::ViewportCommand::Maximized(false)));
+    assert!(!app.is_maximized);
+
+    // 3. Fullscreen toggles via the system menu, Alt+Space works while fullscreen, and F11 exits.
+    let (fs_menu_out, _) = click_btn(&mut app, icon_pos, egui::PointerButton::Primary);
+    let fs_item_pos = fs_menu_out
+        .shapes
+        .iter()
+        .find_map(|s| find_shape_text_center(&s.shape, "Fullscreen"))
+        .expect("Fullscreen item should be visible");
+    let (_, fs_cmds) = click_btn(&mut app, fs_item_pos, egui::PointerButton::Primary);
+    assert!(fs_cmds.contains(&egui::ViewportCommand::Fullscreen(true)));
+    assert!(app.is_fullscreen);
+
+    let fs_alt_space_out = run_events(&mut app, vec![key_press_event(Key::Space, Modifiers::ALT)]);
+    assert!(app.is_system_menu_open(&ctx));
+    assert!(fs_alt_space_out
+        .shapes
+        .iter()
+        .any(|s| find_shape_text_center(&s.shape, "Exit fullscreen").is_some()));
+    let _ = run_events(&mut app, vec![key_press_event(Key::Escape, Modifiers::NONE)]);
+    assert!(!app.is_system_menu_open(&ctx));
+
+    let f11_out = run_events(&mut app, vec![key_press_event(Key::F11, Modifiers::NONE)]);
+    assert!(root_viewport_cmds(&f11_out).contains(&egui::ViewportCommand::Fullscreen(false)));
+    assert!(!app.is_fullscreen);
+
+    // 4. Keyboard navigation inside the Alt+Space menu activates Minimize (first enabled item
+    // when unmaximized) via Enter, and ArrowDown + Enter activates Maximize.
+    let _ = run_events(&mut app, vec![key_press_event(Key::Space, Modifiers::ALT)]);
+    assert!(app.is_system_menu_open(&ctx));
+    let min_kb_out = run_events(&mut app, vec![key_press_event(Key::Enter, Modifiers::NONE)]);
+    assert!(root_viewport_cmds(&min_kb_out).contains(&egui::ViewportCommand::Minimized(true)));
+    assert!(!app.is_system_menu_open(&ctx));
+
+    let _ = run_events(&mut app, vec![key_press_event(Key::Space, Modifiers::ALT)]);
+    let _ = run_events(
+        &mut app,
+        vec![key_press_event(Key::ArrowDown, Modifiers::NONE)],
+    );
+    let max_kb_out = run_events(&mut app, vec![key_press_event(Key::Enter, Modifiers::NONE)]);
+    assert!(root_viewport_cmds(&max_kb_out).contains(&egui::ViewportCommand::Maximized(true)));
+    assert!(app.is_maximized);
+    app.restore_window(&ctx);
+    let _ = run_events(&mut app, vec![]);
+
+    // 5. Settings item opens Settings; Alt+Space + Escape over Settings dismisses only the menu.
+    let (settings_menu_out, _) = click_btn(&mut app, icon_pos, egui::PointerButton::Primary);
+    let settings_item_pos = settings_menu_out
+        .shapes
+        .iter()
+        .find_map(|s| find_shape_text_center(&s.shape, "Settings"))
+        .expect("Settings item should be visible");
+    let _ = click_btn(&mut app, settings_item_pos, egui::PointerButton::Primary);
+    assert!(app.settings_dialog.open);
+
+    let _ = run_events(&mut app, vec![key_press_event(Key::Space, Modifiers::ALT)]);
+    assert!(app.is_system_menu_open(&ctx));
+    let _ = run_events(&mut app, vec![key_press_event(Key::Escape, Modifiers::NONE)]);
+    assert!(!app.is_system_menu_open(&ctx));
+    assert!(
+        app.settings_dialog.open,
+        "Escape while system menu is open must not close Settings underneath"
+    );
+    app.settings_dialog.close();
+
+    // 6. Close item sends ViewportCommand::Close.
+    let (close_menu_out, _) = click_btn(&mut app, icon_pos, egui::PointerButton::Primary);
+    let close_item_pos = close_menu_out
+        .shapes
+        .iter()
+        .find_map(|s| find_shape_text_center(&s.shape, "Close"))
+        .expect("Close item should be visible");
+    let (_, close_cmds) = click_btn(&mut app, close_item_pos, egui::PointerButton::Primary);
+    assert!(close_cmds.contains(&egui::ViewportCommand::Close));
+
+    // 7. Alt+Space does not open an in-app system menu when custom_titlebar is disabled.
+    let ctx_native = egui::Context::default();
+    let mut native_app = ContraApp::new(
+        &ctx_native,
+        LaunchTarget::Empty,
+        test_loaded_settings(),
+        1.0,
+    );
+    let _ = ctx_native.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![key_press_event(Key::Space, Modifiers::ALT)],
+            focused: true,
+            ..Default::default()
+        },
+        |ctx| native_app.update_ui(ctx),
+    );
+    assert!(!native_app.is_system_menu_open(&ctx_native));
+}
+
+#[test]
+fn detached_custom_titlebar_system_menu_opens_settings_and_reattaches() {
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 2, true);
+    h.app.detach_tab(&h.ctx, 1);
+    h.frame(vec![]);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+
+    let icon_pos = egui::pos2(
+        TITLEBAR_RESIZE_INSET + TITLEBAR_ICON_BUTTON_WIDTH * 0.5,
+        14.0,
+    );
+    let send_child_click = |h: &mut ImmediateViewportHarness, pos: egui::Pos2| {
+        h.queue_child_events(vp_id, vec![egui::Event::PointerMoved(pos)]);
+        h.frame(vec![]);
+        h.queue_child_events(
+            vp_id,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        h.frame(vec![]);
+        h.queue_child_events(
+            vp_id,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        h.frame(vec![]);
+    };
+
+    // Open detached system menu via icon click and trigger Settings on main window.
+    send_child_click(&mut h, icon_pos);
+    let settings_pos = h
+        .state
+        .borrow()
+        .outputs
+        .get(&vp_id)
+        .and_then(|out| {
+            out.shapes
+                .iter()
+                .find_map(|s| find_shape_text_center(&s.shape, "Settings"))
+        })
+        .expect("detached system menu should show Settings");
+    send_child_click(&mut h, settings_pos);
+    assert!(
+        h.app.settings_dialog.open,
+        "detached system menu Settings item must open Settings on main window"
+    );
+    h.app.settings_dialog.close();
+    h.frame(vec![]);
+
+    // Reopen detached system menu via Alt+Space and reattach via "Move back to main window".
+    h.queue_child_events(vp_id, vec![key_press_event(Key::Space, Modifiers::ALT)]);
+    h.frame(vec![]);
+    let reattach_pos = h
+        .state
+        .borrow()
+        .outputs
+        .get(&vp_id)
+        .and_then(|out| {
+            out.shapes
+                .iter()
+                .find_map(|s| find_shape_text_center(&s.shape, "Move back to main window"))
+        })
+        .expect("detached system menu should show 'Move back to main window'");
+    send_child_click(&mut h, reattach_pos);
+    assert!(
+        h.app.detached.is_empty(),
+        "detached system menu Close item must reattach tab to main window"
+    );
+    assert_eq!(h.app.tabs.len(), 2);
 }
 
 

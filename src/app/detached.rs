@@ -19,7 +19,8 @@ use crate::settings::MIN_WINDOW_SIZE;
 use crate::theme::Palette;
 
 use super::titlebar::{
-    handle_window_resize_borders, show_custom_title_bar, CustomTitlebarConfig, TitlebarAction,
+    handle_system_menu_shortcut, handle_window_resize_borders, is_system_menu_open,
+    show_custom_title_bar, CustomTitlebarConfig, TitlebarAction, TitlebarControlRects,
     WindowDisplayState,
 };
 use super::{
@@ -125,6 +126,7 @@ struct DetachedWindowActions {
     disposition: Option<DetachedDisposition>,
     tab_actions: TabFrameActions,
     new_tab: bool,
+    open_settings: bool,
     toggle_settings: bool,
     open_shortcuts: bool,
     request_quit: bool,
@@ -137,6 +139,7 @@ pub(super) struct DetachedFrameSummary {
     pub(super) tab_actions: Vec<TabFrameActions>,
     pub(super) file_filters_changed_by: Option<u64>,
     pub(super) new_tab_count: usize,
+    pub(super) open_settings: bool,
     pub(super) toggle_settings: bool,
     pub(super) open_shortcuts: bool,
     pub(super) request_quit: bool,
@@ -324,6 +327,7 @@ impl ContraApp {
             if actions.new_tab {
                 summary.new_tab_count += 1;
             }
+            summary.open_settings |= actions.open_settings;
             summary.toggle_settings |= actions.toggle_settings;
             summary.open_shortcuts |= actions.open_shortcuts;
             summary.request_quit |= actions.request_quit;
@@ -370,6 +374,7 @@ impl ContraApp {
         }
         if summary.state_changed
             || summary.new_tab_count > 0
+            || summary.open_settings
             || summary.toggle_settings
             || summary.open_shortcuts
             || summary.request_quit
@@ -416,11 +421,15 @@ impl ContraApp {
     fn handle_detached_shortcuts(
         &mut self,
         ctx: &egui::Context,
+        scope_id: egui::Id,
         detached: &mut DetachedTab,
         actions: &mut DetachedWindowActions,
-    ) {
+    ) -> bool {
+        if self.custom_titlebar && handle_system_menu_shortcut(ctx, scope_id) {
+            return true;
+        }
         let Some(shortcut) = consume_detached_shortcut(ctx) else {
-            return;
+            return false;
         };
         match shortcut {
             DetachedShortcut::Quit => actions.request_quit = true,
@@ -431,11 +440,18 @@ impl ContraApp {
                     actions.disposition = Some(DetachedDisposition::Close);
                 }
             }
-            DetachedShortcut::ToggleFullscreen => detached.display.toggle_fullscreen(ctx),
-            DetachedShortcut::ToggleMaximize => detached.display.toggle_maximize(ctx),
+            DetachedShortcut::ToggleFullscreen => {
+                crate::context_menu::close_any(ctx);
+                detached.display.toggle_fullscreen(ctx);
+            }
+            DetachedShortcut::ToggleMaximize => {
+                crate::context_menu::close_any(ctx);
+                detached.display.toggle_maximize(ctx);
+            }
             DetachedShortcut::ToggleSettings => actions.toggle_settings = true,
             DetachedShortcut::OpenShortcuts => actions.open_shortcuts = true,
         }
+        false
     }
 
     fn show_detached_custom_titlebar(
@@ -443,8 +459,10 @@ impl ContraApp {
         ctx: &egui::Context,
         scope_id: egui::Id,
         detached: &mut DetachedTab,
+        open_system_menu: bool,
+        allow_settings: bool,
         actions: &mut DetachedWindowActions,
-    ) -> Option<egui::Rect> {
+    ) -> TitlebarControlRects {
         let outcome = show_custom_title_bar(
             ctx,
             CustomTitlebarConfig {
@@ -453,18 +471,28 @@ impl ContraApp {
                 is_fullscreen: detached.display.is_fullscreen(ctx),
                 is_maximized: detached.display.is_maximized(ctx),
                 hide_text: false,
+                open_system_menu,
+                allow_settings,
                 close_tooltip: "Move back to main window",
+                close_menu_label: "Move back to main window",
+                close_menu_shortcut: None,
             },
         );
         if !self.allow_close {
             match outcome.action {
-                Some(TitlebarAction::Close) if !self.pending_quit => {
-                    actions.disposition = Some(DetachedDisposition::Reattach);
-                }
+                Some(TitlebarAction::Restore) => detached.display.restore(ctx),
                 Some(TitlebarAction::Minimize) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
+                Some(TitlebarAction::Maximize) => detached.display.maximize(ctx),
                 Some(TitlebarAction::ToggleMaximize) => detached.display.toggle_maximize(ctx),
+                Some(TitlebarAction::ToggleFullscreen) => detached.display.toggle_fullscreen(ctx),
+                Some(TitlebarAction::OpenSettings) if allow_settings => {
+                    actions.open_settings = true;
+                }
+                Some(TitlebarAction::Close) if !self.pending_quit => {
+                    actions.disposition = Some(DetachedDisposition::Reattach);
+                }
                 Some(TitlebarAction::StartDrag) => {
                     notify_detached_compositor_drag(ctx, detached.viewport_id);
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -472,7 +500,7 @@ impl ContraApp {
                 _ => {}
             }
         }
-        outcome.controls_rect
+        outcome.controls_rects
     }
 
     fn render_detached_modals(
@@ -518,22 +546,31 @@ impl ContraApp {
             actions.disposition = Some(DetachedDisposition::Reattach);
         }
 
+        let scope_id = egui::Id::new(("detached_titlebar", detached.entry.id));
         let ime_active_before = detached.entry.kind.has_active_ime_preedit()
             || crate::editor_pane::ctx_has_ime_activity(ctx);
         let modal_open_before = detached.has_modal_open(self.pending_quit);
-        if actions.disposition.is_none()
+        let open_system_menu = if actions.disposition.is_none()
             && !modal_open_before
             && !self.allow_close
             && !ime_active_before
         {
-            self.handle_detached_shortcuts(ctx, detached, &mut actions);
-        }
-
-        let scope_id = egui::Id::new(("detached_titlebar", detached.entry.id));
-        let titlebar_controls_rect = if self.custom_titlebar {
-            self.show_detached_custom_titlebar(ctx, scope_id, detached, &mut actions)
+            self.handle_detached_shortcuts(ctx, scope_id, detached, &mut actions)
         } else {
-            None
+            false
+        };
+
+        let titlebar_controls_rects = if self.custom_titlebar {
+            self.show_detached_custom_titlebar(
+                ctx,
+                scope_id,
+                detached,
+                open_system_menu,
+                !modal_open_before && !self.has_modal_open(),
+                &mut actions,
+            )
+        } else {
+            TitlebarControlRects::default()
         };
 
         let modal_open = detached.has_modal_open(self.pending_quit);
@@ -547,7 +584,8 @@ impl ContraApp {
             });
         });
 
-        let tab_shortcuts_enabled = !modal_open && !self.allow_close;
+        let tab_shortcuts_enabled =
+            !modal_open && !self.allow_close && !(self.custom_titlebar && is_system_menu_open(ctx, scope_id));
         let filters_before = snapshot_file_filters(&self.settings.file_filters);
 
         CentralPanel::default().show(ctx, |ui| {
@@ -588,17 +626,17 @@ impl ContraApp {
             self.handle_zoom_shortcuts(ctx);
         }
 
-        if self.custom_titlebar {
-            if handle_window_resize_borders(
+        if self.custom_titlebar
+            && handle_window_resize_borders(
                 ctx,
                 scope_id,
                 detached.display.is_maximized(ctx),
                 detached.display.is_fullscreen(ctx),
                 self.allow_close,
-                titlebar_controls_rect,
-            ) {
-                notify_detached_compositor_drag(ctx, detached.viewport_id);
-            }
+                titlebar_controls_rects,
+            )
+        {
+            notify_detached_compositor_drag(ctx, detached.viewport_id);
         }
 
         if let Some(request) = take_pending_detached_alt_drag(ctx, detached.viewport_id) {
