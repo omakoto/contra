@@ -1089,8 +1089,8 @@ impl GitLogTab {
                 self.refresh(ui.ctx());
             }
             let mut inject_resp = ui
-                .add_enabled(edit_state.can_inject, egui::Button::new("Inject (Ctrl+K)"))
-                .on_hover_text("Fix up selected commit with local dirty files (Ctrl+K)");
+                .add_enabled(edit_state.can_inject, egui::Button::new("Inject (Ctrl+I)"))
+                .on_hover_text("Fix up selected commit with local dirty files (Ctrl+I)");
             if let Some(tip) = edit_state.inject_disabled_tip {
                 inject_resp = inject_resp.on_disabled_hover_text(tip);
             }
@@ -1102,8 +1102,8 @@ impl GitLogTab {
                 }
             }
             let mut amend_resp = ui
-                .add_enabled(edit_state.can_amend, egui::Button::new("Amend msg (Ctrl+G)"))
-                .on_hover_text("Edit selected commit message (Ctrl+G)");
+                .add_enabled(edit_state.can_amend, egui::Button::new("Amend msg (Ctrl+M)"))
+                .on_hover_text("Edit selected commit message (Ctrl+M)");
             if let Some(tip) = edit_state.amend_disabled_tip {
                 amend_resp = amend_resp.on_disabled_hover_text(tip);
             }
@@ -1273,13 +1273,13 @@ impl GitLogTab {
                         (Modifiers::NONE, Key::Enter, LogKey::Enter),
                         (Modifiers::NONE, Key::Space, LogKey::Space),
                         (Modifiers::NONE, Key::Escape, LogKey::Escape),
-                        (Modifiers::COMMAND, Key::K, LogKey::Inject),
-                        (Modifiers::COMMAND, Key::G, LogKey::AmendMessage),
+                        (Modifiers::COMMAND, Key::I, LogKey::Inject),
+                        (Modifiers::COMMAND, Key::M, LogKey::AmendMessage),
                         (Modifiers::NONE, Key::F10, LogKey::OpenContextMenu),
                     ];
                     const GLOBAL_LOG_BINDINGS: &[(Modifiers, Key, LogKey)] = &[
-                        (Modifiers::COMMAND, Key::K, LogKey::Inject),
-                        (Modifiers::COMMAND, Key::G, LogKey::AmendMessage),
+                        (Modifiers::COMMAND, Key::I, LogKey::Inject),
+                        (Modifiers::COMMAND, Key::M, LogKey::AmendMessage),
                     ];
                     let active_bindings = if focus_on_list {
                         LIST_FOCUSED_BINDINGS

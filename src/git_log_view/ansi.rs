@@ -396,7 +396,7 @@ pub(super) fn paint_log_row(
             menu.separator();
             if menu.add_button(
                 edit_state.can_inject,
-                egui::Button::new("Inject Local Changes... (Ctrl+K)"),
+                egui::Button::new("Inject Local Changes... (Ctrl+I)"),
                 None,
                 edit_state.inject_disabled_tip,
             ) {
@@ -404,7 +404,7 @@ pub(super) fn paint_log_row(
             }
             if menu.add_button(
                 edit_state.can_amend,
-                egui::Button::new("Amend Commit Message... (Ctrl+G)"),
+                egui::Button::new("Amend Commit Message... (Ctrl+M)"),
                 None,
                 edit_state.amend_disabled_tip,
             ) {

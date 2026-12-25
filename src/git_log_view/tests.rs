@@ -1292,9 +1292,9 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
     // Select the pushed commit (row 1): clicking disabled toolbar buttons does nothing.
     tab.set_selected_row(Some(1));
     let out = pump(&mut tab, &mut preview_h, egui::RawInput::default());
-    let inject_pos = find_text(&out.shapes, &|t| t == "Inject (Ctrl+K)")
+    let inject_pos = find_text(&out.shapes, &|t| t == "Inject (Ctrl+I)")
         .expect("Inject toolbar button should be rendered");
-    let amend_pos = find_text(&out.shapes, &|t| t == "Amend msg (Ctrl+G)")
+    let amend_pos = find_text(&out.shapes, &|t| t == "Amend msg (Ctrl+M)")
         .expect("Amend msg toolbar button should be rendered");
 
     for pos in [inject_pos, amend_pos] {
@@ -1325,12 +1325,12 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
     let ctx_menu_out = pump(&mut tab, &mut preview_h, egui::RawInput::default());
     let menu_amend_pos = find_text(
         &ctx_menu_out.shapes,
-        &|t| t == "Amend Commit Message... (Ctrl+G)",
+        &|t| t == "Amend Commit Message... (Ctrl+M)",
     )
     .expect("context menu Amend item should be rendered");
     let menu_inject_pos = find_text(
         &ctx_menu_out.shapes,
-        &|t| t == "Inject Local Changes... (Ctrl+K)",
+        &|t| t == "Inject Local Changes... (Ctrl+I)",
     )
     .expect("context menu Inject item should be rendered");
     for pos in [menu_inject_pos, menu_amend_pos] {
@@ -1360,7 +1360,7 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
     let _ = pump(&mut tab, &mut preview_h, esc);
     tab.set_selected_row(Some(0));
     let out_local = pump(&mut tab, &mut preview_h, egui::RawInput::default());
-    let amend_pos_local = find_text(&out_local.shapes, &|t| t == "Amend msg (Ctrl+G)")
+    let amend_pos_local = find_text(&out_local.shapes, &|t| t == "Amend msg (Ctrl+M)")
         .expect("Amend msg toolbar button should be rendered");
     click(
         &mut tab,
@@ -1373,6 +1373,41 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
         "enabled Amend msg button should open amend modal on local commit"
     );
 
+    // Keyboard shortcuts: Ctrl+M opens Amend modal and Ctrl+I starts Inject prep;
+    // unbound Ctrl+G / Ctrl+K do not trigger either action.
+    tab.amend_modal = None;
+    let cmd_key = |key: Key| egui::RawInput {
+        events: vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }],
+        ..Default::default()
+    };
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::G));
+    assert!(tab.amend_modal.is_none());
+    assert!(tab.status_message.is_none());
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::K));
+    assert!(tab.inject_prep_rx.is_none());
+    assert!(tab.inject_modal.is_none());
+    assert!(tab.status_message.is_none());
+
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::M));
+    assert!(
+        tab.amend_modal.is_some(),
+        "Ctrl+M should open amend modal on local commit"
+    );
+    tab.amend_modal = None;
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::I));
+    assert!(
+        tab.inject_prep_rx.is_some() || tab.inject_modal.is_some(),
+        "Ctrl+I should trigger inject preparation on local commit"
+    );
+    tab.inject_prep_rx = None;
+    tab.inject_modal = None;
+
     // `refresh()` resets editability to `Loading`, and stream `Done` without `Editability`
     // fails closed to `Unknown`.
     tab.amend_modal = None;
@@ -1384,7 +1419,7 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
     tab.poll_background(&ctx);
     assert_eq!(tab.commit_editability, CommitEditability::Unknown);
 
-    // `start_amend_for_row` (Ctrl+G) rejects a merge-blocked commit before opening the modal.
+    // `start_amend_for_row` (Ctrl+M) rejects a merge-blocked commit before opening the modal.
     run_git(work_dir.path(), &["checkout", "-q", "-b", "side", &pushed_hash]);
     std::fs::write(work_dir.path().join("side.txt"), "s\n").unwrap();
     run_git(work_dir.path(), &["add", "side.txt"]);

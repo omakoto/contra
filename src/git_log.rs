@@ -1555,7 +1555,7 @@ pub struct PreparedInjectData {
 }
 
 /// Validates repository/remote guards and enumerates dirty files on a background
-/// thread so pressing `Ctrl+K` never blocks the GUI thread on `git status -uall`.
+/// thread so pressing `Ctrl+I` never blocks the GUI thread on `git status -uall`.
 pub fn spawn_prepare_inject(
     notifier: crate::RepaintNotifier,
     repo_root: PathBuf,

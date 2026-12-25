@@ -399,7 +399,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Toggle base commit for inclusive range diff",
             },
             ShortcutEntry {
-                keys: "Ctrl+K",
+                keys: "Ctrl+I",
                 action: "Inject selected dirty files into commit",
             },
             ShortcutEntry {
@@ -407,7 +407,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Toggle selected file in Inject dialog",
             },
             ShortcutEntry {
-                keys: "Ctrl+G",
+                keys: "Ctrl+M",
                 action: "Amend selected commit message",
             },
             ShortcutEntry {
