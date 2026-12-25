@@ -880,22 +880,11 @@ fn should_force_software_gl(overrides: GlEnvOverrides, has_gpu: impl FnOnce() ->
 
 /// Resolves the Linux display backend.
 /// - `CONTRA_BACKEND=wayland|x11` always takes precedence.
-/// - On WSL with `DISPLAY`, defaults to X11 because WSLg's Weston Wayland
-///   compositor can drop `winit`/EGL connections at startup (`EPIPE`).
+/// - Otherwise defers to `winit`'s automatic selection (Wayland when available,
+///   falling back to X11).
 #[cfg(any(test, target_os = "linux"))]
-fn resolve_linux_backend(
-    override_backend: Option<LinuxBackend>,
-    is_wsl: bool,
-    has_display: bool,
-) -> LinuxBackend {
-    if let Some(backend) = override_backend {
-        return backend;
-    }
-    if has_display && is_wsl {
-        LinuxBackend::X11
-    } else {
-        LinuxBackend::Auto
-    }
+fn resolve_linux_backend(override_backend: Option<LinuxBackend>) -> LinuxBackend {
+    override_backend.unwrap_or(LinuxBackend::Auto)
 }
 
 #[cfg(target_os = "linux")]
@@ -952,9 +941,9 @@ fn parse_linux_backend_env(warn_invalid: bool) -> Option<LinuxBackend> {
 }
 
 #[cfg(target_os = "linux")]
-fn select_linux_backend(is_wsl: bool, warn_invalid: bool) -> LinuxBackend {
+fn select_linux_backend(warn_invalid: bool) -> LinuxBackend {
     let override_backend = parse_linux_backend_env(warn_invalid);
-    resolve_linux_backend(override_backend, is_wsl, has_non_empty_env("DISPLAY"))
+    resolve_linux_backend(override_backend)
 }
 
 #[cfg(target_os = "linux")]
@@ -1133,7 +1122,7 @@ fn main() -> ExitCode {
             FORCED_SOFTWARE_GL.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let is_wsl = is_running_in_wsl();
-        let backend = select_linux_backend(is_wsl, !is_detached_child);
+        let backend = select_linux_backend(!is_detached_child);
         let use_custom_titlebar =
             should_use_custom_titlebar(is_wsl, backend, has_non_empty_env("WAYLAND_DISPLAY"));
         (
@@ -1489,7 +1478,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_backend_defaults_to_x11_on_wsl_and_honors_override() {
+    fn linux_backend_defaults_to_auto_and_honors_override() {
         assert!(is_wsl_kernel_release("6.18.58.1-microsoft-standard-WSL2"));
         assert!(is_wsl_kernel_release("4.4.0-19041-Microsoft"));
         assert!(is_wsl_kernel_release("6.1.21.2-wsl2"));
@@ -1514,24 +1503,17 @@ mod tests {
         );
         assert_eq!(parse_linux_backend_override("unknown"), Err(()));
 
-        // WSL prefers X11 whenever DISPLAY is available, otherwise leaves auto selection.
-        assert_eq!(resolve_linux_backend(None, true, true), LinuxBackend::X11);
-        assert_eq!(resolve_linux_backend(None, true, false), LinuxBackend::Auto);
+        // Unset override defers to winit's automatic backend selection (Wayland when
+        // available, falling back to X11), including on WSL.
+        assert_eq!(resolve_linux_backend(None), LinuxBackend::Auto);
 
-        // Non-WSL Linux leaves backend selection to winit defaults.
-        assert_eq!(resolve_linux_backend(None, false, true), LinuxBackend::Auto);
-
-        // Explicit overrides take precedence regardless of DISPLAY or WSL.
+        // Explicit overrides take precedence.
         assert_eq!(
-            resolve_linux_backend(Some(LinuxBackend::Wayland), true, true),
+            resolve_linux_backend(Some(LinuxBackend::Wayland)),
             LinuxBackend::Wayland
         );
         assert_eq!(
-            resolve_linux_backend(Some(LinuxBackend::Wayland), false, false),
-            LinuxBackend::Wayland
-        );
-        assert_eq!(
-            resolve_linux_backend(Some(LinuxBackend::X11), false, false),
+            resolve_linux_backend(Some(LinuxBackend::X11)),
             LinuxBackend::X11
         );
 
