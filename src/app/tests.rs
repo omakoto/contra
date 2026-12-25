@@ -6872,7 +6872,7 @@ fn text_gamma_updates_visuals_and_font_generation_per_theme_polarity() {
     let gamma_dark = base_dark.clone().with_text_color_gamma(1.4);
     assert_eq!(
         dark_vis.text_alpha_from_coverage,
-        AlphaFromCoverage::DARK_MODE_DEFAULT
+        AlphaFromCoverage::Gamma(0.5)
     );
     assert_eq!(
         dark_vis.widgets.noninteractive.fg_stroke.color,

@@ -28,7 +28,7 @@ use crate::syntax::{
     FiletypeEntry, FiletypeMappingRule, PLAIN_TEXT_SYNTAX_NAME,
 };
 use crate::theme::{
-    default_font_coverage_gamma, ChunkVisual, DiffColorStrength, Palette, ThemeId,
+    ChunkVisual, DiffColorStrength, Palette, ThemeId, DEFAULT_FONT_COVERAGE_GAMMA,
     DEFAULT_TEXT_COLOR_GAMMA, MAX_FONT_COVERAGE_GAMMA, MAX_TEXT_COLOR_GAMMA,
     MIN_FONT_COVERAGE_GAMMA, MIN_TEXT_COLOR_GAMMA,
 };
@@ -3624,7 +3624,7 @@ fn show_text_gamma_controls(
             label_w,
             text_gamma.font_coverage_gamma_mut(dark),
             MIN_FONT_COVERAGE_GAMMA..=MAX_FONT_COVERAGE_GAMMA,
-            default_font_coverage_gamma(dark),
+            DEFAULT_FONT_COVERAGE_GAMMA,
             focus_tracker,
         ));
     });
@@ -5909,7 +5909,7 @@ mod tests {
         assert_eq!(settings.text_gamma.dark_color, DEFAULT_TEXT_COLOR_GAMMA);
         assert_eq!(
             settings.text_gamma.dark_font_coverage,
-            default_font_coverage_gamma(true)
+            DEFAULT_FONT_COVERAGE_GAMMA
         );
 
         // Switching to a Dark theme targets Dark polarity without disturbing Light values.

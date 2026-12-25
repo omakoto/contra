@@ -2313,8 +2313,8 @@ impl ContraApp {
         let color_gamma_after = self.settings.text_gamma.color_gamma(dark_after);
         let font_gamma_before = text_gamma_before.font_coverage_gamma(dark_before);
         let font_gamma_after = self.settings.text_gamma.font_coverage_gamma(dark_after);
-        let font_alpha_before = font_alpha_from_coverage(dark_before, font_gamma_before);
-        let font_alpha_after = font_alpha_from_coverage(dark_after, font_gamma_after);
+        let font_alpha_before = font_alpha_from_coverage(font_gamma_before);
+        let font_alpha_after = font_alpha_from_coverage(font_gamma_after);
         if self.settings.theme != prefs_before.theme
             || color_gamma_after.to_bits() != color_gamma_before.to_bits()
             || font_alpha_after != font_alpha_before

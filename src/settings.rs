@@ -20,7 +20,7 @@ use crate::syntax::FiletypeMappingRule;
 use crate::text_buf::write_file_atomic;
 use crate::theme::{
     sanitize_font_coverage_gamma, sanitize_text_color_gamma, DiffColorStrength, ThemeId,
-    DEFAULT_DARK_FONT_COVERAGE_GAMMA, DEFAULT_LIGHT_FONT_COVERAGE_GAMMA, DEFAULT_TEXT_COLOR_GAMMA,
+    DEFAULT_FONT_COVERAGE_GAMMA, DEFAULT_TEXT_COLOR_GAMMA,
 };
 
 pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1360.0, 860.0];
@@ -158,8 +158,8 @@ pub struct LoadedSettings {
 
 /// Per-polarity text rendering gamma settings. Light and dark themes store
 /// independent values because darkening RGB raises contrast on light surfaces
-/// while lowering it on dark surfaces, and egui's default glyph coverage curve
-/// differs between light (`Linear`, 1.0) and dark (`TwoCoverageMinusCoverageSq`, ~0.5).
+/// while lowering it on dark surfaces, and users may tune glyph coverage
+/// independently for light vs. dark backgrounds.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TextGammaSettings {
@@ -174,8 +174,8 @@ impl Default for TextGammaSettings {
         Self {
             light_color: DEFAULT_TEXT_COLOR_GAMMA,
             dark_color: DEFAULT_TEXT_COLOR_GAMMA,
-            light_font_coverage: DEFAULT_LIGHT_FONT_COVERAGE_GAMMA,
-            dark_font_coverage: DEFAULT_DARK_FONT_COVERAGE_GAMMA,
+            light_font_coverage: DEFAULT_FONT_COVERAGE_GAMMA,
+            dark_font_coverage: DEFAULT_FONT_COVERAGE_GAMMA,
         }
     }
 }
@@ -226,8 +226,8 @@ impl TextGammaSettings {
         Self {
             light_color: sanitize_text_color_gamma(self.light_color),
             dark_color: sanitize_text_color_gamma(self.dark_color),
-            light_font_coverage: sanitize_font_coverage_gamma(false, self.light_font_coverage),
-            dark_font_coverage: sanitize_font_coverage_gamma(true, self.dark_font_coverage),
+            light_font_coverage: sanitize_font_coverage_gamma(self.light_font_coverage),
+            dark_font_coverage: sanitize_font_coverage_gamma(self.dark_font_coverage),
         }
     }
 
@@ -954,11 +954,11 @@ mod tests {
         assert_eq!(loaded.text_gamma.dark_color, DEFAULT_TEXT_COLOR_GAMMA);
         assert_eq!(
             loaded.text_gamma.light_font_coverage,
-            DEFAULT_LIGHT_FONT_COVERAGE_GAMMA
+            DEFAULT_FONT_COVERAGE_GAMMA
         );
         assert_eq!(
             loaded.text_gamma.dark_font_coverage,
-            DEFAULT_DARK_FONT_COVERAGE_GAMMA
+            DEFAULT_FONT_COVERAGE_GAMMA
         );
     }
 
@@ -1092,8 +1092,8 @@ mod tests {
         .sanitized();
         assert_eq!(bad.light_color, crate::theme::MIN_TEXT_COLOR_GAMMA);
         assert_eq!(bad.dark_color, crate::theme::MAX_TEXT_COLOR_GAMMA);
-        assert_eq!(bad.light_font_coverage, DEFAULT_LIGHT_FONT_COVERAGE_GAMMA);
-        assert_eq!(bad.dark_font_coverage, DEFAULT_DARK_FONT_COVERAGE_GAMMA);
+        assert_eq!(bad.light_font_coverage, DEFAULT_FONT_COVERAGE_GAMMA);
+        assert_eq!(bad.dark_font_coverage, DEFAULT_FONT_COVERAGE_GAMMA);
 
         let too_high = TextGammaSettings {
             light_color: 2.0,

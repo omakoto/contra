@@ -6,18 +6,9 @@ pub const DEFAULT_TEXT_COLOR_GAMMA: f32 = 1.0;
 pub const MIN_TEXT_COLOR_GAMMA: f32 = 0.4;
 pub const MAX_TEXT_COLOR_GAMMA: f32 = 1.5;
 
-pub const DEFAULT_LIGHT_FONT_COVERAGE_GAMMA: f32 = 1.0;
-pub const DEFAULT_DARK_FONT_COVERAGE_GAMMA: f32 = 0.5;
+pub const DEFAULT_FONT_COVERAGE_GAMMA: f32 = 0.5;
 pub const MIN_FONT_COVERAGE_GAMMA: f32 = 0.25;
 pub const MAX_FONT_COVERAGE_GAMMA: f32 = 1.5;
-
-pub const fn default_font_coverage_gamma(dark: bool) -> f32 {
-    if dark {
-        DEFAULT_DARK_FONT_COVERAGE_GAMMA
-    } else {
-        DEFAULT_LIGHT_FONT_COVERAGE_GAMMA
-    }
-}
 
 pub fn sanitize_text_color_gamma(value: f32) -> f32 {
     if value.is_finite() && value > 0.0 {
@@ -27,11 +18,11 @@ pub fn sanitize_text_color_gamma(value: f32) -> f32 {
     }
 }
 
-pub fn sanitize_font_coverage_gamma(dark: bool, value: f32) -> f32 {
+pub fn sanitize_font_coverage_gamma(value: f32) -> f32 {
     if value.is_finite() && value > 0.0 {
         value.clamp(MIN_FONT_COVERAGE_GAMMA, MAX_FONT_COVERAGE_GAMMA)
     } else {
-        default_font_coverage_gamma(dark)
+        DEFAULT_FONT_COVERAGE_GAMMA
     }
 }
 
@@ -66,19 +57,11 @@ pub fn apply_text_gamma(color: Color32, gamma: f32) -> Color32 {
     )
 }
 
-/// Maps a theme polarity and font coverage gamma slider value to egui's glyph
-/// rasterization curve, preserving egui's exact built-in defaults at the default
-/// slider positions (`Linear` for light themes, `TwoCoverageMinusCoverageSq` for dark).
-pub fn font_alpha_from_coverage(dark: bool, gamma: f32) -> AlphaFromCoverage {
-    let sanitized = sanitize_font_coverage_gamma(dark, gamma);
-    let default_gamma = default_font_coverage_gamma(dark);
-    if (sanitized - default_gamma).abs() <= 1e-4 {
-        if dark {
-            AlphaFromCoverage::DARK_MODE_DEFAULT
-        } else {
-            AlphaFromCoverage::LIGHT_MODE_DEFAULT
-        }
-    } else if (sanitized - 1.0).abs() <= 1e-4 {
+/// Maps a font coverage gamma slider value to egui's glyph rasterization curve,
+/// using `Linear` at `1.0` and `Gamma(gamma)` otherwise.
+pub fn font_alpha_from_coverage(gamma: f32) -> AlphaFromCoverage {
+    let sanitized = sanitize_font_coverage_gamma(gamma);
+    if (sanitized - 1.0).abs() <= 1e-4 {
         AlphaFromCoverage::Linear
     } else {
         AlphaFromCoverage::Gamma(sanitized)
@@ -142,11 +125,7 @@ impl ThemeId {
 
     #[cfg(test)]
     pub fn apply_to_ctx(self, ctx: &egui::Context) {
-        self.apply_to_ctx_with_gamma(
-            ctx,
-            DEFAULT_TEXT_COLOR_GAMMA,
-            default_font_coverage_gamma(self.is_dark()),
-        );
+        self.apply_to_ctx_with_gamma(ctx, DEFAULT_TEXT_COLOR_GAMMA, DEFAULT_FONT_COVERAGE_GAMMA);
     }
 
     pub fn apply_to_ctx_with_gamma(
@@ -167,8 +146,7 @@ impl ThemeId {
         } else {
             Visuals::light()
         };
-        visuals.text_alpha_from_coverage =
-            font_alpha_from_coverage(self.is_dark(), font_coverage_gamma);
+        visuals.text_alpha_from_coverage = font_alpha_from_coverage(font_coverage_gamma);
         visuals.panel_fill = base_palette.gutter_bg;
         visuals.window_fill = base_palette.gutter_bg;
         visuals.extreme_bg_color = base_palette.editor_bg;
@@ -837,21 +815,14 @@ mod tests {
     #[test]
     fn font_alpha_and_apply_to_ctx_respect_gamma_and_preserve_backgrounds() {
         assert_eq!(
-            font_alpha_from_coverage(false, DEFAULT_LIGHT_FONT_COVERAGE_GAMMA),
-            AlphaFromCoverage::LIGHT_MODE_DEFAULT
+            font_alpha_from_coverage(DEFAULT_FONT_COVERAGE_GAMMA),
+            AlphaFromCoverage::Gamma(DEFAULT_FONT_COVERAGE_GAMMA)
         );
         assert_eq!(
-            font_alpha_from_coverage(true, DEFAULT_DARK_FONT_COVERAGE_GAMMA),
-            AlphaFromCoverage::DARK_MODE_DEFAULT
-        );
-        assert_eq!(
-            font_alpha_from_coverage(false, 0.65),
+            font_alpha_from_coverage(0.65),
             AlphaFromCoverage::Gamma(0.65)
         );
-        assert_eq!(
-            font_alpha_from_coverage(true, 1.0),
-            AlphaFromCoverage::Linear
-        );
+        assert_eq!(font_alpha_from_coverage(1.0), AlphaFromCoverage::Linear);
 
         let ctx = egui::Context::default();
         ThemeId::Light.apply_to_ctx(&ctx);
