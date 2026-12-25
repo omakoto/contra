@@ -2445,6 +2445,29 @@ fn show_about_update_actions(
     }
 }
 
+/// Renders a wrapped label with faux-bold emphasis so the text has visibly
+/// heavier strokes in egui even when an explicit foreground color is applied
+/// (egui's `RichText::strong()` only adjusts color when no explicit color is set).
+fn show_bold_wrapped_label(ui: &mut Ui, text: &str, color: egui::Color32) -> egui::Response {
+    let label = egui::Label::new(RichText::new(text).color(color))
+        .wrap()
+        .selectable(false);
+    let (galley_pos, galley, response) = label.layout_in_ui(ui);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text())
+    });
+    if ui.is_rect_visible(response.rect) {
+        let ppp = ui.ctx().pixels_per_point().max(0.1);
+        // Offset by an exact integer number of physical pixels so epaint's
+        // pixel-snapping produces a consistent horizontal thickening at every DPI/zoom.
+        let bold_dx = (0.6 * ppp).round().max(1.0) / ppp;
+        ui.painter().galley(galley_pos, galley.clone(), color);
+        ui.painter()
+            .galley(galley_pos + vec2(bold_dx, 0.0), galley, color);
+    }
+    response
+}
+
 fn show_about_install_status(
     ui: &mut Ui,
     install_state: &InAppUpdateState,
@@ -2483,10 +2506,7 @@ fn show_about_install_status(
                 } else {
                     "Installing update via cargo install..."
                 };
-                ui.add(
-                    egui::Label::new(RichText::new(status_text).color(palette.status_modified))
-                        .wrap(),
-                );
+                show_bold_wrapped_label(ui, status_text, palette.status_deleted);
                 let cancel_resp = ui
                     .scope_builder(
                         egui::UiBuilder::new().id_salt("about_update_cancel_btn"),
@@ -2591,6 +2611,7 @@ fn show_about_updates_section(
     if let Some(tracker) = focus_tracker.as_deref_mut() {
         tracker.track(&auto_cb);
     }
+    update_manager.maybe_start_about_auto_check(ui.ctx(), *check_for_updates);
     ui.add_space(4.0);
 
     let check_state = update_manager.check_state().clone();
@@ -5934,5 +5955,181 @@ mod tests {
             Some(slider_id),
             "Activating Reset via keyboard must hand focus back to the gamma slider"
         );
+    }
+
+    #[test]
+    fn about_install_running_label_is_red_and_bold() {
+        fn collect_matching_text_shapes(
+            shape: &egui::epaint::Shape,
+            needle: &str,
+            out: &mut Vec<(egui::Pos2, egui::Color32)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Vec(children) => {
+                    for child in children {
+                        collect_matching_text_shapes(child, needle, out);
+                    }
+                }
+                egui::epaint::Shape::Text(text) if text.galley.text() == needle => {
+                    let color = text
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(text.fallback_color, |s| s.format.color);
+                    out.push((text.pos, color));
+                }
+                _ => {}
+            }
+        }
+
+        for &theme in ThemeId::ALL {
+            for zoom in [0.75_f32, 1.0_f32] {
+                let ctx = egui::Context::default();
+                ctx.set_zoom_factor(zoom);
+                theme.apply_to_ctx(&ctx);
+                let palette = Palette::for_theme(theme);
+                let mut check_for_updates = false;
+                let mut update_manager = UpdateManager::default();
+                update_manager.set_install_state_for_test(InAppUpdateState::Running {
+                    output_lines: vec![],
+                    cancelling: false,
+                });
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        vec2(560.0, 1200.0),
+                    )),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = show_about_tab(
+                            ui,
+                            "/tmp/contra/settings.json",
+                            &mut check_for_updates,
+                            &mut update_manager,
+                            &palette,
+                        );
+                    });
+                });
+                let mut matches = Vec::new();
+                for clipped in &out.shapes {
+                    collect_matching_text_shapes(
+                        &clipped.shape,
+                        "Installing update via cargo install...",
+                        &mut matches,
+                    );
+                }
+                assert_eq!(
+                    matches.len(),
+                    2,
+                    "{theme:?} zoom={zoom}: running install label should paint two horizontally offset text passes for bold emphasis"
+                );
+                let ppp = ctx.pixels_per_point();
+                let px0 = (matches[0].0.x * ppp).round();
+                let px1 = (matches[1].0.x * ppp).round();
+                assert!(
+                    px1 >= px0 + 1.0 && (matches[1].0.y - matches[0].0.y).abs() < 1e-4,
+                    "{theme:?} zoom={zoom}: bold passes should be separated by at least 1 physical pixel on the same baseline: {matches:?} (ppp={ppp})"
+                );
+                assert_eq!(matches[0].1, palette.status_deleted);
+                assert_eq!(matches[1].1, palette.status_deleted);
+            }
+        }
+    }
+
+    #[test]
+    fn about_tab_triggers_auto_update_check_once_per_process_when_enabled() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use crate::self_update::{StartupUpdateCheck, UpdateCheckHandle, UpdateCheckOutcome};
+
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        let font_catalog = FontCatalogState::default();
+        let mut settings = Settings {
+            check_for_updates: true,
+            ..Settings::default()
+        };
+        let mut dialog = SettingsDialog::default();
+        dialog.open();
+
+        let mut update_manager = UpdateManager::from_startup(StartupUpdateCheck::Cached(
+            UpdateCheckOutcome::UpToDate {
+                current_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+                remote_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+            },
+        ));
+        let spawn_count = Rc::new(Cell::new(0usize));
+        let spawn_count_clone = Rc::clone(&spawn_count);
+        update_manager.set_check_spawner_for_test(move |_notifier, _timeout| {
+            spawn_count_clone.set(spawn_count_clone.get() + 1);
+            let (handle, tx) = UpdateCheckHandle::dummy_pending();
+            let _ = tx.send(Ok(UpdateCheckOutcome::UpToDate {
+                current_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+                remote_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+            }));
+            handle
+        });
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(900.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // Showing a non-About tab does not trigger the About auto-check.
+        let _ = ctx.run(input.clone(), |ctx| {
+            let _ = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
+        });
+        assert_eq!(spawn_count.get(), 0);
+
+        // Switching to About triggers one check, ignoring the cached startup check.
+        dialog.open_about();
+        let _ = ctx.run(input.clone(), |ctx| {
+            let _ = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
+        });
+        assert_eq!(spawn_count.get(), 1);
+        assert_eq!(update_manager.check_state(), &UpdateCheckState::Checking);
+
+        // Complete the check, close and reopen About: it must not trigger a second check.
+        update_manager.poll(&ctx);
+        assert!(matches!(
+            update_manager.check_state(),
+            UpdateCheckState::UpToDate { .. }
+        ));
+        dialog.close();
+        dialog.open_about();
+        let _ = ctx.run(input.clone(), |ctx| {
+            let _ = dialog.show(ctx, &mut settings, &palette, &font_catalog, &mut update_manager);
+        });
+        assert_eq!(spawn_count.get(), 1);
+
+        // When automatic update check is disabled, showing About never triggers a check.
+        let mut disabled_settings = Settings {
+            check_for_updates: false,
+            ..Settings::default()
+        };
+        let mut disabled_mgr = UpdateManager::default();
+        let disabled_spawns = Rc::new(Cell::new(0usize));
+        let disabled_spawns_clone = Rc::clone(&disabled_spawns);
+        disabled_mgr.set_check_spawner_for_test(move |_notifier, _timeout| {
+            disabled_spawns_clone.set(disabled_spawns_clone.get() + 1);
+            UpdateCheckHandle::dummy_pending().0
+        });
+        let _ = ctx.run(input, |ctx| {
+            let _ = dialog.show(
+                ctx,
+                &mut disabled_settings,
+                &palette,
+                &font_catalog,
+                &mut disabled_mgr,
+            );
+        });
+        assert_eq!(disabled_spawns.get(), 0);
     }
 }

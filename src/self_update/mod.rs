@@ -190,6 +190,9 @@ pub enum TabBarUpdateBadge {
     InstalledPendingRestart,
 }
 
+#[cfg(test)]
+type TestCheckSpawner = Box<dyn FnMut(RepaintNotifier, Duration) -> UpdateCheckHandle>;
+
 /// Owns background version-check and in-app `cargo install` tasks and exposes
 /// their state to both the top tab bar and Settings -> About.
 #[derive(Default)]
@@ -200,6 +203,9 @@ pub struct UpdateManager {
     install_handle: Option<InAppUpdateHandle>,
     close_blocked_warning: bool,
     copied_command_until: Option<Instant>,
+    about_auto_check_done: bool,
+    #[cfg(test)]
+    test_check_spawner: Option<TestCheckSpawner>,
 }
 
 impl UpdateManager {
@@ -286,17 +292,55 @@ impl UpdateManager {
         }
     }
 
+    fn begin_check(&mut self, ctx: &egui::Context, handle: UpdateCheckHandle) {
+        self.check_state = UpdateCheckState::Checking;
+        self.check_handle = Some(handle);
+        ctx.request_repaint();
+    }
+
     pub fn start_manual_check(&mut self, ctx: &egui::Context) {
         if self.is_checking() || self.is_updating() {
             return;
         }
         let notifier = RepaintNotifier::from_ctx(ctx.clone());
-        self.check_state = UpdateCheckState::Checking;
-        self.check_handle = Some(check::spawn_update_check(
-            notifier,
-            check::MANUAL_CHECK_TIMEOUT,
-        ));
-        ctx.request_repaint();
+        let handle = check::spawn_update_check(notifier, check::MANUAL_CHECK_TIMEOUT);
+        self.begin_check(ctx, handle);
+    }
+
+    /// Triggers at most one live update check per process when Settings -> About
+    /// is shown while automatic update checks are enabled, bypassing the daily
+    /// startup cache.
+    pub fn maybe_start_about_auto_check(&mut self, ctx: &egui::Context, auto_check_enabled: bool) {
+        if !auto_check_enabled || self.about_auto_check_done {
+            return;
+        }
+        if self.is_updating()
+            || matches!(
+                self.install_state,
+                InAppUpdateState::Running { .. } | InAppUpdateState::Succeeded { .. }
+            )
+        {
+            return;
+        }
+        if self.is_checking() {
+            self.about_auto_check_done = true;
+            return;
+        }
+        #[cfg(test)]
+        let handle = {
+            let Some(spawner) = self.test_check_spawner.as_mut() else {
+                return;
+            };
+            let notifier = RepaintNotifier::from_ctx(ctx.clone());
+            spawner(notifier, check::BACKGROUND_CHECK_TIMEOUT)
+        };
+        #[cfg(not(test))]
+        let handle = {
+            let notifier = RepaintNotifier::from_ctx(ctx.clone());
+            check::spawn_update_check(notifier, check::BACKGROUND_CHECK_TIMEOUT)
+        };
+        self.about_auto_check_done = true;
+        self.begin_check(ctx, handle);
     }
 
     pub fn start_in_app_update(&mut self, ctx: &egui::Context) {
@@ -429,6 +473,14 @@ impl UpdateManager {
     pub(crate) fn set_install_state_for_test(&mut self, state: InAppUpdateState) {
         self.install_handle = None;
         self.install_state = state;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_check_spawner_for_test(
+        &mut self,
+        spawner: impl FnMut(RepaintNotifier, Duration) -> UpdateCheckHandle + 'static,
+    ) {
+        self.test_check_spawner = Some(Box::new(spawner));
     }
 
     #[cfg(test)]
@@ -1051,5 +1103,107 @@ mod tests {
             mgr.tab_bar_badge(),
             Some(TabBarUpdateBadge::InstalledPendingRestart)
         );
+    }
+
+    #[test]
+    fn about_auto_check_runs_once_per_process_bypassing_startup_cache() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let ctx = egui::Context::default();
+        let mut mgr = UpdateManager::from_startup(StartupUpdateCheck::Cached(
+            UpdateCheckOutcome::UpToDate {
+                current_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+                remote_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+            },
+        ));
+        let spawn_count = Rc::new(Cell::new(0usize));
+        let last_tx = Rc::new(std::cell::RefCell::new(None));
+        let spawn_count_clone = Rc::clone(&spawn_count);
+        let last_tx_clone = Rc::clone(&last_tx);
+        mgr.set_check_spawner_for_test(move |_notifier, timeout| {
+            assert_eq!(timeout, check::BACKGROUND_CHECK_TIMEOUT);
+            spawn_count_clone.set(spawn_count_clone.get() + 1);
+            let (handle, tx) = UpdateCheckHandle::dummy_pending();
+            *last_tx_clone.borrow_mut() = Some(tx);
+            handle
+        });
+
+        // Disabled auto-check does not trigger and does not consume the once-per-process slot.
+        mgr.maybe_start_about_auto_check(&ctx, false);
+        assert_eq!(spawn_count.get(), 0);
+        assert!(matches!(mgr.check_state(), UpdateCheckState::UpToDate { .. }));
+
+        // Enabling triggers a fresh live check bypassing the cached startup outcome.
+        mgr.maybe_start_about_auto_check(&ctx, true);
+        assert_eq!(spawn_count.get(), 1);
+        assert_eq!(mgr.check_state(), &UpdateCheckState::Checking);
+        assert!(mgr.is_checking());
+
+        // Complete the check and confirm subsequent About shows never re-trigger.
+        let tx = last_tx.borrow_mut().take().unwrap();
+        tx.send(Ok(UpdateCheckOutcome::UpdateAvailable {
+            current_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+            remote_commit: "ff3a86d1234567890abcdef1234567890abcdef1".into(),
+            current_dirty: false,
+        }))
+        .unwrap();
+        mgr.poll(&ctx);
+        assert!(matches!(
+            mgr.check_state(),
+            UpdateCheckState::UpdateAvailable { .. }
+        ));
+
+        mgr.maybe_start_about_auto_check(&ctx, true);
+        assert_eq!(spawn_count.get(), 1);
+    }
+
+    #[test]
+    fn about_auto_check_reuses_inflight_startup_check_and_skips_active_or_finished_install() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let ctx = egui::Context::default();
+        let (startup_handle, startup_tx) = UpdateCheckHandle::dummy_pending();
+        let mut mgr = UpdateManager::from_startup(StartupUpdateCheck::Pending(startup_handle));
+        let spawn_count = Rc::new(Cell::new(0usize));
+        let spawn_count_clone = Rc::clone(&spawn_count);
+        mgr.set_check_spawner_for_test(move |_notifier, _timeout| {
+            spawn_count_clone.set(spawn_count_clone.get() + 1);
+            UpdateCheckHandle::dummy_pending().0
+        });
+
+        // In-flight startup check satisfies the once-per-process About auto-check.
+        mgr.maybe_start_about_auto_check(&ctx, true);
+        assert_eq!(spawn_count.get(), 0);
+        assert!(mgr.is_checking());
+
+        startup_tx
+            .send(Ok(UpdateCheckOutcome::UpToDate {
+                current_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+                remote_commit: "aa8ee851234567890abcdef1234567890abcdef1".into(),
+            }))
+            .unwrap();
+        mgr.poll(&ctx);
+        mgr.maybe_start_about_auto_check(&ctx, true);
+        assert_eq!(spawn_count.get(), 0);
+
+        // Active or already-installed in-app updates never trigger a background check.
+        let mut updating_mgr = UpdateManager::default();
+        let update_spawns = Rc::new(Cell::new(0usize));
+        let update_spawns_clone = Rc::clone(&update_spawns);
+        updating_mgr.set_check_spawner_for_test(move |_notifier, _timeout| {
+            update_spawns_clone.set(update_spawns_clone.get() + 1);
+            UpdateCheckHandle::dummy_pending().0
+        });
+        let _tx = updating_mgr.start_dummy_update_for_test();
+        updating_mgr.maybe_start_about_auto_check(&ctx, true);
+        assert_eq!(update_spawns.get(), 0);
+
+        updating_mgr.set_install_state_for_test(InAppUpdateState::Succeeded {
+            output_lines: vec![],
+        });
+        updating_mgr.maybe_start_about_auto_check(&ctx, true);
+        assert_eq!(update_spawns.get(), 0);
     }
 }

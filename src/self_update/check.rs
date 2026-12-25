@@ -90,6 +90,18 @@ impl UpdateCheckHandle {
     pub fn try_recv(&self) -> Result<Result<UpdateCheckOutcome, String>, mpsc::TryRecvError> {
         self.rx.try_recv()
     }
+
+    #[cfg(test)]
+    pub(crate) fn dummy_pending() -> (Self, mpsc::Sender<Result<UpdateCheckOutcome, String>>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self {
+                rx,
+                cancel: Arc::new(LfsCancelToken::new()),
+            },
+            tx,
+        )
+    }
 }
 
 impl Drop for UpdateCheckHandle {
