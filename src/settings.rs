@@ -1095,6 +1095,18 @@ mod tests {
         assert_eq!(bad.light_font_coverage, DEFAULT_LIGHT_FONT_COVERAGE_GAMMA);
         assert_eq!(bad.dark_font_coverage, DEFAULT_DARK_FONT_COVERAGE_GAMMA);
 
+        let too_high = TextGammaSettings {
+            light_color: 2.0,
+            dark_color: 2.0,
+            light_font_coverage: 2.0,
+            dark_font_coverage: 2.0,
+        }
+        .sanitized();
+        assert_eq!(too_high.light_color, 1.5);
+        assert_eq!(too_high.dark_color, 1.5);
+        assert_eq!(too_high.light_font_coverage, 1.5);
+        assert_eq!(too_high.dark_font_coverage, 1.5);
+
         let mut shared = TextGammaSettings {
             light_color: 0.7,
             dark_color: 1.3,

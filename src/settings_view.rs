@@ -1014,7 +1014,6 @@ impl SettingsDialog {
                             ui,
                             settings.theme,
                             &mut settings.text_gamma,
-                            palette,
                             &mut focus_tracker,
                         ));
                         ui.add_space(8.0);
@@ -3580,30 +3579,25 @@ fn show_text_gamma_controls(
     ui: &mut Ui,
     theme: ThemeId,
     text_gamma: &mut TextGammaSettings,
-    palette: &Palette,
     focus_tracker: &mut FocusTracker,
 ) -> SectionInteraction {
+    const TEXT_COLOR_GAMMA_LABEL: &str = "Text color gamma";
+    const FONT_COVERAGE_GAMMA_LABEL: &str = "Font coverage gamma";
     let dark = theme.is_dark();
-    let mode_label = if dark { "Dark themes" } else { "Light themes" };
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Text gamma").strong());
-        ui.label(
-            RichText::new(format!("({mode_label})"))
-                .small()
-                .color(palette.muted),
-        );
-    });
-    ui.add_space(4.0);
 
     let body_font = TextStyle::Body.resolve(ui.style());
-    let text_color = ui.visuals().text_color();
+    let text_color = ui.visuals().strong_text_color();
     let label_w = ui.fonts_mut(|f| {
         let w1 = f
-            .layout_no_wrap("Text color".to_owned(), body_font.clone(), text_color)
+            .layout_no_wrap(
+                TEXT_COLOR_GAMMA_LABEL.to_owned(),
+                body_font.clone(),
+                text_color,
+            )
             .size()
             .x;
         let w2 = f
-            .layout_no_wrap("Font coverage".to_owned(), body_font, text_color)
+            .layout_no_wrap(FONT_COVERAGE_GAMMA_LABEL.to_owned(), body_font, text_color)
             .size()
             .x;
         w1.max(w2).ceil() + 6.0
@@ -3615,7 +3609,7 @@ fn show_text_gamma_controls(
     ui.push_id(("settings_text_gamma", dark), |ui| {
         interaction = interaction.merge(show_gamma_slider_row(
             ui,
-            "Text color",
+            TEXT_COLOR_GAMMA_LABEL,
             "Applies c^(1/gamma) to text colors only, leaving backgrounds untouched (< 1.0 darkens, > 1.0 brightens). Saved separately for Light and Dark themes.",
             label_w,
             text_gamma.color_gamma_mut(dark),
@@ -3625,7 +3619,7 @@ fn show_text_gamma_controls(
         ));
         interaction = interaction.merge(show_gamma_slider_row(
             ui,
-            "Font coverage",
+            FONT_COVERAGE_GAMMA_LABEL,
             "Applies coverage^gamma to glyph anti-aliasing alpha without changing backgrounds or hues (< 1.0 heavier strokes, > 1.0 thinner strokes). Saved separately for Light and Dark themes.",
             label_w,
             text_gamma.font_coverage_gamma_mut(dark),
@@ -3653,10 +3647,11 @@ fn show_gamma_slider_row(
             vec2(label_w, ui.spacing().interact_size.y),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.label(label).on_hover_text(tooltip);
+                ui.label(RichText::new(label).strong())
+                    .on_hover_text(tooltip);
             },
         );
-        ui.spacing_mut().slider_width = (ui.available_width() - 150.0).clamp(110.0, 220.0);
+        ui.spacing_mut().slider_width = (ui.available_width() - 150.0).clamp(70.0, 220.0);
         let (slider_id, slider_interaction) =
             show_slider_with_drag_value(ui, value, range, Some(0.05), "", false, focus_tracker);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5816,7 +5811,51 @@ mod tests {
         };
 
         let light_palette = Palette::for_theme(ThemeId::Light);
-        run_dialog(&ctx, &mut dialog, &mut settings, &light_palette, &font_catalog, vec![]);
+        let mut update_manager = UpdateManager::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(900.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_input.clone(), |ctx| {
+            let _ = dialog.show(
+                ctx,
+                &mut settings,
+                &light_palette,
+                &font_catalog,
+                &mut update_manager,
+            );
+        });
+        let painted_out = ctx.run(raw_input, |ctx| {
+            let _ = dialog.show(
+                ctx,
+                &mut settings,
+                &light_palette,
+                &font_catalog,
+                &mut update_manager,
+            );
+        });
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Vec(children) => {
+                    for child in children {
+                        collect_texts(child, out);
+                    }
+                }
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        let mut rendered_texts = Vec::new();
+        for clipped in &painted_out.shapes {
+            collect_texts(&clipped.shape, &mut rendered_texts);
+        }
+        assert!(rendered_texts.iter().any(|t| t == "Text color gamma"));
+        assert!(rendered_texts.iter().any(|t| t == "Font coverage gamma"));
+        assert!(!rendered_texts.iter().any(|t| t == "Text gamma"));
+        assert!(!rendered_texts.iter().any(|t| t.contains("Light themes")));
 
         // Tab through UI controls to find the Text color gamma slider (first slider that
         // modifies `light_color` on ArrowLeft) and verify `defer_persist` activates while focused.

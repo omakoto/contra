@@ -4,12 +4,12 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_TEXT_COLOR_GAMMA: f32 = 1.0;
 pub const MIN_TEXT_COLOR_GAMMA: f32 = 0.4;
-pub const MAX_TEXT_COLOR_GAMMA: f32 = 2.5;
+pub const MAX_TEXT_COLOR_GAMMA: f32 = 1.5;
 
 pub const DEFAULT_LIGHT_FONT_COVERAGE_GAMMA: f32 = 1.0;
 pub const DEFAULT_DARK_FONT_COVERAGE_GAMMA: f32 = 0.5;
 pub const MIN_FONT_COVERAGE_GAMMA: f32 = 0.25;
-pub const MAX_FONT_COVERAGE_GAMMA: f32 = 2.5;
+pub const MAX_FONT_COVERAGE_GAMMA: f32 = 1.5;
 
 pub const fn default_font_coverage_gamma(dark: bool) -> f32 {
     if dark {
@@ -777,13 +777,13 @@ mod tests {
         assert_eq!(apply_text_gamma(Color32::BLACK, 0.5), Color32::BLACK);
         assert_eq!(apply_text_gamma(Color32::WHITE, 0.5), Color32::WHITE);
         let darker = apply_text_gamma(mid, 0.5);
-        let brighter = apply_text_gamma(mid, 2.0);
+        let brighter = apply_text_gamma(mid, 1.5);
         assert!(darker.r() < mid.r(), "gamma < 1.0 should darken text: {darker:?}");
         assert!(brighter.r() > mid.r(), "gamma > 1.0 should brighten text: {brighter:?}");
 
         // Translucent colors preserve alpha and stay within premultiplied bounds (rgb <= a).
         let semi = Color32::from_rgba_premultiplied(64, 96, 128, 128);
-        for g in [0.5, 2.0] {
+        for g in [0.5, 1.5] {
             let out = apply_text_gamma(semi, g);
             assert_eq!(out.a(), semi.a());
             assert!(out.r() <= out.a() && out.g() <= out.a() && out.b() <= out.a());
