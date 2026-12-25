@@ -18,7 +18,10 @@ use crate::filters::{
 use crate::fonts::FontSlot;
 use crate::syntax::FiletypeMappingRule;
 use crate::text_buf::write_file_atomic;
-use crate::theme::{DiffColorStrength, ThemeId};
+use crate::theme::{
+    sanitize_font_coverage_gamma, sanitize_text_color_gamma, DiffColorStrength, ThemeId,
+    DEFAULT_DARK_FONT_COVERAGE_GAMMA, DEFAULT_LIGHT_FONT_COVERAGE_GAMMA, DEFAULT_TEXT_COLOR_GAMMA,
+};
 
 pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1360.0, 860.0];
 pub const MIN_WINDOW_SIZE: [f32; 2] = [640.0, 400.0];
@@ -64,6 +67,7 @@ impl TabBarPosition {
 pub struct Settings {
     pub theme: ThemeId,
     pub diff_color_strength: DiffColorStrength,
+    pub text_gamma: TextGammaSettings,
     pub font_family: Option<String>,
     pub font_size: f32,
     pub tree_font_family: Option<String>,
@@ -102,6 +106,7 @@ impl Default for Settings {
         Self {
             theme: ThemeId::default(),
             diff_color_strength: DiffColorStrength::default(),
+            text_gamma: TextGammaSettings::default(),
             font_family: None,
             font_size: DEFAULT_FONT_SIZE,
             tree_font_family: None,
@@ -149,6 +154,97 @@ impl Settings {
 pub struct LoadedSettings {
     pub settings: Settings,
     pub load_failed: bool,
+}
+
+/// Per-polarity text rendering gamma settings. Light and dark themes store
+/// independent values because darkening RGB raises contrast on light surfaces
+/// while lowering it on dark surfaces, and egui's default glyph coverage curve
+/// differs between light (`Linear`, 1.0) and dark (`TwoCoverageMinusCoverageSq`, ~0.5).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextGammaSettings {
+    pub light_color: f32,
+    pub dark_color: f32,
+    pub light_font_coverage: f32,
+    pub dark_font_coverage: f32,
+}
+
+impl Default for TextGammaSettings {
+    fn default() -> Self {
+        Self {
+            light_color: DEFAULT_TEXT_COLOR_GAMMA,
+            dark_color: DEFAULT_TEXT_COLOR_GAMMA,
+            light_font_coverage: DEFAULT_LIGHT_FONT_COVERAGE_GAMMA,
+            dark_font_coverage: DEFAULT_DARK_FONT_COVERAGE_GAMMA,
+        }
+    }
+}
+
+impl TextGammaSettings {
+    pub fn color_gamma(self, dark: bool) -> f32 {
+        if dark {
+            self.dark_color
+        } else {
+            self.light_color
+        }
+    }
+
+    pub fn color_gamma_mut(&mut self, dark: bool) -> &mut f32 {
+        if dark {
+            &mut self.dark_color
+        } else {
+            &mut self.light_color
+        }
+    }
+
+    pub fn font_coverage_gamma(self, dark: bool) -> f32 {
+        if dark {
+            self.dark_font_coverage
+        } else {
+            self.light_font_coverage
+        }
+    }
+
+    pub fn font_coverage_gamma_mut(&mut self, dark: bool) -> &mut f32 {
+        if dark {
+            &mut self.dark_font_coverage
+        } else {
+            &mut self.light_font_coverage
+        }
+    }
+
+    pub fn to_bits(self) -> [u32; 4] {
+        [
+            self.light_color.to_bits(),
+            self.dark_color.to_bits(),
+            self.light_font_coverage.to_bits(),
+            self.dark_font_coverage.to_bits(),
+        ]
+    }
+
+    pub fn sanitized(self) -> Self {
+        Self {
+            light_color: sanitize_text_color_gamma(self.light_color),
+            dark_color: sanitize_text_color_gamma(self.dark_color),
+            light_font_coverage: sanitize_font_coverage_gamma(false, self.light_font_coverage),
+            dark_font_coverage: sanitize_font_coverage_gamma(true, self.dark_font_coverage),
+        }
+    }
+
+    pub fn merge_diff(&mut self, before: Self, after: Self) {
+        if after.light_color.to_bits() != before.light_color.to_bits() {
+            self.light_color = after.light_color;
+        }
+        if after.dark_color.to_bits() != before.dark_color.to_bits() {
+            self.dark_color = after.dark_color;
+        }
+        if after.light_font_coverage.to_bits() != before.light_font_coverage.to_bits() {
+            self.light_font_coverage = after.light_font_coverage;
+        }
+        if after.dark_font_coverage.to_bits() != before.dark_font_coverage.to_bits() {
+            self.dark_font_coverage = after.dark_font_coverage;
+        }
+    }
 }
 
 /// Positions of the draggable link-map bars in the file diff view, stored as
@@ -466,6 +562,7 @@ impl Settings {
         } else {
             DEFAULT_VERTICAL_TAB_BAR_WIDTH
         };
+        settings.text_gamma = settings.text_gamma.sanitized();
         settings.diff_pane_splits = settings.diff_pane_splits.sanitized();
         Ok(settings)
     }
@@ -476,6 +573,7 @@ impl Settings {
         let Self {
             theme,
             diff_color_strength,
+            text_gamma,
             font_family,
             font_size,
             tree_font_family,
@@ -515,6 +613,7 @@ impl Settings {
         if *diff_color_strength != before.diff_color_strength {
             self.diff_color_strength = *diff_color_strength;
         }
+        self.text_gamma.merge_diff(before.text_gamma, *text_gamma);
         if *font_family != before.font_family {
             self.font_family = font_family.clone();
         }
@@ -709,6 +808,12 @@ mod tests {
         let original = Settings {
             theme: ThemeId::SolarizedDark,
             diff_color_strength: DiffColorStrength::Strong,
+            text_gamma: TextGammaSettings {
+                light_color: 0.65,
+                dark_color: 1.25,
+                light_font_coverage: 0.75,
+                dark_font_coverage: 0.6,
+            },
             font_family: Some("DejaVu Sans Mono".into()),
             font_size: 15.5,
             tree_font_family: Some("Noto Sans".into()),
@@ -794,6 +899,7 @@ mod tests {
         let loaded = Settings::load_from_path(&partial).unwrap();
         assert_eq!(loaded.theme, ThemeId::MochaDark);
         assert_eq!(loaded.diff_color_strength, DiffColorStrength::Subtle);
+        assert_eq!(loaded.text_gamma, TextGammaSettings::default());
         assert_eq!(loaded.font_size, MAX_FONT_SIZE);
         assert_eq!(loaded.tree_font_family, None);
         assert_eq!(loaded.tree_font_size, MIN_FONT_SIZE);
@@ -840,6 +946,20 @@ mod tests {
         fs::write(&invalid_zoom, r#"{"ui_zoom": -2.0}"#).unwrap();
         let loaded = Settings::load_from_path(&invalid_zoom).unwrap();
         assert_eq!(loaded.ui_zoom, DEFAULT_UI_ZOOM);
+
+        let partial_gamma = dir.path().join("partial_gamma.json");
+        fs::write(&partial_gamma, r#"{"text_gamma": {"light_color": 0.7}}"#).unwrap();
+        let loaded = Settings::load_from_path(&partial_gamma).unwrap();
+        assert!((loaded.text_gamma.light_color - 0.7).abs() < 1e-6);
+        assert_eq!(loaded.text_gamma.dark_color, DEFAULT_TEXT_COLOR_GAMMA);
+        assert_eq!(
+            loaded.text_gamma.light_font_coverage,
+            DEFAULT_LIGHT_FONT_COVERAGE_GAMMA
+        );
+        assert_eq!(
+            loaded.text_gamma.dark_font_coverage,
+            DEFAULT_DARK_FONT_COVERAGE_GAMMA
+        );
     }
 
     #[test]
@@ -959,5 +1079,43 @@ mod tests {
         let after = DiffPaneSplits { two_way: 0.7, ..before };
         shared.merge_diff(before, after);
         assert_eq!(shared, DiffPaneSplits { two_way: 0.7, three_way: [0.1, 0.2] });
+    }
+
+    #[test]
+    fn text_gamma_settings_sanitize_and_merge_independently_by_polarity() {
+        let bad = TextGammaSettings {
+            light_color: 0.05,
+            dark_color: 9.0,
+            light_font_coverage: -1.0,
+            dark_font_coverage: f32::NAN,
+        }
+        .sanitized();
+        assert_eq!(bad.light_color, crate::theme::MIN_TEXT_COLOR_GAMMA);
+        assert_eq!(bad.dark_color, crate::theme::MAX_TEXT_COLOR_GAMMA);
+        assert_eq!(bad.light_font_coverage, DEFAULT_LIGHT_FONT_COVERAGE_GAMMA);
+        assert_eq!(bad.dark_font_coverage, DEFAULT_DARK_FONT_COVERAGE_GAMMA);
+
+        let mut shared = TextGammaSettings {
+            light_color: 0.7,
+            dark_color: 1.3,
+            light_font_coverage: 0.8,
+            dark_font_coverage: 0.6,
+        };
+        let before = TextGammaSettings::default();
+        let after = TextGammaSettings {
+            light_color: 0.55,
+            dark_font_coverage: 0.45,
+            ..before
+        };
+        shared.merge_diff(before, after);
+        assert_eq!(
+            shared,
+            TextGammaSettings {
+                light_color: 0.55,
+                dark_color: 1.3,
+                light_font_coverage: 0.8,
+                dark_font_coverage: 0.45,
+            }
+        );
     }
 }

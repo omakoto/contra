@@ -570,7 +570,7 @@ fn mini_action_button(
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tooltip);
     let bg = if resp.hovered() {
-        palette.status_modified
+        palette.accent_color()
     } else if palette.dark {
         crate::theme::translucent(40, 44, 52, 220)
     } else {

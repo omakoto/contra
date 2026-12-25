@@ -17,11 +17,11 @@ use crate::repo_view::{RepoTopOpenAction, RepoTopTab};
 use crate::self_update::UpdateManager;
 use crate::settings::{
     sanitize_ui_zoom, DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings,
-    TabBarPosition, DEFAULT_UI_ZOOM, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
+    TabBarPosition, TextGammaSettings, DEFAULT_UI_ZOOM, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
 };
 use crate::settings_view::{SettingsDialog, SettingsDialogStatus};
 use crate::syntax::FiletypeMappingRule;
-use crate::theme::{DiffColorStrength, Palette, ThemeId};
+use crate::theme::{font_alpha_from_coverage, DiffColorStrength, Palette, ThemeId};
 use crate::tree_list::TreeOpenBatch;
 use crate::vcs_view::{GitOpenAction, GitVcsTab};
 
@@ -315,6 +315,7 @@ fn poll_tab_entry_mutation(ctx: &egui::Context, entry: &mut TabEntry) {
 struct PrefsSnapshot {
     theme: ThemeId,
     diff_color_strength: DiffColorStrength,
+    text_gamma_bits: [u32; 4],
     font_family: Option<String>,
     font_size_bits: u32,
     tree_font_family: Option<String>,
@@ -426,7 +427,12 @@ impl ContraApp {
             o.zoom_with_keyboard = false;
             o.zoom_factor = initial_zoom;
         });
-        loaded.settings.theme.apply_to_ctx(ctx);
+        let initial_dark = loaded.settings.theme.is_dark();
+        loaded.settings.theme.apply_to_ctx_with_gamma(
+            ctx,
+            loaded.settings.text_gamma.color_gamma(initial_dark),
+            loaded.settings.text_gamma.font_coverage_gamma(initial_dark),
+        );
         apply_ui_font_size(ctx, loaded.settings.ui_font_size);
         let settings_dialog = SettingsDialog::default();
         let font_state = FontState::default();
@@ -508,6 +514,7 @@ impl ContraApp {
         PrefsSnapshot {
             theme: self.settings.theme,
             diff_color_strength: self.settings.diff_color_strength,
+            text_gamma_bits: self.settings.text_gamma.to_bits(),
             font_family: self.settings.font_family.clone(),
             font_size_bits: self.settings.font_size.to_bits(),
             tree_font_family: self.settings.tree_font_family.clone(),
@@ -2099,7 +2106,12 @@ impl ContraApp {
         }
 
         let palette = Palette::for_theme(self.settings.theme)
-            .with_diff_color_strength(self.settings.diff_color_strength);
+            .with_diff_color_strength(self.settings.diff_color_strength)
+            .with_text_color_gamma(
+                self.settings
+                    .text_gamma
+                    .color_gamma(self.settings.theme.is_dark()),
+            );
 
         if self.is_waiting_for_startup_fonts() {
             self.pending_ctrl_tab_delta = 0;
@@ -2116,6 +2128,7 @@ impl ContraApp {
         }
 
         let prefs_before = self.prefs_snapshot();
+        let text_gamma_before: TextGammaSettings = self.settings.text_gamma;
         self.capture_window_size(ctx);
 
         let titlebar_controls_rect = if self.custom_titlebar {
@@ -2294,8 +2307,28 @@ impl ContraApp {
             ctx.request_repaint();
         }
 
-        if self.settings.theme != prefs_before.theme {
-            self.settings.theme.apply_to_ctx(ctx);
+        let dark_before = prefs_before.theme.is_dark();
+        let dark_after = self.settings.theme.is_dark();
+        let color_gamma_before = text_gamma_before.color_gamma(dark_before);
+        let color_gamma_after = self.settings.text_gamma.color_gamma(dark_after);
+        let font_gamma_before = text_gamma_before.font_coverage_gamma(dark_before);
+        let font_gamma_after = self.settings.text_gamma.font_coverage_gamma(dark_after);
+        let font_alpha_before = font_alpha_from_coverage(dark_before, font_gamma_before);
+        let font_alpha_after = font_alpha_from_coverage(dark_after, font_gamma_after);
+        if self.settings.theme != prefs_before.theme
+            || color_gamma_after.to_bits() != color_gamma_before.to_bits()
+            || font_alpha_after != font_alpha_before
+        {
+            self.settings.theme.apply_to_ctx_with_gamma(
+                ctx,
+                color_gamma_after,
+                font_gamma_after,
+            );
+        }
+        if font_alpha_after != font_alpha_before {
+            // Changing `text_alpha_from_coverage` rebuilds egui's font texture atlas on the next
+            // pass, invalidating glyph UVs baked into cached galleys across all views.
+            self.font_generation = self.font_generation.wrapping_add(1);
         }
         self.sync_font_slot(ctx, FontSlot::Editor, &prefs_before.font_family);
         self.sync_font_slot(ctx, FontSlot::Tree, &prefs_before.tree_font_family);

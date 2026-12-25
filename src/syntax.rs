@@ -10,7 +10,9 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxDefinition, SyntaxReference
 
 use crate::filters::{expand_braces, CompiledGlob};
 use crate::text_buf::TextBuffer;
-use crate::theme::ThemeId;
+use crate::theme::{apply_text_gamma, ThemeId};
+#[cfg(test)]
+use crate::theme::DEFAULT_TEXT_COLOR_GAMMA;
 
 const CHECKPOINT_STRIDE: usize = 256;
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
@@ -404,13 +406,33 @@ impl SyntaxCache {
 
     /// Highlights lines in `visible`. When scrolling far beyond the last built
     /// checkpoint, advances only within `CATCHUP_BUDGET` and returns `needs_more = true`.
+    #[cfg(test)]
     pub fn highlight_visible(
         &mut self,
         buf: &TextBuffer,
         visible: Range<usize>,
         default_color: Color32,
     ) -> (Vec<SyntaxRow>, bool) {
-        self.highlight_visible_with_budget(buf, visible, default_color, CATCHUP_BUDGET)
+        self.highlight_visible_with_gamma(buf, visible, default_color, DEFAULT_TEXT_COLOR_GAMMA)
+    }
+
+    /// Highlights lines in `visible`, applying `text_color_gamma` to syntax foreground
+    /// colors without resetting parser checkpoints. `default_color` is used as-is for
+    /// fallback spans and is expected to already reflect the active palette gamma.
+    pub fn highlight_visible_with_gamma(
+        &mut self,
+        buf: &TextBuffer,
+        visible: Range<usize>,
+        default_color: Color32,
+        text_color_gamma: f32,
+    ) -> (Vec<SyntaxRow>, bool) {
+        self.highlight_visible_with_budget(
+            buf,
+            visible,
+            default_color,
+            text_color_gamma,
+            CATCHUP_BUDGET,
+        )
     }
 
     fn highlight_visible_with_budget(
@@ -418,6 +440,7 @@ impl SyntaxCache {
         buf: &TextBuffer,
         visible: Range<usize>,
         default_color: Color32,
+        text_color_gamma: f32,
         budget: Duration,
     ) -> (Vec<SyntaxRow>, bool) {
         let count = visible.end.saturating_sub(visible.start);
@@ -502,10 +525,13 @@ impl SyntaxCache {
                     {
                         let piece_end = (byte_pos + piece.len()).min(raw_len);
                         if byte_pos < piece_end {
-                            let color = Color32::from_rgb(
-                                style.foreground.r,
-                                style.foreground.g,
-                                style.foreground.b,
+                            let color = apply_text_gamma(
+                                Color32::from_rgb(
+                                    style.foreground.r,
+                                    style.foreground.g,
+                                    style.foreground.b,
+                                ),
+                                text_color_gamma,
                             );
                             spans.push((byte_pos..piece_end, color));
                         }
@@ -890,6 +916,7 @@ mod tests {
             &buf,
             target_range.clone(),
             default_color,
+            DEFAULT_TEXT_COLOR_GAMMA,
             Duration::ZERO,
         );
         assert!(needs_more);
@@ -906,6 +933,7 @@ mod tests {
             &buf,
             target_range.clone(),
             default_color,
+            DEFAULT_TEXT_COLOR_GAMMA,
             Duration::from_secs(5),
         );
         assert!(!needs_more_done);
@@ -1125,5 +1153,33 @@ cc_library {
                 prev = pos;
             }
         }
+    }
+
+    #[test]
+    fn highlight_visible_with_gamma_adjusts_syntax_colors_without_resetting_epoch() {
+        let empty = CompiledFiletypeMappings::default();
+        let buf = TextBuffer::from_str_content("// comment\nlet value = 42;\n");
+        let default_color = Color32::from_rgb(32, 36, 42);
+        let mut cache = SyntaxCache::new(Some(Path::new("main.rs")), None, &empty, ThemeId::Light);
+
+        let (base_rows, _) =
+            cache.highlight_visible_with_gamma(&buf, 0..2, default_color, DEFAULT_TEXT_COLOR_GAMMA);
+        let epoch_after_base = cache.epoch();
+        let (dark_rows, _) = cache.highlight_visible_with_gamma(&buf, 0..2, default_color, 0.55);
+
+        assert_eq!(
+            cache.epoch(),
+            epoch_after_base,
+            "changing text_color_gamma must not invalidate parser checkpoints"
+        );
+        // Comment token on line 0 (`// comment`) is mid-gray in InspiredGitHub and must darken.
+        let base_comment = base_rows[0][0].1;
+        let dark_comment = dark_rows[0][0].1;
+        assert!(
+            dark_comment.r() < base_comment.r()
+                && dark_comment.g() < base_comment.g()
+                && dark_comment.b() < base_comment.b(),
+            "gamma < 1.0 must darken syntax highlight foreground ({base_comment:?} -> {dark_comment:?})"
+        );
     }
 }

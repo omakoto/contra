@@ -19,15 +19,19 @@ use crate::self_update::{
     UpdateManager, UPDATE_CLI_COMMAND,
 };
 use crate::settings::{
-    settings_path, Settings, TabBarPosition, DEFAULT_FONT_SIZE, DEFAULT_TAB_WIDTH, DEFAULT_UI_FONT_SIZE,
-    DEFAULT_WRAP_WIDTH, MAX_FONT_SIZE, MAX_TAB_WIDTH, MAX_WRAP_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
-    MIN_WRAP_WIDTH,
+    settings_path, Settings, TabBarPosition, TextGammaSettings, DEFAULT_FONT_SIZE,
+    DEFAULT_TAB_WIDTH, DEFAULT_UI_FONT_SIZE, DEFAULT_WRAP_WIDTH, MAX_FONT_SIZE, MAX_TAB_WIDTH,
+    MAX_WRAP_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH, MIN_WRAP_WIDTH,
 };
 use crate::syntax::{
     is_plain_text_name, selectable_syntaxes, supported_filetypes, validate_filetype_mapping_syntax,
     FiletypeEntry, FiletypeMappingRule, PLAIN_TEXT_SYNTAX_NAME,
 };
-use crate::theme::{ChunkVisual, DiffColorStrength, Palette, ThemeId};
+use crate::theme::{
+    default_font_coverage_gamma, ChunkVisual, DiffColorStrength, Palette, ThemeId,
+    DEFAULT_TEXT_COLOR_GAMMA, MAX_FONT_COVERAGE_GAMMA, MAX_TEXT_COLOR_GAMMA,
+    MIN_FONT_COVERAGE_GAMMA, MIN_TEXT_COLOR_GAMMA,
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) enum SettingsTab {
@@ -993,6 +997,7 @@ impl SettingsDialog {
                         interaction = interaction.merge(show_theme_picker(
                             ui,
                             &mut settings.theme,
+                            &settings.text_gamma,
                             &mut self.theme_swatch_cursor,
                             palette,
                             &mut focus_tracker,
@@ -1004,6 +1009,14 @@ impl SettingsDialog {
                             palette,
                             &mut focus_tracker,
                         );
+                        ui.add_space(8.0);
+                        interaction = interaction.merge(show_text_gamma_controls(
+                            ui,
+                            settings.theme,
+                            &mut settings.text_gamma,
+                            palette,
+                            &mut focus_tracker,
+                        ));
                         ui.add_space(8.0);
                         show_vertical_tabs_checkbox(
                             ui,
@@ -2233,7 +2246,7 @@ fn show_about_hyperlink(
         ui.painter().rect_stroke(
             resp.rect.expand(2.0),
             2.0,
-            Stroke::new(1.5_f32, palette.status_modified),
+            Stroke::new(1.5_f32, palette.accent_color()),
             StrokeKind::Outside,
         );
     }
@@ -3224,7 +3237,7 @@ fn show_font_listbox(
 
     let mut group_frame = egui::Frame::group(ui.style()).inner_margin(4.0);
     if listbox_has_focus_before {
-        group_frame = group_frame.stroke(Stroke::new(1.5_f32, palette.status_modified));
+        group_frame = group_frame.stroke(Stroke::new(1.5_f32, palette.accent_color()));
     }
     let any_popup_open = egui::Popup::is_any_open(ui.ctx());
     let mut clicked_idx = None;
@@ -3255,7 +3268,7 @@ fn show_font_listbox(
                             ui.painter().rect_stroke(
                                 rect,
                                 2.0,
-                                Stroke::new(1.0_f32, palette.status_modified),
+                                Stroke::new(1.0_f32, palette.accent_color()),
                                 StrokeKind::Inside,
                             );
                         }
@@ -3313,6 +3326,7 @@ fn show_font_listbox(
 fn show_theme_picker(
     ui: &mut Ui,
     selected: &mut ThemeId,
+    text_gamma: &TextGammaSettings,
     swatch_cursor: &mut usize,
     palette: &Palette,
     focus_tracker: &mut FocusTracker,
@@ -3348,7 +3362,7 @@ fn show_theme_picker(
     });
     ui.add_space(6.0);
     interaction.owns_vertical_arrows |=
-        show_theme_swatch_grid(ui, selected, swatch_cursor, palette, focus_tracker);
+        show_theme_swatch_grid(ui, selected, text_gamma, swatch_cursor, palette, focus_tracker);
     interaction
 }
 
@@ -3358,6 +3372,7 @@ fn show_theme_picker(
 fn show_theme_swatch_grid(
     ui: &mut Ui,
     selected: &mut ThemeId,
+    text_gamma: &TextGammaSettings,
     swatch_cursor: &mut usize,
     palette: &Palette,
     focus_tracker: &mut FocusTracker,
@@ -3427,7 +3442,8 @@ fn show_theme_swatch_grid(
     let grid_resp = ui
         .horizontal_wrapped(|ui| {
             for (idx, &id) in ThemeId::ALL.iter().enumerate() {
-                let p = Palette::for_theme(id);
+                let p = Palette::for_theme(id)
+                    .with_text_color_gamma(text_gamma.color_gamma(id.is_dark()));
                 let is_selected = *selected == id;
                 let is_cursor = grid_has_focus_before && *swatch_cursor == idx;
                 let (rect, resp) =
@@ -3435,9 +3451,9 @@ fn show_theme_swatch_grid(
                 let painter = ui.painter();
                 painter.rect_filled(rect, 3.0, p.editor_bg);
                 let border = if is_selected {
-                    Stroke::new(2.0_f32, p.status_modified)
+                    Stroke::new(2.0_f32, p.accent_color())
                 } else if resp.hovered() {
-                    Stroke::new(1.5_f32, palette.status_modified)
+                    Stroke::new(1.5_f32, palette.accent_color())
                 } else {
                     Stroke::new(1.0_f32, p.gutter_border)
                 };
@@ -3537,6 +3553,109 @@ fn show_diff_color_strength_picker(
             );
         }
     });
+}
+
+fn show_text_gamma_controls(
+    ui: &mut Ui,
+    theme: ThemeId,
+    text_gamma: &mut TextGammaSettings,
+    palette: &Palette,
+    focus_tracker: &mut FocusTracker,
+) -> SectionInteraction {
+    let dark = theme.is_dark();
+    let mode_label = if dark { "Dark themes" } else { "Light themes" };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Text gamma").strong());
+        ui.label(
+            RichText::new(format!("({mode_label})"))
+                .small()
+                .color(palette.muted),
+        );
+    });
+    ui.add_space(4.0);
+
+    let body_font = TextStyle::Body.resolve(ui.style());
+    let text_color = ui.visuals().text_color();
+    let label_w = ui.fonts_mut(|f| {
+        let w1 = f
+            .layout_no_wrap("Text color".to_owned(), body_font.clone(), text_color)
+            .size()
+            .x;
+        let w2 = f
+            .layout_no_wrap("Font coverage".to_owned(), body_font, text_color)
+            .size()
+            .x;
+        w1.max(w2).ceil() + 6.0
+    });
+
+    // Scope slider/DragValue IDs by theme polarity so an in-progress DragValue
+    // edit buffer for Light themes cannot carry into Dark themes on theme switch.
+    let mut interaction = SectionInteraction::default();
+    ui.push_id(("settings_text_gamma", dark), |ui| {
+        interaction = interaction.merge(show_gamma_slider_row(
+            ui,
+            "Text color",
+            "Applies c^(1/gamma) to text colors only, leaving backgrounds untouched (< 1.0 darkens, > 1.0 brightens). Saved separately for Light and Dark themes.",
+            label_w,
+            text_gamma.color_gamma_mut(dark),
+            MIN_TEXT_COLOR_GAMMA..=MAX_TEXT_COLOR_GAMMA,
+            DEFAULT_TEXT_COLOR_GAMMA,
+            focus_tracker,
+        ));
+        interaction = interaction.merge(show_gamma_slider_row(
+            ui,
+            "Font coverage",
+            "Applies coverage^gamma to glyph anti-aliasing alpha without changing backgrounds or hues (< 1.0 heavier strokes, > 1.0 thinner strokes). Saved separately for Light and Dark themes.",
+            label_w,
+            text_gamma.font_coverage_gamma_mut(dark),
+            MIN_FONT_COVERAGE_GAMMA..=MAX_FONT_COVERAGE_GAMMA,
+            default_font_coverage_gamma(dark),
+            focus_tracker,
+        ));
+    });
+    interaction
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_gamma_slider_row(
+    ui: &mut Ui,
+    label: &str,
+    tooltip: &str,
+    label_w: f32,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default_value: f32,
+    focus_tracker: &mut FocusTracker,
+) -> SectionInteraction {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(label_w, ui.spacing().interact_size.y),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(label).on_hover_text(tooltip);
+            },
+        );
+        ui.spacing_mut().slider_width = (ui.available_width() - 150.0).clamp(110.0, 220.0);
+        let (slider_id, slider_interaction) =
+            show_slider_with_drag_value(ui, value, range, Some(0.05), "", false, focus_tracker);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let reset_resp = ui.add_enabled(
+                (*value - default_value).abs() > 1e-4,
+                Button::new("Reset"),
+            );
+            focus_tracker.track(&reset_resp);
+            if reset_resp.clicked() {
+                let was_focused = reset_resp.has_focus();
+                *value = default_value;
+                if was_focused {
+                    ui.memory_mut(|m| m.request_focus(slider_id));
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+        slider_interaction
+    })
+    .inner
 }
 
 fn show_vertical_tabs_checkbox(
@@ -3759,7 +3878,7 @@ fn show_settings_tab_strip(
                 ui.painter()
                     .rect_filled(rect, radius, visuals.selection.bg_fill);
                 let stroke = if resp.has_focus() {
-                    Stroke::new(1.5_f32, palette.status_modified)
+                    Stroke::new(1.5_f32, palette.accent_color())
                 } else if resp.hovered() {
                     visuals.widgets.hovered.bg_stroke
                 } else {
@@ -5158,10 +5277,10 @@ mod tests {
         };
         run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
 
-        // Walk the entire UI tab from ActiveTab to Close and verify it completes in < 20 Tabs
+        // Walk the entire UI tab from ActiveTab to Close and verify it completes in < 30 Tabs
         // despite 25 system fonts (proving the font listbox and theme swatches are single Tab stops).
         let mut visited = Vec::new();
-        for _ in 0..25 {
+        for _ in 0..30 {
             run_dialog(
                 &ctx,
                 &mut dialog,
@@ -5184,11 +5303,11 @@ mod tests {
         assert_eq!(
             visited.last().copied(),
             Some(Id::new(SETTINGS_ACTIVE_TAB_ID)),
-            "Tab must wrap cleanly from Close back to ActiveTab within < 25 stops (visited={})",
+            "Tab must wrap cleanly from Close back to ActiveTab within < 30 stops (visited={})",
             visited.len()
         );
         assert!(
-            visited.len() <= 18,
+            visited.len() <= 24,
             "25 system fonts must not create 25 Tab stops; got {} stops",
             visited.len()
         );
@@ -5225,7 +5344,7 @@ mod tests {
         ctx.memory_mut(|m| m.request_focus(Id::new(SETTINGS_ACTIVE_TAB_ID)));
         run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
         let mut found_font_filter = false;
-        for _ in 0..15 {
+        for _ in 0..20 {
             run_dialog(
                 &ctx,
                 &mut dialog,
@@ -5658,6 +5777,162 @@ mod tests {
             (settings.font_size - 22.0).abs() < 0.01,
             "Tabbing out of a DragValue must commit its buffered edit, got {}",
             settings.font_size
+        );
+    }
+
+    #[test]
+    fn text_gamma_sliders_edit_active_polarity_independently_and_defer_persist() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings {
+            theme: ThemeId::Light,
+            ..Settings::default()
+        };
+        let font_catalog = FontCatalogState::default();
+        let mut dialog = SettingsDialog {
+            open: true,
+            active_tab: SettingsTab::Ui,
+            ..SettingsDialog::default()
+        };
+
+        let light_palette = Palette::for_theme(ThemeId::Light);
+        run_dialog(&ctx, &mut dialog, &mut settings, &light_palette, &font_catalog, vec![]);
+
+        // Tab through UI controls to find the Text color gamma slider (first slider that
+        // modifies `light_color` on ArrowLeft) and verify `defer_persist` activates while focused.
+        let mut adjusted_color = false;
+        let mut adjusted_coverage = false;
+        let mut saw_defer_persist = false;
+        for _ in 0..20 {
+            let status = run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &light_palette,
+                &font_catalog,
+                vec![key_evt(Key::Tab, Modifiers::NONE)],
+            );
+            if ctx.memory(|m| m.focused()) == Some(Id::new(SETTINGS_ACTIVE_TAB_ID)) {
+                continue;
+            }
+            let before_color = settings.text_gamma.light_color;
+            let before_cov = settings.text_gamma.light_font_coverage;
+            let status_after = run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &light_palette,
+                &font_catalog,
+                vec![key_evt(Key::ArrowLeft, Modifiers::NONE)],
+            );
+            if settings.text_gamma.light_color < before_color {
+                adjusted_color = true;
+                saw_defer_persist |= status.defer_persist || status_after.defer_persist;
+            }
+            if settings.text_gamma.light_font_coverage < before_cov {
+                adjusted_coverage = true;
+                saw_defer_persist |= status.defer_persist || status_after.defer_persist;
+            }
+            if adjusted_color && adjusted_coverage {
+                break;
+            }
+        }
+        assert!(adjusted_color, "ArrowLeft on Text color gamma slider must decrease light_color");
+        assert!(
+            adjusted_coverage,
+            "ArrowLeft on Font coverage gamma slider must decrease light_font_coverage"
+        );
+        assert!(
+            saw_defer_persist,
+            "focusing a gamma slider must defer disk persistence until editing finishes"
+        );
+        // Dark polarity values must remain untouched while Light theme is active.
+        assert_eq!(settings.text_gamma.dark_color, DEFAULT_TEXT_COLOR_GAMMA);
+        assert_eq!(
+            settings.text_gamma.dark_font_coverage,
+            default_font_coverage_gamma(true)
+        );
+
+        // Switching to a Dark theme targets Dark polarity without disturbing Light values.
+        let saved_light_color = settings.text_gamma.light_color;
+        let saved_light_cov = settings.text_gamma.light_font_coverage;
+        settings.theme = ThemeId::Dark;
+        let dark_palette = Palette::for_theme(ThemeId::Dark);
+        ctx.memory_mut(|m| m.request_focus(Id::new(SETTINGS_ACTIVE_TAB_ID)));
+        run_dialog(&ctx, &mut dialog, &mut settings, &dark_palette, &font_catalog, vec![]);
+
+        let mut adjusted_dark_color = false;
+        for _ in 0..20 {
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &dark_palette,
+                &font_catalog,
+                vec![key_evt(Key::Tab, Modifiers::NONE)],
+            );
+            let before_dark = settings.text_gamma.dark_color;
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &dark_palette,
+                &font_catalog,
+                vec![key_evt(Key::ArrowRight, Modifiers::NONE)],
+            );
+            if settings.text_gamma.dark_color > before_dark {
+                adjusted_dark_color = true;
+                break;
+            }
+        }
+        assert!(adjusted_dark_color, "Dark theme must edit dark_color");
+        assert_eq!(settings.text_gamma.light_color, saved_light_color);
+        assert_eq!(settings.text_gamma.light_font_coverage, saved_light_cov);
+
+        // Next Tab lands on Dark Text color DragValue: buffered text commits and clamps on Tab.
+        let slider_id = ctx.memory(|m| m.focused()).expect("Dark color slider should be focused");
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &dark_palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        let drag_id = ctx.memory(|m| m.focused()).expect("Dark color DragValue should be focused");
+        ctx.data_mut(|d| d.insert_temp(drag_id, "9.0".to_owned()));
+        // Tab from DragValue commits & clamps to MAX_TEXT_COLOR_GAMMA and lands on Reset.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &dark_palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        assert!(
+            (settings.text_gamma.dark_color - MAX_TEXT_COLOR_GAMMA).abs() < 1e-4,
+            "Tabbing out of gamma DragValue must commit and clamp, got {}",
+            settings.text_gamma.dark_color
+        );
+        // Pressing Space on Reset restores DEFAULT_TEXT_COLOR_GAMMA and hands focus back to the slider.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &dark_palette,
+            &font_catalog,
+            vec![key_evt(Key::Space, Modifiers::NONE)],
+        );
+        assert!(
+            (settings.text_gamma.dark_color - DEFAULT_TEXT_COLOR_GAMMA).abs() < 1e-4,
+            "Reset must restore default dark_color, got {}",
+            settings.text_gamma.dark_color
+        );
+        run_dialog(&ctx, &mut dialog, &mut settings, &dark_palette, &font_catalog, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(slider_id),
+            "Activating Reset via keyboard must hand focus back to the gamma slider"
         );
     }
 }

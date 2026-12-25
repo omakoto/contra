@@ -584,6 +584,81 @@ fn disabling_syntax_highlight_clears_syntax_colors_and_invalidates_galley_cache(
     );
 }
 
+#[test]
+fn changing_text_color_gamma_invalidates_galley_cache_without_resetting_syntax_epoch() {
+    let ctx = egui::Context::default();
+    let id = Id::new("test_editor_text_gamma_cache");
+    let path = Some(PathBuf::from("sample.rs"));
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane =
+        EditorPane::new("sample.rs".into(), path.clone(), path, false, &mappings, ThemeId::Light);
+    pane.set_buffer(
+        TextBuffer::from_str_content("// comment\nfn main() { let x = 42; }\n"),
+        None,
+        &mappings,
+    );
+
+    let render = |pane: &mut EditorPane, palette: &Palette, syntax_highlight: bool| {
+        let opts = EditorViewOptions {
+            syntax_highlight,
+            ..EditorViewOptions::default()
+        };
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                pane.show(
+                    ui,
+                    id,
+                    &FontId::monospace(13.0),
+                    0,
+                    opts,
+                    palette,
+                    rect,
+                    false,
+                    true,
+                    EditorContextMenuState::default(),
+                    |_| RowDecoration::default(),
+                );
+            });
+        });
+    };
+
+    let base_palette = Palette::for_theme(ThemeId::Light);
+    let gamma_palette = base_palette.clone().with_text_color_gamma(0.55);
+
+    render(&mut pane, &base_palette, true);
+    let epoch_before = pane.syntax.epoch();
+    let base_galley = Arc::clone(&pane.galley_cache.get(&0).unwrap().segments[&0]);
+    let base_color = base_galley.job.sections[0].format.color;
+
+    render(&mut pane, &gamma_palette, true);
+    let gamma_galley = Arc::clone(&pane.galley_cache.get(&0).unwrap().segments[&0]);
+    let gamma_color = gamma_galley.job.sections[0].format.color;
+
+    assert_eq!(
+        pane.syntax.epoch(),
+        epoch_before,
+        "text_color_gamma change must not invalidate SyntaxCache parser checkpoints"
+    );
+    assert!(
+        !Arc::ptr_eq(&base_galley, &gamma_galley),
+        "text_color_gamma change must invalidate EditorPane galley_cache"
+    );
+    assert!(
+        gamma_color.r() < base_color.r(),
+        "syntax text color must darken under gamma < 1.0 ({base_color:?} -> {gamma_color:?})"
+    );
+
+    // Plain text mode also invalidates and adopts the adjusted editor_text color.
+    render(&mut pane, &base_palette, false);
+    let plain_base = pane.galley_cache.get(&0).unwrap().segments[&0].job.sections[0].format.color;
+    render(&mut pane, &gamma_palette, false);
+    let plain_gamma = pane.galley_cache.get(&0).unwrap().segments[&0].job.sections[0].format.color;
+    assert_eq!(plain_base, base_palette.editor_text);
+    assert_eq!(plain_gamma, gamma_palette.editor_text);
+    assert!(plain_gamma.r() < plain_base.r());
+}
+
 fn find_text_center_in_shapes(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Pos2> {
     fn visit(shape: &egui::epaint::Shape, label: &str) -> Option<Pos2> {
         match shape {

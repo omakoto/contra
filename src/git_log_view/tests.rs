@@ -1085,6 +1085,40 @@ fn preview_selection_debounce_and_font_generation_cache_invalidation() {
                 !Arc::ptr_eq(&g1, &g3) && g3.text() == "world",
                 "font_generation bump must invalidate cached preview galley"
             );
+            let gamma_palette = palette.clone().with_text_color_gamma(0.6);
+            let g4 = cached_preview_galley(
+                ui,
+                &mut cache,
+                1,
+                1,
+                "\x1b[35mmagenta\x1b[0m \x1b[38;2;128;128;128mgray\x1b[0m",
+                &font_id,
+                &gamma_palette,
+            );
+            assert!(
+                !Arc::ptr_eq(&g3, &g4),
+                "text_color_gamma change must invalidate cached preview galley"
+            );
+            let raw_job = ansi::ansi_to_layout_job(
+                "\x1b[35mmagenta\x1b[0m \x1b[38;2;128;128;128mgray\x1b[0m",
+                &font_id,
+                &palette,
+            );
+            let gamma_job = ansi::ansi_to_layout_job(
+                "\x1b[35mmagenta\x1b[0m \x1b[38;2;128;128;128mgray\x1b[0m",
+                &font_id,
+                &gamma_palette,
+            );
+            assert!(
+                gamma_job.sections[0].format.color.r() < raw_job.sections[0].format.color.r(),
+                "ANSI magenta must darken under text_color_gamma < 1.0"
+            );
+            let raw_gray = raw_job.sections.last().unwrap().format.color;
+            let gamma_gray = gamma_job.sections.last().unwrap().format.color;
+            assert!(
+                gamma_gray.r() < raw_gray.r(),
+                "ANSI truecolor must darken under text_color_gamma < 1.0"
+            );
         });
     });
 }

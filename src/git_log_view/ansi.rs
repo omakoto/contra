@@ -33,7 +33,7 @@ fn row_widget_id(ui: &Ui, row: &GitLogRow) -> egui::Id {
     }
 }
 
-type PreviewGalleyKey = (u64, u64, ThemeId, u32, u32, u32, u32);
+type PreviewGalleyKey = (u64, u64, ThemeId, u32, u32, u32, u32, u32);
 pub(crate) type PreviewGalleyCache = Option<(PreviewGalleyKey, Arc<Galley>)>;
 
 pub(crate) fn cached_preview_galley(
@@ -56,6 +56,7 @@ pub(crate) fn cached_preview_galley(
         generation,
         font_generation,
         palette.id,
+        palette.text_color_gamma.to_bits(),
         font_id.size.to_bits(),
         ppp_bits,
         row_h_bits,
@@ -74,24 +75,28 @@ pub(crate) fn cached_preview_galley(
 
 
 fn ansi_color_for_code(code: u8, palette: &Palette) -> Option<Color32> {
-    let magenta = if palette.dark {
-        Color32::from_rgb(198, 138, 232)
-    } else {
-        Color32::from_rgb(142, 68, 173)
-    };
-    let cyan = if palette.dark {
-        Color32::from_rgb(102, 204, 214)
-    } else {
-        Color32::from_rgb(0, 128, 148)
-    };
     match code {
         30 | 90 => Some(palette.muted),
         31 | 91 => Some(palette.status_deleted),
         32 | 92 => Some(palette.status_added),
         33 | 93 => Some(palette.status_error),
         34 | 94 => Some(palette.status_modified),
-        35 | 95 => Some(magenta),
-        36 | 96 => Some(cyan),
+        35 | 95 => {
+            let magenta = if palette.dark {
+                Color32::from_rgb(198, 138, 232)
+            } else {
+                Color32::from_rgb(142, 68, 173)
+            };
+            Some(palette.adjust_text_color(magenta))
+        }
+        36 | 96 => {
+            let cyan = if palette.dark {
+                Color32::from_rgb(102, 204, 214)
+            } else {
+                Color32::from_rgb(0, 128, 148)
+            };
+            Some(palette.adjust_text_color(cyan))
+        }
         37 | 97 => Some(palette.editor_text),
         _ => None,
     }
@@ -107,11 +112,11 @@ fn ansi_256_color(idx: u8, palette: &Palette) -> Color32 {
             let r = CUBE_LEVELS[n / 36];
             let g = CUBE_LEVELS[(n % 36) / 6];
             let b = CUBE_LEVELS[n % 6];
-            Color32::from_rgb(r, g, b)
+            palette.adjust_text_color(Color32::from_rgb(r, g, b))
         }
         232..=255 => {
             let v = 8 + (idx - 232) * 10;
-            Color32::from_rgb(v, v, v)
+            palette.adjust_text_color(Color32::from_rgb(v, v, v))
         }
     }
 }
@@ -155,11 +160,11 @@ fn apply_sgr_params(params: &str, fg: &mut Color32, dim: &mut bool, palette: &Pa
                         iter.next().and_then(parse_sgr_token),
                         iter.next().and_then(parse_sgr_token),
                     ) {
-                        *fg = Color32::from_rgb(
+                        *fg = palette.adjust_text_color(Color32::from_rgb(
                             r.min(255) as u8,
                             g.min(255) as u8,
                             b.min(255) as u8,
-                        );
+                        ));
                     }
                 }
                 _ => {}
@@ -353,7 +358,7 @@ pub(super) fn paint_log_row(
             painter.rect_stroke(
                 rect.shrink(0.5),
                 2.0,
-                Stroke::new(1.0_f32, palette.status_error),
+                Stroke::new(1.0_f32, palette.error_accent_color()),
                 egui::StrokeKind::Inside,
             );
         }

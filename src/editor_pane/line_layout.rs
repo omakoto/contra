@@ -46,6 +46,7 @@ pub(super) struct CacheEpoch {
     pub(super) revision: u64,
     pub(super) syntax_epoch: u64,
     pub(super) theme_id: ThemeId,
+    pub(super) text_color_gamma_bits: u32,
     pub(super) font_generation: u64,
     pub(super) font_bits: u32,
     pub(super) ppp_bits: u32,

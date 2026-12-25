@@ -285,6 +285,7 @@ impl EditorPane {
                 revision: 0,
                 syntax_epoch: 0,
                 theme_id,
+                text_color_gamma_bits: crate::theme::DEFAULT_TEXT_COLOR_GAMMA.to_bits(),
                 font_generation: 0,
                 font_bits: 0,
                 ppp_bits: 0,
@@ -1124,6 +1125,7 @@ impl EditorPane {
             revision: self.buf.revision(),
             syntax_epoch: self.syntax.epoch(),
             theme_id: palette.id,
+            text_color_gamma_bits: palette.text_color_gamma.to_bits(),
             font_generation,
             font_bits: font_id.size.to_bits(),
             ppp_bits: ui.ctx().pixels_per_point().to_bits(),
@@ -1153,8 +1155,12 @@ impl EditorPane {
             return;
         }
         let (syntax_rows, needs_more) = if view_opts.syntax_highlight {
-            self.syntax
-                .highlight_visible(&self.buf, visible_lines.clone(), palette.editor_text)
+            self.syntax.highlight_visible_with_gamma(
+                &self.buf,
+                visible_lines.clone(),
+                palette.editor_text,
+                palette.text_color_gamma,
+            )
         } else {
             (Vec::new(), false)
         };

@@ -1,5 +1,89 @@
+use eframe::egui::epaint::AlphaFromCoverage;
 use eframe::egui::{self, Color32, Theme, Visuals};
 use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_TEXT_COLOR_GAMMA: f32 = 1.0;
+pub const MIN_TEXT_COLOR_GAMMA: f32 = 0.4;
+pub const MAX_TEXT_COLOR_GAMMA: f32 = 2.5;
+
+pub const DEFAULT_LIGHT_FONT_COVERAGE_GAMMA: f32 = 1.0;
+pub const DEFAULT_DARK_FONT_COVERAGE_GAMMA: f32 = 0.5;
+pub const MIN_FONT_COVERAGE_GAMMA: f32 = 0.25;
+pub const MAX_FONT_COVERAGE_GAMMA: f32 = 2.5;
+
+pub const fn default_font_coverage_gamma(dark: bool) -> f32 {
+    if dark {
+        DEFAULT_DARK_FONT_COVERAGE_GAMMA
+    } else {
+        DEFAULT_LIGHT_FONT_COVERAGE_GAMMA
+    }
+}
+
+pub fn sanitize_text_color_gamma(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(MIN_TEXT_COLOR_GAMMA, MAX_TEXT_COLOR_GAMMA)
+    } else {
+        DEFAULT_TEXT_COLOR_GAMMA
+    }
+}
+
+pub fn sanitize_font_coverage_gamma(dark: bool, value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(MIN_FONT_COVERAGE_GAMMA, MAX_FONT_COVERAGE_GAMMA)
+    } else {
+        default_font_coverage_gamma(dark)
+    }
+}
+
+/// Applies standard display gamma `c^(1/gamma)` to a foreground/text color:
+/// `< 1.0` darkens mid-tones, `> 1.0` brightens them, and `1.0` leaves the color unchanged.
+pub fn apply_text_gamma(color: Color32, gamma: f32) -> Color32 {
+    let gamma = sanitize_text_color_gamma(gamma);
+    if (gamma - DEFAULT_TEXT_COLOR_GAMMA).abs() <= 1e-4 {
+        return color;
+    }
+    let a = color.a();
+    if a == 0 {
+        return color;
+    }
+    let exp = 1.0 / gamma;
+    let transform = |c: u8| -> u8 {
+        if a == 255 {
+            ((c as f32 / 255.0).powf(exp) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        } else {
+            let alpha = a as f32;
+            let unpremul = (c as f32 / alpha).clamp(0.0, 1.0);
+            (unpremul.powf(exp) * alpha).round().clamp(0.0, alpha) as u8
+        }
+    };
+    Color32::from_rgba_premultiplied(
+        transform(color.r()),
+        transform(color.g()),
+        transform(color.b()),
+        a,
+    )
+}
+
+/// Maps a theme polarity and font coverage gamma slider value to egui's glyph
+/// rasterization curve, preserving egui's exact built-in defaults at the default
+/// slider positions (`Linear` for light themes, `TwoCoverageMinusCoverageSq` for dark).
+pub fn font_alpha_from_coverage(dark: bool, gamma: f32) -> AlphaFromCoverage {
+    let sanitized = sanitize_font_coverage_gamma(dark, gamma);
+    let default_gamma = default_font_coverage_gamma(dark);
+    if (sanitized - default_gamma).abs() <= 1e-4 {
+        if dark {
+            AlphaFromCoverage::DARK_MODE_DEFAULT
+        } else {
+            AlphaFromCoverage::LIGHT_MODE_DEFAULT
+        }
+    } else if (sanitized - 1.0).abs() <= 1e-4 {
+        AlphaFromCoverage::Linear
+    } else {
+        AlphaFromCoverage::Gamma(sanitized)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,8 +140,23 @@ impl ThemeId {
         }
     }
 
+    #[cfg(test)]
     pub fn apply_to_ctx(self, ctx: &egui::Context) {
-        let palette = Palette::for_theme(self);
+        self.apply_to_ctx_with_gamma(
+            ctx,
+            DEFAULT_TEXT_COLOR_GAMMA,
+            default_font_coverage_gamma(self.is_dark()),
+        );
+    }
+
+    pub fn apply_to_ctx_with_gamma(
+        self,
+        ctx: &egui::Context,
+        text_color_gamma: f32,
+        font_coverage_gamma: f32,
+    ) {
+        let base_palette = Palette::for_theme(self);
+        let palette = base_palette.clone().with_text_color_gamma(text_color_gamma);
         let base = if self.is_dark() {
             Theme::Dark
         } else {
@@ -68,28 +167,37 @@ impl ThemeId {
         } else {
             Visuals::light()
         };
-        visuals.panel_fill = palette.gutter_bg;
-        visuals.window_fill = palette.gutter_bg;
-        visuals.extreme_bg_color = palette.editor_bg;
-        visuals.faint_bg_color = palette.link_map_bg;
-        visuals.window_stroke = egui::Stroke::new(1.0_f32, palette.gutter_border);
-        visuals.selection.bg_fill = palette.selection_bg;
+        visuals.text_alpha_from_coverage =
+            font_alpha_from_coverage(self.is_dark(), font_coverage_gamma);
+        visuals.panel_fill = base_palette.gutter_bg;
+        visuals.window_fill = base_palette.gutter_bg;
+        visuals.extreme_bg_color = base_palette.editor_bg;
+        visuals.faint_bg_color = base_palette.link_map_bg;
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, base_palette.gutter_border);
+        visuals.selection.bg_fill = base_palette.selection_bg;
         visuals.selection.stroke = egui::Stroke::new(1.0_f32, palette.editor_text);
-        visuals.text_cursor.stroke.color = palette.cursor;
+        visuals.text_cursor.stroke.color = base_palette.cursor;
         visuals.error_fg_color = palette.status_error;
+        visuals.warn_fg_color = apply_text_gamma(visuals.warn_fg_color, palette.text_color_gamma);
         visuals.hyperlink_color = palette.status_modified;
-        visuals.widgets.noninteractive.bg_fill = palette.gutter_bg;
-        visuals.widgets.noninteractive.weak_bg_fill = palette.gutter_bg;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, palette.gutter_border);
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, palette.editor_text);
-        visuals.widgets.inactive.bg_fill = palette.link_map_bg;
-        visuals.widgets.inactive.weak_bg_fill = palette.link_map_bg;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, palette.gutter_border);
+        visuals.widgets.noninteractive.bg_fill = base_palette.gutter_bg;
+        visuals.widgets.noninteractive.weak_bg_fill = base_palette.gutter_bg;
+        visuals.widgets.noninteractive.bg_stroke =
+            egui::Stroke::new(1.0_f32, base_palette.gutter_border);
+        visuals.widgets.noninteractive.fg_stroke =
+            egui::Stroke::new(1.0_f32, palette.editor_text);
+        visuals.widgets.inactive.bg_fill = base_palette.link_map_bg;
+        visuals.widgets.inactive.weak_bg_fill = base_palette.link_map_bg;
+        visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0_f32, base_palette.gutter_border);
         visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, palette.editor_text);
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, palette.status_modified);
+        visuals.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0_f32, base_palette.status_modified);
         visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, palette.editor_text);
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, palette.status_modified);
+        visuals.widgets.active.bg_stroke =
+            egui::Stroke::new(1.0_f32, base_palette.status_modified);
         visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, palette.editor_text);
+        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, palette.editor_text);
         ctx.set_visuals_of(base, visuals);
         ctx.set_theme(base);
     }
@@ -157,6 +265,7 @@ pub enum ChunkVisual {
 pub struct Palette {
     pub id: ThemeId,
     pub diff_color_strength: DiffColorStrength,
+    pub text_color_gamma: f32,
     pub dark: bool,
     pub high_contrast: bool,
     pub editor_bg: Color32,
@@ -202,10 +311,45 @@ impl Palette {
         self
     }
 
+    /// Recomputes all foreground/text colors from the base theme using `gamma`
+    /// while leaving background, surface, border, and diff-tint colors untouched.
+    pub fn with_text_color_gamma(mut self, gamma: f32) -> Self {
+        let gamma = sanitize_text_color_gamma(gamma);
+        let base = Self::for_theme(self.id);
+        self.text_color_gamma = gamma;
+        self.editor_text = apply_text_gamma(base.editor_text, gamma);
+        self.gutter_text = apply_text_gamma(base.gutter_text, gamma);
+        self.status_same = apply_text_gamma(base.status_same, gamma);
+        self.status_modified = apply_text_gamma(base.status_modified, gamma);
+        self.status_added = apply_text_gamma(base.status_added, gamma);
+        self.status_deleted = apply_text_gamma(base.status_deleted, gamma);
+        self.status_conflict = apply_text_gamma(base.status_conflict, gamma);
+        self.status_error = apply_text_gamma(base.status_error, gamma);
+        self.muted = apply_text_gamma(base.muted, gamma);
+        self
+    }
+
+    /// Applies this palette's text color gamma to an external foreground color
+    /// (such as a syntax-highlighted token or ANSI SGR color).
+    pub fn adjust_text_color(&self, color: Color32) -> Color32 {
+        apply_text_gamma(color, self.text_color_gamma)
+    }
+
+    /// Un-gamma'd accent color for non-text chrome (focus borders, hover button fills).
+    pub fn accent_color(&self) -> Color32 {
+        Self::for_theme(self.id).status_modified
+    }
+
+    /// Un-gamma'd error/warning accent color for non-text chrome borders.
+    pub fn error_accent_color(&self) -> Color32 {
+        Self::for_theme(self.id).status_error
+    }
+
     pub fn dark() -> Self {
         Self {
             id: ThemeId::Dark,
             diff_color_strength: DiffColorStrength::default(),
+            text_color_gamma: DEFAULT_TEXT_COLOR_GAMMA,
             dark: true,
             high_contrast: false,
             editor_bg: Color32::from_rgb(28, 31, 36),
@@ -237,6 +381,7 @@ impl Palette {
         Self {
             id: ThemeId::Light,
             diff_color_strength: DiffColorStrength::default(),
+            text_color_gamma: DEFAULT_TEXT_COLOR_GAMMA,
             dark: false,
             high_contrast: false,
             editor_bg: Color32::from_rgb(252, 252, 253),
@@ -623,5 +768,114 @@ mod tests {
                 assert!(medium.link_stroke(kind, true).a() < strong.link_stroke(kind, true).a());
             }
         }
+    }
+
+    #[test]
+    fn text_gamma_transforms_only_text_colors_and_is_idempotent() {
+        let mid = Color32::from_rgb(128, 128, 128);
+        assert_eq!(apply_text_gamma(mid, 1.0), mid);
+        assert_eq!(apply_text_gamma(Color32::BLACK, 0.5), Color32::BLACK);
+        assert_eq!(apply_text_gamma(Color32::WHITE, 0.5), Color32::WHITE);
+        let darker = apply_text_gamma(mid, 0.5);
+        let brighter = apply_text_gamma(mid, 2.0);
+        assert!(darker.r() < mid.r(), "gamma < 1.0 should darken text: {darker:?}");
+        assert!(brighter.r() > mid.r(), "gamma > 1.0 should brighten text: {brighter:?}");
+
+        // Translucent colors preserve alpha and stay within premultiplied bounds (rgb <= a).
+        let semi = Color32::from_rgba_premultiplied(64, 96, 128, 128);
+        for g in [0.5, 2.0] {
+            let out = apply_text_gamma(semi, g);
+            assert_eq!(out.a(), semi.a());
+            assert!(out.r() <= out.a() && out.g() <= out.a() && out.b() <= out.a());
+        }
+        assert_eq!(apply_text_gamma(Color32::TRANSPARENT, 0.5), Color32::TRANSPARENT);
+
+        let base = Palette::for_theme(ThemeId::Light);
+        let adjusted = base.clone().with_text_color_gamma(0.6);
+        // Repeated application with the same gamma must be idempotent.
+        let adjusted_again = adjusted.clone().with_text_color_gamma(0.6);
+        assert_eq!(adjusted.editor_text, adjusted_again.editor_text);
+        assert_eq!(adjusted.muted, adjusted_again.muted);
+
+        // Text colors darken under gamma < 1.0.
+        assert!(adjusted.editor_text.r() < base.editor_text.r());
+        assert!(adjusted.gutter_text.r() < base.gutter_text.r());
+        assert!(adjusted.muted.r() < base.muted.r());
+        assert!(adjusted.status_same.r() < base.status_same.r());
+        assert!(adjusted.status_modified.b() < base.status_modified.b());
+        assert!(adjusted.status_added.g() < base.status_added.g());
+        assert!(adjusted.status_deleted.r() < base.status_deleted.r());
+        assert!(adjusted.status_conflict.r() < base.status_conflict.r());
+        assert!(adjusted.status_error.r() < base.status_error.r());
+
+        // Background, border, cursor, and diff-tint colors stay completely untouched.
+        assert_eq!(adjusted.editor_bg, base.editor_bg);
+        assert_eq!(adjusted.gutter_bg, base.gutter_bg);
+        assert_eq!(adjusted.gutter_border, base.gutter_border);
+        assert_eq!(adjusted.link_map_bg, base.link_map_bg);
+        assert_eq!(adjusted.active_line_tint, base.active_line_tint);
+        assert_eq!(adjusted.selection_bg, base.selection_bg);
+        assert_eq!(adjusted.search_match_bg, base.search_match_bg);
+        assert_eq!(adjusted.cursor, base.cursor);
+        assert_eq!(adjusted.accent_color(), base.status_modified);
+        assert_eq!(adjusted.error_accent_color(), base.status_error);
+        for kind in [
+            ChunkVisual::Insert,
+            ChunkVisual::Delete,
+            ChunkVisual::Replace,
+            ChunkVisual::Conflict,
+            ChunkVisual::Moved,
+        ] {
+            assert_eq!(adjusted.line_bg(kind, false), base.line_bg(kind, false));
+            assert_eq!(adjusted.inline_bg(kind), base.inline_bg(kind));
+            assert_eq!(adjusted.link_fill(kind, false), base.link_fill(kind, false));
+            assert_eq!(adjusted.link_stroke(kind, false), base.link_stroke(kind, false));
+            assert_eq!(adjusted.map_color(kind), base.map_color(kind));
+        }
+    }
+
+    #[test]
+    fn font_alpha_and_apply_to_ctx_respect_gamma_and_preserve_backgrounds() {
+        assert_eq!(
+            font_alpha_from_coverage(false, DEFAULT_LIGHT_FONT_COVERAGE_GAMMA),
+            AlphaFromCoverage::LIGHT_MODE_DEFAULT
+        );
+        assert_eq!(
+            font_alpha_from_coverage(true, DEFAULT_DARK_FONT_COVERAGE_GAMMA),
+            AlphaFromCoverage::DARK_MODE_DEFAULT
+        );
+        assert_eq!(
+            font_alpha_from_coverage(false, 0.65),
+            AlphaFromCoverage::Gamma(0.65)
+        );
+        assert_eq!(
+            font_alpha_from_coverage(true, 1.0),
+            AlphaFromCoverage::Linear
+        );
+
+        let ctx = egui::Context::default();
+        ThemeId::Light.apply_to_ctx(&ctx);
+        let default_vis = ctx.style().visuals.clone();
+
+        ThemeId::Light.apply_to_ctx_with_gamma(&ctx, 0.55, 0.7);
+        let gamma_vis = ctx.style().visuals.clone();
+
+        assert_eq!(
+            gamma_vis.text_alpha_from_coverage,
+            AlphaFromCoverage::Gamma(0.7)
+        );
+        // Text foregrounds darkened.
+        assert!(gamma_vis.widgets.noninteractive.fg_stroke.color.r() < default_vis.widgets.noninteractive.fg_stroke.color.r());
+        assert!(gamma_vis.widgets.inactive.fg_stroke.color.r() < default_vis.widgets.inactive.fg_stroke.color.r());
+        assert!(gamma_vis.widgets.open.fg_stroke.color.r() < default_vis.widgets.open.fg_stroke.color.r());
+        assert!(gamma_vis.hyperlink_color.b() < default_vis.hyperlink_color.b());
+        // Backgrounds and borders untouched.
+        assert_eq!(gamma_vis.panel_fill, default_vis.panel_fill);
+        assert_eq!(gamma_vis.window_fill, default_vis.window_fill);
+        assert_eq!(gamma_vis.extreme_bg_color, default_vis.extreme_bg_color);
+        assert_eq!(gamma_vis.faint_bg_color, default_vis.faint_bg_color);
+        assert_eq!(gamma_vis.selection.bg_fill, default_vis.selection.bg_fill);
+        assert_eq!(gamma_vis.widgets.inactive.bg_fill, default_vis.widgets.inactive.bg_fill);
+        assert_eq!(gamma_vis.widgets.hovered.bg_stroke, default_vis.widgets.hovered.bg_stroke);
     }
 }

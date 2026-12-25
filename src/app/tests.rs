@@ -6734,5 +6734,152 @@ fn opening_tab_from_detached_window_unminimizes_and_focuses_minimized_main_windo
     assert!(unmin_idx < focus_idx);
 }
 
+#[test]
+fn text_gamma_updates_visuals_and_font_generation_per_theme_polarity() {
+    use crate::settings::TextGammaSettings;
+    use eframe::egui::epaint::AlphaFromCoverage;
+
+    let ctx = egui::Context::default();
+    let settings = Settings {
+        theme: ThemeId::Light,
+        text_gamma: TextGammaSettings {
+            light_color: 0.6,
+            dark_color: 1.4,
+            light_font_coverage: 0.7,
+            dark_font_coverage: 0.5,
+        },
+        ..Settings::default()
+    };
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Empty,
+        LoadedSettings {
+            settings,
+            load_failed: false,
+        },
+        1.0,
+    );
+
+    // Startup visuals apply light polarity gamma while preserving light backgrounds.
+    let startup_vis = ctx.style().visuals.clone();
+    let base_light = Palette::for_theme(ThemeId::Light);
+    let gamma_light = base_light.clone().with_text_color_gamma(0.6);
+    assert_eq!(
+        startup_vis.text_alpha_from_coverage,
+        AlphaFromCoverage::Gamma(0.7)
+    );
+    assert_eq!(
+        startup_vis.widgets.noninteractive.fg_stroke.color,
+        gamma_light.editor_text
+    );
+    assert_eq!(startup_vis.extreme_bg_color, base_light.editor_bg);
+    assert_eq!(startup_vis.panel_fill, base_light.gutter_bg);
+
+    // Adjusting light_color via Settings updates text fg_stroke without bumping font_generation;
+    // adjusting light_font_coverage updates text_alpha_from_coverage AND bumps font_generation.
+    app.settings_dialog.open();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    let mut color_changed = false;
+    let mut cov_changed = false;
+    for _ in 0..20 {
+        let mut tab_raw = egui::RawInput {
+            events: vec![key_press_event(Key::Tab, Modifiers::NONE)],
+            ..Default::default()
+        };
+        app.settings_dialog.preprocess_raw_input(&ctx, &mut tab_raw);
+        let _ = ctx.run(tab_raw, |ctx| app.update_ui(ctx));
+        if ctx.memory(|m| m.focused()) == Some(egui::Id::new("contra_settings_active_tab")) {
+            continue;
+        }
+        let prev_color = app.settings.text_gamma.light_color;
+        let prev_cov = app.settings.text_gamma.light_font_coverage;
+        let gen_before = app.font_generation;
+        let mut arrow_raw = egui::RawInput {
+            events: vec![key_press_event(Key::ArrowLeft, Modifiers::NONE)],
+            ..Default::default()
+        };
+        app.settings_dialog.preprocess_raw_input(&ctx, &mut arrow_raw);
+        let _ = ctx.run(arrow_raw, |ctx| app.update_ui(ctx));
+        if (app.settings.text_gamma.light_color - prev_color).abs() > 1e-4 {
+            color_changed = true;
+            assert_eq!(
+                app.font_generation, gen_before,
+                "text_color_gamma change must not unnecessarily rebuild font atlas"
+            );
+            let expected_fg = Palette::for_theme(ThemeId::Light)
+                .with_text_color_gamma(app.settings.text_gamma.light_color)
+                .editor_text;
+            assert_eq!(
+                ctx.style().visuals.widgets.noninteractive.fg_stroke.color,
+                expected_fg
+            );
+            assert_eq!(ctx.style().visuals.extreme_bg_color, base_light.editor_bg);
+        }
+        if (app.settings.text_gamma.light_font_coverage - prev_cov).abs() > 1e-4 {
+            cov_changed = true;
+            assert_eq!(
+                app.font_generation,
+                gen_before.wrapping_add(1),
+                "font coverage gamma change must bump font_generation"
+            );
+            assert_eq!(
+                ctx.style().visuals.text_alpha_from_coverage,
+                AlphaFromCoverage::Gamma(app.settings.text_gamma.light_font_coverage)
+            );
+        }
+        if color_changed && cov_changed {
+            break;
+        }
+    }
+    assert!(color_changed, "should adjust light_color via Settings slider");
+    assert!(cov_changed, "should adjust light_font_coverage via Settings slider");
+
+    // Switching from Light to Dark theme switches visuals to the Dark polarity's independent
+    // gamma values and bumps font_generation because AlphaFromCoverage changes.
+    let gen_before_switch = app.font_generation;
+    // Focus Theme swatch grid (stop 2 on UI tab), step left from Light -> Dark, and press Enter.
+    let swatch_id = {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("contra_settings_active_tab")));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+        for _ in 0..2 {
+            let mut tab_raw = egui::RawInput {
+                events: vec![key_press_event(Key::Tab, Modifiers::NONE)],
+                ..Default::default()
+            };
+            app.settings_dialog.preprocess_raw_input(&ctx, &mut tab_raw);
+            let _ = ctx.run(tab_raw, |ctx| app.update_ui(ctx));
+        }
+        ctx.memory(|m| m.focused()).unwrap()
+    };
+    ctx.memory_mut(|m| m.request_focus(swatch_id));
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    for key in [Key::ArrowLeft, Key::Enter] {
+        let mut raw = egui::RawInput {
+            events: vec![key_press_event(key, Modifiers::NONE)],
+            ..Default::default()
+        };
+        app.settings_dialog.preprocess_raw_input(&ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| app.update_ui(ctx));
+    }
+    assert_eq!(app.settings.theme, ThemeId::Dark);
+    assert_eq!(
+        app.font_generation,
+        gen_before_switch.wrapping_add(1),
+        "switching polarity with different AlphaFromCoverage must bump font_generation"
+    );
+    let dark_vis = ctx.style().visuals.clone();
+    let base_dark = Palette::for_theme(ThemeId::Dark);
+    let gamma_dark = base_dark.clone().with_text_color_gamma(1.4);
+    assert_eq!(
+        dark_vis.text_alpha_from_coverage,
+        AlphaFromCoverage::DARK_MODE_DEFAULT
+    );
+    assert_eq!(
+        dark_vis.widgets.noninteractive.fg_stroke.color,
+        gamma_dark.editor_text
+    );
+    assert_eq!(dark_vis.extreme_bg_color, base_dark.editor_bg);
+}
+
 
 
