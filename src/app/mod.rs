@@ -1,13 +1,12 @@
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
-use eframe::egui::{
-    self, Align, CentralPanel, Key, Layout, Modifiers, RichText, TopBottomPanel, Window,
-};
+use eframe::egui::{self, CentralPanel, Key, Modifiers, Window};
 
 use crate::diff_view::{DiffAppearance, FileDiffTab, PaneSource, PaneSpec, PrefetchedFileLoad};
 use crate::dir_view::{DirDiffTab, DirOpenAction};
 use crate::editor_pane::EditorViewOptions;
+use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{
     active_file_filter_patterns, active_text_filter_patterns, FileFilterRule, TextFilterRule,
 };
@@ -23,8 +22,10 @@ use crate::settings::{
 use crate::settings_view::{SettingsDialog, SettingsDialogStatus};
 use crate::syntax::FiletypeMappingRule;
 use crate::theme::{DiffColorStrength, Palette, ThemeId};
+use crate::tree_list::TreeOpenBatch;
 use crate::vcs_view::{GitOpenAction, GitVcsTab};
 
+mod detached;
 mod launch;
 mod launcher;
 mod tab_bar;
@@ -33,6 +34,7 @@ mod titlebar;
 #[cfg(test)]
 mod tests;
 
+use detached::DetachedTab;
 pub use launch::{LaunchTarget, StartupPrefetch};
 use launch::{
     build_file_pane_specs, build_git_file_pane_specs, git_entry_specs, window_title_for_dir,
@@ -41,9 +43,9 @@ use launch::{
 use launcher::{show_launcher, LauncherState};
 use tab_bar::TabDrag;
 use titlebar::{
-    alt_drag_resize_direction, paint_titlebar_control_button, resize_cursor_icon,
-    window_resize_direction, TitlebarControl, TITLEBAR_BUTTON_WIDTH, TITLEBAR_MIN_HEIGHT,
-    TITLEBAR_RESIZE_INSET, WINDOW_RESIZE_EDGE_MARGIN,
+    alt_drag_resize_direction, handle_window_resize_borders as render_window_resize_borders,
+    resize_cursor_icon, show_custom_title_bar as render_custom_title_bar, CustomTitlebarConfig,
+    TitlebarAction,
 };
 
 struct TabEntry {
@@ -107,6 +109,19 @@ impl Tab {
         matches!(self, Self::GitLog(tab) if tab.has_unsaved_changes())
     }
 
+    fn has_modal_open(&self) -> bool {
+        match self {
+            Self::FileDiff(file_tab) => file_tab.has_modal_open(),
+            Self::DirDiff(dir_tab) => dir_tab.has_modal_open(),
+            Self::GitVcs(vcs_tab) => vcs_tab.has_modal_open(),
+            Self::GitLog(log_tab) => log_tab.has_modal_open(),
+            Self::Launcher(_)
+            | Self::DeferredFileDiff(_)
+            | Self::DeferredGitLog(_)
+            | Self::RepoTop(_) => false,
+        }
+    }
+
     fn has_active_ime_preedit(&self) -> bool {
         match self {
             Self::FileDiff(tab) => tab.has_active_ime_preedit(),
@@ -131,6 +146,168 @@ impl Tab {
             Self::GitVcs(tab) => tab.notify_close_blocked_by_mutation(),
             _ => {}
         }
+    }
+}
+
+#[derive(Default)]
+struct TabFrameActions {
+    launched: Option<LaunchTarget>,
+    dir_action: Option<TreeOpenBatch<DirOpenAction>>,
+    git_action: Option<TreeOpenBatch<GitOpenAction>>,
+    git_log_action: Option<GitLogOpenDiff>,
+    repo_top_action: Option<RepoTopOpenAction>,
+}
+
+impl TabFrameActions {
+    fn has_any(&self) -> bool {
+        self.launched.is_some()
+            || self.dir_action.is_some()
+            || self.git_action.is_some()
+            || self.git_log_action.is_some()
+            || self.repo_top_action.is_some()
+    }
+}
+
+struct TabRenderContext<'a> {
+    settings: &'a mut Settings,
+    font_catalog: &'a FontCatalogState,
+    palette: &'a Palette,
+    font_generation: u64,
+    editor_view_opts: EditorViewOptions,
+    external_editor: &'a ExternalEditorConfig,
+}
+
+fn render_tab_entry(
+    ui: &mut egui::Ui,
+    entry: &mut TabEntry,
+    render: &mut TabRenderContext<'_>,
+    shortcuts_enabled: bool,
+) -> TabFrameActions {
+    let mut actions = TabFrameActions::default();
+    match &mut entry.kind {
+        Tab::Launcher(state) => {
+            actions.launched = show_launcher(ui, state, shortcuts_enabled);
+        }
+        Tab::DeferredFileDiff(_) | Tab::DeferredGitLog(_) => {}
+        Tab::FileDiff(file_tab) => {
+            let mut appearance = DiffAppearance {
+                theme: &mut render.settings.theme,
+                diff_color_strength: &mut render.settings.diff_color_strength,
+                font_family: &mut render.settings.font_family,
+                font_size: &mut render.settings.font_size,
+                wrap_lines: &mut render.settings.wrap_lines,
+                wrap_to_window: &mut render.settings.wrap_to_window,
+                wrap_width: &mut render.settings.wrap_width,
+                syntax_highlight: &mut render.settings.syntax_highlight,
+                pane_splits: &mut render.settings.diff_pane_splits,
+                font_catalog: render.font_catalog,
+            };
+            file_tab.show(
+                ui,
+                &mut render.settings.file_diff,
+                &mut appearance,
+                render.palette,
+                render.font_generation,
+                render.editor_view_opts,
+                render.external_editor,
+                shortcuts_enabled,
+            );
+            if file_tab.take_paths_rebound() && !entry.fixed_window_title {
+                entry.window_title = window_title_for_files(&file_tab.pane_paths());
+            }
+        }
+        Tab::DirDiff(dir_tab) => {
+            actions.dir_action = dir_tab.show(
+                ui,
+                &mut render.settings.dir_diff,
+                &mut render.settings.file_filters,
+                render.palette,
+                render.settings.tree_font_size,
+                render.external_editor,
+                shortcuts_enabled,
+            );
+        }
+        Tab::GitVcs(vcs_tab) => {
+            let was_pending = vcs_tab.has_pending_cli();
+            actions.git_action = vcs_tab.show(
+                ui,
+                &mut render.settings.git_vcs,
+                render.palette,
+                render.settings.tree_font_size,
+                render.external_editor,
+                shortcuts_enabled,
+            );
+            if was_pending && !vcs_tab.has_pending_cli() {
+                entry.window_title = window_title_for_dir(vcs_tab.repo_root());
+            }
+        }
+        Tab::GitLog(log_tab) => {
+            actions.git_log_action = log_tab.show(
+                ui,
+                render.palette,
+                render.settings.tree_font_size,
+                render.font_generation,
+                &mut render.settings.git_log_preview_height,
+                shortcuts_enabled,
+            );
+            if log_tab.take_repo_changed() {
+                entry.window_title = window_title_for_dir(log_tab.repo_root());
+            }
+        }
+        Tab::RepoTop(repo_tab) => {
+            actions.repo_top_action = repo_tab.show(
+                ui,
+                render.palette,
+                render.settings.tree_font_size,
+                render.font_generation,
+                &mut render.settings.git_log_preview_height,
+                shortcuts_enabled,
+            );
+        }
+    }
+    actions
+}
+
+fn render_tab_entry_modal(
+    ctx: &egui::Context,
+    entry: &mut TabEntry,
+    render: &TabRenderContext<'_>,
+) {
+    match &mut entry.kind {
+        Tab::FileDiff(file_tab) => file_tab.show_modal(ctx, render.palette),
+        Tab::DirDiff(dir_tab) => dir_tab.show_modal(ctx, render.palette),
+        Tab::GitVcs(vcs_tab) => vcs_tab.show_modal(ctx, render.palette),
+        Tab::GitLog(log_tab) => {
+            let amend_editor_cfg = AmendEditorConfig {
+                font_size: render.settings.font_size,
+                font_generation: render.font_generation,
+                view_opts: render.editor_view_opts,
+                wrap_to_window: render.settings.wrap_to_window,
+            };
+            log_tab.show_modal(
+                ctx,
+                render.palette,
+                render.settings.tree_font_size,
+                amend_editor_cfg,
+                render.external_editor,
+            );
+            if log_tab.take_repo_changed() {
+                entry.window_title = window_title_for_dir(log_tab.repo_root());
+            }
+        }
+        Tab::Launcher(_)
+        | Tab::DeferredFileDiff(_)
+        | Tab::DeferredGitLog(_)
+        | Tab::RepoTop(_) => {}
+    }
+}
+
+fn poll_tab_entry_mutation(ctx: &egui::Context, entry: &mut TabEntry) {
+    match &mut entry.kind {
+        Tab::DirDiff(dir_tab) => dir_tab.poll_action(ctx),
+        Tab::GitLog(log_tab) => log_tab.poll_mutation(ctx),
+        Tab::GitVcs(vcs_tab) => vcs_tab.poll_action(ctx),
+        _ => {}
     }
 }
 
@@ -176,6 +353,8 @@ pub struct ContraApp {
     next_id: u64,
     tabs: Vec<TabEntry>,
     active: usize,
+    detached: Vec<DetachedTab>,
+    next_detached_viewport_seq: u64,
     /// Active tab and orientation the tab bar last rendered, used to scroll the
     /// active tab into view only when either of them changes.
     last_tab_bar_state: Option<(u64, TabBarPosition)>,
@@ -273,6 +452,8 @@ impl ContraApp {
             next_id: 1,
             tabs: Vec::new(),
             active: 0,
+            detached: Vec::new(),
+            next_detached_viewport_seq: 1,
             last_tab_bar_state: None,
             tab_drag: None,
             open_tab_menu_id: None,
@@ -468,6 +649,29 @@ impl ContraApp {
         }
     }
 
+    fn all_tabs(&self) -> impl Iterator<Item = &TabEntry> {
+        self.tabs
+            .iter()
+            .chain(self.detached.iter().map(|d| &d.entry))
+    }
+
+    fn all_tabs_mut(&mut self) -> impl Iterator<Item = &mut TabEntry> {
+        self.tabs
+            .iter_mut()
+            .chain(self.detached.iter_mut().map(|d| &mut d.entry))
+    }
+
+    fn any_visible_file_toolbar_open(&self) -> bool {
+        let active_open = matches!(
+            self.tabs.get(self.active).map(|e| &e.kind),
+            Some(Tab::FileDiff(file_tab)) if file_tab.is_ui_toolbar_open()
+        );
+        active_open
+            || self.detached.iter().any(|d| {
+                matches!(&d.entry.kind, Tab::FileDiff(file_tab) if file_tab.is_ui_toolbar_open())
+            })
+    }
+
     fn sync_font_slot(&mut self, ctx: &egui::Context, slot: FontSlot, previous: &Option<String>) {
         let current = self.settings.font_family(slot).clone();
         if current == *previous {
@@ -485,7 +689,7 @@ impl ContraApp {
                 if slot == FontSlot::Editor {
                     if let Some(prev_err) = self.settings_dialog.font_error(slot).map(str::to_owned)
                     {
-                        for entry in &mut self.tabs {
+                        for entry in self.all_tabs_mut() {
                             if let Tab::FileDiff(file_tab) = &mut entry.kind {
                                 file_tab.clear_status_message_if(&prev_err);
                             }
@@ -500,6 +704,13 @@ impl ContraApp {
                     if let Some(entry) = self.tabs.get_mut(self.active) {
                         if let Tab::FileDiff(file_tab) = &mut entry.kind {
                             file_tab.set_status_message(err.clone());
+                        }
+                    }
+                    for detached in &mut self.detached {
+                        if let Tab::FileDiff(file_tab) = &mut detached.entry.kind {
+                            if file_tab.is_ui_toolbar_open() {
+                                file_tab.set_status_message(err.clone());
+                            }
                         }
                     }
                 }
@@ -566,10 +777,6 @@ impl ContraApp {
         id
     }
 
-    fn push_tab(&mut self, id: u64, kind: Tab, window_title: String, fixed_window_title: bool) {
-        self.push_tab_with_activation(id, kind, window_title, fixed_window_title, true);
-    }
-
     fn push_tab_with_activation(
         &mut self,
         id: u64,
@@ -590,22 +797,17 @@ impl ContraApp {
     }
 
     /// Converts a deferred background tab (`FileDiff` or `GitLog`) into its live
-    /// tab the first time it becomes active, deferring all file/Git I/O and worker
-    /// thread creation until activation.
-    fn materialize_active_tab(&mut self, ctx: &egui::Context) {
-        let is_deferred = matches!(
-            self.tabs.get(self.active).map(|e| &e.kind),
-            Some(Tab::DeferredFileDiff(_) | Tab::DeferredGitLog(_))
-        );
-        if !is_deferred {
+    /// tab, deferring all file/Git I/O and worker thread creation until needed.
+    fn materialize_tab_entry(&self, ctx: &egui::Context, entry: &mut TabEntry) {
+        if !matches!(
+            entry.kind,
+            Tab::DeferredFileDiff(_) | Tab::DeferredGitLog(_)
+        ) {
             return;
         }
-        let id = self.tabs[self.active].id;
-        let prev = std::mem::replace(
-            &mut self.tabs[self.active].kind,
-            Tab::Launcher(LauncherState::default()),
-        );
-        self.tabs[self.active].kind = match prev {
+        let id = entry.id;
+        let prev = std::mem::replace(&mut entry.kind, Tab::Launcher(LauncherState::default()));
+        entry.kind = match prev {
             Tab::DeferredFileDiff(deferred) => {
                 let specs = match deferred.source {
                     DeferredFileSource::Dir(action) => dir_action_pane_specs(&action),
@@ -626,18 +828,44 @@ impl ContraApp {
         ctx.request_repaint();
     }
 
+    fn materialize_active_tab(&mut self, ctx: &egui::Context) {
+        let is_deferred = matches!(
+            self.tabs.get(self.active).map(|e| &e.kind),
+            Some(Tab::DeferredFileDiff(_) | Tab::DeferredGitLog(_))
+        );
+        if !is_deferred {
+            return;
+        }
+        let mut entry = std::mem::replace(
+            &mut self.tabs[self.active],
+            TabEntry {
+                id: 0,
+                kind: Tab::Launcher(LauncherState::default()),
+                window_title: String::new(),
+                fixed_window_title: true,
+            },
+        );
+        self.materialize_tab_entry(ctx, &mut entry);
+        self.tabs[self.active] = entry;
+    }
+
     fn activate_current_tab(&mut self, ctx: &egui::Context) {
         self.materialize_active_tab(ctx);
         self.focus_active_file_tab();
     }
 
     fn push_launcher_tab(&mut self) {
+        self.push_launcher_tab_with_activation(true);
+    }
+
+    fn push_launcher_tab_with_activation(&mut self, activate: bool) {
         let id = self.alloc_id();
-        self.push_tab(
+        self.push_tab_with_activation(
             id,
             Tab::Launcher(LauncherState::default()),
             BASE_WINDOW_TITLE.into(),
             true,
+            activate,
         );
     }
 
@@ -658,16 +886,10 @@ impl ContraApp {
     }
 
     fn has_modal_open(&self) -> bool {
-        let tab_modal = self.tabs.get(self.active).is_some_and(|entry| match &entry.kind {
-            Tab::FileDiff(file_tab) => file_tab.has_modal_open(),
-            Tab::DirDiff(dir_tab) => dir_tab.has_modal_open(),
-            Tab::GitVcs(vcs_tab) => vcs_tab.has_modal_open(),
-            Tab::GitLog(log_tab) => log_tab.has_modal_open(),
-            Tab::Launcher(_)
-            | Tab::DeferredFileDiff(_)
-            | Tab::DeferredGitLog(_)
-            | Tab::RepoTop(_) => false,
-        });
+        let tab_modal = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|entry| entry.kind.has_modal_open());
         self.pending_close_id.is_some() || self.pending_quit || tab_modal
     }
 
@@ -677,15 +899,21 @@ impl ContraApp {
             .is_some_and(|entry| entry.kind.has_active_ime_preedit())
     }
 
-    fn open_target(&mut self, ctx: &egui::Context, target: LaunchTarget) {
-        self.open_target_with_prefetch(ctx, target, PrefetchedTargetWork::None);
-    }
-
     fn open_target_with_prefetch(
         &mut self,
         ctx: &egui::Context,
         target: LaunchTarget,
         prefetched: PrefetchedTargetWork,
+    ) {
+        self.open_target_with_activation(ctx, target, prefetched, true);
+    }
+
+    fn open_target_with_activation(
+        &mut self,
+        ctx: &egui::Context,
+        target: LaunchTarget,
+        prefetched: PrefetchedTargetWork,
+        activate: bool,
     ) {
         let id = self.alloc_id();
         let window_title = target.window_title();
@@ -700,7 +928,13 @@ impl ContraApp {
                 },
             ) => {
                 let tab = self.new_file_diff_tab_with_prefetched(ctx, id, title, specs, load);
-                self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, fixed_window_title);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::FileDiff(Box::new(tab)),
+                    window_title,
+                    fixed_window_title,
+                    activate,
+                );
             }
             (
                 LaunchTarget::Dirs { left, right },
@@ -714,7 +948,13 @@ impl ContraApp {
                     options,
                     handle,
                 );
-                self.push_tab(id, Tab::DirDiff(Box::new(tab)), window_title, true);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::DirDiff(Box::new(tab)),
+                    window_title,
+                    true,
+                    activate,
+                );
             }
             (
                 _,
@@ -731,7 +971,13 @@ impl ContraApp {
                     handle,
                     &self.settings.git_vcs,
                 );
-                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::GitVcs(Box::new(tab)),
+                    window_title,
+                    true,
+                    activate,
+                );
             }
             (
                 _,
@@ -742,7 +988,13 @@ impl ContraApp {
                 },
             ) => {
                 let tab = GitLogTab::new_with_stream(id, repo_root, subdir, handle);
-                self.push_tab(id, Tab::GitLog(Box::new(tab)), window_title, true);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::GitLog(Box::new(tab)),
+                    window_title,
+                    true,
+                    activate,
+                );
             }
             #[cfg(test)]
             (
@@ -750,11 +1002,21 @@ impl ContraApp {
                 PrefetchedTargetWork::RepoTop { repo_top, handle },
             ) => {
                 let tab = RepoTopTab::new_with_scan(id, repo_top, handle);
-                self.push_tab(id, Tab::RepoTop(Box::new(tab)), window_title, true);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::RepoTop(Box::new(tab)),
+                    window_title,
+                    true,
+                    activate,
+                );
             }
-            (LaunchTarget::Empty, _) => {
-                self.push_tab(id, Tab::Launcher(LauncherState::default()), window_title, true)
-            }
+            (LaunchTarget::Empty, _) => self.push_tab_with_activation(
+                id,
+                Tab::Launcher(LauncherState::default()),
+                window_title,
+                true,
+                activate,
+            ),
             (
                 LaunchTarget::Files {
                     paths,
@@ -765,7 +1027,13 @@ impl ContraApp {
             ) => {
                 let (title, specs) = build_file_pane_specs(&paths, &labels, output.as_ref());
                 let tab = self.new_file_diff_tab(ctx, id, title, specs);
-                self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, false);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::FileDiff(Box::new(tab)),
+                    window_title,
+                    false,
+                    activate,
+                );
             }
             (LaunchTarget::Dirs { left, right }, _) => {
                 let tab = DirDiffTab::new(
@@ -776,20 +1044,44 @@ impl ContraApp {
                     &self.settings.dir_diff,
                     &self.settings.file_filters,
                 );
-                self.push_tab(id, Tab::DirDiff(Box::new(tab)), window_title, true);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::DirDiff(Box::new(tab)),
+                    window_title,
+                    true,
+                    activate,
+                );
             }
             (LaunchTarget::GitLog { repo_root, subdir }, _) => {
                 let tab = GitLogTab::new(ctx, id, repo_root, subdir);
-                self.push_tab(id, Tab::GitLog(Box::new(tab)), window_title, true);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::GitLog(Box::new(tab)),
+                    window_title,
+                    true,
+                    activate,
+                );
             }
             (LaunchTarget::RepoTop { repo_top }, _) => {
                 let tab = RepoTopTab::new(ctx, id, repo_top);
-                self.push_tab(id, Tab::RepoTop(Box::new(tab)), window_title, true);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::RepoTop(Box::new(tab)),
+                    window_title,
+                    true,
+                    activate,
+                );
             }
             #[cfg(test)]
             (LaunchTarget::GitDiff(request), _) => {
                 let tab = GitVcsTab::new(ctx, id, request, &self.settings.git_vcs);
-                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::GitVcs(Box::new(tab)),
+                    window_title,
+                    true,
+                    activate,
+                );
             }
             (LaunchTarget::GitDiffDeferred(spec), _) => {
                 let request = spec.placeholder_request();
@@ -804,7 +1096,13 @@ impl ContraApp {
                     handle,
                     &self.settings.git_vcs,
                 );
-                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::GitVcs(Box::new(tab)),
+                    window_title,
+                    true,
+                    activate,
+                );
             }
             (
                 LaunchTarget::GitFile {
@@ -824,7 +1122,13 @@ impl ContraApp {
                     right_label.as_deref(),
                 );
                 let tab = self.new_file_diff_tab(ctx, id, title, specs);
-                self.push_tab(id, Tab::FileDiff(Box::new(tab)), window_title, true);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::FileDiff(Box::new(tab)),
+                    window_title,
+                    true,
+                    activate,
+                );
             }
         }
     }
@@ -899,14 +1203,22 @@ impl ContraApp {
         }
     }
 
-    fn open_git_log_diff(&mut self, ctx: &egui::Context, action: GitLogOpenDiff) {
+    fn open_git_log_diff(&mut self, ctx: &egui::Context, action: GitLogOpenDiff, activate: bool) {
         let id = self.alloc_id();
         let window_title = window_title_for_dir(&action.request.repo_root);
         let tab = GitVcsTab::new(ctx, id, action.request, &self.settings.git_vcs);
-        self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+        self.push_tab_with_activation(id, Tab::GitVcs(Box::new(tab)), window_title, true, activate);
+        if !activate {
+            ctx.request_repaint();
+        }
     }
 
-    fn open_repo_top_action(&mut self, ctx: &egui::Context, action: RepoTopOpenAction) {
+    fn open_repo_top_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: RepoTopOpenAction,
+        allow_activate: bool,
+    ) {
         match action {
             RepoTopOpenAction::GitLog {
                 rel_path,
@@ -916,14 +1228,15 @@ impl ContraApp {
                 let id = self.alloc_id();
                 let window_title = window_title_for_dir(&repo_root);
                 let title = format!("log: {}", rel_path.display());
-                let kind = if background {
+                let activate = allow_activate && !background;
+                let kind = if !activate {
                     Tab::DeferredGitLog(DeferredGitLog { title, repo_root })
                 } else {
                     let tab = GitLogTab::new(ctx, id, repo_root, None).with_custom_title(title);
                     Tab::GitLog(Box::new(tab))
                 };
-                self.push_tab_with_activation(id, kind, window_title, true, !background);
-                if background {
+                self.push_tab_with_activation(id, kind, window_title, true, activate);
+                if !activate {
                     ctx.request_repaint();
                 }
             }
@@ -941,13 +1254,22 @@ impl ContraApp {
                     &self.settings.git_vcs,
                 )
                 .with_custom_title(title);
-                self.push_tab(id, Tab::GitVcs(Box::new(tab)), window_title, true);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::GitVcs(Box::new(tab)),
+                    window_title,
+                    true,
+                    allow_activate,
+                );
+                if !allow_activate {
+                    ctx.request_repaint();
+                }
             }
         }
     }
 
     fn sync_external_amend_files(&mut self) {
-        for entry in &mut self.tabs {
+        for entry in self.all_tabs_mut() {
             if let Tab::GitLog(log_tab) = &mut entry.kind {
                 log_tab.sync_external_amend_file();
             }
@@ -955,15 +1277,11 @@ impl ContraApp {
     }
 
     /// Drains completed background Git mutation channels across all tabs (including
-    /// inactive ones) so finished operations never block tab or window close checks.
+    /// inactive and detached ones) so finished operations never block tab or window
+    /// close checks.
     fn poll_tab_mutations(&mut self, ctx: &egui::Context) {
-        for entry in &mut self.tabs {
-            match &mut entry.kind {
-                Tab::DirDiff(dir_tab) => dir_tab.poll_action(ctx),
-                Tab::GitLog(log_tab) => log_tab.poll_mutation(ctx),
-                Tab::GitVcs(vcs_tab) => vcs_tab.poll_action(ctx),
-                _ => {}
-            }
+        for entry in self.all_tabs_mut() {
+            poll_tab_entry_mutation(ctx, entry);
         }
     }
 
@@ -972,7 +1290,10 @@ impl ContraApp {
             return;
         }
         self.poll_tab_mutations(ctx);
-        if self.tabs.len() == 1 && self.update_manager.is_updating() {
+        let closing_quits_app = self.tabs.len() == 1
+            && (self.detached.is_empty()
+                || matches!(self.tabs.first().map(|e| &e.kind), Some(Tab::Launcher(_))));
+        if closing_quits_app && self.update_manager.is_updating() {
             self.block_close_for_active_update(ctx);
             return;
         }
@@ -1225,6 +1546,22 @@ impl ContraApp {
             return;
         }
         if self.tabs.len() == 1 {
+            if !self.detached.is_empty() {
+                if matches!(self.tabs[0].kind, Tab::Launcher(_)) {
+                    // Closing the last blank launcher tab while detached windows
+                    // remain open initiates the normal quit flow (checking
+                    // detached tabs for unsaved changes and active mutations).
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    // Replace a non-launcher last tab with a blank launcher so
+                    // closing a diff in the main window does not kill open
+                    // detached windows.
+                    self.tabs.remove(0);
+                    self.push_launcher_tab();
+                    ctx.request_repaint();
+                }
+                return;
+            }
             if self.update_manager.is_updating() {
                 self.block_close_for_active_update(ctx);
                 return;
@@ -1265,186 +1602,38 @@ impl ContraApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
     }
 
-    /// Renders an in-app titlebar when native/winit window decorations are disabled
-    /// (e.g., on WSLg Wayland to avoid Weston 9's `wl_shm_pool.resize` crash).
-    /// Returns the bounding rectangle of the window-control buttons so resize edge
-    /// detection does not steal clicks from the Close/Maximize/Minimize buttons.
     fn show_custom_title_bar(&mut self, ctx: &egui::Context, hide_text: bool) -> Option<egui::Rect> {
-        if self.is_fullscreen(ctx) {
-            return None;
-        }
-        let is_maximized = self.is_maximized(ctx);
-        let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         let title = self.active_window_title().to_owned();
-        let bar_height = (ctx.style().spacing.interact_size.y + 6.0).max(TITLEBAR_MIN_HEIGHT);
-        let top_inset = if is_maximized {
-            0.0
-        } else {
-            TITLEBAR_RESIZE_INSET
-        };
-        let right_inset = if is_maximized {
-            0.0
-        } else {
-            TITLEBAR_RESIZE_INSET
-        };
-
-        let visuals = ctx.style().visuals.clone();
-        let bar_fill = visuals.panel_fill;
-        let sep_color = visuals.widgets.noninteractive.bg_stroke.color;
-        let title_color = if is_focused {
-            visuals.strong_text_color()
-        } else {
-            visuals.weak_text_color()
-        };
-
-        let mut want_minimize = false;
-        let mut want_toggle_maximize = false;
-        let mut want_close = false;
-        let mut want_start_drag = false;
-        let mut controls_rect = None;
-
-        TopBottomPanel::top("custom_title_bar")
-            .exact_height(bar_height)
-            .frame(
-                egui::Frame::NONE
-                    .fill(bar_fill)
-                    .stroke(egui::Stroke::NONE),
-            )
-            .show_separator_line(false)
-            .show(ctx, |ui| {
-                let full_rect = ui.max_rect();
-                ui.painter().hline(
-                    full_rect.x_range(),
-                    full_rect.bottom() - 0.5,
-                    egui::Stroke::new(1.0_f32, sep_color),
-                );
-
-                let controls_w = TITLEBAR_BUTTON_WIDTH * 3.0;
-                let btn_rect = egui::Rect::from_min_max(
-                    egui::pos2(
-                        (full_rect.right() - right_inset - controls_w).max(full_rect.left()),
-                        full_rect.top() + top_inset,
-                    ),
-                    egui::pos2(full_rect.right() - right_inset, full_rect.bottom() - 1.0),
-                );
-                controls_rect = Some(btn_rect);
-
-                // Leave the outer resize margin free on unmaximized windows so dragging
-                // the top/left border starts a compositor resize instead of a window move.
-                let drag_min_x = full_rect.left()
-                    + if is_maximized {
-                        0.0
-                    } else {
-                        WINDOW_RESIZE_EDGE_MARGIN
-                    };
-                let drag_min_y = full_rect.top()
-                    + if is_maximized {
-                        0.0
-                    } else {
-                        WINDOW_RESIZE_EDGE_MARGIN
-                    };
-                let drag_rect = egui::Rect::from_min_max(
-                    egui::pos2(drag_min_x, drag_min_y),
-                    egui::pos2(btn_rect.left().max(drag_min_x), full_rect.bottom() - 1.0),
-                );
-                let drag_resp = ui.interact(
-                    drag_rect,
-                    egui::Id::new("custom_title_bar_drag"),
-                    egui::Sense::click_and_drag(),
-                );
-                if drag_resp.double_clicked_by(egui::PointerButton::Primary) {
-                    want_toggle_maximize = true;
-                } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                    want_start_drag = true;
-                }
-
-                // Paint app icon and ellipsized window title inside the left portion of the bar.
-                let title_area = egui::Rect::from_min_max(
-                    egui::pos2(full_rect.left() + 8.0, full_rect.top()),
-                    egui::pos2(
-                        (btn_rect.left() - 6.0).max(full_rect.left() + 8.0),
-                        full_rect.bottom() - 1.0,
-                    ),
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(title_area), |ui| {
-                    ui.set_clip_rect(title_area.intersect(ui.clip_rect()));
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let _ = crate::icon::show_app_icon(ui, 16.0);
-                        if !hide_text {
-                            ui.add(
-                                egui::Label::new(RichText::new(&title).color(title_color))
-                                    .truncate()
-                                    .selectable(false),
-                            );
-                        }
-                    });
-                });
-
-                // Paint Minimize, Maximize/Restore, and Close controls on the right.
-                let btn_h = btn_rect.height().max(1.0);
-                let min_rect = egui::Rect::from_min_size(
-                    btn_rect.min,
-                    egui::vec2(TITLEBAR_BUTTON_WIDTH, btn_h),
-                );
-                let max_rect = egui::Rect::from_min_size(
-                    egui::pos2(min_rect.right(), btn_rect.top()),
-                    egui::vec2(TITLEBAR_BUTTON_WIDTH, btn_h),
-                );
-                let close_rect = egui::Rect::from_min_size(
-                    egui::pos2(max_rect.right(), btn_rect.top()),
-                    egui::vec2(TITLEBAR_BUTTON_WIDTH, btn_h),
-                );
-                if paint_titlebar_control_button(
-                    ui,
-                    min_rect,
-                    TitlebarControl::Minimize,
-                    is_focused,
-                    !hide_text,
-                )
-                .clicked()
-                {
-                    want_minimize = true;
-                }
-                if paint_titlebar_control_button(
-                    ui,
-                    max_rect,
-                    TitlebarControl::Maximize {
-                        maximized: is_maximized,
-                    },
-                    is_focused,
-                    !hide_text,
-                )
-                .clicked()
-                {
-                    want_toggle_maximize = true;
-                }
-                if paint_titlebar_control_button(
-                    ui,
-                    close_rect,
-                    TitlebarControl::Close,
-                    is_focused,
-                    !hide_text,
-                )
-                .clicked()
-                {
-                    want_close = true;
-                }
-            });
-
+        let outcome = render_custom_title_bar(
+            ctx,
+            CustomTitlebarConfig {
+                scope_id: egui::Id::new("custom_title_bar"),
+                title: &title,
+                is_fullscreen: self.is_fullscreen(ctx),
+                is_maximized: self.is_maximized(ctx),
+                hide_text,
+                close_tooltip: "Close (Ctrl+Q)",
+            },
+        );
         if !self.allow_close {
-            if want_close {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else if want_minimize {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            } else if want_toggle_maximize {
-                self.toggle_maximize(ctx);
-            } else if want_start_drag {
-                self.alt_drag.on_compositor_drag_started();
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            match outcome.action {
+                Some(TitlebarAction::Close) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(TitlebarAction::Minimize) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                Some(TitlebarAction::ToggleMaximize) => {
+                    self.toggle_maximize(ctx);
+                }
+                Some(TitlebarAction::StartDrag) => {
+                    self.alt_drag.on_compositor_drag_started();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                None => {}
             }
         }
-        controls_rect
+        outcome.controls_rect
     }
 
     /// Pre-filters root-viewport input before `egui`'s `begin_pass`:
@@ -1522,79 +1711,29 @@ impl ContraApp {
         let Some(request) = self.alt_drag.pending.take() else {
             return;
         };
-        if self.allow_close || self.is_fullscreen(ctx) {
-            return;
-        }
-        match request {
-            AltDragRequest::Move => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            AltDragRequest::Resize(pos) => {
-                if !self.is_maximized(ctx) {
-                    let dir = alt_drag_resize_direction(ctx.content_rect(), pos);
-                    ctx.set_cursor_icon(resize_cursor_icon(dir));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
-                }
-            }
-        }
+        dispatch_alt_drag_request(
+            ctx,
+            request,
+            self.allow_close,
+            self.is_fullscreen(ctx),
+            self.is_maximized(ctx),
+        );
     }
 
-    /// Handles outer-edge resize cursors, `ViewportCommand::BeginResize`, and a
-    /// subtle 1px frame outline when using the in-app borderless window chrome.
     fn handle_window_resize_borders(
         &mut self,
         ctx: &egui::Context,
         controls_rect: Option<egui::Rect>,
     ) {
-        if self.is_maximized(ctx) || self.is_fullscreen(ctx) {
-            return;
-        }
-
-        let screen_rect = ctx.content_rect();
-        let border_color = ctx.style().visuals.widgets.noninteractive.bg_stroke.color;
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("custom_window_border"),
-        ));
-        painter.rect_stroke(
-            screen_rect,
-            0.0,
-            egui::Stroke::new(1.0_f32, border_color),
-            egui::StrokeKind::Inside,
-        );
-
-        let (hover_pos, any_down, primary_pressed) = ctx.input(|i| {
-            (
-                i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()),
-                i.pointer.any_down(),
-                i.pointer.primary_pressed(),
-            )
-        });
-        // Do not hijack an in-progress drag (e.g., text selection or scrollbar drag)
-        // that started inside the window and crossed near an edge.
-        if any_down && !primary_pressed {
-            return;
-        }
-        let Some(pos) = hover_pos else {
-            return;
-        };
-        if controls_rect.is_some_and(|r| r.contains(pos)) {
-            return;
-        }
-        // Do not intercept pointer hovers/clicks over floating modals or popups
-        // whose edges touch the viewport border.
-        if ctx
-            .layer_id_at(pos)
-            .is_some_and(|id| id.order > egui::Order::Background)
-        {
-            return;
-        }
-        if let Some(dir) = window_resize_direction(screen_rect, pos) {
-            ctx.set_cursor_icon(resize_cursor_icon(dir));
-            if primary_pressed && !self.allow_close {
-                self.alt_drag.on_compositor_drag_started();
-                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
-            }
+        if render_window_resize_borders(
+            ctx,
+            egui::Id::new("custom_title_bar"),
+            self.is_maximized(ctx),
+            self.is_fullscreen(ctx),
+            self.allow_close,
+            controls_rect,
+        ) {
+            self.alt_drag.on_compositor_drag_started();
         }
     }
 
@@ -1646,7 +1785,7 @@ impl ContraApp {
     fn complete_pending_tab_close(&mut self, ctx: &egui::Context, index: usize) {
         self.force_close_tab(ctx, index);
         if self.pending_quit {
-            if self.tabs.iter().any(|t| t.kind.has_unsaved()) {
+            if self.all_tabs().any(|t| t.kind.has_unsaved()) {
                 ctx.request_repaint();
             } else {
                 self.close_window(ctx);
@@ -1661,52 +1800,30 @@ impl ContraApp {
                 self.pending_close_id = None;
                 return;
             };
-            let is_amend_draft = self.tabs[idx].kind.has_unsaved_amend_draft();
-            let (prompt, save_label, discard_label) = if is_amend_draft {
-                (
-                    "This Git log tab has an unsaved Amend Commit Message draft.",
-                    None,
-                    "Discard & Close",
-                )
-            } else {
-                (
-                    "This comparison tab has unsaved edits.",
-                    Some("Save & Close"),
-                    "Discard",
-                )
-            };
-            match show_confirm_dialog(ctx, prompt, save_label, discard_label) {
-                Some(ConfirmChoice::Save) => {
-                    let saved = match &mut self.tabs[idx].kind {
-                        Tab::FileDiff(tab) => tab.save_all(),
-                        _ => true,
-                    };
-                    self.pending_close_id = None;
-                    if saved {
-                        self.complete_pending_tab_close(ctx, idx);
-                    } else {
-                        self.pending_quit = false;
-                        self.active = idx;
-                        if !self.has_modal_open() {
-                            self.focus_active_file_tab();
-                        }
-                        ctx.request_repaint();
-                    }
-                }
-                Some(ConfirmChoice::Discard) => {
+            match show_tab_unsaved_dialog(ctx, &mut self.tabs[idx]) {
+                TabCloseConfirmOutcome::Pending => {}
+                TabCloseConfirmOutcome::Close => {
                     self.pending_close_id = None;
                     self.complete_pending_tab_close(ctx, idx);
                 }
-                Some(ConfirmChoice::Cancel) => {
+                TabCloseConfirmOutcome::SaveFailed => {
+                    self.pending_close_id = None;
+                    self.pending_quit = false;
+                    self.active = idx;
+                    if !self.has_modal_open() {
+                        self.focus_active_file_tab();
+                    }
+                    ctx.request_repaint();
+                }
+                TabCloseConfirmOutcome::Cancelled => {
                     self.pending_close_id = None;
                     self.focus_active_file_tab();
                     ctx.request_repaint();
                 }
-                None => {}
             }
         } else if self.pending_quit {
-            let has_file_edits = self.tabs.iter().any(|t| t.kind.has_unsaved_file_edits());
-            let has_amend_drafts = self.tabs.iter().any(|t| t.kind.has_unsaved_amend_draft());
+            let has_file_edits = self.all_tabs().any(|t| t.kind.has_unsaved_file_edits());
+            let has_amend_drafts = self.all_tabs().any(|t| t.kind.has_unsaved_amend_draft());
             if !has_file_edits && !has_amend_drafts {
                 self.close_window(ctx);
             } else {
@@ -1730,20 +1847,34 @@ impl ContraApp {
                 };
                 match show_confirm_dialog(ctx, prompt, save_label, discard_label) {
                     Some(ConfirmChoice::Save) => {
-                        let mut first_failed = None;
+                        let mut first_failed_main = None;
+                        let mut first_failed_detached_vp = None;
                         for (idx, entry) in self.tabs.iter_mut().enumerate() {
                             if let Tab::FileDiff(file_tab) = &mut entry.kind {
-                                if !file_tab.save_all() && first_failed.is_none() {
-                                    first_failed = Some(idx);
+                                if !file_tab.save_all() && first_failed_main.is_none() {
+                                    first_failed_main = Some(idx);
+                                }
+                            }
+                        }
+                        for detached in &mut self.detached {
+                            // Clear any pre-existing per-tab close modal so a Save As
+                            // dialog opened by `save_all()` is not hidden behind it.
+                            detached.pending_close = false;
+                            if let Tab::FileDiff(file_tab) = &mut detached.entry.kind {
+                                if !file_tab.save_all() && first_failed_detached_vp.is_none() {
+                                    first_failed_detached_vp = Some(detached.viewport_id);
                                 }
                             }
                         }
                         self.pending_quit = false;
-                        if let Some(failed_idx) = first_failed {
+                        if let Some(failed_idx) = first_failed_main {
                             self.active = failed_idx;
                             if !self.has_modal_open() {
                                 self.focus_active_file_tab();
                             }
+                            ctx.request_repaint();
+                        } else if let Some(vp_id) = first_failed_detached_vp {
+                            focus_viewport(ctx, vp_id);
                             ctx.request_repaint();
                         } else {
                             self.close_window(ctx);
@@ -1766,6 +1897,47 @@ impl ContraApp {
             // already suppressed behind the unsaved-changes confirmation modal.
             self.settings_dialog.open = false;
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabCloseConfirmOutcome {
+    Pending,
+    Close,
+    SaveFailed,
+    Cancelled,
+}
+
+fn show_tab_unsaved_dialog(ctx: &egui::Context, entry: &mut TabEntry) -> TabCloseConfirmOutcome {
+    let is_amend_draft = entry.kind.has_unsaved_amend_draft();
+    let (prompt, save_label, discard_label) = if is_amend_draft {
+        (
+            "This Git log tab has an unsaved Amend Commit Message draft.",
+            None,
+            "Discard & Close",
+        )
+    } else {
+        (
+            "This comparison tab has unsaved edits.",
+            Some("Save & Close"),
+            "Discard",
+        )
+    };
+    match show_confirm_dialog(ctx, prompt, save_label, discard_label) {
+        Some(ConfirmChoice::Save) => {
+            let saved = match &mut entry.kind {
+                Tab::FileDiff(tab) => tab.save_all(),
+                _ => true,
+            };
+            if saved {
+                TabCloseConfirmOutcome::Close
+            } else {
+                TabCloseConfirmOutcome::SaveFailed
+            }
+        }
+        Some(ConfirmChoice::Discard) => TabCloseConfirmOutcome::Close,
+        Some(ConfirmChoice::Cancel) => TabCloseConfirmOutcome::Cancelled,
+        None => TabCloseConfirmOutcome::Pending,
     }
 }
 
@@ -1811,6 +1983,83 @@ fn show_confirm_dialog(
 }
 
 impl ContraApp {
+    fn propagate_file_filters_excluding(&mut self, ctx: &egui::Context, skip_tab_id: u64) {
+        let patterns = active_file_filter_patterns(&self.settings.file_filters);
+        self.applied_file_filter_patterns = patterns.into_iter().map(str::to_owned).collect();
+        let filters = self.settings.file_filters.clone();
+        for entry in self.all_tabs_mut() {
+            if entry.id != skip_tab_id {
+                if let Tab::DirDiff(dir_tab) = &mut entry.kind {
+                    dir_tab.set_file_filters(ctx, &filters);
+                }
+            }
+        }
+    }
+
+    fn apply_tab_frame_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: TabFrameActions,
+        replace_active_launcher: bool,
+    ) {
+        let allow_activate = replace_active_launcher || !self.has_modal_open();
+        let active_before = self.active;
+        let mut focus_main = false;
+        if let Some(target) = actions.launched {
+            let replace_idx = self.active;
+            self.open_target_with_activation(
+                ctx,
+                target,
+                PrefetchedTargetWork::None,
+                allow_activate,
+            );
+            if replace_active_launcher
+                && matches!(
+                    self.tabs.get(replace_idx).map(|e| &e.kind),
+                    Some(Tab::Launcher(_))
+                )
+            {
+                self.tabs.remove(replace_idx);
+                self.active = self.tabs.len() - 1;
+            }
+            focus_main = true;
+        }
+        if let Some(batch) = actions.dir_action {
+            let activate = allow_activate && !batch.background && batch.items.len() == 1;
+            if !batch.background && !batch.items.is_empty() {
+                focus_main = true;
+            }
+            for action in batch.items {
+                self.open_dir_action_with_activation(ctx, action, activate);
+            }
+        }
+        if let Some(batch) = actions.git_action {
+            let activate = allow_activate && !batch.background && batch.items.len() == 1;
+            if !batch.background && !batch.items.is_empty() {
+                focus_main = true;
+            }
+            for action in batch.items {
+                self.open_git_action_with_activation(ctx, action, activate);
+            }
+        }
+        if let Some(action) = actions.git_log_action {
+            self.open_git_log_diff(ctx, action, allow_activate);
+            focus_main = true;
+        }
+        if let Some(action) = actions.repo_top_action {
+            if !matches!(action, RepoTopOpenAction::GitLog { background: true, .. }) {
+                focus_main = true;
+            }
+            self.open_repo_top_action(ctx, action, allow_activate);
+        }
+        if self.active != active_before {
+            surrender_focus_and_popups(ctx);
+        }
+        if !replace_active_launcher && focus_main {
+            focus_main_window(ctx);
+        }
+    }
+
     fn update_ui(&mut self, ctx: &egui::Context) {
         // Any `ctx.set_fonts` queued during the previous pass has been applied by
         // `begin_pass`, so clear the single-frame hold before polling new events.
@@ -1822,16 +2071,28 @@ impl ContraApp {
             self.poll_tab_mutations(ctx);
             if self.update_manager.is_updating() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                focus_main_window(ctx);
                 self.block_close_for_active_update(ctx);
             } else if let Some(idx) = self.tabs.iter().position(|t| t.kind.has_active_mutation()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                focus_main_window(ctx);
                 self.active = idx;
                 self.tabs[idx].kind.notify_close_blocked_by_mutation();
                 ctx.request_repaint();
+            } else if let Some(detached) = self
+                .detached
+                .iter_mut()
+                .find(|d| d.entry.kind.has_active_mutation())
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                focus_viewport(ctx, detached.viewport_id);
+                detached.entry.kind.notify_close_blocked_by_mutation();
+                ctx.request_repaint();
             } else {
                 self.sync_external_amend_files();
-                if self.tabs.iter().any(|t| t.kind.has_unsaved()) {
+                if self.all_tabs().any(|t| t.kind.has_unsaved()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    focus_main_window(ctx);
                     self.pending_quit = true;
                 }
             }
@@ -1870,10 +2131,7 @@ impl ContraApp {
         let modal_open = self.has_modal_open();
 
         let settings_was_open = self.settings_dialog.open;
-        let ui_toolbar_was_open = matches!(
-            self.tabs.get(self.active).map(|e| &e.kind),
-            Some(Tab::FileDiff(file_tab)) if file_tab.is_ui_toolbar_open()
-        );
+        let ui_toolbar_was_open = self.any_visible_file_toolbar_open();
         if settings_was_open {
             self.font_catalog.ensure_scan_started(ctx);
         }
@@ -1885,11 +2143,6 @@ impl ContraApp {
             && !self.allow_close
             && !self.is_tab_menu_open(ctx)
             && self.tab_drag.is_none();
-        let mut dir_action = None;
-        let mut git_action = None;
-        let mut git_log_action = None;
-        let mut repo_top_action = None;
-        let mut launched = None;
 
         // Defer syntect highlighting on Frame 0 so the initial top-level window
         // presents immediately without blocking on grammar compilation.
@@ -1906,91 +2159,22 @@ impl ContraApp {
             show_whitespace: self.settings.show_whitespace,
         };
         let external_editor = self.settings.external_editor_config();
-        let file_filters_before_tabs = self.settings.file_filters.clone();
+        let file_filters_before_main = self.settings.file_filters.clone();
+        let mut main_tab_actions = TabFrameActions::default();
+        let active_tab_id = self.tabs.get(self.active).map(|e| e.id);
         CentralPanel::default().show(ctx, |ui| {
             ui.add_enabled_ui(!modal_open, |ui| {
                 if let Some(entry) = self.tabs.get_mut(self.active) {
-                    match &mut entry.kind {
-                        Tab::Launcher(state) => {
-                            launched = show_launcher(ui, state, tab_shortcuts_enabled)
-                        }
-                        Tab::DeferredFileDiff(_) | Tab::DeferredGitLog(_) => {}
-                        Tab::FileDiff(file_tab) => {
-                            let mut appearance = DiffAppearance {
-                                theme: &mut self.settings.theme,
-                                diff_color_strength: &mut self.settings.diff_color_strength,
-                                font_family: &mut self.settings.font_family,
-                                font_size: &mut self.settings.font_size,
-                                wrap_lines: &mut self.settings.wrap_lines,
-                                wrap_to_window: &mut self.settings.wrap_to_window,
-                                wrap_width: &mut self.settings.wrap_width,
-                                syntax_highlight: &mut self.settings.syntax_highlight,
-                                pane_splits: &mut self.settings.diff_pane_splits,
-                                font_catalog: &self.font_catalog,
-                            };
-                            file_tab.show(
-                                ui,
-                                &mut self.settings.file_diff,
-                                &mut appearance,
-                                &palette,
-                                self.font_generation,
-                                editor_view_opts,
-                                &external_editor,
-                                tab_shortcuts_enabled,
-                            );
-                            if file_tab.take_paths_rebound() && !entry.fixed_window_title {
-                                entry.window_title = window_title_for_files(&file_tab.pane_paths());
-                            }
-                        }
-                        Tab::DirDiff(dir_tab) => {
-                            dir_action = dir_tab.show(
-                                ui,
-                                &mut self.settings.dir_diff,
-                                &mut self.settings.file_filters,
-                                &palette,
-                                self.settings.tree_font_size,
-                                &external_editor,
-                                tab_shortcuts_enabled,
-                            )
-                        }
-                        Tab::GitVcs(vcs_tab) => {
-                            let was_pending = vcs_tab.has_pending_cli();
-                            git_action = vcs_tab.show(
-                                ui,
-                                &mut self.settings.git_vcs,
-                                &palette,
-                                self.settings.tree_font_size,
-                                &external_editor,
-                                tab_shortcuts_enabled,
-                            );
-                            if was_pending && !vcs_tab.has_pending_cli() {
-                                entry.window_title = window_title_for_dir(vcs_tab.repo_root());
-                            }
-                        }
-                        Tab::GitLog(log_tab) => {
-                            git_log_action = log_tab.show(
-                                ui,
-                                &palette,
-                                self.settings.tree_font_size,
-                                self.font_generation,
-                                &mut self.settings.git_log_preview_height,
-                                tab_shortcuts_enabled,
-                            );
-                            if log_tab.take_repo_changed() {
-                                entry.window_title = window_title_for_dir(log_tab.repo_root());
-                            }
-                        }
-                        Tab::RepoTop(repo_tab) => {
-                            repo_top_action = repo_tab.show(
-                                ui,
-                                &palette,
-                                self.settings.tree_font_size,
-                                self.font_generation,
-                                &mut self.settings.git_log_preview_height,
-                                tab_shortcuts_enabled,
-                            );
-                        }
-                    }
+                    let mut render_ctx = TabRenderContext {
+                        settings: &mut self.settings,
+                        font_catalog: &self.font_catalog,
+                        palette: &palette,
+                        font_generation: self.font_generation,
+                        editor_view_opts,
+                        external_editor: &external_editor,
+                    };
+                    main_tab_actions =
+                        render_tab_entry(ui, entry, &mut render_ctx, tab_shortcuts_enabled);
                 }
             });
         });
@@ -2005,27 +2189,10 @@ impl ContraApp {
                 ctx.request_repaint();
             }
         }
-        let ui_toolbar_is_open = matches!(
-            self.tabs.get(self.active).map(|e| &e.kind),
-            Some(Tab::FileDiff(file_tab)) if file_tab.is_ui_toolbar_open()
-        );
-        if ui_toolbar_is_open {
-            if !ui_toolbar_was_open {
-                self.font_catalog.retry_if_failed(ctx);
-            }
-            self.font_catalog.ensure_scan_started(ctx);
-        }
-        let patterns_after_tabs = active_file_filter_patterns(&self.settings.file_filters);
-        if patterns_after_tabs != active_file_filter_patterns(&file_filters_before_tabs) {
-            self.applied_file_filter_patterns =
-                patterns_after_tabs.into_iter().map(str::to_owned).collect();
-            let filters = self.settings.file_filters.clone();
-            for (idx, entry) in self.tabs.iter_mut().enumerate() {
-                if idx != self.active {
-                    if let Tab::DirDiff(dir_tab) = &mut entry.kind {
-                        dir_tab.set_file_filters(ctx, &filters);
-                    }
-                }
+        let patterns_after_main = active_file_filter_patterns(&self.settings.file_filters);
+        if patterns_after_main != active_file_filter_patterns(&file_filters_before_main) {
+            if let Some(tab_id) = active_tab_id {
+                self.propagate_file_filters_excluding(ctx, tab_id);
             }
         }
 
@@ -2047,12 +2214,41 @@ impl ContraApp {
         };
         if self.settings.file_diff.ignore_whitespace != ws_before_dialog {
             let mode = self.settings.file_diff.ignore_whitespace;
-            for entry in &mut self.tabs {
+            for entry in self.all_tabs_mut() {
                 if let Tab::FileDiff(file_tab) = &mut entry.kind {
                     file_tab.set_whitespace_mode(mode);
                 }
             }
         }
+
+        if self.pending_close_id.is_none() && !self.pending_quit {
+            if let Some(entry) = self.tabs.get_mut(self.active) {
+                let render_ctx = TabRenderContext {
+                    settings: &mut self.settings,
+                    font_catalog: &self.font_catalog,
+                    palette: &palette,
+                    font_generation: self.font_generation,
+                    editor_view_opts,
+                    external_editor: &external_editor,
+                };
+                render_tab_entry_modal(ctx, entry, &render_ctx);
+            }
+        }
+        self.show_unsaved_dialog(ctx);
+
+        let detached_summary =
+            self.show_detached_windows(ctx, &palette, editor_view_opts, &external_editor);
+        if let Some(changed_id) = detached_summary.file_filters_changed_by {
+            self.propagate_file_filters_excluding(ctx, changed_id);
+        }
+
+        if self.any_visible_file_toolbar_open() {
+            if !ui_toolbar_was_open {
+                self.font_catalog.retry_if_failed(ctx);
+            }
+            self.font_catalog.ensure_scan_started(ctx);
+        }
+
         if !dialog_status.defer_text_filters {
             let current_text_patterns = active_text_filter_patterns(&self.settings.text_filters);
             if self.settings.trim_blank_lines != self.applied_trim_blank_lines
@@ -2063,7 +2259,7 @@ impl ContraApp {
                     current_text_patterns.into_iter().map(str::to_owned).collect();
                 let trim = self.settings.trim_blank_lines;
                 let filters = self.settings.text_filters.clone();
-                for entry in &mut self.tabs {
+                for entry in self.all_tabs_mut() {
                     if let Tab::FileDiff(file_tab) = &mut entry.kind {
                         file_tab.set_text_filter_options(trim, filters.clone());
                     }
@@ -2076,7 +2272,7 @@ impl ContraApp {
                 self.applied_file_filter_patterns =
                     current_file_patterns.into_iter().map(str::to_owned).collect();
                 let filters = self.settings.file_filters.clone();
-                for entry in &mut self.tabs {
+                for entry in self.all_tabs_mut() {
                     if let Tab::DirDiff(dir_tab) = &mut entry.kind {
                         dir_tab.set_file_filters(ctx, &filters);
                     }
@@ -2088,7 +2284,7 @@ impl ContraApp {
         {
             self.applied_filetype_mappings = self.settings.filetype_mappings.clone();
             let mappings = self.settings.filetype_mappings.clone();
-            for entry in &mut self.tabs {
+            for entry in self.all_tabs_mut() {
                 if let Tab::FileDiff(file_tab) = &mut entry.kind {
                     file_tab.set_filetype_mappings(&mappings);
                 }
@@ -2113,66 +2309,38 @@ impl ContraApp {
         }
 
         if !self.allow_close {
-            if let Some(target) = launched {
-                let replace_idx = self.active;
-                self.open_target(ctx, target);
-                if matches!(self.tabs.get(replace_idx).map(|e| &e.kind), Some(Tab::Launcher(_))) {
-                    self.tabs.remove(replace_idx);
-                    self.active = self.tabs.len() - 1;
+            self.apply_tab_frame_actions(ctx, main_tab_actions, true);
+            for actions in detached_summary.tab_actions {
+                self.apply_tab_frame_actions(ctx, actions, false);
+            }
+            let allow_main_activate = !self.has_modal_open();
+            for _ in 0..detached_summary.new_tab_count {
+                if allow_main_activate {
+                    surrender_focus_and_popups(ctx);
+                }
+                self.push_launcher_tab_with_activation(allow_main_activate);
+            }
+            if detached_summary.new_tab_count > 0 {
+                focus_main_window(ctx);
+            }
+            if allow_main_activate {
+                if detached_summary.toggle_settings {
+                    self.toggle_settings_dialog(ctx);
+                    if self.settings_dialog.open {
+                        focus_main_window(ctx);
+                    }
+                } else if detached_summary.open_shortcuts {
+                    surrender_focus_and_popups(ctx);
+                    self.font_catalog.retry_if_failed(ctx);
+                    self.settings_dialog.open_shortcuts();
+                    focus_main_window(ctx);
                 }
             }
-            if let Some(batch) = dir_action {
-                let activate = !batch.background && batch.items.len() == 1;
-                for action in batch.items {
-                    self.open_dir_action_with_activation(ctx, action, activate);
-                }
-            }
-            if let Some(batch) = git_action {
-                let activate = !batch.background && batch.items.len() == 1;
-                for action in batch.items {
-                    self.open_git_action_with_activation(ctx, action, activate);
-                }
-            }
-            if let Some(action) = git_log_action {
-                self.open_git_log_diff(ctx, action);
-            }
-            if let Some(action) = repo_top_action {
-                self.open_repo_top_action(ctx, action);
+            if detached_summary.request_quit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
 
-        if self.pending_close_id.is_none() && !self.pending_quit {
-            if let Some(entry) = self.tabs.get_mut(self.active) {
-                match &mut entry.kind {
-                    Tab::FileDiff(file_tab) => file_tab.show_modal(ctx, &palette),
-                    Tab::DirDiff(dir_tab) => dir_tab.show_modal(ctx, &palette),
-                    Tab::GitVcs(vcs_tab) => vcs_tab.show_modal(ctx, &palette),
-                    Tab::GitLog(log_tab) => {
-                        let amend_editor_cfg = AmendEditorConfig {
-                            font_size: self.settings.font_size,
-                            font_generation: self.font_generation,
-                            view_opts: editor_view_opts,
-                            wrap_to_window: self.settings.wrap_to_window,
-                        };
-                        log_tab.show_modal(
-                            ctx,
-                            &palette,
-                            self.settings.tree_font_size,
-                            amend_editor_cfg,
-                            &external_editor,
-                        );
-                        if log_tab.take_repo_changed() {
-                            entry.window_title = window_title_for_dir(log_tab.repo_root());
-                        }
-                    }
-                    Tab::Launcher(_)
-                    | Tab::DeferredFileDiff(_)
-                    | Tab::DeferredGitLog(_)
-                    | Tab::RepoTop(_) => {}
-                }
-            }
-        }
-        self.show_unsaved_dialog(ctx);
         if !self.allow_close && !ime_active_before && !self.has_active_ime_preedit() {
             self.handle_zoom_shortcuts(ctx);
         }
@@ -2638,6 +2806,41 @@ fn dir_action_pane_specs(action: &DirOpenAction) -> Vec<PaneSpec> {
         make_spec(&action.left, &action.left_root, "L"),
         make_spec(&action.right, &action.right_root, "R"),
     ]
+}
+
+fn focus_viewport(ctx: &egui::Context, vp_id: egui::ViewportId) {
+    if ctx.input_for(vp_id, |i| i.viewport().minimized) == Some(true) {
+        ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Minimized(false));
+    }
+    ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Focus);
+}
+
+fn focus_main_window(ctx: &egui::Context) {
+    focus_viewport(ctx, egui::ViewportId::ROOT);
+}
+
+fn dispatch_alt_drag_request(
+    ctx: &egui::Context,
+    request: AltDragRequest,
+    allow_close: bool,
+    is_fullscreen: bool,
+    is_maximized: bool,
+) {
+    if allow_close || is_fullscreen {
+        return;
+    }
+    match request {
+        AltDragRequest::Move => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        AltDragRequest::Resize(pos) => {
+            if !is_maximized {
+                let dir = alt_drag_resize_direction(ctx.content_rect(), pos);
+                ctx.set_cursor_icon(resize_cursor_icon(dir));
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
 }
 
 fn surrender_focus_and_popups(ctx: &egui::Context) {

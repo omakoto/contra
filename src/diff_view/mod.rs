@@ -3685,7 +3685,8 @@ impl FileDiffTab {
 
         let total_px = (total_vis * out.row_height).max(out.viewport_rect.height());
         let thumb_top = rect.top() + (out.used_scroll_y / total_px) * height;
-        let thumb_h = ((out.viewport_rect.height() / total_px) * height).clamp(12.0, height);
+        let thumb_h =
+            ((out.viewport_rect.height() / total_px) * height).clamp(12.0_f32.min(height), height);
         let thumb_rect = Rect::from_min_size(Pos2::new(rect.left(), thumb_top), vec2(rect.width(), thumb_h));
         painter.rect_filled(
             thumb_rect,

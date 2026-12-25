@@ -21,6 +21,7 @@ A fast visual diff and merge tool with `git` and Android `repo` integration, ins
 - **Integrated editor support with syntax highlighting**
 - **Large-file responsiveness**
 - **Horizontal / Vertical tab support**
+- **Detached tab support**: Detach tabs from the context menu. (Due to `eframe`'s restrictions, we can't have secondary full-fledged main windows, so detached windows host only one tab.)
 
 ## How to install
 

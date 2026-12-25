@@ -1,0 +1,785 @@
+//! Single-tab detached sub-windows rendered via egui immediate child viewports.
+//!
+//! Each detached tab lives in its own OS window without a tab bar. Closing the
+//! detached window moves the tab back into the main window (preserving all
+//! live state, edits, and workers), while actions that open new tabs always
+//! target the main window.
+
+use std::collections::{HashMap, HashSet};
+
+use eframe::egui::{
+    self, Align, CentralPanel, Key, Layout, Modifiers, TextStyle, TextWrapMode, TopBottomPanel,
+    WidgetText, Window,
+};
+
+use crate::editor_pane::EditorViewOptions;
+use crate::external_editor::ExternalEditorConfig;
+use crate::filters::{active_file_filter_patterns, FileFilterRule};
+use crate::settings::MIN_WINDOW_SIZE;
+use crate::theme::Palette;
+
+use super::titlebar::{
+    handle_window_resize_borders, show_custom_title_bar, CustomTitlebarConfig, TitlebarAction,
+    WindowDisplayState,
+};
+use super::{
+    dispatch_alt_drag_request, focus_main_window, patterns_eq, poll_tab_entry_mutation,
+    render_tab_entry, render_tab_entry_modal, show_tab_unsaved_dialog, surrender_focus_and_popups,
+    AltDragFrameInput, AltDragState, ContraApp, Tab, TabCloseConfirmOutcome, TabEntry,
+    TabFrameActions, TabRenderContext,
+};
+
+#[derive(Default)]
+struct DetachedAltDragEntry {
+    alt_drag: AltDragState,
+    display: WindowDisplayState,
+}
+
+/// Intercepts `Alt + Primary` (window move) and `Alt + Secondary` (3x3-grid
+/// resize) on immediate child viewports before `PointerState::begin_pass` runs,
+/// since `eframe` only invokes `App::raw_input_hook` for the root viewport.
+#[derive(Default)]
+struct DetachedAltDragPlugin {
+    enabled: bool,
+    entries: HashMap<egui::ViewportId, DetachedAltDragEntry>,
+}
+
+impl egui::Plugin for DetachedAltDragPlugin {
+    fn debug_name(&self) -> &'static str {
+        "contra::detached_alt_drag"
+    }
+
+    fn input_hook(&mut self, input: &mut egui::RawInput) {
+        let vp_id = input.viewport_id;
+        if vp_id == egui::ViewportId::ROOT || !self.enabled {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(&vp_id) else {
+            return;
+        };
+        let is_fullscreen = input
+            .viewport()
+            .fullscreen
+            .unwrap_or(entry.display.is_fullscreen);
+        let is_maximized = input
+            .viewport()
+            .maximized
+            .unwrap_or(entry.display.is_maximized);
+        let backend_focused = input.viewport().focused.unwrap_or(input.focused);
+        let _ = entry.alt_drag.filter_events(
+            &mut input.events,
+            AltDragFrameInput {
+                modifiers: input.modifiers,
+                backend_focused,
+                time: input.time,
+                is_fullscreen,
+                is_maximized,
+            },
+        );
+    }
+}
+
+pub(super) struct DetachedTab {
+    pub(super) entry: TabEntry,
+    pub(super) viewport_id: egui::ViewportId,
+    /// Initial inner size in egui points, snapshotted at detach time so
+    /// `ViewportBuilder::patch` does not resize this window when the main
+    /// window is resized or UI zoom changes.
+    pub(super) initial_size: [f32; 2],
+    /// Minimum inner size in egui points, snapshotted at detach time.
+    pub(super) min_size: [f32; 2],
+    pub(super) display: WindowDisplayState,
+    /// True while this detached tab is showing its per-tab `Ctrl+W` unsaved
+    /// confirmation modal.
+    pub(super) pending_close: bool,
+}
+
+impl DetachedTab {
+    pub(super) fn viewport_builder(&self, custom_titlebar: bool) -> egui::ViewportBuilder {
+        let mut builder = egui::ViewportBuilder::default()
+            .with_app_id(crate::icon::APP_ID)
+            .with_title(self.entry.window_title.clone())
+            .with_inner_size(self.initial_size)
+            .with_min_inner_size(self.min_size)
+            .with_decorations(!custom_titlebar);
+        if let Some(app_icon) = crate::icon::window_icon() {
+            builder = builder.with_icon(app_icon);
+        }
+        builder
+    }
+
+    fn has_modal_open(&self, app_pending_quit: bool) -> bool {
+        app_pending_quit || self.pending_close || self.entry.kind.has_modal_open()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetachedDisposition {
+    Keep,
+    Reattach,
+    Close,
+}
+
+#[derive(Default)]
+struct DetachedWindowActions {
+    disposition: Option<DetachedDisposition>,
+    tab_actions: TabFrameActions,
+    new_tab: bool,
+    toggle_settings: bool,
+    open_shortcuts: bool,
+    request_quit: bool,
+    file_filters_changed: bool,
+}
+
+/// Aggregated outcomes from rendering all detached windows during one frame.
+#[derive(Default)]
+pub(super) struct DetachedFrameSummary {
+    pub(super) tab_actions: Vec<TabFrameActions>,
+    pub(super) file_filters_changed_by: Option<u64>,
+    pub(super) new_tab_count: usize,
+    pub(super) toggle_settings: bool,
+    pub(super) open_shortcuts: bool,
+    pub(super) request_quit: bool,
+    pub(super) state_changed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum DetachedShortcut {
+    Quit,
+    NewTab,
+    CloseTab,
+    ToggleFullscreen,
+    ToggleMaximize,
+    ToggleSettings,
+    OpenShortcuts,
+}
+
+fn consume_detached_shortcut(ctx: &egui::Context) -> Option<DetachedShortcut> {
+    const NONE: Modifiers = Modifiers::NONE;
+    const CMD: Modifiers = Modifiers::COMMAND;
+    const ALT: Modifiers = Modifiers::ALT;
+    const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    #[cfg(target_os = "macos")]
+    const SETTINGS_SHORTCUT: (Modifiers, Key, DetachedShortcut) =
+        (CMD, Key::Comma, DetachedShortcut::ToggleSettings);
+    #[cfg(not(target_os = "macos"))]
+    const SETTINGS_SHORTCUT: (Modifiers, Key, DetachedShortcut) =
+        (ALT, Key::S, DetachedShortcut::ToggleSettings);
+    const BINDINGS: &[(Modifiers, Key, DetachedShortcut)] = &[
+        (CMD, Key::Q, DetachedShortcut::Quit),
+        (CMD, Key::N, DetachedShortcut::NewTab),
+        (CMD, Key::W, DetachedShortcut::CloseTab),
+        (NONE, Key::F11, DetachedShortcut::ToggleFullscreen),
+        (ALT, Key::X, DetachedShortcut::ToggleMaximize),
+        SETTINGS_SHORTCUT,
+        (CMD_SHIFT, Key::Slash, DetachedShortcut::OpenShortcuts),
+        (CMD_SHIFT, Key::Questionmark, DetachedShortcut::OpenShortcuts),
+        (CMD, Key::Questionmark, DetachedShortcut::OpenShortcuts),
+    ];
+    ctx.input_mut(|i| crate::consume_exact_binding(i, BINDINGS))
+}
+
+fn snapshot_file_filters(rules: &[FileFilterRule]) -> Vec<String> {
+    active_file_filter_patterns(rules)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn file_filters_changed(before: &[String], current: &[FileFilterRule]) -> bool {
+    let after = active_file_filter_patterns(current);
+    !patterns_eq(&after, before)
+}
+
+/// Computes `(initial_size, min_size)` in egui points for a newly detached
+/// viewport. `egui_winit` multiplies `ViewportBuilder` sizes by `zoom_factor`,
+/// whereas `settings.window_size` and `MIN_WINDOW_SIZE` are stored unzoomed.
+pub(super) fn detached_viewport_sizes(
+    window_size: [f32; 2],
+    zoom_factor: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let zoom = if zoom_factor.is_finite() && zoom_factor > 0.0 {
+        zoom_factor
+    } else {
+        1.0
+    };
+    let min_size = [MIN_WINDOW_SIZE[0] / zoom, MIN_WINDOW_SIZE[1] / zoom];
+    let initial_size = [
+        (window_size[0] / zoom).max(min_size[0]),
+        (window_size[1] / zoom).max(min_size[1]),
+    ];
+    (initial_size, min_size)
+}
+
+impl ContraApp {
+    /// Detaches the tab at `index` from the main window into its own dedicated
+    /// single-tab window. Refuses to detach when the main window has only one
+    /// tab left.
+    pub(super) fn detach_tab(&mut self, ctx: &egui::Context, index: usize) {
+        if self.allow_close || self.tabs.len() <= 1 || index >= self.tabs.len() {
+            return;
+        }
+        surrender_focus_and_popups(ctx);
+        self.tab_drag = None;
+
+        let mut entry = self.tabs.remove(index);
+        if self.pending_close_id == Some(entry.id) {
+            self.pending_close_id = None;
+        }
+        if index < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        self.activate_current_tab(ctx);
+
+        // Materialize deferred background tabs immediately so the detached
+        // window renders live content right away.
+        self.materialize_tab_entry(ctx, &mut entry);
+        if let Tab::FileDiff(file_tab) = &mut entry.kind {
+            file_tab.request_focus();
+        }
+
+        let seq = self.next_detached_viewport_seq;
+        self.next_detached_viewport_seq += 1;
+        let viewport_id = egui::ViewportId::from_hash_of(("contra_detached_viewport", seq));
+        let (initial_size, min_size) =
+            detached_viewport_sizes(self.settings.window_size, ctx.zoom_factor());
+
+        self.detached.push(DetachedTab {
+            entry,
+            viewport_id,
+            initial_size,
+            min_size,
+            display: WindowDisplayState::default(),
+            pending_close: false,
+        });
+        ctx.request_repaint();
+    }
+
+    /// Moves a detached tab back into the main window. Activates it unless a
+    /// main-window modal is currently open (so an active confirmation or Save
+    /// As dialog in the main window is never hidden or reassigned).
+    pub(super) fn reattach_tab(&mut self, ctx: &egui::Context, entry: TabEntry) {
+        let activate = !self.has_modal_open();
+        self.tabs.push(entry);
+        if activate {
+            surrender_focus_and_popups(ctx);
+            self.active = self.tabs.len() - 1;
+            self.activate_current_tab(ctx);
+        }
+        focus_main_window(ctx);
+        ctx.request_repaint();
+    }
+
+    /// Renders all detached single-tab windows and returns aggregated actions
+    /// targeting the main window (opening new tabs, toggling Settings, etc.).
+    pub(super) fn show_detached_windows(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        editor_view_opts: EditorViewOptions,
+        external_editor: &ExternalEditorConfig,
+    ) -> DetachedFrameSummary {
+        let mut summary = DetachedFrameSummary::default();
+        if self.detached.is_empty() || self.allow_close {
+            return summary;
+        }
+
+        let alt_drag_plugin = ctx.plugin_or_default::<DetachedAltDragPlugin>();
+        let detached_list = std::mem::take(&mut self.detached);
+        let mut survivors = Vec::with_capacity(detached_list.len());
+        let mut to_reattach = Vec::new();
+
+        for mut detached in detached_list {
+            let builder = detached.viewport_builder(self.custom_titlebar);
+            let viewport_id = detached.viewport_id;
+            let tab_id = detached.entry.id;
+            let title_before = detached.entry.window_title.clone();
+
+            {
+                let mut plugin = alt_drag_plugin.lock();
+                plugin.enabled = self.alt_drag.enabled;
+                let entry = plugin.entries.entry(viewport_id).or_default();
+                entry.display = detached.display;
+            }
+
+            let actions = ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, class| {
+                self.render_detached_viewport(
+                    vp_ctx,
+                    class,
+                    &mut detached,
+                    palette,
+                    editor_view_opts,
+                    external_editor,
+                )
+            });
+
+            if detached.entry.window_title != title_before {
+                summary.state_changed = true;
+            }
+            if actions.file_filters_changed {
+                summary.file_filters_changed_by = Some(tab_id);
+            }
+            if actions.new_tab {
+                summary.new_tab_count += 1;
+            }
+            summary.toggle_settings |= actions.toggle_settings;
+            summary.open_shortcuts |= actions.open_shortcuts;
+            summary.request_quit |= actions.request_quit;
+
+            let launched_from_detached_launcher = actions.tab_actions.launched.is_some();
+            if actions.tab_actions.has_any() {
+                summary.tab_actions.push(actions.tab_actions);
+                summary.state_changed = true;
+            }
+
+            let disposition = actions.disposition.unwrap_or_else(|| {
+                // Launching from a detached Launcher opens the target in the main
+                // window and closes the temporary launcher window.
+                if launched_from_detached_launcher {
+                    DetachedDisposition::Close
+                } else {
+                    DetachedDisposition::Keep
+                }
+            });
+
+            match disposition {
+                DetachedDisposition::Keep => survivors.push(detached),
+                DetachedDisposition::Reattach => {
+                    to_reattach.push(detached.entry);
+                    summary.state_changed = true;
+                }
+                DetachedDisposition::Close => {
+                    summary.state_changed = true;
+                }
+            }
+        }
+
+        self.detached = survivors;
+        {
+            let live_vps: HashSet<egui::ViewportId> =
+                self.detached.iter().map(|d| d.viewport_id).collect();
+            alt_drag_plugin
+                .lock()
+                .entries
+                .retain(|vp_id, _| live_vps.contains(vp_id));
+        }
+        for entry in to_reattach {
+            self.reattach_tab(ctx, entry);
+        }
+        if summary.state_changed
+            || summary.new_tab_count > 0
+            || summary.toggle_settings
+            || summary.open_shortcuts
+            || summary.request_quit
+        {
+            ctx.request_repaint();
+        }
+        summary
+    }
+
+    fn render_detached_viewport(
+        &mut self,
+        ctx: &egui::Context,
+        class: egui::ViewportClass,
+        detached: &mut DetachedTab,
+        palette: &Palette,
+        editor_view_opts: EditorViewOptions,
+        external_editor: &ExternalEditorConfig,
+    ) -> DetachedWindowActions {
+        let actions = match class {
+            egui::ViewportClass::Embedded => self.render_detached_embedded(
+                ctx,
+                detached,
+                palette,
+                editor_view_opts,
+                external_editor,
+            ),
+            _ => self.render_detached_immediate(
+                ctx,
+                detached,
+                palette,
+                editor_view_opts,
+                external_editor,
+            ),
+        };
+        if matches!(
+            actions.disposition,
+            Some(DetachedDisposition::Reattach | DetachedDisposition::Close)
+        ) {
+            surrender_focus_and_popups(ctx);
+        }
+        actions
+    }
+
+    fn handle_detached_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        detached: &mut DetachedTab,
+        actions: &mut DetachedWindowActions,
+    ) {
+        let Some(shortcut) = consume_detached_shortcut(ctx) else {
+            return;
+        };
+        match shortcut {
+            DetachedShortcut::Quit => actions.request_quit = true,
+            DetachedShortcut::NewTab => actions.new_tab = true,
+            DetachedShortcut::CloseTab => {
+                surrender_focus_and_popups(ctx);
+                if self.request_close_detached_tab(ctx, detached) {
+                    actions.disposition = Some(DetachedDisposition::Close);
+                }
+            }
+            DetachedShortcut::ToggleFullscreen => detached.display.toggle_fullscreen(ctx),
+            DetachedShortcut::ToggleMaximize => detached.display.toggle_maximize(ctx),
+            DetachedShortcut::ToggleSettings => actions.toggle_settings = true,
+            DetachedShortcut::OpenShortcuts => actions.open_shortcuts = true,
+        }
+    }
+
+    fn show_detached_custom_titlebar(
+        &mut self,
+        ctx: &egui::Context,
+        scope_id: egui::Id,
+        detached: &mut DetachedTab,
+        actions: &mut DetachedWindowActions,
+    ) -> Option<egui::Rect> {
+        let outcome = show_custom_title_bar(
+            ctx,
+            CustomTitlebarConfig {
+                scope_id,
+                title: &detached.entry.window_title,
+                is_fullscreen: detached.display.is_fullscreen(ctx),
+                is_maximized: detached.display.is_maximized(ctx),
+                hide_text: false,
+                close_tooltip: "Move back to main window",
+            },
+        );
+        if !self.allow_close {
+            match outcome.action {
+                Some(TitlebarAction::Close) if !self.pending_quit => {
+                    actions.disposition = Some(DetachedDisposition::Reattach);
+                }
+                Some(TitlebarAction::Minimize) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                Some(TitlebarAction::ToggleMaximize) => detached.display.toggle_maximize(ctx),
+                Some(TitlebarAction::StartDrag) => {
+                    notify_detached_compositor_drag(ctx, detached.viewport_id);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                _ => {}
+            }
+        }
+        outcome.controls_rect
+    }
+
+    fn render_detached_modals(
+        &mut self,
+        ctx: &egui::Context,
+        detached: &mut DetachedTab,
+        palette: &Palette,
+        editor_view_opts: EditorViewOptions,
+        external_editor: &ExternalEditorConfig,
+        actions: &mut DetachedWindowActions,
+    ) {
+        if self.pending_quit {
+            return;
+        }
+        if !detached.pending_close {
+            let render_ctx = TabRenderContext {
+                settings: &mut self.settings,
+                font_catalog: &self.font_catalog,
+                palette,
+                font_generation: self.font_generation,
+                editor_view_opts,
+                external_editor,
+            };
+            render_tab_entry_modal(ctx, &mut detached.entry, &render_ctx);
+        } else if self.show_detached_unsaved_dialog(ctx, detached) {
+            actions.disposition = Some(DetachedDisposition::Close);
+        }
+    }
+
+    fn render_detached_immediate(
+        &mut self,
+        ctx: &egui::Context,
+        detached: &mut DetachedTab,
+        palette: &Palette,
+        editor_view_opts: EditorViewOptions,
+        external_editor: &ExternalEditorConfig,
+    ) -> DetachedWindowActions {
+        let mut actions = DetachedWindowActions::default();
+
+        // Closing a detached OS window moves the tab back to the main window
+        // instead of discarding it.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.pending_quit && !self.allow_close {
+            actions.disposition = Some(DetachedDisposition::Reattach);
+        }
+
+        let ime_active_before = detached.entry.kind.has_active_ime_preedit()
+            || crate::editor_pane::ctx_has_ime_activity(ctx);
+        let modal_open_before = detached.has_modal_open(self.pending_quit);
+        if actions.disposition.is_none()
+            && !modal_open_before
+            && !self.allow_close
+            && !ime_active_before
+        {
+            self.handle_detached_shortcuts(ctx, detached, &mut actions);
+        }
+
+        let scope_id = egui::Id::new(("detached_titlebar", detached.entry.id));
+        let titlebar_controls_rect = if self.custom_titlebar {
+            self.show_detached_custom_titlebar(ctx, scope_id, detached, &mut actions)
+        } else {
+            None
+        };
+
+        let modal_open = detached.has_modal_open(self.pending_quit);
+        let tab_title = detached.entry.kind.title();
+        let top_bar_id = egui::Id::new(("detached_top_bar", detached.entry.id));
+        TopBottomPanel::top(top_bar_id).show(ctx, |ui| {
+            ui.add_enabled_ui(!modal_open, |ui| {
+                if show_detached_top_bar(ui, &tab_title) {
+                    actions.disposition = Some(DetachedDisposition::Reattach);
+                }
+            });
+        });
+
+        let tab_shortcuts_enabled = !modal_open && !self.allow_close;
+        let filters_before = snapshot_file_filters(&self.settings.file_filters);
+
+        CentralPanel::default().show(ctx, |ui| {
+            ui.add_enabled_ui(!modal_open, |ui| {
+                let mut render_ctx = TabRenderContext {
+                    settings: &mut self.settings,
+                    font_catalog: &self.font_catalog,
+                    palette,
+                    font_generation: self.font_generation,
+                    editor_view_opts,
+                    external_editor,
+                };
+                actions.tab_actions = render_tab_entry(
+                    ui,
+                    &mut detached.entry,
+                    &mut render_ctx,
+                    tab_shortcuts_enabled,
+                );
+            });
+        });
+
+        actions.file_filters_changed =
+            file_filters_changed(&filters_before, &self.settings.file_filters);
+
+        self.render_detached_modals(
+            ctx,
+            detached,
+            palette,
+            editor_view_opts,
+            external_editor,
+            &mut actions,
+        );
+
+        if !self.allow_close
+            && !ime_active_before
+            && !detached.entry.kind.has_active_ime_preedit()
+        {
+            self.handle_zoom_shortcuts(ctx);
+        }
+
+        if self.custom_titlebar {
+            if handle_window_resize_borders(
+                ctx,
+                scope_id,
+                detached.display.is_maximized(ctx),
+                detached.display.is_fullscreen(ctx),
+                self.allow_close,
+                titlebar_controls_rect,
+            ) {
+                notify_detached_compositor_drag(ctx, detached.viewport_id);
+            }
+        }
+
+        if let Some(request) = take_pending_detached_alt_drag(ctx, detached.viewport_id) {
+            if actions.disposition.is_none() {
+                dispatch_alt_drag_request(
+                    ctx,
+                    request,
+                    self.allow_close,
+                    detached.display.is_fullscreen(ctx),
+                    detached.display.is_maximized(ctx),
+                );
+            }
+        }
+
+        actions
+    }
+
+    /// Fallback for backends without native multi-viewport support (including
+    /// headless unit tests that do not install an immediate viewport renderer).
+    fn render_detached_embedded(
+        &mut self,
+        ctx: &egui::Context,
+        detached: &mut DetachedTab,
+        palette: &Palette,
+        editor_view_opts: EditorViewOptions,
+        external_editor: &ExternalEditorConfig,
+    ) -> DetachedWindowActions {
+        let mut actions = DetachedWindowActions::default();
+        let modal_open = detached.has_modal_open(self.pending_quit);
+        let tab_title = detached.entry.kind.title();
+        let mut open = true;
+        let filters_before = snapshot_file_filters(&self.settings.file_filters);
+
+        Window::new(&detached.entry.window_title)
+            .id(egui::Id::new(("detached_embedded", detached.entry.id)))
+            .open(&mut open)
+            .min_size(detached.min_size)
+            .default_size(detached.initial_size)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    if show_detached_top_bar(ui, &tab_title) {
+                        actions.disposition = Some(DetachedDisposition::Reattach);
+                    }
+                    ui.separator();
+                    let mut render_ctx = TabRenderContext {
+                        settings: &mut self.settings,
+                        font_catalog: &self.font_catalog,
+                        palette,
+                        font_generation: self.font_generation,
+                        editor_view_opts,
+                        external_editor,
+                    };
+                    actions.tab_actions = render_tab_entry(
+                        ui,
+                        &mut detached.entry,
+                        &mut render_ctx,
+                        !modal_open && !self.allow_close,
+                    );
+                });
+            });
+
+        if !open && !self.pending_quit && !self.allow_close {
+            actions.disposition = Some(DetachedDisposition::Reattach);
+        }
+        actions.file_filters_changed =
+            file_filters_changed(&filters_before, &self.settings.file_filters);
+
+        self.render_detached_modals(
+            ctx,
+            detached,
+            palette,
+            editor_view_opts,
+            external_editor,
+            &mut actions,
+        );
+        actions
+    }
+
+    /// Handles `Ctrl+W` inside a detached window. Returns `true` when the tab
+    /// can be closed immediately without showing a confirmation dialog.
+    fn request_close_detached_tab(
+        &mut self,
+        ctx: &egui::Context,
+        detached: &mut DetachedTab,
+    ) -> bool {
+        poll_tab_entry_mutation(ctx, &mut detached.entry);
+        if detached.entry.kind.has_active_mutation() {
+            detached.entry.kind.notify_close_blocked_by_mutation();
+            ctx.request_repaint();
+            return false;
+        }
+        if let Tab::GitLog(log_tab) = &mut detached.entry.kind {
+            log_tab.sync_external_amend_file();
+        }
+        if detached.entry.kind.has_unsaved() {
+            detached.pending_close = true;
+            ctx.request_repaint();
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Shows the per-tab unsaved-changes confirmation modal inside a detached
+    /// window. Returns `true` when the tab should now be closed.
+    fn show_detached_unsaved_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        detached: &mut DetachedTab,
+    ) -> bool {
+        match show_tab_unsaved_dialog(ctx, &mut detached.entry) {
+            TabCloseConfirmOutcome::Pending => false,
+            TabCloseConfirmOutcome::Close => {
+                detached.pending_close = false;
+                true
+            }
+            TabCloseConfirmOutcome::SaveFailed | TabCloseConfirmOutcome::Cancelled => {
+                detached.pending_close = false;
+                if let Tab::FileDiff(tab) = &mut detached.entry.kind {
+                    tab.request_focus();
+                }
+                ctx.request_repaint();
+                false
+            }
+        }
+    }
+}
+
+fn notify_detached_compositor_drag(ctx: &egui::Context, vp_id: egui::ViewportId) {
+    if let Some(plugin) = ctx.plugin_opt::<DetachedAltDragPlugin>() {
+        if let Some(entry) = plugin.lock().entries.get_mut(&vp_id) {
+            entry.alt_drag.on_compositor_drag_started();
+        }
+    }
+}
+
+fn take_pending_detached_alt_drag(
+    ctx: &egui::Context,
+    vp_id: egui::ViewportId,
+) -> Option<super::AltDragRequest> {
+    ctx.plugin_opt::<DetachedAltDragPlugin>()?
+        .lock()
+        .entries
+        .get_mut(&vp_id)?
+        .alt_drag
+        .pending
+        .take()
+}
+
+/// Renders the slim top bar inside a detached window with the tab title and
+/// the "Move to main window" button. Returns `true` if the user clicked the
+/// move-back button.
+fn show_detached_top_bar(ui: &mut egui::Ui, tab_title: &str) -> bool {
+    let mut reattach = false;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if ui
+            .button("Move to main window")
+            .on_hover_text("Move this tab back to the main window")
+            .clicked()
+        {
+            reattach = true;
+        }
+        ui.separator();
+        let avail_w = ui.available_width().max(0.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(avail_w, ui.spacing().interact_size.y),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let galley = WidgetText::from(tab_title).into_galley(
+                    ui,
+                    Some(TextWrapMode::Truncate),
+                    avail_w,
+                    TextStyle::Body,
+                );
+                let elided = galley.elided;
+                let resp = ui.add(egui::Label::new(galley).selectable(false));
+                if elided {
+                    resp.on_hover_text(tab_title);
+                }
+            },
+        );
+    });
+    reattach
+}

@@ -10,6 +10,16 @@ use eframe::egui::{
 const CONTEXT_MENU_BAR_ID: &str = "contra::context_menu";
 const CONTEXT_MENU_KB_STATE_ID: &str = "contra::context_menu_kb_state";
 
+/// Scopes context-menu state to the active viewport so menus in separate
+/// detached windows never collide or ghost-reopen across viewports.
+fn bar_state_id(ctx: &egui::Context) -> Id {
+    Id::new((CONTEXT_MENU_BAR_ID, ctx.viewport_id()))
+}
+
+fn kb_state_id(ctx: &egui::Context) -> Id {
+    Id::new((CONTEXT_MENU_KB_STATE_ID, ctx.viewport_id()))
+}
+
 const MENU_FOCUS_LOCK_FILTER: EventFilter = EventFilter {
     tab: true,
     vertical_arrows: true,
@@ -220,7 +230,7 @@ impl<'a> ContextMenuUi<'a> {
 
 /// Returns `true` if Contra's shared context menu is currently open for `owner_id`.
 pub fn is_open_for(ctx: &egui::Context, owner_id: Id) -> bool {
-    let bar_state = menu::BarState::load(ctx, Id::new(CONTEXT_MENU_BAR_ID));
+    let bar_state = menu::BarState::load(ctx, bar_state_id(ctx));
     bar_state.as_ref().is_some_and(|root| root.id == owner_id)
 }
 
@@ -245,7 +255,7 @@ pub fn clear_open_context_menu(ctx: &egui::Context, tracked_id: &mut Option<Id>)
 /// Closes whichever Contra context menu is currently open (if any), clearing its
 /// keyboard navigation state and surrendering temporary focus held by its owner.
 pub fn close_any(ctx: &egui::Context) {
-    let bar_id = Id::new(CONTEXT_MENU_BAR_ID);
+    let bar_id = bar_state_id(ctx);
     let mut bar_state = menu::BarState::load(ctx, bar_id);
     if let Some(owner_id) = bar_state.as_ref().map(|root| root.id) {
         menu::MenuRoot::handle_menu_response(&mut bar_state, menu::MenuResponse::Close);
@@ -271,7 +281,7 @@ pub fn show_context_menu(
     add_contents: impl FnOnce(&mut ContextMenuUi<'_>),
 ) -> ContextMenuOutcome {
     let ctx = ui.ctx();
-    let bar_id = Id::new(CONTEXT_MENU_BAR_ID);
+    let bar_id = bar_state_id(ctx);
     let mut bar_state = menu::BarState::load(ctx, bar_id);
     let menu_was_open = bar_state.as_ref().is_some_and(|root| root.id == resp.id);
 
@@ -366,7 +376,7 @@ fn show_open_menu_popup(
     add_contents: impl FnOnce(&mut ContextMenuUi<'_>),
 ) -> bool {
     let ctx = ui.ctx();
-    let kb_id = Id::new(CONTEXT_MENU_KB_STATE_ID);
+    let kb_id = kb_state_id(ctx);
     let mut kb = ctx.data_mut(|d| d.get_temp::<KeyboardMenuState>(kb_id).unwrap_or_default());
     let fresh_open = !menu_was_open || opened_by_keyboard || kb.owner_id != Some(resp.id);
     if fresh_open {
@@ -536,7 +546,7 @@ fn surrender_focus_if_focused(ctx: &egui::Context, owner_id: Id) {
 }
 
 fn close_if_owner(ctx: &egui::Context, stale_id: Id) {
-    let bar_id = Id::new(CONTEXT_MENU_BAR_ID);
+    let bar_id = bar_state_id(ctx);
     let mut bar_state = menu::BarState::load(ctx, bar_id);
     if bar_state.as_ref().is_some_and(|root| root.id == stale_id) {
         menu::MenuRoot::handle_menu_response(&mut bar_state, menu::MenuResponse::Close);
@@ -548,7 +558,7 @@ fn close_if_owner(ctx: &egui::Context, stale_id: Id) {
 }
 
 fn clear_kb_state(ctx: &egui::Context, owner_id: Id) {
-    let kb_id = Id::new(CONTEXT_MENU_KB_STATE_ID);
+    let kb_id = kb_state_id(ctx);
     ctx.data_mut(|d| {
         if d.get_temp::<KeyboardMenuState>(kb_id)
             .is_some_and(|kb| kb.owner_id == Some(owner_id))

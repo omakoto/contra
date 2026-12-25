@@ -56,6 +56,7 @@ pub(super) struct TabDrag {
 struct TabBarActions {
     select: Option<usize>,
     close: Option<usize>,
+    detach: Option<usize>,
     /// `(from, to)` tab indices.
     reorder: Option<(usize, usize)>,
     set_position: Option<TabBarPosition>,
@@ -445,7 +446,16 @@ impl ContraApp {
                     && ui.input_mut(crate::context_menu_shortcut_pressed))
                 .then(|| row_menu_anchor(ui, tab.rect, 8.0));
                 let menu_owner = tab.union(close.clone());
+                let can_detach = self.tabs.len() > 1;
                 let outcome = show_context_menu(ui, &menu_owner, open_menu_at, |menu| {
+                    if menu.add_button(
+                        can_detach,
+                        Button::new("Detach to new window"),
+                        None,
+                        (!can_detach).then_some("Cannot detach the only tab in the main window"),
+                    ) {
+                        actions.detach = Some(i);
+                    }
                     if menu.button("Close tab") {
                         actions.close = Some(i);
                     }
@@ -574,6 +584,10 @@ impl ContraApp {
         if let Some(position) = actions.set_position {
             self.settings.tab_bar_position = position;
             restore_focus = true;
+        }
+        if let Some(idx) = actions.detach {
+            self.detach_tab(ctx, idx);
+            restore_focus = false;
         }
         if restore_focus && !self.settings_dialog.open {
             self.focus_active_file_tab();

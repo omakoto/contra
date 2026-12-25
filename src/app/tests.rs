@@ -6,6 +6,7 @@ use crate::normalize_path;
 
 use super::launch::format_window_title;
 use super::launcher::LauncherMode;
+use super::titlebar::{window_resize_direction, TITLEBAR_BUTTON_WIDTH, TITLEBAR_RESIZE_INSET};
 use super::*;
 
 #[test]
@@ -5580,8 +5581,9 @@ fn tab_menu_keyboard_navigation_works_while_settings_is_open() {
     h.hooked_frame(vec![]);
     h.hooked_frame(vec![]);
     h.right_click(h.tab_rect(ids[1]).center());
-    // The menu wraps from its last item back to the first, so this ends on the last.
-    for _ in 0..2 {
+    // Step through all 3 menu items ("Detach to new window", "Close tab",
+    // "Show tabs vertically") to land on the last item.
+    for _ in 0..3 {
         h.hooked_frame(vec![key_press_event(Key::Tab, Modifiers::NONE)]);
     }
     h.hooked_frame(vec![key_press_event(Key::Enter, Modifiers::NONE)]);
@@ -5748,3 +5750,989 @@ fn open_tab_menu_blocks_editing_shortcuts_of_the_active_file_diff() {
     h.frame(delete_chunk());
     assert!(h.app.tabs[0].kind.has_unsaved(), "the shortcut must work without the menu");
 }
+
+#[derive(Default)]
+struct MockViewportState {
+    pending_events: std::collections::HashMap<egui::ViewportId, Vec<egui::Event>>,
+    pending_close: std::collections::HashSet<egui::ViewportId>,
+    builders: std::collections::HashMap<egui::ViewportId, egui::ViewportBuilder>,
+    outputs: std::collections::HashMap<egui::ViewportId, egui::FullOutput>,
+    time: f64,
+}
+
+/// Installs an immediate-viewport renderer that runs each child viewport in its
+/// own `egui::Context::run` pass, mirroring `eframe`'s `render_immediate_viewport`.
+struct ImmediateViewportHarness {
+    ctx: egui::Context,
+    app: ContraApp,
+    size: egui::Vec2,
+    time: f64,
+    state: std::rc::Rc<std::cell::RefCell<MockViewportState>>,
+}
+
+impl ImmediateViewportHarness {
+    fn new(target: LaunchTarget, tab_count: usize, custom_titlebar: bool) -> Self {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let state = std::rc::Rc::new(std::cell::RefCell::new(MockViewportState::default()));
+        let state_cb = std::rc::Rc::downgrade(&state);
+        egui::Context::set_immediate_viewport_renderer(move |egui_ctx, immediate| {
+            let Some(state_rc) = state_cb.upgrade() else {
+                return;
+            };
+            let vp_id = immediate.ids.this;
+            let (events, close_requested, time) = {
+                let mut s = state_rc.borrow_mut();
+                s.builders.insert(vp_id, immediate.builder.clone());
+                let events = s.pending_events.remove(&vp_id).unwrap_or_default();
+                let close = s.pending_close.remove(&vp_id);
+                (events, close, s.time)
+            };
+            let mut vp_info = egui::ViewportInfo {
+                focused: Some(true),
+                ..Default::default()
+            };
+            if close_requested {
+                vp_info.events.push(egui::ViewportEvent::Close);
+            }
+            let mut viewports = egui::ViewportIdMap::default();
+            viewports.insert(vp_id, vp_info);
+            let child_input = egui::RawInput {
+                viewport_id: vp_id,
+                viewports,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut cb = immediate.viewport_ui_cb;
+            let out = egui_ctx.run(child_input, |vp_ctx| cb(vp_ctx));
+            state_rc.borrow_mut().outputs.insert(vp_id, out);
+        });
+
+        let mut app = ContraApp::new(&ctx, target, test_loaded_settings(), 1.0)
+            .with_custom_titlebar(custom_titlebar);
+        while app.tabs.len() < tab_count {
+            app.push_launcher_tab();
+        }
+        app.active = 0;
+        let mut h = Self {
+            ctx,
+            app,
+            size: egui::vec2(1000.0, 600.0),
+            time: 0.0,
+            state,
+        };
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h
+    }
+
+    fn frame(&mut self, root_events: Vec<egui::Event>) -> egui::FullOutput {
+        self.frame_with_root_close(root_events, false)
+    }
+
+    fn frame_with_root_close(
+        &mut self,
+        root_events: Vec<egui::Event>,
+        root_close_requested: bool,
+    ) -> egui::FullOutput {
+        self.time += 0.05;
+        self.state.borrow_mut().time = self.time;
+        let mut vp_info = egui::ViewportInfo {
+            focused: Some(true),
+            ..Default::default()
+        };
+        if root_close_requested {
+            vp_info.events.push(egui::ViewportEvent::Close);
+        }
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(egui::ViewportId::ROOT, vp_info);
+        let input = egui::RawInput {
+            viewport_id: egui::ViewportId::ROOT,
+            viewports,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            events: root_events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        self.ctx.run(input, |ctx| app.update_ui(ctx))
+    }
+
+    fn queue_child_events(&self, vp_id: egui::ViewportId, events: Vec<egui::Event>) {
+        self.state
+            .borrow_mut()
+            .pending_events
+            .entry(vp_id)
+            .or_default()
+            .extend(events);
+    }
+
+    fn click_in_child(&mut self, vp_id: egui::ViewportId, pos: egui::Pos2) {
+        self.queue_child_events(
+            vp_id,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        self.frame(vec![]);
+        self.queue_child_events(
+            vp_id,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        self.frame(vec![]);
+    }
+
+    fn child_label_center(&self, vp_id: egui::ViewportId, text: &str) -> Option<egui::Pos2> {
+        self.state
+            .borrow()
+            .outputs
+            .get(&vp_id)
+            .and_then(|out| find_label_center(&out.shapes, text))
+    }
+
+    fn child_builder(&self, vp_id: egui::ViewportId) -> Option<egui::ViewportBuilder> {
+        self.state.borrow().builders.get(&vp_id).cloned()
+    }
+
+    fn wait_for_file_diff_loaded(&mut self, tab_idx: usize) {
+        let mut loaded = false;
+        for _ in 0..200 {
+            self.frame(vec![]);
+            if matches!(
+                self.app.tabs.get(tab_idx).map(|e| &e.kind),
+                Some(Tab::FileDiff(tab)) if !tab.is_loading()
+            ) {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(loaded, "file diff tab should finish loading");
+        // Run one extra frame so the loaded editable pane acquires focus.
+        self.frame(vec![]);
+    }
+}
+
+#[test]
+fn detached_viewport_sizes_accounts_for_zoom_factor() {
+    let (size, min) = super::detached::detached_viewport_sizes([1200.0, 800.0], 2.0);
+    assert_eq!(size, [600.0, 400.0]);
+    assert_eq!(min, [MIN_WINDOW_SIZE[0] / 2.0, MIN_WINDOW_SIZE[1] / 2.0]);
+
+    // Window sizes smaller than MIN_WINDOW_SIZE clamp to the scaled minimum.
+    let (clamped, min_clamped) = super::detached::detached_viewport_sizes([100.0, 100.0], 1.5);
+    assert_eq!(clamped, min_clamped);
+
+    // Invalid zoom factors fall back to 1.0.
+    for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let (s, m) = super::detached::detached_viewport_sizes([1000.0, 700.0], invalid);
+        assert_eq!(s, [1000.0, 700.0]);
+        assert_eq!(m, MIN_WINDOW_SIZE);
+    }
+}
+
+#[test]
+fn tab_context_menu_detaches_tab_and_disables_detach_when_only_one_tab_remains() {
+    // With only one tab in the main window, "Detach to new window" is shown disabled.
+    let mut single = TabBarHarness::new(1, TabBarPosition::Top);
+    let single_ids = single.ids();
+    let out = single.right_click(single.tab_rect(single_ids[0]).center());
+    let detach_pos = find_label_center(&out.shapes, "Detach to new window")
+        .expect("disabled Detach item should appear in menu");
+    single.click(detach_pos);
+    assert_eq!(single.ids(), single_ids, "single remaining main tab must not detach");
+    assert!(single.app.detached.is_empty());
+
+    // With two tabs, "Detach to new window" moves the clicked tab into a detached window.
+    let mut h = TabBarHarness::new(2, TabBarPosition::Top);
+    let ids = h.ids();
+    let out = h.right_click(h.tab_rect(ids[1]).center());
+    let detach_pos = find_label_center(&out.shapes, "Detach to new window")
+        .expect("context menu should offer Detach to new window");
+    h.click(detach_pos);
+
+    assert_eq!(h.ids(), [ids[0]]);
+    assert_eq!(h.app.detached.len(), 1);
+    assert_eq!(h.app.detached[0].entry.id, ids[1]);
+    assert_eq!(h.app.active, 0);
+}
+
+#[test]
+fn detaching_deferred_background_tab_materializes_it_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_dir = dir.path().join("left");
+    let right_dir = dir.path().join("right");
+    std::fs::create_dir_all(&left_dir).unwrap();
+    std::fs::create_dir_all(&right_dir).unwrap();
+    let left_file = left_dir.join("a.txt");
+    let right_file = right_dir.join("a.txt");
+    std::fs::write(&left_file, "alpha\n").unwrap();
+    std::fs::write(&right_file, "beta\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    app.open_dir_action_with_activation(
+        &ctx,
+        DirOpenAction {
+            rel_path: std::path::PathBuf::from("a.txt"),
+            left: Some(left_file),
+            right: Some(right_file),
+            left_root: Some(left_dir),
+            right_root: Some(right_dir),
+        },
+        false,
+    );
+    assert_eq!(app.tabs.len(), 2);
+    assert!(matches!(app.tabs[1].kind, Tab::DeferredFileDiff(_)));
+
+    app.detach_tab(&ctx, 1);
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.detached.len(), 1);
+    assert!(
+        matches!(app.detached[0].entry.kind, Tab::FileDiff(_)),
+        "detached deferred tab must be materialized immediately"
+    );
+}
+
+#[test]
+fn detached_immediate_window_renders_slim_top_bar_and_reattaches_on_button_and_close() {
+    for custom_titlebar in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "left\n").unwrap();
+        std::fs::write(&b, "right\n").unwrap();
+        let target = LaunchTarget::Files {
+            paths: vec![a, b],
+            labels: Vec::new(),
+            output: None,
+        };
+        let mut h = ImmediateViewportHarness::new(target, 2, custom_titlebar);
+        h.wait_for_file_diff_loaded(0);
+        h.frame(vec![egui::Event::Text("edited ".into())]);
+        assert!(h.app.tabs[0].kind.has_unsaved());
+        let file_tab_id = h.app.tabs[0].id;
+        h.app.detach_tab(&h.ctx, 0);
+        assert_eq!(h.app.tabs.len(), 1);
+        assert_eq!(h.app.detached.len(), 1);
+        let vp_id = h.app.detached[0].viewport_id;
+        h.frame(vec![]);
+        h.frame(vec![]);
+
+        let builder = h
+            .child_builder(vp_id)
+            .expect("detached viewport should render via immediate callback");
+        assert_eq!(builder.decorations, Some(!custom_titlebar));
+
+        // 1. Move back via the slim top bar button (present in both chrome modes).
+        let move_btn = h
+            .child_label_center(vp_id, "Move to main window")
+            .expect("slim top bar must show Move to main window button");
+        h.click_in_child(vp_id, move_btn);
+        assert!(h.app.detached.is_empty());
+        assert_eq!(h.app.tabs.len(), 2);
+        assert_eq!(h.app.tabs[h.app.active].id, file_tab_id);
+        assert!(h.app.tabs[h.app.active].kind.has_unsaved());
+
+        // 2. Detach again and close via OS window Close (ViewportEvent::Close):
+        // must re-attach intact without prompting or losing edits.
+        let idx = h.app.active;
+        h.app.detach_tab(&h.ctx, idx);
+        let vp_id2 = h.app.detached[0].viewport_id;
+        assert_ne!(vp_id2, vp_id, "each detach should allocate a fresh ViewportId");
+        h.frame(vec![]);
+        h.state.borrow_mut().pending_close.insert(vp_id2);
+        h.frame(vec![]);
+        assert!(h.app.detached.is_empty(), "OS close must re-attach detached tab");
+        assert_eq!(h.app.tabs.len(), 2);
+        assert_eq!(h.app.tabs[h.app.active].id, file_tab_id);
+        assert!(h.app.tabs[h.app.active].kind.has_unsaved());
+
+        // 3. When custom titlebar is active, clicking its Close button also re-attaches.
+        if custom_titlebar {
+            let idx = h.app.active;
+            h.app.detach_tab(&h.ctx, idx);
+            let vp_id3 = h.app.detached[0].viewport_id;
+            h.frame(vec![]);
+            h.frame(vec![]);
+            let close_pos = egui::pos2(
+                900.0 - TITLEBAR_RESIZE_INSET - TITLEBAR_BUTTON_WIDTH * 0.5,
+                14.0,
+            );
+            h.click_in_child(vp_id3, close_pos);
+            assert!(
+                h.app.detached.is_empty(),
+                "custom titlebar close must re-attach detached tab"
+            );
+            assert_eq!(h.app.tabs.len(), 2);
+            assert_eq!(h.app.tabs[h.app.active].id, file_tab_id);
+        }
+    }
+}
+
+#[test]
+fn detached_tab_actions_and_ctrl_n_open_new_tabs_in_main_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_dir = dir.path().join("left");
+    let right_dir = dir.path().join("right");
+    std::fs::create_dir_all(&left_dir).unwrap();
+    std::fs::create_dir_all(&right_dir).unwrap();
+    std::fs::write(left_dir.join("only.txt"), "left\n").unwrap();
+    std::fs::write(right_dir.join("only.txt"), "right\n").unwrap();
+
+    let mut h = ImmediateViewportHarness::new(
+        LaunchTarget::Dirs {
+            left: left_dir,
+            right: right_dir,
+        },
+        2,
+        false,
+    );
+    // Detach the DirDiff tab (index 0); main window keeps the Launcher tab.
+    h.app.detach_tab(&h.ctx, 0);
+    assert_eq!(h.app.tabs.len(), 1);
+    assert_eq!(h.app.detached.len(), 1);
+    let vp_id = h.app.detached[0].viewport_id;
+
+    // Wait for background DirDiff scan to finish, select the file row, and press Enter.
+    for _ in 0..200 {
+        h.queue_child_events(vp_id, vec![key_press_event(Key::ArrowDown, Modifiers::NONE)]);
+        h.frame(vec![]);
+        if matches!(
+            &h.app.detached[0].entry.kind,
+            Tab::DirDiff(t) if t.list_selected_for_test().is_some()
+        ) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.queue_child_events(vp_id, vec![key_press_event(Key::Enter, Modifiers::NONE)]);
+    let open_out = h.frame(vec![]);
+    let root_cmds = &open_out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(
+        root_cmds.contains(&egui::ViewportCommand::Focus),
+        "opening a foreground tab from a detached window must focus the main window"
+    );
+
+    assert_eq!(
+        h.app.detached.len(),
+        1,
+        "DirDiff tab stays in its detached window"
+    );
+    assert_eq!(
+        h.app.tabs.len(),
+        2,
+        "opening a diff from a detached DirDiff must add a tab to the main window"
+    );
+    assert!(matches!(h.app.tabs[h.app.active].kind, Tab::FileDiff(_)));
+
+    // Shift+Enter (Open in Background) queues a deferred tab without stealing focus.
+    h.queue_child_events(vp_id, vec![key_press_event(Key::Enter, Modifiers::SHIFT)]);
+    let bg_out = h.frame(vec![]);
+    let bg_root_cmds = &bg_out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(
+        !bg_root_cmds.contains(&egui::ViewportCommand::Focus),
+        "opening a background tab should not steal focus to the main window"
+    );
+    assert_eq!(h.app.tabs.len(), 3);
+
+    // Ctrl+N inside the detached window opens a new Launcher tab in the main window and focuses it.
+    h.queue_child_events(vp_id, vec![key_press_event(Key::N, Modifiers::COMMAND)]);
+    let new_tab_out = h.frame(vec![]);
+    assert!(
+        new_tab_out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Focus)
+    );
+    assert_eq!(h.app.tabs.len(), 4);
+    assert!(matches!(h.app.tabs[h.app.active].kind, Tab::Launcher(_)));
+}
+
+#[test]
+fn detached_ctrl_w_prompts_on_unsaved_edits_and_closes_when_confirmed_or_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "before\n").unwrap();
+    std::fs::write(&b, "right\n").unwrap();
+    let target = LaunchTarget::Files {
+        paths: vec![a, b.clone()],
+        labels: Vec::new(),
+        output: None,
+    };
+    let mut h = ImmediateViewportHarness::new(target, 2, false);
+    h.wait_for_file_diff_loaded(0);
+
+    // Type into the focused right pane to dirty it, then detach.
+    h.frame(vec![egui::Event::Text("saved ".into())]);
+    assert!(h.app.tabs[0].kind.has_unsaved());
+    h.app.detach_tab(&h.ctx, 0);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+
+    // Ctrl+W on dirty detached tab opens the per-tab confirmation modal inside it.
+    h.queue_child_events(vp_id, vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.app.detached.len(), 1);
+    assert!(h.app.detached[0].pending_close);
+    assert!(!h.app.allow_close);
+
+    // Cancel keeps the detached tab open.
+    let cancel_pos = h
+        .child_label_center(vp_id, "Cancel")
+        .expect("unsaved dialog should appear inside detached viewport");
+    h.click_in_child(vp_id, cancel_pos);
+    assert_eq!(h.app.detached.len(), 1);
+    assert!(!h.app.detached[0].pending_close);
+
+    // Ctrl+W -> Save & Close writes edits to disk and closes only the detached tab.
+    h.queue_child_events(vp_id, vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let save_pos = h
+        .child_label_center(vp_id, "Save & Close")
+        .expect("Save & Close button should be shown");
+    h.click_in_child(vp_id, save_pos);
+    assert!(h.app.detached.is_empty());
+    assert!(!h.app.allow_close, "closing detached tab must not quit main app");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "saved right\n");
+
+    // Clean detached tab closes immediately on Ctrl+W.
+    h.app.push_launcher_tab();
+    h.app.detach_tab(&h.ctx, 1);
+    let vp_clean = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+    h.queue_child_events(vp_clean, vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    h.frame(vec![]);
+    assert!(h.app.detached.is_empty());
+    assert!(!h.app.allow_close);
+}
+
+#[test]
+fn closing_last_main_tab_with_detached_tabs_replaces_non_launcher_with_launcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "one\n").unwrap();
+    std::fs::write(&b, "two\n").unwrap();
+    let target = LaunchTarget::Files {
+        paths: vec![a, b],
+        labels: Vec::new(),
+        output: None,
+    };
+    let mut h = ImmediateViewportHarness::new(target, 2, false);
+    // Detach the Launcher tab (index 1); main window has only the FileDiff tab.
+    h.app.detach_tab(&h.ctx, 1);
+    assert_eq!(h.app.tabs.len(), 1);
+    assert!(matches!(h.app.tabs[0].kind, Tab::FileDiff(_)));
+    assert_eq!(h.app.detached.len(), 1);
+
+    // Ctrl+W on the last non-Launcher tab in the main window replaces it with a
+    // blank Launcher instead of quitting and destroying the detached window.
+    h.frame(vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    assert!(!h.app.allow_close);
+    assert_eq!(h.app.tabs.len(), 1);
+    assert!(matches!(h.app.tabs[0].kind, Tab::Launcher(_)));
+    assert_eq!(h.app.detached.len(), 1);
+
+    // Ctrl+W again on the sole Launcher tab sends Close to ROOT.
+    let out = h.frame(vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    let root_cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(root_cmds.contains(&egui::ViewportCommand::Close));
+}
+
+#[test]
+fn quitting_main_window_checks_and_saves_unsaved_edits_in_detached_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "orig\n").unwrap();
+    std::fs::write(&b, "other\n").unwrap();
+    let target = LaunchTarget::Files {
+        paths: vec![a, b.clone()],
+        labels: Vec::new(),
+        output: None,
+    };
+    let mut h = ImmediateViewportHarness::new(target, 2, false);
+    h.wait_for_file_diff_loaded(0);
+
+    h.frame(vec![egui::Event::Text("dirty ".into())]);
+    assert!(h.app.tabs[0].kind.has_unsaved());
+    h.app.detach_tab(&h.ctx, 0);
+    assert!(!h.app.tabs[0].kind.has_unsaved());
+    assert!(h.app.detached[0].entry.kind.has_unsaved());
+
+    // Closing ROOT cancels close and triggers pending_quit because a detached tab is dirty.
+    let out = h.frame_with_root_close(vec![], true);
+    let root_cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(root_cmds.contains(&egui::ViewportCommand::CancelClose));
+    assert!(h.app.pending_quit);
+    assert!(!h.app.allow_close);
+
+    // Clicking "Save All & Quit" saves the detached tab and allows shutdown.
+    let out = h.frame(vec![]);
+    let save_all = find_label_center(&out.shapes, "Save All & Quit")
+        .expect("global quit dialog should offer Save All & Quit");
+    h.frame(vec![
+        egui::Event::PointerMoved(save_all),
+        egui::Event::PointerButton {
+            pos: save_all,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    h.frame(vec![
+        egui::Event::PointerMoved(save_all),
+        egui::Event::PointerButton {
+            pos: save_all,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    assert!(h.app.allow_close);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "dirty other\n");
+}
+
+#[test]
+fn detached_embedded_fallback_renders_window_and_reattaches_on_move_back() {
+    let mut h = TabBarHarness::new(2, TabBarPosition::Top);
+    let ids = h.ids();
+    h.app.detach_tab(&h.ctx, 1);
+    assert_eq!(h.app.detached.len(), 1);
+    h.frame(vec![]);
+    let out = h.frame(vec![]);
+
+    let move_btn = find_label_center(&out.shapes, "Move to main window")
+        .expect("embedded fallback window should show Move to main window");
+    h.click(move_btn);
+    assert!(h.app.detached.is_empty());
+    assert_eq!(h.ids(), ids);
+    assert_eq!(h.app.tabs[h.app.active].id, ids[1]);
+}
+
+#[test]
+fn detached_window_actions_respect_main_window_modal_and_pending_quit() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "one\n").unwrap();
+    std::fs::write(&b, "two\n").unwrap();
+    let target = LaunchTarget::Files {
+        paths: vec![a, b.clone()],
+        labels: Vec::new(),
+        output: None,
+    };
+    let mut h = ImmediateViewportHarness::new(target, 2, false);
+    h.wait_for_file_diff_loaded(0);
+    h.frame(vec![egui::Event::Text("x".into())]);
+    assert!(h.app.tabs[0].kind.has_unsaved());
+
+    // Detach the Launcher tab (index 1); open per-tab unsaved modal on main tab 0.
+    h.app.detach_tab(&h.ctx, 1);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.app.pending_close_id = Some(h.app.tabs[0].id);
+    h.frame(vec![]);
+
+    // Ctrl+N and Alt+S / Ctrl+? from the detached window must not steal focus
+    // away from the main window's modal or open Settings behind it.
+    h.queue_child_events(vp_id, vec![key_press_event(Key::N, Modifiers::COMMAND)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.tabs.len(), 2);
+    assert_eq!(h.app.active, 0, "main modal tab must remain active");
+
+    #[cfg(target_os = "macos")]
+    let settings_key = key_press_event(Key::Comma, Modifiers::COMMAND);
+    #[cfg(not(target_os = "macos"))]
+    let settings_key = key_press_event(Key::S, Modifiers::ALT);
+    h.queue_child_events(vp_id, vec![settings_key]);
+    h.frame(vec![]);
+    assert!(
+        !h.app.settings_dialog.open,
+        "Settings must not open while a main-window modal is active"
+    );
+
+    // Reattaching while a main modal is open appends in the background without
+    // displacing the modal tab.
+    h.state.borrow_mut().pending_close.insert(vp_id);
+    h.frame(vec![]);
+    assert!(h.app.detached.is_empty());
+    assert_eq!(h.app.tabs.len(), 3);
+    assert_eq!(h.app.active, 0);
+
+    // Dismiss the main modal, detach the dirty file tab, trigger pending_quit,
+    // and confirm OS Close on the detached window is ignored during pending_quit.
+    h.app.pending_close_id = None;
+    h.app.detach_tab(&h.ctx, 0);
+    let dirty_vp = h.app.detached[0].viewport_id;
+    h.app.detached[0].pending_close = true;
+    h.frame_with_root_close(vec![], true);
+    assert!(h.app.pending_quit);
+
+    h.state.borrow_mut().pending_close.insert(dirty_vp);
+    h.frame(vec![]);
+    assert_eq!(
+        h.app.detached.len(),
+        1,
+        "OS close on detached window must not reattach while pending_quit is active"
+    );
+
+    // Save All & Quit clears stale detached.pending_close and saves the detached tab.
+    let out = h.frame(vec![]);
+    let save_all = find_label_center(&out.shapes, "Save All & Quit").unwrap();
+    h.frame(vec![
+        egui::Event::PointerMoved(save_all),
+        egui::Event::PointerButton {
+            pos: save_all,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    h.frame(vec![
+        egui::Event::PointerMoved(save_all),
+        egui::Event::PointerButton {
+            pos: save_all,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    assert!(h.app.allow_close);
+    assert!(!h.app.detached[0].pending_close);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "xtwo\n");
+}
+
+#[test]
+fn detached_window_shortcuts_handle_fullscreen_maximize_zoom_and_quit() {
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 2, false);
+    h.app.detach_tab(&h.ctx, 1);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+
+    h.queue_child_events(vp_id, vec![key_press_event(Key::F11, Modifiers::NONE)]);
+    h.frame(vec![]);
+    assert!(h.app.detached[0].display.is_fullscreen);
+
+    h.queue_child_events(vp_id, vec![key_press_event(Key::X, Modifiers::ALT)]);
+    h.frame(vec![]);
+    assert!(!h.app.detached[0].display.is_fullscreen);
+    assert!(h.app.detached[0].display.is_maximized);
+
+    h.queue_child_events(vp_id, vec![key_press_event(Key::Equals, Modifiers::COMMAND)]);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!((h.app.settings.ui_zoom - 1.1).abs() < 1e-5);
+
+    let out = {
+        h.queue_child_events(vp_id, vec![key_press_event(Key::Q, Modifiers::COMMAND)]);
+        h.frame(vec![])
+    };
+    let root_cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(root_cmds.contains(&egui::ViewportCommand::Close));
+}
+
+#[test]
+fn detached_embedded_fallback_renders_unsaved_modal_instead_of_freezing() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "one\n").unwrap();
+    std::fs::write(&b, "two\n").unwrap();
+    let target = LaunchTarget::Files {
+        paths: vec![a, b],
+        labels: Vec::new(),
+        output: None,
+    };
+    let mut h = TabBarHarness::with_first_tab(target, 2, TabBarPosition::Top);
+    for _ in 0..200 {
+        h.frame(vec![]);
+        if matches!(&h.app.tabs[0].kind, Tab::FileDiff(t) if !t.is_loading()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.frame(vec![egui::Event::Text("edit".into())]);
+    assert!(h.app.tabs[0].kind.has_unsaved());
+
+    h.app.detach_tab(&h.ctx, 0);
+    h.app.detached[0].pending_close = true;
+    h.frame(vec![]);
+    let out = h.frame(vec![]);
+
+    let discard = find_label_center(&out.shapes, "Discard")
+        .expect("embedded detached window must render its unsaved-changes modal");
+    h.click(discard);
+    assert!(h.app.detached.is_empty());
+}
+
+#[test]
+fn detached_launcher_opens_target_in_main_window_and_closes_detached_launcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "left\n").unwrap();
+    std::fs::write(&b, "right\n").unwrap();
+
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 2, false);
+    if let Tab::Launcher(state) = &mut h.app.tabs[1].kind {
+        state.mode = LauncherMode::TwoWayFile;
+        state.path_a = a.display().to_string();
+        state.path_b = b.display().to_string();
+    }
+    h.app.detach_tab(&h.ctx, 1);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+    h.frame(vec![]);
+
+    let compare_pos = h
+        .child_label_center(vp_id, "Compare")
+        .expect("detached launcher should show Compare button");
+    h.click_in_child(vp_id, compare_pos);
+
+    assert!(
+        h.app.detached.is_empty(),
+        "detached launcher should close after launching comparison"
+    );
+    assert_eq!(h.app.tabs.len(), 2);
+    assert!(matches!(h.app.tabs[h.app.active].kind, Tab::FileDiff(_)));
+}
+
+#[test]
+fn detached_context_menu_is_viewport_scoped_and_does_not_ghost_reopen_on_reattach() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_dir = dir.path().join("left");
+    let right_dir = dir.path().join("right");
+    std::fs::create_dir_all(&left_dir).unwrap();
+    std::fs::create_dir_all(&right_dir).unwrap();
+    std::fs::write(left_dir.join("row.txt"), "a\n").unwrap();
+    std::fs::write(right_dir.join("row.txt"), "b\n").unwrap();
+
+    let mut h = ImmediateViewportHarness::new(
+        LaunchTarget::Dirs {
+            left: left_dir,
+            right: right_dir,
+        },
+        2,
+        false,
+    );
+    h.app.detach_tab(&h.ctx, 0);
+    let vp_id = h.app.detached[0].viewport_id;
+
+    // Wait for scan and open the row's context menu via F10 inside the detached viewport.
+    for _ in 0..200 {
+        h.queue_child_events(vp_id, vec![key_press_event(Key::ArrowDown, Modifiers::NONE)]);
+        h.frame(vec![]);
+        if matches!(
+            &h.app.detached[0].entry.kind,
+            Tab::DirDiff(t) if t.list_selected_for_test().is_some()
+        ) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.queue_child_events(vp_id, vec![key_press_event(Key::F10, Modifiers::NONE)]);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(
+        h.child_label_center(vp_id, "Open Diff").is_some(),
+        "context menu should be open in detached viewport"
+    );
+
+    // Reattach via OS Close while the context menu is open; it must not ghost-reopen in ROOT.
+    h.state.borrow_mut().pending_close.insert(vp_id);
+    h.frame(vec![]);
+    assert!(h.app.detached.is_empty());
+    let root_out = h.frame(vec![]);
+    assert!(
+        find_label_center(&root_out.shapes, "Open Diff").is_none(),
+        "detached viewport context menu must not ghost-reopen in main window"
+    );
+}
+
+#[test]
+fn detached_window_alt_drag_moves_resizes_and_suppresses_widget_clicks() {
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 2, true);
+    h.app.alt_drag.enabled = true;
+    h.app.detach_tab(&h.ctx, 1);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+    h.frame(vec![]);
+
+    // Alt+Primary over the "Move to main window" button starts a window drag
+    // and suppresses the click so the button underneath does not trigger.
+    let move_btn = h
+        .child_label_center(vp_id, "Move to main window")
+        .expect("Move to main window button should be rendered");
+    h.queue_child_events(
+        vp_id,
+        vec![
+            egui::Event::PointerMoved(move_btn),
+            egui::Event::PointerButton {
+                pos: move_btn,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::ALT,
+            },
+        ],
+    );
+    let out = h.frame(vec![]);
+    assert!(
+        out.viewport_output[&vp_id]
+            .commands
+            .contains(&egui::ViewportCommand::StartDrag),
+        "Alt+Primary in detached window must emit ViewportCommand::StartDrag"
+    );
+    assert_eq!(
+        h.app.detached.len(),
+        1,
+        "Alt+Primary must be suppressed before reaching widgets underneath"
+    );
+
+    // Matching release is also suppressed.
+    h.queue_child_events(
+        vp_id,
+        vec![egui::Event::PointerButton {
+            pos: move_btn,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::ALT,
+        }],
+    );
+    h.frame(vec![]);
+    assert_eq!(h.app.detached.len(), 1);
+
+    // Alt+Secondary in the bottom-right third emits BeginResize(SouthEast).
+    let br = egui::pos2(800.0, 520.0);
+    h.queue_child_events(
+        vp_id,
+        vec![
+            egui::Event::PointerMoved(br),
+            egui::Event::PointerButton {
+                pos: br,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::ALT,
+            },
+        ],
+    );
+    let out = h.frame(vec![]);
+    assert!(
+        out.viewport_output[&vp_id]
+            .commands
+            .contains(&egui::ViewportCommand::BeginResize(
+                egui::viewport::ResizeDirection::SouthEast
+            )),
+        "Alt+Secondary in detached window must emit ViewportCommand::BeginResize"
+    );
+
+    // Alt+Secondary is blocked while the detached window is maximized or fullscreen.
+    h.app.detached[0].display.is_maximized = true;
+    h.queue_child_events(
+        vp_id,
+        vec![
+            egui::Event::PointerMoved(br),
+            egui::Event::PointerButton {
+                pos: br,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::ALT,
+            },
+        ],
+    );
+    let out = h.frame(vec![]);
+    assert!(
+        !out.viewport_output[&vp_id]
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))),
+        "Alt+Secondary must not resize a maximized detached window"
+    );
+    h.app.detached[0].display.is_maximized = false;
+
+    // When alt_drag is disabled, Alt+Primary does not emit StartDrag.
+    h.app.alt_drag.enabled = false;
+    h.queue_child_events(
+        vp_id,
+        vec![
+            egui::Event::PointerMoved(br),
+            egui::Event::PointerButton {
+                pos: br,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::ALT,
+            },
+        ],
+    );
+    let out = h.frame(vec![]);
+    assert!(
+        !out.viewport_output[&vp_id]
+            .commands
+            .contains(&egui::ViewportCommand::StartDrag)
+    );
+}
+
+#[test]
+fn opening_tab_from_detached_window_unminimizes_and_focuses_minimized_main_window() {
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 2, false);
+    h.app.detach_tab(&h.ctx, 1);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+
+    // Simulate a minimized ROOT window while Ctrl+N runs in the detached window.
+    h.time += 0.05;
+    h.state.borrow_mut().time = h.time;
+    h.queue_child_events(vp_id, vec![key_press_event(Key::N, Modifiers::COMMAND)]);
+    let mut viewports = egui::ViewportIdMap::default();
+    viewports.insert(
+        egui::ViewportId::ROOT,
+        egui::ViewportInfo {
+            focused: Some(false),
+            minimized: Some(true),
+            ..Default::default()
+        },
+    );
+    let root_input = egui::RawInput {
+        viewport_id: egui::ViewportId::ROOT,
+        viewports,
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)),
+        time: Some(h.time),
+        ..Default::default()
+    };
+    let app = &mut h.app;
+    let out = h.ctx.run(root_input, |ctx| app.update_ui(ctx));
+    let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    let unmin_idx = cmds
+        .iter()
+        .position(|c| *c == egui::ViewportCommand::Minimized(false))
+        .expect("minimized main window should be restored");
+    let focus_idx = cmds
+        .iter()
+        .position(|c| *c == egui::ViewportCommand::Focus)
+        .expect("main window should be focused");
+    assert!(unmin_idx < focus_idx);
+}
+
+
+
