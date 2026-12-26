@@ -337,6 +337,10 @@ impl RepoTopTab {
         let Some(slot) = self.projects.get_mut(idx) else {
             return;
         };
+        // Ignore stale Phase 1 partial updates once the project has a finalized scan result.
+        if slot.scanned && !status.scanned {
+            return;
+        }
         if slot.scanned {
             self.scanned_count = self.scanned_count.saturating_sub(1);
         }
@@ -436,14 +440,17 @@ impl RepoTopTab {
             return self.clear_preview();
         };
         if !project.scanned && self.scan.is_some() {
-            self.preview_handle = None;
+            let cancelled_preview = self.preview_handle.take().is_some();
             self.preview_loaded_key = None;
             self.preview_debounce = None;
-            self.preview_generation = self.preview_generation.wrapping_add(1);
             if self.preview_text != "Scanning project..." {
+                self.preview_generation = self.preview_generation.wrapping_add(1);
                 self.preview_text = "Scanning project...".into();
                 self.preview_galley_cache = None;
                 return true;
+            }
+            if cancelled_preview {
+                self.preview_generation = self.preview_generation.wrapping_add(1);
             }
             return false;
         }
@@ -883,6 +890,7 @@ impl RepoTopTab {
 
                 let mut menu_tracker = crate::context_menu::RowMenuFrameTracker::default();
                 let mut pending_kb_menu = self.pending_keyboard_menu;
+                let scan_active = self.scan.is_some();
                 let out =
                     scroll.show_rows(ui, row_height, self.visible_indices.len(), |ui, range| {
                         for vis_idx in range {
@@ -893,6 +901,7 @@ impl RepoTopTab {
                                 ui,
                                 vis_idx,
                                 proj,
+                                scan_active,
                                 is_selected,
                                 open_menu,
                                 palette,
@@ -1085,6 +1094,7 @@ fn truncate_single_line(text: &str, max_chars: usize) -> String {
 
 fn build_project_row_layout_job(
     project: &RepoProjectStatus,
+    scan_active: bool,
     palette: &Palette,
     metrics: &TreeFontMetrics,
 ) -> LayoutJob {
@@ -1142,7 +1152,14 @@ fn build_project_row_layout_job(
             palette.status_deleted,
         );
     } else if !project.scanned {
-        append_span(&mut job, "  (scanning...)", &metrics.secondary, palette.muted);
+        let label = if scan_active {
+            "  (scanning...)"
+        } else if project.is_changed() {
+            "  (status not checked)"
+        } else {
+            "  (not scanned)"
+        };
+        append_span(&mut job, label, &metrics.secondary, palette.muted);
     } else if !project.is_changed() {
         append_span(&mut job, "  (clean)", &metrics.secondary, palette.muted);
     }
@@ -1153,12 +1170,13 @@ fn paint_repo_row(
     ui: &mut Ui,
     vis_idx: usize,
     project: &RepoProjectStatus,
+    scan_active: bool,
     is_selected: bool,
     open_context_menu: bool,
     palette: &Palette,
     metrics: &TreeFontMetrics,
 ) -> (Option<RepoRowTrigger>, crate::context_menu::ContextMenuOutcome) {
-    let job = build_project_row_layout_job(project, palette, metrics);
+    let job = build_project_row_layout_job(project, scan_active, palette, metrics);
     let galley = ui.painter().layout_job(job);
     let desired_w = (galley.size().x + 16.0).max(ui.available_width());
     let row_id = ui.id().with(("repo_project", &project.rel_path));
@@ -1221,11 +1239,18 @@ fn paint_repo_row(
                 background: true,
             });
         }
+        let local_diff_disabled_reason = if project.scanned {
+            "No uncommitted local changes in this project"
+        } else if scan_active {
+            "Still checking working tree status..."
+        } else {
+            "Working tree status was not checked (refresh to scan)"
+        };
         if menu.add_button(
             can_open_local_diff,
             Button::new("Open Local Changes Diff"),
             None,
-            Some("No uncommitted local changes in this project"),
+            Some(local_diff_disabled_reason),
         ) {
             trigger = Some(RepoRowTrigger::OpenLocalDiff(vis_idx));
         }
@@ -1815,5 +1840,94 @@ mod tests {
             });
         }
         assert!((tab.viewport_h - min_viewport_h).abs() <= 1.0, "{}", tab.viewport_h);
+    }
+
+    #[test]
+    fn partial_head_not_remote_update_shows_row_early_then_fills_dirty_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path();
+        let (tx, rx) = mpsc::channel();
+        let mut tab = RepoTopTab::new_with_scan(9, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let ctx = test_ctx();
+        let palette = Palette::dark();
+
+        tx.send(RepoScanEvent::ProjectsListed {
+            paths: vec![PathBuf::from("frameworks/base")],
+        })
+        .unwrap();
+
+        // Phase 1: diverged HEAD reported before `git status` finishes.
+        let mut partial = make_project(top, "frameworks/base", Some("topic"), 0, true, 1);
+        partial.scanned = false;
+        let stale_partial = partial.clone();
+        tx.send(RepoScanEvent::Batch {
+            updates: vec![(0, partial)],
+        })
+        .unwrap();
+        let mut preview_h = 180.0;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+                let metrics = tree_font_metrics(ui, 13.0);
+                let text = build_project_row_layout_job(&tab.projects[0], true, &palette, &metrics).text;
+                assert!(text.contains("[topic]"), "{text}");
+                assert!(text.contains("(+1 local)"), "{text}");
+                assert!(text.contains("(scanning...)"), "{text}");
+            });
+        });
+        assert_eq!(tab.visible_indices, vec![0]);
+        assert_eq!(tab.scanned_count, 0);
+        assert_eq!(tab.changed_count, 1);
+        assert_eq!(tab.preview_text, "Scanning project...");
+        let gen_after_first = tab.preview_generation;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+            });
+        });
+        assert_eq!(tab.preview_generation, gen_after_first);
+
+        // Inactive scan shows `(status not checked)` for partial changed rows and
+        // `(not scanned)` for unchanged placeholders.
+        let placeholder = RepoProjectStatus::placeholder(top, PathBuf::from("art"));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let metrics = tree_font_metrics(ui, 13.0);
+                let cancelled_text =
+                    build_project_row_layout_job(&tab.projects[0], false, &palette, &metrics).text;
+                assert!(cancelled_text.contains("(status not checked)"), "{cancelled_text}");
+                assert!(!cancelled_text.contains("(scanning...)"), "{cancelled_text}");
+                let placeholder_text =
+                    build_project_row_layout_job(&placeholder, false, &palette, &metrics).text;
+                assert!(placeholder_text.contains("(not scanned)"), "{placeholder_text}");
+            });
+        });
+
+        // Phase 2: final update populates `dirty_files` without double-counting `changed_count`.
+        let final_proj = make_project(top, "frameworks/base", Some("topic"), 2, true, 1);
+        tx.send(RepoScanEvent::Batch {
+            updates: vec![(0, final_proj)],
+        })
+        .unwrap();
+        // A stale `scanned == false` update arriving after `scanned == true` is ignored.
+        tx.send(RepoScanEvent::Batch {
+            updates: vec![(0, stale_partial)],
+        })
+        .unwrap();
+        tx.send(RepoScanEvent::Finished { elapsed_ms: 42.0 }).unwrap();
+        tab.poll_background();
+        assert_eq!(tab.visible_indices, vec![0]);
+        assert_eq!(tab.scanned_count, 1);
+        assert_eq!(tab.changed_count, 1);
+        assert_eq!(tab.projects[0].dirty_files, 2);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let metrics = tree_font_metrics(ui, 13.0);
+                let text = build_project_row_layout_job(&tab.projects[0], false, &palette, &metrics).text;
+                assert!(text.contains("(2 dirty)"), "{text}");
+                assert!(text.contains("(+1 local)"), "{text}");
+                assert!(!text.contains("(scanning...)"), "{text}");
+            });
+        });
     }
 }

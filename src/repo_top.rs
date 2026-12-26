@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -113,6 +113,10 @@ pub enum RepoScanEvent {
     /// finishes with all project paths sorted alphabetically.
     ProjectsListed { paths: Vec<PathBuf> },
     /// Incremental batch of inspected project statuses keyed by index into `ProjectsListed::paths`.
+    /// Projects whose `HEAD` differs from the manifest/remote ref may emit an
+    /// intermediate entry with `scanned == false` as soon as ref/commit inspection
+    /// completes, followed by a final entry with `scanned == true` once `git status`
+    /// finishes.
     Batch {
         updates: Vec<(usize, RepoProjectStatus)>,
     },
@@ -833,8 +837,8 @@ fn detect_manifest_remote_ref(repo_top: &Path, cancel: &RepoCancelToken) -> Opti
     if let Some(head_ref) =
         run_git_dir_trimmed(&manifests_git, &["symbolic-ref", "-q", "HEAD"], cancel)
     {
-        if let Some(head_branch) = head_ref.strip_prefix("refs/heads/") {
-            if !head_branch.is_empty() && head_branch != "default" && !head_branch.contains('\0') {
+        if let Some(head_branch) = local_branch_name(&head_ref) {
+            if head_branch != "default" && !head_branch.contains('\0') {
                 let key = format!("branch.{head_branch}.merge");
                 if let Some(merge) = run_git_dir_trimmed(
                     &manifests_git,
@@ -912,6 +916,89 @@ fn parse_show_ref_head_remote_with_ref(
     }
 }
 
+fn local_branch_name(raw_ref: &str) -> Option<&str> {
+    let branch = raw_ref.trim().strip_prefix("refs/heads/")?;
+    (!branch.is_empty() && branch != ".invalid").then_some(branch)
+}
+
+/// Resolves the checked-out local branch name without running `git status`.
+/// Reads `HEAD` directly on `files`-backend repos and falls back to
+/// `git symbolic-ref -q HEAD` for `reftable` repos. Returns `None` if cancelled.
+fn detect_current_branch(
+    repo_top: &Path,
+    rel_path: &Path,
+    abs_path: &Path,
+    cancel: &RepoCancelToken,
+) -> Option<Option<String>> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let git_dir = resolve_project_git_dir(&repo_top.join(".repo").join("projects"), repo_top, rel_path);
+    let common_dir = resolve_common_git_dir(&git_dir);
+    if !common_dir.join("reftable").is_dir() {
+        if let Some(raw_head) = read_small_text_file(&git_dir.join("HEAD"), MAX_SMALL_REF_FILE_BYTES)
+        {
+            let head = raw_head.trim();
+            if let Some(target) = head.strip_prefix("ref:") {
+                if target.trim() != "refs/heads/.invalid" {
+                    return Some(local_branch_name(target).map(str::to_owned));
+                }
+            }
+            if is_git_oid(head) {
+                return Some(None);
+            }
+        }
+    }
+    let mut cmd = git_command(abs_path);
+    cmd.args(["symbolic-ref", "-q", "HEAD"]);
+    match run_fast_cancellable_output(&mut cmd, cancel) {
+        Ok(Some(out)) if out.status.success() => {
+            let branch = String::from_utf8(out.stdout)
+                .ok()
+                .and_then(|s| local_branch_name(&s).map(str::to_owned));
+            Some(branch)
+        }
+        Ok(None) => None,
+        Ok(Some(_)) | Err(_) => Some(None),
+    }
+}
+
+/// Counts commits reachable from `HEAD` ahead of `compare_ref` (or `--remotes`,
+/// optionally including `--tags`). Returns `None` if cancelled.
+fn count_local_commits(
+    abs_path: &Path,
+    compare_ref: Option<&str>,
+    used_tags_fallback: bool,
+    cancel: &RepoCancelToken,
+) -> Option<usize> {
+    let mut rev_list_cmd = git_command(abs_path);
+    if let Some(mref) = compare_ref {
+        rev_list_cmd.args(["rev-list", "--count", "HEAD", "--not", mref, "--"]);
+    } else if used_tags_fallback {
+        rev_list_cmd.args([
+            "rev-list",
+            "--count",
+            "HEAD",
+            "--not",
+            "--remotes",
+            "--tags",
+            "--",
+        ]);
+    } else {
+        rev_list_cmd.args(["rev-list", "--count", "HEAD", "--not", "--remotes", "--"]);
+    }
+    match run_fast_cancellable_output(&mut rev_list_cmd, cancel) {
+        Ok(Some(out)) if out.status.success() => Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(0),
+        ),
+        Ok(None) => None,
+        Ok(Some(_)) | Err(_) => Some(0),
+    }
+}
+
 /// Inspects one Git project inside `repo_top`, returning `None` if cancelled.
 #[cfg(test)]
 pub fn inspect_repo_project(
@@ -919,7 +1006,7 @@ pub fn inspect_repo_project(
     rel_path: &Path,
     cancel: &RepoCancelToken,
 ) -> Option<RepoProjectStatus> {
-    inspect_repo_project_with_manifest_ref(repo_top, rel_path, None, &[], cancel)
+    inspect_repo_project_with_manifest_ref(repo_top, rel_path, None, &[], cancel, |_| {})
 }
 
 fn inspect_repo_project_with_manifest_ref(
@@ -928,6 +1015,7 @@ fn inspect_repo_project_with_manifest_ref(
     manifest_remote_ref: Option<&str>,
     nested_projects: &[PathBuf],
     cancel: &RepoCancelToken,
+    mut on_partial: impl FnMut(RepoProjectStatus),
 ) -> Option<RepoProjectStatus> {
     if cancel.is_cancelled() {
         return None;
@@ -983,7 +1071,38 @@ fn inspect_repo_project_with_manifest_ref(
             }
         };
 
-    // 2. Check working tree / index dirtiness and current branch in a single command.
+    // 2. When HEAD already differs from the manifest/remote ref, emit an early
+    //    partial update with branch and ahead count before waiting on `git status`
+    //    so diverged repositories (especially large ones) appear immediately.
+    let compare_ref = if used_manifest_ref {
+        manifest_remote_ref.map(str::to_owned)
+    } else {
+        None
+    };
+    let (local_commits, partial_branch) = if head_not_remote && error.is_none() {
+        let local_commits =
+            count_local_commits(&abs_path, compare_ref.as_deref(), used_tags_fallback, cancel)?;
+        let partial_branch = detect_current_branch(repo_top, rel_path, &abs_path, cancel)?;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        on_partial(RepoProjectStatus {
+            rel_path: rel_path.to_path_buf(),
+            abs_path: abs_path.clone(),
+            branch: partial_branch.clone(),
+            dirty_files: 0,
+            head_not_remote: true,
+            local_commits,
+            compare_ref: compare_ref.clone(),
+            error: None,
+            scanned: false,
+        });
+        (local_commits, partial_branch)
+    } else {
+        (0, None)
+    };
+
+    // 3. Check working tree / index dirtiness and current branch in a single command.
     // - `core.checkStat=minimal` + `core.trustctime=false` compare `mtime` (seconds),
     //   `size`, and mode without re-hashing untouched prebuilt trees whose inode/ctime
     //   changed across clones or snapshots (since `GIT_OPTIONAL_LOCKS=0` prevents
@@ -1007,64 +1126,37 @@ fn inspect_repo_project_with_manifest_ref(
         "--untracked-files=normal",
         "--ignore-submodules",
     ]);
-    let (branch, dirty_files) = match run_fast_cancellable_output(&mut status_cmd, cancel) {
-        Ok(Some(out)) => {
-            if out.status.success() {
-                parse_porcelain_z_status_in(&out.stdout, Some(&abs_path), nested_projects)
-            } else {
-                if error.is_none() {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                    error = Some(if err.is_empty() {
-                        format!("git status exited with {}", out.status)
-                    } else {
-                        err
-                    });
+    let (status_ok, status_branch, dirty_files) =
+        match run_fast_cancellable_output(&mut status_cmd, cancel) {
+            Ok(Some(out)) => {
+                if out.status.success() {
+                    let (branch, dirty) =
+                        parse_porcelain_z_status_in(&out.stdout, Some(&abs_path), nested_projects);
+                    (true, branch, dirty)
+                } else {
+                    if error.is_none() {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                        error = Some(if err.is_empty() {
+                            format!("git status exited with {}", out.status)
+                        } else {
+                            err
+                        });
+                    }
+                    (false, None, 0)
                 }
-                (None, 0)
             }
-        }
-        Ok(None) => return None,
-        Err(err) => {
-            if error.is_none() {
-                error = Some(format!("git status failed: {err}"));
-            }
-            (None, 0)
-        }
-    };
-
-    // 3. Only when HEAD differs from the manifest/remote ref, count commits ahead.
-    let compare_ref = if used_manifest_ref {
-        manifest_remote_ref.map(str::to_owned)
-    } else {
-        None
-    };
-    let local_commits = if head_not_remote && error.is_none() {
-        let mut rev_list_cmd = git_command(&abs_path);
-        if let Some(mref) = compare_ref.as_deref() {
-            rev_list_cmd.args(["rev-list", "--count", "HEAD", "--not", mref, "--"]);
-        } else if used_tags_fallback {
-            rev_list_cmd.args([
-                "rev-list",
-                "--count",
-                "HEAD",
-                "--not",
-                "--remotes",
-                "--tags",
-                "--",
-            ]);
-        } else {
-            rev_list_cmd.args(["rev-list", "--count", "HEAD", "--not", "--remotes", "--"]);
-        }
-        match run_fast_cancellable_output(&mut rev_list_cmd, cancel) {
-            Ok(Some(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse::<usize>()
-                .unwrap_or(0),
             Ok(None) => return None,
-            _ => 0,
-        }
+            Err(err) => {
+                if error.is_none() {
+                    error = Some(format!("git status failed: {err}"));
+                }
+                (false, None, 0)
+            }
+        };
+    let branch = if status_ok {
+        status_branch
     } else {
-        0
+        partial_branch
     };
 
     Some(RepoProjectStatus {
@@ -1427,8 +1519,7 @@ fn is_project_likely_changed(
     };
     let head = raw_head.trim();
     if let Some(target) = head.strip_prefix("ref:") {
-        let target = target.trim();
-        return target.starts_with("refs/heads/") && target != "refs/heads/.invalid";
+        return local_branch_name(target).is_some();
     }
     if is_git_oid(head) {
         if let Some(mref) = manifest_remote_ref {
@@ -1693,6 +1784,27 @@ struct BatchState {
     has_visible_update: bool,
     sent_first_visible: bool,
     last_repaint: Instant,
+    done: bool,
+}
+
+/// Sends all buffered updates on `tx` while the caller holds `batch_state`'s
+/// lock so partial (`scanned == false`) and final (`scanned == true`) batches
+/// are always delivered in lock order. Returns `true` when the UI should repaint.
+fn flush_pending_batches_locked(
+    guard: &mut BatchState,
+    tx: &mpsc::Sender<RepoScanEvent>,
+    now: Instant,
+) -> bool {
+    if guard.pending.is_empty() {
+        return false;
+    }
+    if guard.has_visible_update {
+        guard.sent_first_visible = true;
+        guard.has_visible_update = false;
+    }
+    guard.last_repaint = now;
+    let updates = std::mem::take(&mut guard.pending);
+    tx.send(RepoScanEvent::Batch { updates }).is_ok()
 }
 
 fn run_repo_scan_worker(
@@ -1748,7 +1860,44 @@ fn run_repo_scan_worker(
         has_visible_update: false,
         sent_first_visible: false,
         last_repaint: Instant::now(),
+        done: false,
     });
+    let batch_cv = Condvar::new();
+    let push_status = |idx: usize, status: RepoProjectStatus| {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let visible_update = status.is_changed() || status.error.is_some();
+        // Repaint immediately on the very first changed/errored project so the main
+        // panel populates without waiting, then cap all subsequent flushes/repaints
+        // to `SCAN_FLUSH_INTERVAL` (~12 Hz) while waking the scoped timer thread so
+        // buffered updates still flush even if all workers are busy in `git status`.
+        let should_repaint = {
+            let mut guard = batch_state.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel.is_cancelled() {
+                false
+            } else {
+                let was_empty = guard.pending.is_empty();
+                guard.pending.push((idx, status));
+                guard.has_visible_update |= visible_update;
+                let now = Instant::now();
+                let first_visible_ready = !guard.sent_first_visible && guard.has_visible_update;
+                if first_visible_ready
+                    || now.duration_since(guard.last_repaint) >= SCAN_FLUSH_INTERVAL
+                {
+                    flush_pending_batches_locked(&mut guard, &tx, now)
+                } else {
+                    if was_empty {
+                        batch_cv.notify_one();
+                    }
+                    false
+                }
+            }
+        };
+        if should_repaint {
+            notifier.request_repaint();
+        }
+    };
     let scan_one = |idx: usize| {
         let parent = &paths[idx];
         let mut nested_children = Vec::new();
@@ -1767,36 +1916,11 @@ fn run_repo_scan_worker(
             manifest_remote_ref.as_deref(),
             &nested_children,
             &cancel,
+            |partial| push_status(idx, partial),
         ) else {
             return;
         };
-        let visible_update = status.is_changed() || status.error.is_some();
-        // Repaint immediately on the very first changed/errored project so the main
-        // panel populates without waiting, then cap all subsequent flushes/repaints
-        // to `SCAN_FLUSH_INTERVAL` (~12 Hz) so software-GL stays responsive even if
-        // hundreds of projects are dirty or missing, and no batch sits unseen in `rx`.
-        let flushed = {
-            let mut guard = batch_state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pending.push((idx, status));
-            guard.has_visible_update |= visible_update;
-            let now = Instant::now();
-            let first_visible_ready = !guard.sent_first_visible && guard.has_visible_update;
-            if first_visible_ready || now.duration_since(guard.last_repaint) >= SCAN_FLUSH_INTERVAL {
-                if guard.has_visible_update {
-                    guard.sent_first_visible = true;
-                    guard.has_visible_update = false;
-                }
-                guard.last_repaint = now;
-                Some(std::mem::take(&mut guard.pending))
-            } else {
-                None
-            }
-        };
-        if let Some(updates) = flushed {
-            if tx.send(RepoScanEvent::Batch { updates }).is_ok() {
-                notifier.request_repaint();
-            }
-        }
+        push_status(idx, status);
     };
 
     let run_scan = || {
@@ -1807,10 +1931,48 @@ fn run_repo_scan_worker(
         };
         dispatch_scan_work(&work_order, worker_threads, &cancel, scan_one);
     };
-    match shared_repo_scan_pool() {
-        Some(pool) => pool.install(run_scan),
-        None => run_scan(),
+    struct FlushDoneGuard<'a>(&'a Mutex<BatchState>, &'a Condvar);
+    impl Drop for FlushDoneGuard<'_> {
+        fn drop(&mut self) {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.done = true;
+            self.1.notify_all();
+        }
     }
+    thread::scope(|scope| {
+        let _flusher = thread::Builder::new()
+            .name("contra-repo-flush".into())
+            .spawn_scoped(scope, || loop {
+                let should_repaint = {
+                    let mut guard = batch_state.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if guard.done || cancel.is_cancelled() {
+                            return;
+                        }
+                        if guard.pending.is_empty() {
+                            guard = batch_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        let elapsed = guard.last_repaint.elapsed();
+                        if elapsed >= SCAN_FLUSH_INTERVAL {
+                            break flush_pending_batches_locked(&mut guard, &tx, Instant::now());
+                        }
+                        let (next_guard, _) = batch_cv
+                            .wait_timeout(guard, SCAN_FLUSH_INTERVAL - elapsed)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                    }
+                };
+                if should_repaint {
+                    notifier.request_repaint();
+                }
+            });
+        let _done_guard = FlushDoneGuard(&batch_state, &batch_cv);
+        match shared_repo_scan_pool() {
+            Some(pool) => pool.install(run_scan),
+            None => run_scan(),
+        }
+    });
 
     if cancel.is_cancelled() {
         return;
@@ -3119,5 +3281,107 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
             !preview.contains(&full_head),
             "did not expect full 40-char hash in preview:\n{preview}"
         );
+    }
+
+    #[test]
+    fn inspect_repo_project_emits_partial_status_only_when_head_differs_from_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo_with_remote(tmp.path());
+        let proj = tmp.path().join("proj");
+        let cancel = RepoCancelToken::new();
+
+        // 1. Synced clean and synced dirty-only repos emit no partial update.
+        let mut partials = Vec::new();
+        let clean = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            None,
+            &[],
+            &cancel,
+            |p| partials.push(p),
+        )
+        .unwrap();
+        assert!(partials.is_empty());
+        assert!(clean.scanned && !clean.is_changed());
+
+        fs::write(proj.join("a.txt"), "dirty\n").unwrap();
+        let dirty_only = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            None,
+            &[],
+            &cancel,
+            |p| partials.push(p),
+        )
+        .unwrap();
+        assert!(partials.is_empty());
+        assert!(dirty_only.scanned && dirty_only.dirty_files == 1 && !dirty_only.head_not_remote);
+
+        // 2. Diverged branch with both a local commit and a dirty file emits an
+        //    early partial status (`scanned == false`, `dirty_files == 0`) with
+        //    branch + commit count, followed by the final `scanned == true` status.
+        run_git(&proj, &["checkout", "-q", "-b", "topic"]);
+        run_git(&proj, &["add", "a.txt"]);
+        run_git(&proj, &["commit", "-q", "-m", "local commit"]);
+        fs::write(proj.join("uncommitted.txt"), "wip\n").unwrap();
+        let final_st = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            None,
+            &[],
+            &cancel,
+            |p| partials.push(p),
+        )
+        .unwrap();
+        assert_eq!(partials.len(), 1);
+        assert!(!partials[0].scanned);
+        assert!(partials[0].head_not_remote);
+        assert_eq!(partials[0].local_commits, 1);
+        assert_eq!(partials[0].dirty_files, 0);
+        assert_eq!(partials[0].branch.as_deref(), Some("topic"));
+        assert!(final_st.scanned);
+        assert!(final_st.head_not_remote);
+        assert_eq!(final_st.local_commits, 1);
+        assert_eq!(final_st.dirty_files, 1);
+        assert_eq!(final_st.branch.as_deref(), Some("topic"));
+
+        // 3. Detached diverged HEAD emits a partial status with `branch == None`.
+        partials.clear();
+        run_git(&proj, &["checkout", "-q", "--detach", "HEAD"]);
+        let detached = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            None,
+            &[],
+            &cancel,
+            |p| partials.push(p),
+        )
+        .unwrap();
+        assert_eq!(partials.len(), 1);
+        assert!(!partials[0].scanned && partials[0].head_not_remote);
+        assert_eq!(partials[0].branch, None);
+        assert_eq!(partials[0].local_commits, 1);
+        assert!(detached.scanned && detached.dirty_files == 1);
+
+        // 4. Reftable layout falls back to `git symbolic-ref -q HEAD` and preserves the branch.
+        run_git(&proj, &["checkout", "-q", "topic"]);
+        let fake_reftable = proj.join(".git/reftable");
+        let created_fake = !fake_reftable.exists();
+        if created_fake {
+            fs::create_dir(&fake_reftable).unwrap();
+        }
+        assert_eq!(
+            detect_current_branch(tmp.path(), Path::new("proj"), &proj, &cancel),
+            Some(Some("topic".into()))
+        );
+        if created_fake {
+            fs::remove_dir(&fake_reftable).unwrap();
+        }
+
+        // 5. `local_branch_name` rejects bare `refs/heads/` and `.invalid`.
+        assert_eq!(local_branch_name("refs/heads/"), None);
+        assert_eq!(local_branch_name("refs/heads/.invalid"), None);
+        assert_eq!(local_branch_name("refs/tags/v1"), None);
+        assert_eq!(local_branch_name("refs/heads/feature/x"), Some("feature/x"));
     }
 }
