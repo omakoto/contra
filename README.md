@@ -179,6 +179,7 @@ No external syntax files are required. `syntect` (with pure-Rust `regex-fancy`) 
 
 - `build.rs` — Embeds the built Git commit hash, committer timestamp, and dirty state (supporting both local Git worktrees and `cargo install --git` checkouts).
 - `src/main.rs` — CLI parsing (`clap`), Linux X11/Wayland & WSLg software-GL startup selection, and `eframe` bootstrap.
+- `src/crash_log.rs` — Automatic panic crash reports with forced backtraces (`contra-crash-*.log`) and crash-preserved detached `stderr` logs (`contra-stderr-*.log`) in the OS temp directory.
 - `src/detach.rs` — Terminal detachment (`setsid` + readiness-pipe startup handoff on Unix; detached process creation on Windows) when `--wait` is not specified.
 - `src/self_update/` — Build commit metadata, self-update (`--update`) via `cargo install --git ... --locked` (`exec` on Unix; rename-and-wait with Ctrl+C restore on Windows), version availability checks (`--check-update` and cached 24h background `git ls-remote` + commit-date checks so newer local builds are not flagged as updates), and cancellable streaming in-app updater.
 - `src/dpi.rs` — Wayland GNOME `text-scaling-factor` DPI detection (`gsettings` with `xdg-desktop-portal` fallback) so high-DPI text scaling applies consistently alongside X11's `Xft.dpi`.

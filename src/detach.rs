@@ -51,7 +51,9 @@ impl ReadyNotifier {
 
     /// Signals a startup error back to the waiting parent process so it can
     /// print the error on the terminal's stderr and exit with `exit_code`.
-    pub(crate) fn notify_err(&self, exit_code: u8, message: &str) {
+    /// Returns `true` when the error was written to an active parent readiness
+    /// pipe, or `false` if startup readiness was already reported or unavailable.
+    pub(crate) fn notify_err(&self, exit_code: u8, message: &str) -> bool {
         #[cfg(unix)]
         {
             let mut guard = self.pipe.lock().unwrap_or_else(|e| e.into_inner());
@@ -62,13 +64,16 @@ impl ReadyNotifier {
                 payload.push(STATUS_ERR);
                 payload.push(code);
                 payload.extend_from_slice(msg_bytes);
-                let _ = file.write_all(&payload);
+                let ok = file.write_all(&payload).is_ok();
                 let _ = file.flush();
+                return ok;
             }
+            false
         }
         #[cfg(not(unix))]
         {
             let _ = (exit_code, message);
+            false
         }
     }
 }
@@ -105,9 +110,11 @@ pub(crate) fn take_ready_notifier() -> DetachStatus {
     }
 }
 
-/// Re-launches the current `contra` executable in a detached session with stdio
-/// redirected to null, waits until window initialization succeeds or fails (on
-/// Unix), and returns the exit code for the terminal parent process.
+/// Re-launches the current `contra` executable in a detached session with
+/// `stdin`/`stdout` redirected to null and `stderr` captured in a private temp
+/// log file (falling back to null), waits until window initialization succeeds
+/// or fails (on Unix), and returns the exit code for the terminal parent
+/// process.
 pub(crate) fn spawn_detached_and_wait(raw_args: &[OsString]) -> ExitCode {
     #[cfg(unix)]
     {
@@ -121,6 +128,25 @@ pub(crate) fn spawn_detached_and_wait(raw_args: &[OsString]) -> ExitCode {
     {
         let _ = raw_args;
         ExitCode::FAILURE
+    }
+}
+
+/// Attaches a private temp `stderr` log file to `cmd` (and propagates its path
+/// via [`crate::crash_log::STDERR_LOG_ENV`]), falling back to `Stdio::null()`
+/// and clearing the env var if temp-file creation fails.
+#[cfg(any(unix, windows))]
+fn attach_stderr_log(cmd: &mut std::process::Command) -> Option<std::path::PathBuf> {
+    match crate::crash_log::create_stderr_log_file() {
+        Ok((path, file)) => {
+            cmd.stderr(std::process::Stdio::from(file))
+                .env(crate::crash_log::STDERR_LOG_ENV, &path);
+            Some(path)
+        }
+        Err(_) => {
+            cmd.stderr(std::process::Stdio::null())
+                .env_remove(crate::crash_log::STDERR_LOG_ENV);
+            None
+        }
     }
 }
 
@@ -143,7 +169,7 @@ mod unix_impl {
     use std::fs::File;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
 
     // Standard POSIX `fcntl` constants shared across Linux, macOS, and BSDs.
@@ -402,7 +428,7 @@ mod unix_impl {
     pub(super) fn spawn_detached_command(
         exe: &Path,
         args: &[OsString],
-    ) -> io::Result<(Child, File)> {
+    ) -> io::Result<(Child, File, Option<PathBuf>)> {
         let (read_file, write_file) = create_ready_pipe()?;
         let write_fd = write_file.as_raw_fd();
         let ready_env = format!("{}:{write_fd}", std::process::id());
@@ -411,8 +437,8 @@ mod unix_impl {
         cmd.args(args)
             .env(READY_FD_ENV, ready_env)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(Stdio::null());
+        let stderr_log_path = attach_stderr_log(&mut cmd);
 
         // SAFETY: `setsid()` and `fcntl()` are async-signal-safe. Running the
         // detached GUI in its own session creates a fresh process group and detaches
@@ -435,11 +461,23 @@ mod unix_impl {
             });
         }
 
-        let child = cmd.spawn()?;
+        let spawn_res = cmd.spawn();
+        // Drop `cmd` (closing the parent's copy of the stderr handle) before
+        // removing the temp file on spawn failure.
+        drop(cmd);
+        let child = match spawn_res {
+            Ok(child) => child,
+            Err(err) => {
+                if let Some(path) = stderr_log_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(err);
+            }
+        };
         // Drop the parent's copy of the write end immediately so EOF is observed if
         // the child exits before signaling readiness.
         drop(write_file);
-        Ok((child, read_file))
+        Ok((child, read_file, stderr_log_path))
     }
 
     fn format_exit_detail(status: std::process::ExitStatus) -> String {
@@ -452,7 +490,11 @@ mod unix_impl {
         }
     }
 
-    pub(super) fn wait_for_detached_child(mut child: Child, mut read_file: File) -> ExitCode {
+    pub(super) fn wait_for_detached_child(
+        mut child: Child,
+        mut read_file: File,
+        stderr_log: Option<PathBuf>,
+    ) -> ExitCode {
         let outcome = read_ready_outcome(&mut read_file);
         // Close the read end before waiting on the child so an oversized or
         // malformed writer can never block on a full pipe during `child.wait()`.
@@ -460,8 +502,15 @@ mod unix_impl {
         match outcome {
             Ok(ReadyOutcome::Ok) => ExitCode::SUCCESS,
             Ok(ReadyOutcome::Error { code, message }) => {
-                eprintln!("contra: {message}");
                 let _ = child.wait();
+                let kept_log = stderr_log
+                    .as_deref()
+                    .filter(|p| crate::crash_log::keep_or_remove_empty_stderr_log(p));
+                if let Some(log_path) = kept_log {
+                    eprintln!("contra: {message} (stderr log: {})", log_path.display());
+                } else {
+                    eprintln!("contra: {message}");
+                }
                 ExitCode::from(code)
             }
             Ok(ReadyOutcome::UnexpectedEof) => {
@@ -469,14 +518,28 @@ mod unix_impl {
                     Ok(status) => format_exit_detail(status),
                     Err(err) => format!("wait failed: {err}"),
                 };
-                eprintln!(
-                    "contra: failed to start window ({detail}); re-run with --wait for details"
-                );
+                let kept_log = stderr_log
+                    .as_deref()
+                    .filter(|p| crate::crash_log::keep_or_remove_empty_stderr_log(p));
+                if let Some(log_path) = kept_log {
+                    eprintln!(
+                        "contra: failed to start window ({detail}); see {} or re-run with --wait for details",
+                        log_path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "contra: failed to start window ({detail}); re-run with --wait for details"
+                    );
+                }
                 ExitCode::FAILURE
             }
             Err(err) => {
                 eprintln!("contra: failed to read startup status: {err}");
-                let _ = child.try_wait();
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    if let Some(ref path) = stderr_log {
+                        let _ = crate::crash_log::keep_or_remove_empty_stderr_log(path);
+                    }
+                }
                 ExitCode::FAILURE
             }
         }
@@ -492,7 +555,9 @@ mod unix_impl {
         };
         let child_args = raw_args.get(1..).unwrap_or(&[]);
         match spawn_detached_command(&exe, child_args) {
-            Ok((child, read_file)) => wait_for_detached_child(child, read_file),
+            Ok((child, read_file, stderr_log)) => {
+                wait_for_detached_child(child, read_file, stderr_log)
+            }
             Err(err) => {
                 eprintln!("contra: failed to detach process: {err}");
                 ExitCode::FAILURE
@@ -527,17 +592,22 @@ mod windows_impl {
             }
         };
         let child_args = raw_args.get(1..).unwrap_or(&[]);
-        match Command::new(exe)
-            .args(child_args)
+        let mut cmd = Command::new(exe);
+        cmd.args(child_args)
             .env(DETACHED_ENV, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-            .spawn()
-        {
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        let stderr_log_path = attach_stderr_log(&mut cmd);
+        let spawn_res = cmd.spawn();
+        // Close the parent's handle to the stderr log file before unlinking on failure.
+        drop(cmd);
+        match spawn_res {
             Ok(_child) => ExitCode::SUCCESS,
             Err(err) => {
+                if let Some(path) = stderr_log_path {
+                    let _ = std::fs::remove_file(path);
+                }
                 eprintln!("contra: failed to detach process: {err}");
                 ExitCode::FAILURE
             }
@@ -576,16 +646,17 @@ mod tests {
         };
         let clone_for_err = notifier.clone();
         notifier.notify_ok();
-        // Subsequent error notifications after OK are ignored.
-        clone_for_err.notify_err(1, "late error");
+        // Subsequent error notifications after OK are ignored and report `false`.
+        assert!(!clone_for_err.notify_err(1, "late error"));
         assert_eq!(read_ready_outcome(&mut read_file).unwrap(), ReadyOutcome::Ok);
 
-        // Error signal propagates exit code and message.
+        // Error signal propagates exit code and message, returning `true` once.
         let (mut read_file, write_file) = create_ready_pipe().unwrap();
         let notifier = ReadyNotifier {
             pipe: Arc::new(Mutex::new(Some(write_file))),
         };
-        notifier.notify_err(2, "failed to start window: no display");
+        assert!(notifier.notify_err(2, "failed to start window: no display"));
+        assert!(!notifier.notify_err(2, "duplicate error"));
         assert_eq!(
             read_ready_outcome(&mut read_file).unwrap(),
             ReadyOutcome::Error {
@@ -599,7 +670,7 @@ mod tests {
         let notifier = ReadyNotifier {
             pipe: Arc::new(Mutex::new(Some(write_file))),
         };
-        notifier.notify_err(0, "");
+        assert!(notifier.notify_err(0, ""));
         assert_eq!(
             read_ready_outcome(&mut read_file).unwrap(),
             ReadyOutcome::Error {
@@ -680,7 +751,7 @@ mod tests {
         );
         let args = vec![OsString::from("-c"), OsString::from(script)];
         let start = Instant::now();
-        let (mut child, mut read_file) =
+        let (mut child, mut read_file, stderr_log) =
             spawn_detached_command(Path::new("/bin/sh"), &args).unwrap();
         let outcome = read_ready_outcome(&mut read_file).unwrap();
         let elapsed = start.elapsed();
@@ -691,6 +762,9 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+        if let Some(path) = stderr_log {
+            let _ = std::fs::remove_file(path);
+        }
 
         assert_eq!(outcome, ReadyOutcome::Ok);
         assert!(
@@ -711,10 +785,13 @@ mod tests {
             "exit 2"
         );
         let args = vec![OsString::from("-c"), OsString::from(err_script)];
-        let (mut child, mut read_file) =
+        let (mut child, mut read_file, stderr_log) =
             spawn_detached_command(Path::new("/bin/sh"), &args).unwrap();
         let outcome = read_ready_outcome(&mut read_file).unwrap();
         let _ = child.wait();
+        if let Some(path) = stderr_log {
+            let _ = std::fs::remove_file(path);
+        }
         assert_eq!(
             outcome,
             ReadyOutcome::Error {
@@ -723,14 +800,24 @@ mod tests {
             }
         );
 
-        // Immediate crash / exit without writing to ready fd.
-        let crash_args = vec![OsString::from("-c"), OsString::from("exit 42")];
-        let (mut child, mut read_file) =
+        // Immediate crash / exit without writing to ready fd also captures stderr.
+        let crash_args = vec![
+            OsString::from("-c"),
+            OsString::from("echo 'fatal wayland error' >&2; exit 42"),
+        ];
+        let (mut child, mut read_file, stderr_log) =
             spawn_detached_command(Path::new("/bin/sh"), &crash_args).unwrap();
         let outcome = read_ready_outcome(&mut read_file).unwrap();
         let status = child.wait().unwrap();
+        let stderr_path = stderr_log.expect("detached command should attach a stderr log file");
+        let captured = std::fs::read_to_string(&stderr_path).unwrap();
+        let _ = std::fs::remove_file(&stderr_path);
         assert_eq!(outcome, ReadyOutcome::UnexpectedEof);
         assert_eq!(status.code(), Some(42));
+        assert!(
+            captured.contains("fatal wayland error"),
+            "detached stderr log should capture child stderr, got: {captured:?}"
+        );
     }
 
     #[test]

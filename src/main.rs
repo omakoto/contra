@@ -1,5 +1,6 @@
 mod app;
 mod context_menu;
+mod crash_log;
 mod detach;
 mod diff_engine;
 mod diff_view;
@@ -1247,10 +1248,12 @@ fn main() -> ExitCode {
     self_update::cleanup_stale_windows_exe_backups();
 
     let raw_args: Vec<OsString> = std::env::args_os().collect();
-    // Must run before any background threads are spawned because it removes the
-    // internal handoff env var on detached child startup.
+    // Must run before any background threads are spawned because these remove
+    // internal handoff env vars on detached child startup.
     let detach_status = detach::take_ready_notifier();
     let is_detached_child = !matches!(detach_status, detach::DetachStatus::NotDetached);
+    let mut detached_stderr_log = crash_log::DetachedStderrLog::take_from_env(is_detached_child);
+    crash_log::install_panic_hook();
     let ready_notifier = match detach_status {
         detach::DetachStatus::NotDetached => None,
         detach::DetachStatus::Detached(notifier) => notifier,
@@ -1264,14 +1267,21 @@ fn main() -> ExitCode {
             if let Some(ref notifier) = ready_notifier {
                 notifier.notify_ok();
             }
+            if code == ExitCode::SUCCESS {
+                detached_stderr_log.cleanup_on_clean_exit();
+            } else {
+                detached_stderr_log.cleanup_if_empty();
+            }
             return code;
         }
         CliOutcome::Error { code, message } => {
-            if let Some(ref notifier) = ready_notifier {
-                notifier.notify_err(code, &message);
-            } else {
+            let delivered = ready_notifier
+                .as_ref()
+                .is_some_and(|notifier| notifier.notify_err(code, &message));
+            if !delivered {
                 eprintln!("contra: {message}");
             }
+            detached_stderr_log.cleanup_if_empty();
             return ExitCode::from(code);
         }
     };
@@ -1286,15 +1296,16 @@ fn main() -> ExitCode {
     // (so `--help`/`--version` and invalid invocations never touch `/dev/dri`),
     // and strictly before `StartupPrefetch::start` spawns any background threads.
     #[cfg(target_os = "linux")]
-    let (event_loop_builder, may_use_wayland, use_custom_titlebar) = {
-        if should_force_software_gl(
+    let (event_loop_builder, may_use_wayland, use_custom_titlebar, forced_software_gl) = {
+        let forced_software_gl = should_force_software_gl(
             GlEnvOverrides {
                 libgl_always_software: has_non_empty_env("LIBGL_ALWAYS_SOFTWARE"),
                 gallium_driver: has_non_empty_env("GALLIUM_DRIVER"),
                 mesa_loader_driver_override: has_non_empty_env("MESA_LOADER_DRIVER_OVERRIDE"),
             },
             has_drm_gpu_device,
-        ) {
+        );
+        if forced_software_gl {
             std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
             FORCED_SOFTWARE_GL.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1306,13 +1317,15 @@ fn main() -> ExitCode {
             build_event_loop_hook(backend),
             backend != LinuxBackend::X11,
             use_custom_titlebar,
+            forced_software_gl,
         )
     };
     #[cfg(not(target_os = "linux"))]
-    let (event_loop_builder, may_use_wayland, use_custom_titlebar) =
-        (build_event_loop_hook(), false, false);
+    let (event_loop_builder, may_use_wayland, use_custom_titlebar, forced_software_gl) =
+        (build_event_loop_hook(), false, false, false);
 
     let alt_drag_enabled = parse_alt_drag_env(std::env::var_os("CONTRA_ALT_DRAG").as_deref());
+    crash_log::record_runtime_flags(use_custom_titlebar, alt_drag_enabled, forced_software_gl);
     let loaded_settings = Settings::load();
     // Start background file/dir/git scans and Wayland DPI detection before
     // `eframe::run_native()` so they overlap with window and OpenGL setup.
@@ -1357,14 +1370,19 @@ fn main() -> ExitCode {
             Ok(Box::new(app))
         }),
     ) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            detached_stderr_log.cleanup_on_clean_exit();
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             let msg = format!("failed to start window: {err}");
-            if let Some(notifier) = ready_notifier {
-                notifier.notify_err(1, &msg);
-            } else {
+            let delivered = ready_notifier
+                .as_ref()
+                .is_some_and(|notifier| notifier.notify_err(1, &msg));
+            if !delivered {
                 eprintln!("contra: {msg}");
             }
+            detached_stderr_log.cleanup_if_empty();
             ExitCode::FAILURE
         }
     }
