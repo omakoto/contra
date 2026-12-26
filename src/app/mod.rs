@@ -439,6 +439,12 @@ impl ContraApp {
         base_scale: f32,
         prefetch: StartupPrefetch,
     ) -> Self {
+        #[cfg(test)]
+        assert!(
+            loaded.load_failed,
+            "tests must set LoadedSettings::load_failed = true so ContraApp cannot \
+             persist to the user's real settings file"
+        );
         prefetch.notifier.attach(ctx.clone());
         let base_scale = if base_scale.is_finite() && base_scale > 0.0 {
             base_scale.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)

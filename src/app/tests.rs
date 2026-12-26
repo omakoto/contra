@@ -199,11 +199,7 @@ fn capture_window_size_skips_stale_inner_rect_on_zoom_transition_frame() {
 #[test]
 fn tab_navigation_move_and_fullscreen_shortcuts_work() {
     let ctx = egui::Context::default();
-    let loaded = LoadedSettings {
-        settings: Settings::default(),
-        load_failed: false,
-    };
-    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
     app.push_launcher_tab();
     app.push_launcher_tab();
     let ids: Vec<u64> = app.tabs.iter().map(|t| t.id).collect();
@@ -445,10 +441,7 @@ fn alt_x_maximize_does_not_insert_x_into_focused_editable_pane() {
             labels: Vec::new(),
             output: None,
         },
-        LoadedSettings {
-            settings: Settings::default(),
-            load_failed: false,
-        },
+        test_loaded_settings(),
         1.0,
     );
     let run_frame = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
@@ -662,10 +655,6 @@ fn sync_window_title_updates_viewport_only_when_active_tab_title_changes() {
     let dir = tempfile::tempdir().unwrap();
     let left_path = dir.path().join("a.txt");
     let right_path = dir.path().join("b.txt");
-    let loaded = LoadedSettings {
-        settings: Settings::default(),
-        load_failed: false,
-    };
     let mut app = ContraApp::new(
         &ctx,
         LaunchTarget::Files {
@@ -673,7 +662,7 @@ fn sync_window_title_updates_viewport_only_when_active_tab_title_changes() {
             labels: Vec::new(),
             output: None,
         },
-        loaded,
+        test_loaded_settings(),
         1.0,
     );
     let expected_files_title = window_title_for_dir(dir.path());
@@ -789,6 +778,8 @@ fn sync_window_title_updates_viewport_only_when_active_tab_title_changes() {
         .any(|cmd| matches!(cmd, egui::ViewportCommand::Title(_))));
 }
 
+/// Marks loaded settings read-only so `ContraApp` tests never attempt to write
+/// the user's real `settings.json`.
 fn test_loaded_settings() -> LoadedSettings {
     LoadedSettings {
         settings: Settings::default(),
@@ -1273,10 +1264,6 @@ fn ctrl_question_opens_shortcuts_surrenders_focus_and_closes_on_escape() {
     std::fs::write(&right_path, "right content\n").unwrap();
 
     let ctx = egui::Context::default();
-    let loaded = LoadedSettings {
-        settings: Settings::default(),
-        load_failed: false,
-    };
     let mut app = ContraApp::new(
         &ctx,
         LaunchTarget::Files {
@@ -1284,7 +1271,7 @@ fn ctrl_question_opens_shortcuts_surrenders_focus_and_closes_on_escape() {
             labels: vec![],
             output: None,
         },
-        loaded,
+        test_loaded_settings(),
         1.0,
     );
     let run_frame = |app: &mut ContraApp, events: Vec<egui::Event>| {
@@ -3769,10 +3756,7 @@ fn ime_preedit_blocks_app_window_and_zoom_shortcuts() {
             labels: Vec::new(),
             output: None,
         },
-        LoadedSettings {
-            settings: Settings::default(),
-            load_failed: false,
-        },
+        test_loaded_settings(),
         1.0,
     );
     let run_frame = |ctx: &egui::Context, app: &mut ContraApp, events: Vec<egui::Event>| {
@@ -3862,10 +3846,7 @@ fn settings_shortcut_and_tab_switch_close_open_context_menu() {
             left: left_dir,
             right: right_dir,
         },
-        LoadedSettings {
-            settings: Settings::default(),
-            load_failed: false,
-        },
+        test_loaded_settings(),
         1.0,
     );
     app.push_launcher_tab();
@@ -6827,7 +6808,7 @@ fn text_gamma_updates_visuals_and_font_generation_per_theme_polarity() {
         LaunchTarget::Empty,
         LoadedSettings {
             settings,
-            load_failed: false,
+            load_failed: true,
         },
         1.0,
     );
@@ -7874,6 +7855,17 @@ fn intercept_border_resize_preserves_prior_primary_events_in_same_frame() {
             ..
         } if pos == inside
     ));
+}
+
+#[test]
+#[should_panic(expected = "load_failed")]
+fn contra_app_new_rejects_writable_settings_in_tests() {
+    let ctx = egui::Context::default();
+    let loaded = LoadedSettings {
+        settings: Settings::default(),
+        load_failed: false,
+    };
+    let _ = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
 }
 
 

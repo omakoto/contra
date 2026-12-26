@@ -705,16 +705,28 @@ impl Settings {
     }
 
     pub fn save_merged(&self, baseline: &Self) -> Result<(), String> {
-        let Some(path) = settings_path() else {
-            #[cfg(windows)]
-            let msg = "could not determine config directory (no absolute XDG_CONFIG_HOME, APPDATA, or HOME set)";
-            #[cfg(not(windows))]
-            let msg =
-                "could not determine config directory (no absolute XDG_CONFIG_HOME or HOME set)";
-            return Err(msg.into());
-        };
-        self.save_merged_to_path(&path, baseline)
-            .map_err(|err| format!("failed to save {}: {err}", path.display()))
+        #[cfg(test)]
+        {
+            let _ = baseline;
+            panic!(
+                "Settings::save_merged writes the user's real settings file; \
+                 tests must call Settings::save_merged_to_path with a temporary path \
+                 or construct LoadedSettings with load_failed: true"
+            );
+        }
+        #[cfg(not(test))]
+        {
+            let Some(path) = settings_path() else {
+                #[cfg(windows)]
+                let msg = "could not determine config directory (no absolute XDG_CONFIG_HOME, APPDATA, or HOME set)";
+                #[cfg(not(windows))]
+                let msg =
+                    "could not determine config directory (no absolute XDG_CONFIG_HOME or HOME set)";
+                return Err(msg.into());
+            };
+            self.save_merged_to_path(&path, baseline)
+                .map_err(|err| format!("failed to save {}: {err}", path.display()))
+        }
     }
 
     pub fn save_merged_to_path(&self, path: &Path, baseline: &Self) -> io::Result<()> {
@@ -1169,5 +1181,12 @@ mod tests {
                 dark_font_coverage: 0.45,
             }
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "save_merged_to_path")]
+    fn save_merged_panics_in_tests_to_protect_user_config() {
+        let settings = Settings::default();
+        let _ = settings.save_merged(&settings);
     }
 }
