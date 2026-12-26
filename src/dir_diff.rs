@@ -1,14 +1,16 @@
 use std::cell::RefCell;
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
+use std::hash::BuildHasher;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use rayon::prelude::*;
@@ -153,11 +155,37 @@ pub fn spawn_dir_scan(
     )
 }
 
+pub fn spawn_dir_scan_with_expanded(
+    ctx: egui::Context,
+    left_root: PathBuf,
+    right_root: PathBuf,
+    options: DirCompareOptions,
+    expanded: HashSet<PathBuf>,
+) -> DirScanHandle {
+    spawn_dir_scan_inner(
+        crate::RepaintNotifier::from_ctx(ctx),
+        left_root,
+        right_root,
+        options,
+        expanded,
+    )
+}
+
 pub fn spawn_dir_scan_with_notifier(
     notifier: crate::RepaintNotifier,
     left_root: PathBuf,
     right_root: PathBuf,
     options: DirCompareOptions,
+) -> DirScanHandle {
+    spawn_dir_scan_inner(notifier, left_root, right_root, options, HashSet::new())
+}
+
+fn spawn_dir_scan_inner(
+    notifier: crate::RepaintNotifier,
+    left_root: PathBuf,
+    right_root: PathBuf,
+    options: DirCompareOptions,
+    expanded: HashSet<PathBuf>,
 ) -> DirScanHandle {
     let (tx, rx) = mpsc::channel();
     let scanned = Arc::new(AtomicUsize::new(0));
@@ -169,7 +197,7 @@ pub fn spawn_dir_scan_with_notifier(
         .name("contra-dir-scan".into())
         .spawn(move || {
             let started = Instant::now();
-            let (nodes, cancelled) = match scan_pair(
+            let (mut nodes, mut cancelled) = match scan_pair(
                 &left_root,
                 &right_root,
                 Path::new(""),
@@ -194,6 +222,27 @@ pub fn spawn_dir_scan_with_notifier(
                     false,
                 ),
             };
+            if !cancelled && !expanded.is_empty() {
+                // Populate previously expanded one-sided subtrees in ascending depth
+                // order so parents exist before nested paths are visited, and keep
+                // filesystem reads off the UI thread during rescans.
+                let mut expanded_sorted: Vec<PathBuf> = expanded.into_iter().collect();
+                expanded_sorted.sort_by_key(|p| p.components().count());
+                for rel in &expanded_sorted {
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        nodes.clear();
+                        cancelled = true;
+                        break;
+                    }
+                    populate_one_side_children(
+                        &mut nodes,
+                        rel,
+                        &left_root,
+                        &right_root,
+                        &options.file_filters,
+                    );
+                }
+            }
             let mut counts = DirCounts::default();
             tally_counts(&nodes, &mut counts);
             let result = DirScanResult {
@@ -225,6 +274,118 @@ pub fn compare_dirs_sync(
     }
 }
 
+/// Returns `Some(is_left)` when `target_rel` refers to an unexpanded lazy
+/// one-sided directory (`true` for left-only, `false` for right-only).
+pub(crate) fn lazy_one_side_side(nodes: &[DirNode], target_rel: &Path) -> Option<bool> {
+    for node in nodes {
+        if node.rel_path == target_rel {
+            return node
+                .lazy_one_side
+                .then_some(node.status == EntryStatus::LeftOnly);
+        }
+        if node.is_dir
+            && !node.rel_path.as_os_str().is_empty()
+            && target_rel.starts_with(&node.rel_path)
+        {
+            if let Some(is_left) = lazy_one_side_side(&node.children, target_rel) {
+                return Some(is_left);
+            }
+        }
+    }
+    None
+}
+
+/// Reads one directory level for an unmatched subtree so callers can perform the
+/// directory traversal off the UI thread and merge the result with
+/// [`apply_one_side_children`].
+pub(crate) fn read_one_side_children(
+    rel_path: &Path,
+    is_left: bool,
+    left_root: &Path,
+    right_root: &Path,
+    file_filters: &CompiledFileFilters,
+) -> Result<Vec<DirNode>, String> {
+    let dir_path = if is_left {
+        left_root.join(rel_path)
+    } else {
+        right_root.join(rel_path)
+    };
+    match read_dir_names(&dir_path, file_filters) {
+        Ok((names, item_errors)) => {
+            let mut children: Vec<DirNode> = names
+                .into_iter()
+                .map(|os_name| {
+                    let name = os_name.to_string_lossy().into_owned();
+                    let child_rel = rel_path.join(&os_name);
+                    single_side_node(name, child_rel, &dir_path.join(&os_name), is_left)
+                })
+                .chain(item_errors.into_iter().enumerate().map(|(i, err)| {
+                    item_error_node(
+                        if is_left { "left" } else { "right" },
+                        rel_path,
+                        i,
+                        err,
+                    )
+                }))
+                .collect();
+            sort_nodes(&mut children);
+            Ok(children)
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Applies the loaded entries for a lazy one-sided directory and recomputes
+/// `descendant_mask` on every ancestor so filter visibility reflects newly
+/// discovered statuses (including read errors).
+pub(crate) fn apply_one_side_children(
+    nodes: &mut [DirNode],
+    target_rel: &Path,
+    result: Result<Vec<DirNode>, String>,
+) -> bool {
+    let mut pending = Some(result);
+    apply_one_side_children_inner(nodes, target_rel, &mut pending)
+}
+
+fn apply_one_side_children_inner(
+    nodes: &mut [DirNode],
+    target_rel: &Path,
+    pending: &mut Option<Result<Vec<DirNode>, String>>,
+) -> bool {
+    for node in nodes {
+        if node.rel_path == target_rel {
+            if !node.lazy_one_side {
+                return false;
+            }
+            let Some(result) = pending.take() else {
+                return false;
+            };
+            node.lazy_one_side = false;
+            match result {
+                Ok(children) => {
+                    node.descendant_mask = children_mask(&children);
+                    node.children = children;
+                }
+                Err(err) => {
+                    node.status = EntryStatus::Error(err);
+                    node.descendant_mask = 0;
+                    node.children.clear();
+                }
+            }
+            return true;
+        }
+        if node.is_dir
+            && !node.rel_path.as_os_str().is_empty()
+            && target_rel.starts_with(&node.rel_path)
+            && apply_one_side_children_inner(&mut node.children, target_rel, pending)
+        {
+            node.descendant_mask = children_mask(&node.children);
+            return true;
+        }
+    }
+    false
+}
+
 /// Populates one directory level for an unmatched subtree on demand so scanning
 /// does not traverse massive single-sided directories (such as build outputs).
 pub fn populate_one_side_children(
@@ -234,54 +395,11 @@ pub fn populate_one_side_children(
     right_root: &Path,
     file_filters: &CompiledFileFilters,
 ) -> bool {
-    for node in nodes {
-        if node.rel_path == target_rel {
-            if !node.lazy_one_side {
-                return false;
-            }
-            let is_left = node.status == EntryStatus::LeftOnly;
-            let dir_path = if is_left {
-                left_root.join(&node.rel_path)
-            } else {
-                right_root.join(&node.rel_path)
-            };
-            node.lazy_one_side = false;
-            match read_dir_names(&dir_path, file_filters) {
-                Ok((names, item_errors)) => {
-                    let mut children: Vec<DirNode> = names
-                        .into_iter()
-                        .map(|os_name| {
-                            let name = os_name.to_string_lossy().into_owned();
-                            let rel_path = node.rel_path.join(&os_name);
-                            single_side_node(name, rel_path, &dir_path.join(&os_name), is_left)
-                        })
-                        .chain(item_errors.into_iter().enumerate().map(|(i, err)| {
-                            item_error_node(if is_left { "left" } else { "right" }, &node.rel_path, i, err)
-                        }))
-                        .collect();
-                    sort_nodes(&mut children);
-                    node.descendant_mask = children_mask(&children);
-                    node.children = children;
-                }
-                Err(err) => {
-                    node.status = EntryStatus::Error(err.to_string());
-                }
-            }
-            return true;
-        }
-        if target_rel.starts_with(&node.rel_path)
-            && populate_one_side_children(
-                &mut node.children,
-                target_rel,
-                left_root,
-                right_root,
-                file_filters,
-            )
-        {
-            return true;
-        }
-    }
-    false
+    let Some(is_left) = lazy_one_side_side(nodes, target_rel) else {
+        return false;
+    };
+    let result = read_one_side_children(target_rel, is_left, left_root, right_root, file_filters);
+    apply_one_side_children(nodes, target_rel, result)
 }
 
 pub fn collect_changed_dir_paths(nodes: &[DirNode], out: &mut HashSet<PathBuf>) {
@@ -817,9 +935,11 @@ fn item_error_node(side: &str, rel_prefix: &Path, index: usize, err: io::Error) 
     }
 }
 
-fn tally_counts(nodes: &[DirNode], counts: &mut DirCounts) {
+pub(crate) fn tally_counts(nodes: &[DirNode], counts: &mut DirCounts) {
     for node in nodes {
-        if node.is_dir && !node.lazy_one_side {
+        // Count unreadable non-root directories directly as errors rather than
+        // recursing into their empty child lists.
+        if node.is_dir && !node.lazy_one_side && !matches!(node.status, EntryStatus::Error(_)) {
             tally_counts(&node.children, counts);
             continue;
         }
@@ -903,6 +1023,57 @@ fn nearest_existing_canonical_ancestor(path: &Path) -> Option<PathBuf> {
     None
 }
 
+const DEST_CHANGED_ERR: &str =
+    "Destination changed on disk since the copy was requested; refresh and try again.";
+
+/// Snapshot of a destination path's existence and directory status captured when
+/// a copy is requested, used to reject concurrent destination changes before
+/// overwriting or installing an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpectedDestState {
+    pub exists: bool,
+    pub is_dir: bool,
+}
+
+impl ExpectedDestState {
+    fn from_metadata(meta: Option<&Metadata>) -> Self {
+        Self {
+            exists: meta.is_some(),
+            is_dir: meta.is_some_and(|m| m.file_type().is_dir()),
+        }
+    }
+}
+
+fn inspect_dest_metadata(dst: &Path) -> Result<Option<Metadata>, String> {
+    match fs::symlink_metadata(dst) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(format!(
+            "Failed to inspect destination {}: {err}",
+            dst.display()
+        )),
+    }
+}
+
+fn check_expected_dest(
+    dst_meta: Option<&Metadata>,
+    expected_dst: Option<ExpectedDestState>,
+) -> Result<(), String> {
+    if let Some(expected) = expected_dst {
+        if ExpectedDestState::from_metadata(dst_meta) != expected {
+            return Err(DEST_CHANGED_ERR.into());
+        }
+    }
+    Ok(())
+}
+
 /// Copies a file, symlink, or directory tree from `src` to `dst`, replacing any
 /// existing entry at `dst` only after staging the copy in a sibling temporary path.
 /// Rejects self-overwrite, unsupported special files, copying a directory into its
@@ -910,7 +1081,18 @@ fn nearest_existing_canonical_ancestor(path: &Path) -> Option<PathBuf> {
 ///
 /// Returns `Ok(None)` on a clean copy, or `Ok(Some(warning))` when `dst` was
 /// successfully replaced but cleaning up the displaced backup entry failed.
+#[cfg(test)]
 pub fn copy_entry(src: &Path, dst: &Path) -> Result<Option<String>, String> {
+    copy_entry_checked(src, dst, None)
+}
+
+/// Same as [`copy_entry`], additionally verifying `dst` against `expected_dst`
+/// both before staging (to fail fast) and right before swapping `dst` in place.
+pub fn copy_entry_checked(
+    src: &Path,
+    dst: &Path,
+    expected_dst: Option<ExpectedDestState>,
+) -> Result<Option<String>, String> {
     let src_meta = fs::symlink_metadata(src)
         .map_err(|err| format!("Failed to inspect source {}: {err}", src.display()))?;
     let ft = src_meta.file_type();
@@ -948,7 +1130,8 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<Option<String>, String> {
             }
         }
     }
-    let dst_meta = fs::symlink_metadata(dst).ok();
+    let dst_meta = inspect_dest_metadata(dst)?;
+    check_expected_dest(dst_meta.as_ref(), expected_dst)?;
     if dst_meta.as_ref().is_some_and(|m| m.file_type().is_dir()) {
         if let (Some(src_id), Ok(dst_canon)) = (&src_id, fs::canonicalize(dst)) {
             if src_id.starts_with(&dst_canon) {
@@ -974,10 +1157,21 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<Option<String>, String> {
     // Stage the full copy into a sibling temporary path first so a mid-copy failure
     // (disk full, deep permission error, unsupported special file) leaves `dst` intact.
     let staged = stage_copy_sibling(src, dst_parent, &src_meta)?;
-    let dst_is_dir = dst_meta.as_ref().is_some_and(|m| m.file_type().is_dir());
-
+    let dst_meta = match inspect_dest_metadata(dst) {
+        Ok(meta) => meta,
+        Err(err) => {
+            cleanup_staged_temp(&staged);
+            return Err(err);
+        }
+    };
+    if let Err(err) = check_expected_dest(dst_meta.as_ref(), expected_dst) {
+        cleanup_staged_temp(&staged);
+        return Err(err);
+    }
     #[cfg(unix)]
-    let can_atomic_replace = dst_meta.is_none() || (!ft.is_dir() && !dst_is_dir);
+    let can_atomic_replace = dst_meta
+        .as_ref()
+        .is_none_or(|m| !ft.is_dir() && !m.file_type().is_dir());
     #[cfg(not(unix))]
     let can_atomic_replace = dst_meta.is_none();
 
@@ -1030,14 +1224,31 @@ fn next_temp_sibling_name(kind: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!(".contra-{kind}-{pid}-{seq}")
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let nonce = RandomState::new().hash_one((pid, seq, nanos));
+    format!(".contra-{kind}-{pid}-{seq}-{nonce:016x}")
 }
 
+/// Picks a sibling path that does not currently exist in `dir`. Only `NotFound`
+/// marks a candidate as unused; other metadata errors (such as permission denied)
+/// are returned immediately. Combining explicit `NotFound` probing with a fresh
+/// 64-bit random hex suffix in `next_temp_sibling_name` stays portable across
+/// operating systems and CPU architectures without platform-specific
+/// `renameat2`/`renamex_np` syscall bindings.
 fn allocate_unused_sibling_path(dir: &Path, kind: &str) -> Result<PathBuf, String> {
     for _ in 0..64 {
         let candidate = dir.join(next_temp_sibling_name(kind));
-        if fs::symlink_metadata(&candidate).is_err() {
-            return Ok(candidate);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(err) => {
+                return Err(format!(
+                    "Failed to inspect temporary {kind} path in {}: {err}",
+                    dir.display()
+                ));
+            }
         }
     }
     Err(format!(
@@ -1070,12 +1281,42 @@ fn retry_sibling_create<T>(
     ))
 }
 
+/// Creates a new staged file with owner-only writable permissions (`0o600` on Unix)
+/// so its contents stay private while being copied and read-only source modes can
+/// be applied after writing completes.
+fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Creates a new staged directory with owner-only read/write/exec permissions
+/// (`0o700` on Unix) so child entries stay private during staging and can be
+/// populated even when the source directory is read-only.
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
 fn stage_copy_sibling(src: &Path, dst_parent: &Path, src_meta: &Metadata) -> Result<PathBuf, String> {
     let ft = src_meta.file_type();
     if ft.is_file() {
-        let (candidate, mut tmp_file) = retry_sibling_create(dst_parent, "copy", |p| {
-            OpenOptions::new().write(true).create_new(true).open(p)
-        })?;
+        let (candidate, mut tmp_file) =
+            retry_sibling_create(dst_parent, "copy", create_private_file)?;
         // Consume `tmp_file` inside the block so the handle is closed before any error cleanup
         // removes the file (required on Windows).
         let result = (|| -> io::Result<()> {
@@ -1115,7 +1356,7 @@ fn stage_copy_sibling(src: &Path, dst_parent: &Path, src_meta: &Metadata) -> Res
         }
     }
     if ft.is_dir() {
-        let (candidate, ()) = retry_sibling_create(dst_parent, "copy", |p| fs::create_dir(p))?;
+        let (candidate, ()) = retry_sibling_create(dst_parent, "copy", create_private_dir)?;
         if let Err(err) = copy_dir_contents(src, &candidate) {
             cleanup_staged_temp(&candidate);
             return Err(err);
@@ -1140,6 +1381,33 @@ fn cleanup_staged_temp(path: &Path) {
     {
         make_staged_dirs_writable(path);
         let _ = delete_entry(path);
+    }
+    #[cfg(windows)]
+    {
+        clear_staged_readonly(path);
+        let _ = delete_entry(path);
+    }
+}
+
+#[cfg(windows)]
+fn clear_staged_readonly(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+    if meta.file_type().is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_staged_readonly(&entry.path());
+            }
+        }
     }
 }
 
@@ -1201,7 +1469,7 @@ fn copy_entry_inner(src: &Path, dst: &Path, src_meta: &Metadata) -> Result<(), S
         }
     }
     if ft.is_dir() {
-        fs::create_dir(dst)
+        create_private_dir(dst)
             .map_err(|err| format!("Failed to create directory {}: {err}", dst.display()))?;
         copy_dir_contents(src, dst)?;
         let _ = fs::set_permissions(dst, src_meta.permissions());
@@ -1849,5 +2117,259 @@ mod tests {
         assert_eq!(extra_tasks.len(), 1);
         assert_eq!(extra_tasks[0].rel_path, PathBuf::from("lazy_dir/deep.txt"));
         assert_eq!(extra_tasks[0].kind, DirDeltaKind::LeftOnly);
+    }
+
+    #[test]
+    fn tally_counts_and_descendant_mask_reflect_error_subdirs_and_failed_lazy_expand() {
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        fs::create_dir_all(left.path().join("shared/only_left/nested")).unwrap();
+        fs::create_dir_all(right.path().join("shared")).unwrap();
+
+        let opts = DirCompareOptions::default();
+        let mut nodes = compare_dirs_sync(left.path(), right.path(), opts.clone());
+        let shared = nodes.iter().find(|n| n.name == "shared").unwrap();
+        assert_eq!(shared.descendant_mask & MASK_MODIFIED, 0);
+        assert_ne!(shared.descendant_mask & MASK_LEFT_ONLY, 0);
+
+        assert!(populate_one_side_children(
+            &mut nodes,
+            Path::new("shared/only_left"),
+            left.path(),
+            right.path(),
+            &opts.file_filters,
+        ));
+        // Remove the nested lazy directory before expanding it so read_dir fails
+        // deterministically on all platforms and even when running as root.
+        fs::remove_dir(left.path().join("shared/only_left/nested")).unwrap();
+        assert!(populate_one_side_children(
+            &mut nodes,
+            Path::new("shared/only_left/nested"),
+            left.path(),
+            right.path(),
+            &opts.file_filters,
+        ));
+
+        let shared = nodes.iter().find(|n| n.name == "shared").unwrap();
+        let only_left = shared.children.iter().find(|n| n.name == "only_left").unwrap();
+        let nested = only_left.children.iter().find(|n| n.name == "nested").unwrap();
+        assert!(matches!(nested.status, EntryStatus::Error(_)));
+        assert_ne!(only_left.descendant_mask & MASK_MODIFIED, 0);
+        assert_ne!(shared.descendant_mask & MASK_MODIFIED, 0);
+
+        // Even while collapsed with LeftOnly disabled, the ancestor remains visible
+        // because its descendant_mask now records the error.
+        let filter = DirFilter {
+            show_same: false,
+            show_modified: true,
+            show_left_only: false,
+            show_right_only: false,
+            query: String::new(),
+        };
+        let collapsed_rows = flatten_tree(&nodes, &HashSet::new(), &filter);
+        assert_eq!(collapsed_rows.len(), 1);
+        assert_eq!(collapsed_rows[0].rel_path, Path::new("shared"));
+
+        let mut counts = DirCounts::default();
+        tally_counts(&nodes, &mut counts);
+        assert_eq!(counts.errors, 1);
+
+        // Non-root two-sided unreadable directories are counted as errors as well.
+        let err_dir = vec![DirNode {
+            name: "unreadable".into(),
+            rel_path: PathBuf::from("unreadable"),
+            is_dir: true,
+            status: EntryStatus::Error("permission denied".into()),
+            left_size: None,
+            right_size: None,
+            children: Vec::new(),
+            lazy_one_side: false,
+            descendant_mask: 0,
+        }];
+        let mut dir_counts = DirCounts::default();
+        tally_counts(&err_dir, &mut dir_counts);
+        assert_eq!(dir_counts.errors, 1);
+    }
+
+    #[test]
+    fn copy_entry_checked_rejects_mismatched_destination_state() {
+        let dir = tempdir().unwrap();
+        let src_file = dir.path().join("src.txt");
+        let dst = dir.path().join("dst");
+        fs::write(&src_file, "new").unwrap();
+        fs::write(&dst, "old").unwrap();
+
+        let err = copy_entry_checked(
+            &src_file,
+            &dst,
+            Some(ExpectedDestState {
+                exists: false,
+                is_dir: false,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err, DEST_CHANGED_ERR);
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "old");
+
+        let err = copy_entry_checked(
+            &src_file,
+            &dst,
+            Some(ExpectedDestState {
+                exists: true,
+                is_dir: true,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err, DEST_CHANGED_ERR);
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "old");
+
+        let missing = dir.path().join("missing");
+        let err = copy_entry_checked(
+            &src_file,
+            &missing,
+            Some(ExpectedDestState {
+                exists: true,
+                is_dir: false,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err, DEST_CHANGED_ERR);
+        assert!(!missing.exists());
+
+        copy_entry_checked(
+            &src_file,
+            &dst,
+            Some(ExpectedDestState {
+                exists: true,
+                is_dir: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "new");
+    }
+
+    #[test]
+    fn temp_sibling_names_include_random_suffix_and_allocator_propagates_non_not_found() {
+        let first = next_temp_sibling_name("backup");
+        let second = next_temp_sibling_name("backup");
+        assert!(first.starts_with(".contra-backup-"));
+        assert!(second.starts_with(".contra-backup-"));
+        let suffix_a = first.rsplit('-').next().unwrap();
+        let suffix_b = second.rsplit('-').next().unwrap();
+        assert_eq!(suffix_a.len(), 16);
+        assert!(suffix_a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(suffix_a, suffix_b);
+
+        let dir = tempdir().unwrap();
+        let allocated = allocate_unused_sibling_path(dir.path(), "backup").unwrap();
+        assert!(allocated
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".contra-backup-"));
+
+        // On Unix, probing beneath a regular file yields ENOTDIR (non-NotFound),
+        // which must fail rather than being treated as an unused path. On Windows,
+        // `ERROR_PATH_NOT_FOUND` maps to `ErrorKind::NotFound`.
+        #[cfg(unix)]
+        {
+            let regular_file = dir.path().join("not_a_dir");
+            fs::write(&regular_file, "x").unwrap();
+            assert!(allocate_unused_sibling_path(&regular_file, "backup").is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_creation_uses_private_modes_and_copies_readonly_sources() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let priv_file = dir.path().join("priv_file");
+        drop(create_private_file(&priv_file).unwrap());
+        assert_eq!(
+            fs::symlink_metadata(&priv_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let priv_dir = dir.path().join("priv_dir");
+        create_private_dir(&priv_dir).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&priv_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let ro_file = dir.path().join("ro.txt");
+        let dst_file = dir.path().join("ro_copy.txt");
+        fs::write(&ro_file, "secret").unwrap();
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o400)).unwrap();
+        copy_entry(&ro_file, &dst_file).unwrap();
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "secret");
+        assert_eq!(
+            fs::symlink_metadata(&dst_file).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+
+        let ro_dir = dir.path().join("ro_dir");
+        let ro_sub = ro_dir.join("sub");
+        let dst_dir = dir.path().join("ro_dir_copy");
+        fs::create_dir_all(&ro_sub).unwrap();
+        fs::write(ro_sub.join("inner.txt"), "nested").unwrap();
+        fs::set_permissions(ro_sub.join("inner.txt"), fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let copy_res = copy_entry(&ro_dir, &dst_dir);
+        let dst_mode = fs::symlink_metadata(&dst_dir)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777);
+        let dst_sub_mode = fs::symlink_metadata(dst_dir.join("sub"))
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777);
+
+        let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(dst_dir.join("sub"), fs::Permissions::from_mode(0o700));
+
+        copy_res.unwrap();
+        assert_eq!(dst_mode, Some(0o500));
+        assert_eq!(dst_sub_mode, Some(0o500));
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("sub/inner.txt")).unwrap(),
+            "nested"
+        );
+    }
+
+    #[test]
+    fn spawn_dir_scan_with_expanded_populates_nested_lazy_dirs_and_counts() {
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        fs::create_dir_all(left.path().join("only_left/deep")).unwrap();
+        fs::write(left.path().join("only_left/deep/a.txt"), "a").unwrap();
+        fs::write(left.path().join("only_left/deep/b.txt"), "b").unwrap();
+
+        let expanded: HashSet<PathBuf> =
+            [PathBuf::from("only_left/deep"), PathBuf::from("only_left")]
+                .into_iter()
+                .collect();
+        let handle = spawn_dir_scan_with_expanded(
+            egui::Context::default(),
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            DirCompareOptions::default(),
+            expanded,
+        );
+        let res = handle
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(!res.cancelled);
+        assert_eq!(res.counts.left_only, 2);
+        let only_left = res.nodes.iter().find(|n| n.name == "only_left").unwrap();
+        assert!(!only_left.lazy_one_side);
+        let deep = only_left.children.iter().find(|n| n.name == "deep").unwrap();
+        assert!(!deep.lazy_one_side);
+        assert_eq!(deep.children.len(), 2);
     }
 }

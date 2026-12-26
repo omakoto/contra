@@ -15,6 +15,10 @@ pub(super) struct WrapLayout {
     pub(super) wrap_width: Option<usize>,
     pub(super) tab_width: usize,
     line_rows: Vec<u32>,
+    line_vis_lens: Vec<u32>,
+    line_has_tab: Vec<bool>,
+    /// `(revision, tab_width)` matching the cached `line_vis_lens` and `line_has_tab`.
+    vis_cache_key: Option<(u64, usize)>,
     block_tree: Vec<usize>,
     total_vis_rows: usize,
 }
@@ -26,6 +30,9 @@ impl Default for WrapLayout {
             wrap_width: None,
             tab_width: DEFAULT_EDITOR_TAB_WIDTH,
             line_rows: Vec::new(),
+            line_vis_lens: Vec::new(),
+            line_has_tab: Vec::new(),
+            vis_cache_key: None,
             block_tree: Vec::new(),
             total_vis_rows: 0,
         }
@@ -35,31 +42,57 @@ impl Default for WrapLayout {
 impl WrapLayout {
     pub(super) fn sync(&mut self, buf: &TextBuffer, wrap_width: Option<usize>, tab_width: usize) {
         let tab_width = tab_width.max(1);
+        let wrap_width = wrap_width.map(|w| w.max(1));
         let line_count = buf.editor_line_count();
+        let rev = buf.revision();
         if self.wrap_width == wrap_width
             && self.tab_width == tab_width
             && (wrap_width.is_none()
-                || (self.revision == buf.revision() && self.line_rows.len() == line_count))
+                || (self.revision == rev && self.line_rows.len() == line_count))
         {
             return;
         }
         let Some(width) = wrap_width else {
-            self.revision = buf.revision();
+            self.revision = rev;
             self.wrap_width = None;
             self.tab_width = tab_width;
             self.line_rows.clear();
+            self.line_vis_lens.clear();
+            self.line_has_tab.clear();
+            self.vis_cache_key = None;
             self.block_tree.clear();
             self.total_vis_rows = 0;
             return;
         };
 
+        // Recompute row counts directly from cached visual lengths when only `wrap_width` changes.
+        if self.vis_cache_key == Some((rev, tab_width))
+            && self.line_vis_lens.len() == line_count
+            && self.line_has_tab.len() == line_count
+        {
+            self.revision = rev;
+            self.wrap_width = wrap_width;
+            self.tab_width = tab_width;
+            self.line_rows.clear();
+            self.line_rows.reserve(line_count);
+            self.line_rows
+                .extend(self.line_vis_lens.iter().map(|&v| vis_len_to_rows(v, width)));
+            let (tree, total) = fenwick_build(&self.line_rows);
+            self.block_tree = tree;
+            self.total_vis_rows = total;
+            return;
+        }
+
         let can_incremental = self.wrap_width == wrap_width
             && self.tab_width == tab_width
+            && self.vis_cache_key == Some((self.revision, tab_width))
             && !self.line_rows.is_empty()
-            && buf.revision() == self.revision.wrapping_add(1);
+            && self.line_vis_lens.len() == self.line_rows.len()
+            && self.line_has_tab.len() == self.line_rows.len()
+            && rev == self.revision.wrapping_add(1);
         if can_incremental {
             if let Some((edit_rev, span)) = buf.last_edit_span() {
-                if edit_rev == buf.revision()
+                if edit_rev == rev
                     && span.start_line <= span.old_end_line
                     && span.start_line <= span.new_end_line
                     && span.old_end_line <= self.line_rows.len()
@@ -68,10 +101,14 @@ impl WrapLayout {
                         - (span.old_end_line - span.start_line)
                         + (span.new_end_line - span.start_line);
                     if expected_len == line_count {
-                        self.revision = buf.revision();
+                        self.revision = rev;
+                        self.vis_cache_key = Some((rev, tab_width));
                         if span.old_end_line == span.new_end_line {
                             for line in span.start_line..span.new_end_line {
-                                let new_r = line_visual_rows(buf, line, width, tab_width);
+                                let (vis_len, has_tab) = line_vis_info(buf, line, tab_width);
+                                self.line_vis_lens[line] = vis_len;
+                                self.line_has_tab[line] = has_tab;
+                                let new_r = vis_len_to_rows(vis_len, width);
                                 let old_r = self.line_rows[line];
                                 if new_r != old_r {
                                     self.line_rows[line] = new_r;
@@ -82,10 +119,22 @@ impl WrapLayout {
                                 }
                             }
                         } else {
-                            let replacement = (span.start_line..span.new_end_line)
-                                .map(|line| line_visual_rows(buf, line, width, tab_width));
+                            let count = span.new_end_line - span.start_line;
+                            let mut new_rows = Vec::with_capacity(count);
+                            let mut new_vis = Vec::with_capacity(count);
+                            let mut new_tabs = Vec::with_capacity(count);
+                            for line in span.start_line..span.new_end_line {
+                                let (vis_len, has_tab) = line_vis_info(buf, line, tab_width);
+                                new_vis.push(vis_len);
+                                new_tabs.push(has_tab);
+                                new_rows.push(vis_len_to_rows(vis_len, width));
+                            }
                             self.line_rows
-                                .splice(span.start_line..span.old_end_line, replacement);
+                                .splice(span.start_line..span.old_end_line, new_rows);
+                            self.line_vis_lens
+                                .splice(span.start_line..span.old_end_line, new_vis);
+                            self.line_has_tab
+                                .splice(span.start_line..span.old_end_line, new_tabs);
                             let (tree, total) = fenwick_build(&self.line_rows);
                             self.block_tree = tree;
                             self.total_vis_rows = total;
@@ -96,15 +145,22 @@ impl WrapLayout {
             }
         }
 
-        self.revision = buf.revision();
+        self.revision = rev;
         self.wrap_width = wrap_width;
         self.tab_width = tab_width;
         self.line_rows.clear();
+        self.line_vis_lens.clear();
+        self.line_has_tab.clear();
         self.line_rows.reserve(line_count);
+        self.line_vis_lens.reserve(line_count);
+        self.line_has_tab.reserve(line_count);
         for line in 0..line_count {
-            self.line_rows
-                .push(line_visual_rows(buf, line, width, tab_width));
+            let (vis_len, has_tab) = line_vis_info(buf, line, tab_width);
+            self.line_vis_lens.push(vis_len);
+            self.line_has_tab.push(has_tab);
+            self.line_rows.push(vis_len_to_rows(vis_len, width));
         }
+        self.vis_cache_key = Some((rev, tab_width));
         let (tree, total) = fenwick_build(&self.line_rows);
         self.block_tree = tree;
         self.total_vis_rows = total;
@@ -113,8 +169,18 @@ impl WrapLayout {
     pub(super) fn clear(&mut self) {
         self.revision = u64::MAX;
         self.line_rows.clear();
+        self.line_vis_lens.clear();
+        self.line_has_tab.clear();
+        self.vis_cache_key = None;
         self.block_tree.clear();
         self.total_vis_rows = 0;
+    }
+
+    pub(super) fn line_has_tab(&self, line: usize, revision: u64) -> Option<bool> {
+        self.vis_cache_key
+            .is_some_and(|(rev, _)| rev == revision)
+            .then(|| self.line_has_tab.get(line).copied())
+            .flatten()
     }
 
     pub(super) fn sync_current(&mut self, buf: &TextBuffer) {
@@ -251,9 +317,15 @@ impl WrapLayout {
     }
 }
 
-fn line_visual_rows(buf: &TextBuffer, line: usize, wrap_width: usize, tab_width: usize) -> u32 {
-    let vis_len = line_visual_len(buf, line, tab_width);
-    vis_len.max(1).div_ceil(wrap_width).min(u32::MAX as usize) as u32
+fn line_vis_info(buf: &TextBuffer, line: usize, tab_width: usize) -> (u32, bool) {
+    let (vis_len, has_tab) = line_visual_len_and_tab(buf, line, tab_width);
+    (vis_len.min(u32::MAX as usize) as u32, has_tab)
+}
+
+fn vis_len_to_rows(vis_len: u32, wrap_width: usize) -> u32 {
+    (vis_len.max(1) as usize)
+        .div_ceil(wrap_width)
+        .min(u32::MAX as usize) as u32
 }
 
 fn fenwick_build(line_rows: &[u32]) -> (Vec<usize>, usize) {
@@ -322,14 +394,14 @@ pub(super) fn rope_line_has_tab(slice: ropey::RopeSlice<'_>) -> bool {
     slice.chunks().any(|chunk| chunk.as_bytes().contains(&b'\t'))
 }
 
-pub(super) fn line_visual_len(buf: &TextBuffer, line: usize, tab_width: usize) -> usize {
+fn line_visual_len_and_tab(buf: &TextBuffer, line: usize, tab_width: usize) -> (usize, bool) {
     let rope = buf.rope();
     if line >= rope.len_lines() {
-        return 0;
+        return (0, false);
     }
     let slice = rope.line(line);
     if !rope_line_has_tab(slice) {
-        return buf.line_len_chars(line);
+        return (buf.line_len_chars(line), false);
     }
     let body = rope_slice_stripped(slice);
     let mut vis_col = 0usize;
@@ -340,7 +412,11 @@ pub(super) fn line_visual_len(buf: &TextBuffer, line: usize, tab_width: usize) -
             vis_col += 1;
         }
     }
-    vis_col
+    (vis_col, true)
+}
+
+pub(super) fn line_visual_len(buf: &TextBuffer, line: usize, tab_width: usize) -> usize {
+    line_visual_len_and_tab(buf, line, tab_width).0
 }
 
 pub(super) fn line_raw_to_vis_col(

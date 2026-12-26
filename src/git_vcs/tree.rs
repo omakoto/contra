@@ -162,6 +162,13 @@ pub struct FlatGitRow {
     pub entry_idx: Option<usize>,
 }
 
+/// Returns `true` when `row` is an untracked file entry, used to distinguish
+/// egui widget IDs and line deltas when a staged deletion (`D  foo`) and an
+/// untracked file (`?? foo`) share the same `tree_path`.
+pub fn row_is_untracked(row: &FlatGitRow) -> bool {
+    !row.is_dir && row.kind == GitStatusKind::Untracked
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GitTreeFilter<'a> {
     pub show_modified: bool,
@@ -479,14 +486,16 @@ pub fn collect_matching_dir_entries(
 
 fn find_dir_node<'a>(nodes: &'a [GitTreeNode], dir_path: &Path) -> Option<&'a GitTreeNode> {
     for node in nodes {
-        if node.is_dir {
-            if node.tree_path == dir_path {
-                return Some(node);
-            }
-            if dir_path.starts_with(&node.tree_path) {
-                if let Some(found) = find_dir_node(&node.children, dir_path) {
-                    return Some(found);
-                }
+        if !node.is_dir {
+            // `finalize_git_tree` sorts all directory nodes ahead of file nodes.
+            break;
+        }
+        if node.tree_path == dir_path {
+            return Some(node);
+        }
+        if dir_path.starts_with(&node.tree_path) {
+            if let Some(found) = find_dir_node(&node.children, dir_path) {
+                return Some(found);
             }
         }
     }

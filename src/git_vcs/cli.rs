@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -134,6 +135,7 @@ pub(super) fn validate_git_diff_args(args: &[OsString]) -> Result<(), String> {
                     | "--binary"
                     | "--word-diff"
                     | "--color-words"
+                    | "--line-prefix"
                     | "--output"
                     | "--exit-code"
                     | "--quiet"
@@ -148,6 +150,7 @@ pub(super) fn validate_git_diff_args(args: &[OsString]) -> Result<(), String> {
                 || s.starts_with("--unified=")
                 || s.starts_with("--word-diff=")
                 || s.starts_with("--color-words=")
+                || s.starts_with("--line-prefix=")
                 || s.starts_with("--output=")
                 || s.starts_with("--output-indicator-")
             {
@@ -161,6 +164,7 @@ pub(super) fn validate_git_diff_args(args: &[OsString]) -> Result<(), String> {
                     | "--no-index"
                     | "--cc"
                     | "--combined-all-paths"
+                    | "--remerge-diff"
                     | "--base"
                     | "--ours"
                     | "--theirs"
@@ -217,7 +221,7 @@ impl GitSide {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitDiffMode {
-    /// Working-tree `git status --porcelain=v1 -z -uall` (`contra <repo>`).
+    /// Working-tree `git status --porcelain=v2 -z -uall` (`contra <repo>`).
     Status,
     /// Explicit `git diff` invocation (`contra --git-diff ...`).
     Diff {
@@ -285,7 +289,12 @@ impl GitDiffCliSpec {
                     .any(|arg| arg.contains("..")))
         {
             let parsed = parse_git_diff_args(&repo_root, &raw_diff_args);
-            let _ = resolve_diff_sides(&repo_root, &parsed.revisions, parsed.is_cached)?;
+            let _ = resolve_diff_sides(
+                &repo_root,
+                &parsed.revisions,
+                parsed.extra_revision.as_deref(),
+                parsed.is_cached,
+            )?;
         }
         Ok(Self {
             work_dir,
@@ -390,7 +399,12 @@ impl GitDiffRequest {
             });
         }
 
-        let (left, right) = resolve_diff_sides(&repo_root, &parsed.revisions, parsed.is_cached)?;
+        let (left, right) = resolve_diff_sides(
+            &repo_root,
+            &parsed.revisions,
+            parsed.extra_revision.as_deref(),
+            parsed.is_cached,
+        )?;
 
         Ok(Self {
             repo_root,
@@ -457,8 +471,9 @@ struct PrescannedDiffArgs<'a> {
 /// If `args[i]` is a `git diff` option token (short or long flag, excluding bare
 /// `-` and `--`), returns `Some((arg_str, next_index))` advancing past any value
 /// consumed by that flag; otherwise returns `None`.
-fn step_git_diff_option(args: &[OsString], i: usize) -> Option<(&str, usize)> {
-    let s = args.get(i)?.to_str()?;
+fn step_git_diff_option(args: &[OsString], i: usize) -> Option<(Cow<'_, str>, usize)> {
+    let lossy = args.get(i)?.to_string_lossy();
+    let s = lossy.as_ref();
     if !s.starts_with('-') || s == "-" || s == "--" {
         return None;
     }
@@ -470,7 +485,7 @@ fn step_git_diff_option(args: &[OsString], i: usize) -> Option<(&str, usize)> {
     } else {
         1
     };
-    Some((s, i + advance))
+    Some((lossy, i + advance))
 }
 
 fn prescan_git_diff_args<'a>(args: &'a [OsString]) -> PrescannedDiffArgs<'a> {
@@ -489,7 +504,7 @@ fn prescan_git_diff_args<'a>(args: &'a [OsString]) -> PrescannedDiffArgs<'a> {
             continue;
         }
         if let Some((s, next_i)) = step_git_diff_option(args, i) {
-            if matches!(s, "--cached" | "--staged") {
+            if matches!(s.as_ref(), "--cached" | "--staged") {
                 out.is_cached = true;
             }
             i = next_i;
@@ -510,6 +525,7 @@ fn prescan_git_diff_args<'a>(args: &'a [OsString]) -> PrescannedDiffArgs<'a> {
 #[derive(Debug, Default)]
 pub(super) struct ParsedDiffArgs {
     pub(super) revisions: Vec<String>,
+    extra_revision: Option<String>,
     pathspecs: Vec<OsString>,
     is_cached: bool,
     no_renames: bool,
@@ -532,21 +548,26 @@ pub(super) fn parse_git_diff_args(repo_root: &Path, args: &[OsString]) -> Parsed
             continue;
         }
         if let Some((s, next_i)) = step_git_diff_option(args, i) {
-            if matches!(s, "--cached" | "--staged") {
+            if matches!(s.as_ref(), "--cached" | "--staged") {
                 out.is_cached = true;
-            } else if matches!(s, "--no-renames" | "--no-rename-detection") {
+            } else if matches!(s.as_ref(), "--no-renames" | "--no-rename-detection") {
                 out.no_renames = true;
             }
             i = next_i;
             continue;
         }
         if let Some(s) = arg.to_str() {
-            let has_range = out
-                .revisions
-                .iter()
-                .any(|r| r.contains("..") || r.contains("..."));
+            let has_range = out.revisions.iter().any(|r| r.contains(".."));
             if out.revisions.len() < 2 && !has_range && is_valid_rev_or_range(repo_root, s) {
                 out.revisions.push(s.to_owned());
+                i += 1;
+                continue;
+            }
+            if (out.revisions.len() >= 2 || has_range)
+                && out.extra_revision.is_none()
+                && is_valid_commit_or_range(repo_root, s)
+            {
+                out.extra_revision = Some(s.to_owned());
                 i += 1;
                 continue;
             }
@@ -571,7 +592,21 @@ fn is_valid_rev(repo_root: &Path, rev: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn is_valid_rev_or_range(repo_root: &Path, arg: &str) -> bool {
+fn is_valid_commit(repo_root: &Path, rev: &str) -> bool {
+    if rev.is_empty() {
+        return true;
+    }
+    if rev.starts_with('-') {
+        return false;
+    }
+    let spec = format!("{rev}^{{commit}}");
+    git_command(repo_root)
+        .args(["rev-parse", "--verify", "--quiet", &spec])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn matches_rev_or_range(arg: &str, check: impl Fn(&str) -> bool) -> bool {
     if arg.is_empty() {
         return false;
     }
@@ -579,17 +614,31 @@ fn is_valid_rev_or_range(repo_root: &Path, arg: &str) -> bool {
         if left.is_empty() && right.is_empty() {
             return false;
         }
-        is_valid_rev(repo_root, left) && is_valid_rev(repo_root, right)
+        check(left) && check(right)
     } else {
-        is_valid_rev(repo_root, arg)
+        check(arg)
     }
+}
+
+fn is_valid_rev_or_range(repo_root: &Path, arg: &str) -> bool {
+    matches_rev_or_range(arg, |rev| is_valid_rev(repo_root, rev))
+}
+
+fn is_valid_commit_or_range(repo_root: &Path, arg: &str) -> bool {
+    matches_rev_or_range(arg, |rev| is_valid_commit(repo_root, rev))
 }
 
 fn resolve_diff_sides(
     repo_root: &Path,
     revisions: &[String],
+    extra_revision: Option<&str>,
     is_cached: bool,
 ) -> Result<(GitSide, GitSide), String> {
+    if let Some(extra) = extra_revision {
+        return Err(format!(
+            "At most two revisions are supported (unexpected revision '{extra}'; pass '-- {extra}' if it is a path)."
+        ));
+    }
     let (left, right) = match revisions.len() {
         0 => {
             if is_cached {

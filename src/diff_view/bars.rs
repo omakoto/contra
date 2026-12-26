@@ -246,12 +246,19 @@ fn show_pane_syntax_combo(
     pane_idx: usize,
     pane: &EditorPane,
     syntax_highlight: bool,
+    defer_syntax: bool,
     pane_width: f32,
     has_lfs_checkbox: bool,
     palette: &Palette,
 ) -> Option<SyntaxSelection> {
     let mut picked_syntax = None;
-    let active_name = pane.syntax.syntax_name();
+    let current_sel = pane.syntax.selection();
+    let resolve_syntax = (syntax_highlight && !defer_syntax) || pane.syntax.has_resolved_target();
+    let active_name = match current_sel {
+        SyntaxSelection::PlainText => PLAIN_TEXT_SYNTAX_NAME,
+        SyntaxSelection::Auto if !resolve_syntax => "Auto",
+        SyntaxSelection::Auto | SyntaxSelection::Syntax(_) => pane.syntax.syntax_name(),
+    };
     let combo_label = if syntax_highlight {
         active_name.to_owned()
     } else {
@@ -267,11 +274,11 @@ fn show_pane_syntax_combo(
         (pane_width * 0.36).max(68.0)
     };
     let combo_w = (118.0 * toolbar_ui_scale(ui)).min(width_cap);
-    let current_sel = pane.syntax.selection();
-    let detected_name = pane.syntax.detected_syntax_name();
     let syntax_tooltip = if !syntax_highlight {
         "Syntax highlighting is disabled (selecting Auto or a language enables it). Applies to all panes in this tab."
             .to_owned()
+    } else if current_sel == SyntaxSelection::Auto && !resolve_syntax {
+        "Syntax: Auto (pending). Click to change for all panes in this tab.".to_owned()
     } else if current_sel == SyntaxSelection::Auto {
         format!("Syntax: {active_name} (auto-detected). Click to change for all panes in this tab.")
     } else {
@@ -285,7 +292,12 @@ fn show_pane_syntax_combo(
             .height(320.0)
             .truncate()
             .show_ui(ui, |ui| {
-                let auto_label = format!("Auto ({detected_name})");
+                let load_catalog = !defer_syntax || pane.syntax.has_resolved_target();
+                let auto_label = if load_catalog {
+                    format!("Auto ({})", pane.syntax.detected_syntax_name())
+                } else {
+                    "Auto".to_owned()
+                };
                 if ui
                     .selectable_label(current_sel == SyntaxSelection::Auto, auto_label)
                     .clicked()
@@ -301,11 +313,13 @@ fn show_pane_syntax_combo(
                 {
                     picked_syntax = Some(SyntaxSelection::PlainText);
                 }
-                ui.separator();
-                for info in selectable_syntaxes() {
-                    let target = SyntaxSelection::Syntax(info.index);
-                    if ui.selectable_label(current_sel == target, info.name).clicked() {
-                        picked_syntax = Some(target);
+                if load_catalog {
+                    ui.separator();
+                    for info in selectable_syntaxes() {
+                        let target = SyntaxSelection::Syntax(info.index);
+                        if ui.selectable_label(current_sel == target, info.name).clicked() {
+                            picked_syntax = Some(target);
+                        }
                     }
                 }
             })
@@ -333,6 +347,7 @@ pub(super) fn show_pane_header(
     fetching_lfs: bool,
     focused: bool,
     syntax_highlight: bool,
+    defer_syntax: bool,
     area: Rect,
     palette: &Palette,
 ) -> PaneHeaderOutput {
@@ -368,6 +383,7 @@ pub(super) fn show_pane_header(
         pane_idx,
         pane,
         syntax_highlight,
+        defer_syntax,
         area.width(),
         lfs_state.info.is_some(),
         palette,

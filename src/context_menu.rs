@@ -355,10 +355,20 @@ pub fn show_context_menu(
 /// visible clip rect so horizontally scrolled lists keep the menu on-screen.
 pub fn row_menu_anchor(ui: &Ui, rect: egui::Rect, x_offset: f32) -> Pos2 {
     let clip = ui.clip_rect();
-    let visible_left = rect.min.x.max(clip.min.x);
-    let visible_right = rect.max.x.min(clip.max.x);
-    let local_x = (visible_left + x_offset).min((visible_right - 16.0).max(visible_left));
-    let local_y = rect.max.y.clamp(clip.min.y, clip.max.y);
+    // Guard against inverted or empty clip rects (e.g. `Rect::NOTHING`), where
+    // `min > max` would panic `f32::clamp` on `y` or produce non-finite/out-of-rect `x`.
+    let local_x = if clip.min.x <= clip.max.x {
+        let visible_left = rect.min.x.max(clip.min.x);
+        let visible_right = rect.max.x.min(clip.max.x);
+        (visible_left + x_offset).min((visible_right - 16.0).max(visible_left))
+    } else {
+        (rect.min.x + x_offset).min((rect.max.x - 16.0).max(rect.min.x))
+    };
+    let local_y = if clip.min.y <= clip.max.y {
+        rect.max.y.clamp(clip.min.y, clip.max.y)
+    } else {
+        rect.max.y
+    };
     let local = Pos2::new(local_x, local_y);
     let to_global = ui
         .ctx()
@@ -551,10 +561,13 @@ fn close_if_owner(ctx: &egui::Context, stale_id: Id) {
     if bar_state.as_ref().is_some_and(|root| root.id == stale_id) {
         menu::MenuRoot::handle_menu_response(&mut bar_state, menu::MenuResponse::Close);
         bar_state.store(ctx, bar_id);
-        clear_kb_state(ctx, stale_id);
-        surrender_focus_if_focused(ctx, stale_id);
         ctx.request_repaint();
     }
+    // Always clear stale keyboard state and surrender temporary focus held by
+    // `stale_id` so neither leaks if another widget already cleared `bar_state`;
+    // both helpers match strictly on `stale_id` and leave a new owner intact.
+    clear_kb_state(ctx, stale_id);
+    surrender_focus_if_focused(ctx, stale_id);
 }
 
 fn clear_kb_state(ctx: &egui::Context, owner_id: Id) {
@@ -726,5 +739,93 @@ mod tests {
         assert_eq!(pending.row_idx(), Some(42));
         pending.finish_frame(&ctx);
         assert_eq!(pending.row_idx(), None);
+    }
+
+    #[test]
+    fn row_menu_anchor_does_not_panic_on_inverted_or_empty_clip_rect() {
+        let ctx = egui::Context::default();
+        let row_rect = egui::Rect::from_min_max(Pos2::new(10.0, 40.0), Pos2::new(200.0, 64.0));
+        let mut anchors = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for clip in [
+                    egui::Rect::NOTHING,
+                    egui::Rect::from_min_max(Pos2::new(0.0, 100.0), Pos2::new(200.0, 20.0)),
+                ] {
+                    ui.set_clip_rect(clip);
+                    anchors.push(row_menu_anchor(ui, row_rect, 12.0));
+                }
+                ui.set_clip_rect(egui::Rect::from_min_max(
+                    Pos2::new(0.0, 0.0),
+                    Pos2::new(200.0, 50.0),
+                ));
+                anchors.push(row_menu_anchor(ui, row_rect, 12.0));
+            });
+        });
+        assert_eq!(anchors[0], Pos2::new(22.0, row_rect.max.y));
+        assert_eq!(anchors[1], Pos2::new(22.0, row_rect.max.y));
+        assert_eq!(anchors[2], Pos2::new(22.0, 50.0));
+    }
+
+    #[test]
+    fn close_if_owner_clears_stale_focus_and_kb_state_without_disturbing_new_owner() {
+        let ctx = egui::Context::default();
+        let stale_id = Id::new("stale_menu_owner");
+        let other_id = Id::new("other_menu_owner");
+        let kb_owner = |ctx: &egui::Context| {
+            let kb_id = kb_state_id(ctx);
+            ctx.data(|d| {
+                d.get_temp::<KeyboardMenuState>(kb_id)
+                    .and_then(|kb| kb.owner_id)
+            })
+        };
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let kb_id = kb_state_id(ctx);
+            // `bar_state` was already cleared externally, but `stale_id` still holds focus
+            // and keyboard menu state.
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    kb_id,
+                    KeyboardMenuState {
+                        owner_id: Some(stale_id),
+                        focused_index: Some(0),
+                        enabled_count: 2,
+                    },
+                );
+            });
+            ctx.memory_mut(|m| m.request_focus(stale_id));
+            assert!(!is_open_for(ctx, stale_id));
+
+            close_if_owner(ctx, stale_id);
+            assert_eq!(kb_owner(ctx), None);
+            assert_eq!(ctx.memory(|m| m.focused()), None);
+
+            // When `other_id` now owns the open menu, keyboard state, and focus, closing
+            // `stale_id` leaves `other_id` untouched.
+            let bar_id = bar_state_id(ctx);
+            let mut bar_state = menu::BarState::load(ctx, bar_id);
+            menu::MenuRoot::handle_menu_response(
+                &mut bar_state,
+                menu::MenuResponse::Create(Pos2::new(10.0, 10.0), other_id),
+            );
+            bar_state.store(ctx, bar_id);
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    kb_id,
+                    KeyboardMenuState {
+                        owner_id: Some(other_id),
+                        focused_index: Some(1),
+                        enabled_count: 3,
+                    },
+                );
+            });
+            ctx.memory_mut(|m| m.request_focus(other_id));
+
+            close_if_owner(ctx, stale_id);
+            assert!(is_open_for(ctx, other_id));
+            assert_eq!(kb_owner(ctx), Some(other_id));
+            assert_eq!(ctx.memory(|m| m.focused()), Some(other_id));
+        });
     }
 }

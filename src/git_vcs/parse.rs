@@ -6,6 +6,53 @@ use crate::tree_list::FileLineDelta;
 
 use super::{bytes_to_path_buf, GitEntry, GitStatusKind};
 
+fn build_porcelain_entry(
+    repo_root: &Path,
+    x: char,
+    y: char,
+    raw_path: &[u8],
+    orig_path: Option<PathBuf>,
+) -> Option<GitEntry> {
+    let is_dir_entry = raw_path.ends_with(b"/");
+    let trimmed_path = raw_path.strip_suffix(b"/").unwrap_or(raw_path);
+    let rel_path = bytes_to_path_buf(trimmed_path);
+    let kind = classify_codes(x, y);
+    // Untracked, newly added, `UA` (added by them), `DU` (deleted by us), and
+    // `DD` (deleted by both) are absent from HEAD; `AU` and `AA` exist in HEAD (stage 2).
+    let left_present = matches!((x, y), ('A', 'U') | ('A', 'A'))
+        || !matches!((x, y), ('?', '?') | ('A', _) | (_, 'A') | ('D', 'U') | ('D', 'D'));
+    // `UD` and `DU` keep a file in the working tree (ours for `UD`, stage 3 / theirs
+    // for `DU`), whereas `DD`, `D `, and `*D` have no working-tree file.
+    let missing_in_worktree = matches!(
+        (x, y),
+        ('D', ' ') | ('D', 'D') | (' ', 'D') | ('M', 'D') | ('A', 'D') | ('R', 'D') | ('C', 'D')
+    );
+    // Skip directory entries (such as submodules or untracked nested git repositories),
+    // but preserve deleted tracked files even if an untracked directory now occupies that path.
+    // `symlink_metadata` avoids following tracked symlinks that happen to target a directory.
+    if is_dir_entry
+        || (!missing_in_worktree
+            && fs::symlink_metadata(repo_root.join(&rel_path))
+                .is_ok_and(|m| m.file_type().is_dir()))
+    {
+        return None;
+    }
+    let right_present = !missing_in_worktree;
+    Some(GitEntry {
+        repo_root: repo_root.to_path_buf(),
+        tree_path: rel_path.clone(),
+        rel_path,
+        orig_path,
+        status_code: format!("{x}{y}"),
+        similarity: None,
+        kind,
+        left_present,
+        right_present,
+        right_is_symlink: false,
+    })
+}
+
+#[cfg(test)]
 pub fn parse_porcelain_z(repo_root: &Path, raw: &[u8]) -> Vec<GitEntry> {
     let mut entries = Vec::new();
     let mut parts = raw.split(|&b| b == 0);
@@ -15,47 +62,97 @@ pub fn parse_porcelain_z(repo_root: &Path, raw: &[u8]) -> Vec<GitEntry> {
         }
         let x = record[0] as char;
         let y = record[1] as char;
-        let raw_path = &record[3..];
-        let is_dir_entry = raw_path.ends_with(b"/");
-        let trimmed_path = raw_path.strip_suffix(b"/").unwrap_or(raw_path);
-        let rel_path = bytes_to_path_buf(trimmed_path);
         let orig_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
             parts.next().map(bytes_to_path_buf)
         } else {
             None
         };
-        let kind = classify_codes(x, y);
-        // `DU` (deleted by us) and `DD` (deleted by both) are absent from HEAD.
-        let left_present = !matches!((x, y), ('?', '?') | ('A', _) | (_, 'A') | ('D', 'U') | ('D', 'D'));
-        // In porcelain v1, `UD` means deleted by them / modified by us (file still exists
-        // in the working tree), whereas `DU`, `DD`, `D `, and `*D` have no working-tree file.
-        let missing_in_worktree = matches!(
-            (x, y),
-            ('D', ' ') | ('D', 'U') | ('D', 'D') | (' ', 'D') | ('M', 'D') | ('A', 'D') | ('R', 'D') | ('C', 'D')
-        );
-        // Skip directory entries (such as submodules or untracked nested git repositories),
-        // but preserve deleted tracked files even if an untracked directory now occupies that path.
-        // `symlink_metadata` avoids following tracked symlinks that happen to target a directory.
-        if is_dir_entry
-            || (!missing_in_worktree
-                && fs::symlink_metadata(repo_root.join(&rel_path))
-                    .is_ok_and(|m| m.file_type().is_dir()))
-        {
+        if let Some(entry) = build_porcelain_entry(repo_root, x, y, &record[3..], orig_path) {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+fn split_exact_fields<const N: usize>(record: &[u8]) -> Option<[&[u8]; N]> {
+    let mut iter = record.splitn(N, |&b| b == b' ');
+    let mut out: [&[u8]; N] = [&[]; N];
+    for slot in &mut out {
+        *slot = iter.next()?;
+    }
+    Some(out)
+}
+
+fn decode_porcelain_v2_xy(xy: &[u8]) -> Option<(char, char)> {
+    if xy.len() != 2 {
+        return None;
+    }
+    let map = |b: u8| if b == b'.' { ' ' } else { b as char };
+    Some((map(xy[0]), map(xy[1])))
+}
+
+/// Parses `git status --porcelain=v2 -z` output, skipping tracked `160000`
+/// gitlink (submodule) records directly from embedded HEAD/index/stage modes
+/// while retaining untracked regular files (including when one occupies the
+/// path of a staged-deleted gitlink).
+pub(super) fn parse_porcelain_v2_z(repo_root: &Path, raw: &[u8]) -> Vec<GitEntry> {
+    let mut entries = Vec::new();
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(record) = parts.next() {
+        let Some(&tag) = record.first() else {
+            continue;
+        };
+        if record.get(1) != Some(&b' ') {
             continue;
         }
-        let right_present = !missing_in_worktree;
-        entries.push(GitEntry {
-            repo_root: repo_root.to_path_buf(),
-            tree_path: rel_path.clone(),
-            rel_path,
-            orig_path,
-            status_code: format!("{x}{y}"),
-            similarity: None,
-            kind,
-            left_present,
-            right_present,
-            right_is_symlink: false,
-        });
+        let (x, y, raw_path, orig_path) = match tag {
+            b'1' => {
+                // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+                let Some(f) = split_exact_fields::<9>(record) else {
+                    continue;
+                };
+                if f[3] == b"160000" || f[4] == b"160000" {
+                    continue;
+                }
+                let Some((x, y)) = decode_porcelain_v2_xy(f[1]) else {
+                    continue;
+                };
+                (x, y, f[8], None)
+            }
+            b'2' => {
+                // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>`
+                // Consume `origPath` before skipping or rejecting so the NUL stream stays aligned.
+                let orig = parts.next();
+                let Some(f) = split_exact_fields::<10>(record) else {
+                    continue;
+                };
+                if f[3] == b"160000" || f[4] == b"160000" {
+                    continue;
+                }
+                let Some((x, y)) = decode_porcelain_v2_xy(f[1]) else {
+                    continue;
+                };
+                (x, y, f[9], orig.map(bytes_to_path_buf))
+            }
+            b'u' => {
+                // `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+                let Some(f) = split_exact_fields::<11>(record) else {
+                    continue;
+                };
+                if f[3] == b"160000" || f[4] == b"160000" || f[5] == b"160000" {
+                    continue;
+                }
+                let Some((x, y)) = decode_porcelain_v2_xy(f[1]) else {
+                    continue;
+                };
+                (x, y, f[10], None)
+            }
+            b'?' => ('?', '?', &record[2..], None),
+            _ => continue,
+        };
+        if let Some(entry) = build_porcelain_entry(repo_root, x, y, raw_path, orig_path) {
+            entries.push(entry);
+        }
     }
     entries
 }
@@ -105,12 +202,16 @@ pub(super) fn parse_diff_raw_z_checked(
                 meta_str.trim()
             ));
         };
+        if rest.starts_with(':') {
+            return Err("Combined diffs are not supported.".into());
+        }
         let fields: Vec<&str> = rest.split_whitespace().collect();
-        if fields.len() < 5 {
-            return Err(format!(
-                "Malformed git diff --raw header: '{}'",
-                meta_str.trim()
-            ));
+        if fields.len() != 5 {
+            return Err(if fields.len() > 5 {
+                "Combined diffs are not supported.".into()
+            } else {
+                format!("Malformed git diff --raw header: '{}'", meta_str.trim())
+            });
         }
         let is_submodule = fields[0] == "160000" || fields[1] == "160000";
         let right_is_symlink = fields[1] == "120000";

@@ -14,8 +14,8 @@ use rayon::prelude::*;
 
 use crate::git_vcs::{
     bytes_to_path_buf, configure_isolated_process_group, finish_stderr, git_command,
-    normalize_canonical_path, sanitize_git_env, spawn_stderr_collector, SHORT_HASH_ABBREV_ARG,
-    SUBPROCESS_STDERR_CAP, SUBPROCESS_STDERR_DRAIN_WAIT,
+    git_literal_command, normalize_canonical_path, sanitize_git_env, spawn_stderr_collector,
+    SHORT_HASH_ABBREV_ARG, SUBPROCESS_STDERR_CAP, SUBPROCESS_STDERR_DRAIN_WAIT,
 };
 
 const INITIAL_BATCH_CAPACITY: usize = 32;
@@ -25,6 +25,13 @@ const MAX_MANIFEST_WALK_ENTRIES: usize = 512;
 const MAX_SYMREF_DEPTH: u8 = 8;
 const MAX_SMALL_REF_FILE_BYTES: u64 = 4096;
 const MAX_PACKED_REFS_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum stdout bytes retained from `git show-ref` and nested-project status
+/// checks while continuing to drain excess bytes so the child never blocks on a
+/// full pipe.
+const MAX_SCAN_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum stdout bytes retained when probing `HEAD` and the manifest ref with
+/// `git rev-parse` (two SHA-256 OIDs plus the `--` separator fit comfortably).
+const MAX_REV_PARSE_PROBE_BYTES: usize = 1024;
 /// Grace period added to `.abfs.mount-details` mtime so index files rewritten
 /// during an ABFS remount are not misclassified as locally modified.
 const ABFS_REMOUNT_GRACE: Duration = Duration::from_secs(60);
@@ -80,6 +87,9 @@ pub struct RepoProjectStatus {
     /// Manifest tracking ref (`refs/remotes/m/<branch>`) used for HEAD comparison
     /// and local commit counting when present in this project.
     pub compare_ref: Option<String>,
+    /// `true` when `compare_ref` is `None` and the project has no `refs/remotes/*`
+    /// refs, so `HEAD` was compared against `refs/tags/*`.
+    pub used_tags_fallback: bool,
     pub error: Option<String>,
     pub scanned: bool,
 }
@@ -95,6 +105,7 @@ impl RepoProjectStatus {
             head_not_remote: false,
             local_commits: 0,
             compare_ref: None,
+            used_tags_fallback: false,
             error: None,
             scanned: false,
         }
@@ -239,6 +250,12 @@ impl RepoCancelToken {
                     }
                     Ok(None) => None,
                     Err(err) => {
+                        // Signal the isolated process group before removing `pid` from
+                        // `active_pids` and before reaping so grandchildren cannot escape
+                        // and `pid` cannot be reused first.
+                        if guard.iter().any(|e| e.pid == pid && e.kill_group) {
+                            kill_process_group(pid);
+                        }
                         remove_pid_locked(&mut guard, pid);
                         drop(guard);
                         let _ = child.kill();
@@ -342,15 +359,86 @@ fn spawn_with_etxtbsy_retry(
     }
 }
 
+#[derive(Clone, Copy)]
+enum StdoutLimit {
+    /// Capture all stdout bytes without a cap.
+    Unbounded,
+    /// Retain at most `usize` bytes, draining and discarding any excess so the
+    /// child can exit cleanly without blocking on a full pipe.
+    DrainExcess(usize),
+    /// Retain at most `usize` bytes and stop reading once an extra byte arrives
+    /// so the caller can terminate an oversized subprocess immediately.
+    StopOnOverflow(usize),
+}
+
+struct CappedOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+}
+
+#[cfg(unix)]
+struct DrainedPipes {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+}
+
+/// Appends `data` to `buf` according to `limit`, setting `truncated` whenever
+/// any byte is dropped. Returns `true` when the caller should stop reading early.
+fn append_stdout_chunk(
+    buf: &mut Vec<u8>,
+    data: &[u8],
+    limit: StdoutLimit,
+    truncated: &mut bool,
+) -> bool {
+    let (max_bytes, stop_early) = match limit {
+        StdoutLimit::Unbounded => {
+            buf.extend_from_slice(data);
+            return false;
+        }
+        StdoutLimit::DrainExcess(max_bytes) => (max_bytes, false),
+        StdoutLimit::StopOnOverflow(max_bytes) => (max_bytes, true),
+    };
+    let room = max_bytes.saturating_sub(buf.len());
+    if data.len() <= room {
+        buf.extend_from_slice(data);
+        false
+    } else {
+        buf.extend_from_slice(&data[..room]);
+        *truncated = true;
+        stop_early
+    }
+}
+
 /// Runs a read-only subprocess using `posix_spawn` (no `pre_exec`/`fork`) while
 /// concurrently draining both stdout and stderr without extra threads on Unix.
 fn run_fast_cancellable_output(
     cmd: &mut Command,
     cancel: &RepoCancelToken,
 ) -> io::Result<Option<std::process::Output>> {
+    Ok(
+        run_fast_cancellable_output_capped(cmd, None, cancel)?.map(|out| std::process::Output {
+            status: out.status,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }),
+    )
+}
+
+/// Like [`run_fast_cancellable_output`], optionally capping retained stdout bytes
+/// at `max_stdout` while continuing to drain any excess so the child never blocks
+/// on a full pipe.
+fn run_fast_cancellable_output_capped(
+    cmd: &mut Command,
+    max_stdout: Option<usize>,
+    cancel: &RepoCancelToken,
+) -> io::Result<Option<CappedOutput>> {
     if cancel.is_cancelled() {
         return Ok(None);
     }
+    let limit = max_stdout.map_or(StdoutLimit::Unbounded, StdoutLimit::DrainExcess);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -364,28 +452,29 @@ fn run_fast_cancellable_output(
 
     #[cfg(unix)]
     {
-        let (stdout, stderr) =
-            match drain_pipes_poll(child.stdout.take(), child.stderr.take(), cancel) {
-                Ok(Some(pair)) => pair,
-                Ok(None) => {
-                    cancel.terminate_and_clear(&mut child);
+        let drained = match drain_pipes_poll(child.stdout.take(), child.stderr.take(), limit, cancel)
+        {
+            Ok(Some(drained)) => drained,
+            Ok(None) => {
+                cancel.terminate_and_clear(&mut child);
+                return Ok(None);
+            }
+            Err(err) => {
+                cancel.terminate_and_clear(&mut child);
+                if cancel.is_cancelled() {
                     return Ok(None);
                 }
-                Err(err) => {
-                    cancel.terminate_and_clear(&mut child);
-                    if cancel.is_cancelled() {
-                        return Ok(None);
-                    }
-                    return Err(err);
-                }
-            };
+                return Err(err);
+            }
+        };
         let Some(status) = cancel.wait_and_clear(&mut child)? else {
             return Ok(None);
         };
-        Ok(Some(std::process::Output {
+        Ok(Some(CappedOutput {
             status,
-            stdout,
-            stderr,
+            stdout: drained.stdout,
+            stderr: drained.stderr,
+            stdout_truncated: drained.stdout_truncated,
         }))
     }
 
@@ -395,22 +484,26 @@ fn run_fast_cancellable_output(
             .stderr
             .take()
             .and_then(|stderr| spawn_stderr_collector(stderr, SUBPROCESS_STDERR_CAP));
-        let mut stdout = Vec::new();
-        if let Some(mut pipe) = child.stdout.take() {
-            if let Err(err) = pipe.read_to_end(&mut stdout) {
-                drop(pipe);
-                cancel.terminate_and_clear(&mut child);
-                let _ = finish_stderr(
-                    stderr_collector,
-                    SUBPROCESS_STDERR_CAP,
-                    SUBPROCESS_STDERR_DRAIN_WAIT,
-                );
-                if cancel.is_cancelled() {
-                    return Ok(None);
+        let (stdout, stdout_truncated) = if let Some(mut pipe) = child.stdout.take() {
+            match read_stdout_with_limit(&mut pipe, limit, cancel) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    drop(pipe);
+                    cancel.terminate_and_clear(&mut child);
+                    let _ = finish_stderr(
+                        stderr_collector,
+                        SUBPROCESS_STDERR_CAP,
+                        SUBPROCESS_STDERR_DRAIN_WAIT,
+                    );
+                    if cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
-        }
+        } else {
+            (Vec::new(), false)
+        };
         let Some(status) = cancel.wait_and_clear(&mut child)? else {
             let _ = finish_stderr(
                 stderr_collector,
@@ -424,20 +517,49 @@ fn run_fast_cancellable_output(
             SUBPROCESS_STDERR_CAP,
             SUBPROCESS_STDERR_DRAIN_WAIT,
         );
-        Ok(Some(std::process::Output {
+        Ok(Some(CappedOutput {
             status,
             stdout,
             stderr,
+            stdout_truncated,
         }))
     }
+}
+
+#[cfg(not(unix))]
+fn read_stdout_with_limit(
+    pipe: &mut std::process::ChildStdout,
+    limit: StdoutLimit,
+    cancel: &RepoCancelToken,
+) -> io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if append_stdout_chunk(&mut buf, &chunk[..n], limit, &mut truncated) {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((buf, truncated))
 }
 
 #[cfg(unix)]
 fn drain_pipes_poll(
     mut stdout: Option<std::process::ChildStdout>,
     mut stderr: Option<std::process::ChildStderr>,
+    stdout_limit: StdoutLimit,
     cancel: &RepoCancelToken,
-) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+) -> io::Result<Option<DrainedPipes>> {
     use std::ffi::{c_int, c_short};
     use std::os::fd::AsRawFd;
 
@@ -463,6 +585,7 @@ fn drain_pipes_poll(
 
     let mut out_buf = Vec::new();
     let mut err_buf = Vec::new();
+    let mut stdout_truncated = false;
     let mut chunk = [0u8; 8192];
 
     while stdout.is_some() || stderr.is_some() {
@@ -520,7 +643,16 @@ fn drain_pipes_poll(
                 if let Some(pipe) = stdout.as_mut() {
                     match pipe.read(&mut chunk) {
                         Ok(0) => stdout = None,
-                        Ok(n) => out_buf.extend_from_slice(&chunk[..n]),
+                        Ok(n) => {
+                            if append_stdout_chunk(
+                                &mut out_buf,
+                                &chunk[..n],
+                                stdout_limit,
+                                &mut stdout_truncated,
+                            ) {
+                                break;
+                            }
+                        }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                         Err(err) => return Err(err),
                     }
@@ -551,7 +683,11 @@ fn drain_pipes_poll(
         }
     }
 
-    Ok(Some((out_buf, err_buf)))
+    Ok(Some(DrainedPipes {
+        stdout: out_buf,
+        stderr: err_buf,
+        stdout_truncated,
+    }))
 }
 
 pub struct RepoScanHandle {
@@ -743,14 +879,78 @@ fn parse_porcelain_branch(header: &str) -> Option<String> {
 /// into `(current_branch, dirty_entry_count)`.
 #[cfg(test)]
 pub fn parse_porcelain_z_status(stdout: &[u8]) -> (Option<String>, usize) {
-    parse_porcelain_z_status_in(stdout, None, &[])
+    parse_porcelain_z_status_in(stdout, None, &[], &RepoCancelToken::new()).unwrap_or((None, 0))
+}
+
+/// Checks whether an untracked intermediate directory `rel_dir` (which strictly
+/// encloses at least one entry in `nested_projects`) contains only nested `repo`
+/// projects or direct nested Git repositories, respecting `.gitignore`.
+/// Returns `None` if cancelled, and fails safe (`Some(false)`) when `git` fails
+/// or exceeds `MAX_SCAN_STDOUT_BYTES`.
+fn dir_contains_only_nested_untracked(
+    project_root: &Path,
+    rel_dir: &Path,
+    nested_projects: &[PathBuf],
+    cancel: &RepoCancelToken,
+) -> Option<bool> {
+    let mut cmd = git_literal_command(project_root);
+    cmd.args([
+        "-c",
+        "core.checkStat=minimal",
+        "-c",
+        "core.trustctime=false",
+        "-c",
+        "index.threads=2",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules",
+        "--",
+    ])
+    .arg(rel_dir);
+    let out = match run_fast_cancellable_output_capped(&mut cmd, Some(MAX_SCAN_STDOUT_BYTES), cancel)
+    {
+        Ok(Some(out)) => out,
+        Ok(None) => return None,
+        Err(_) => return Some(false),
+    };
+    if !out.status.success() || out.stdout_truncated {
+        return Some(false);
+    }
+    let mut parts = out.stdout.split(|&b| b == 0);
+    while let Some(rec) = parts.next() {
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        let is_rename_or_copy = matches!(rec[0], b'R' | b'C') || matches!(rec[1], b'R' | b'C');
+        if is_rename_or_copy {
+            let _ = parts.next();
+            continue;
+        }
+        let Some(raw_path) = rec.strip_prefix(b"?? ") else {
+            continue;
+        };
+        let is_dir = raw_path.ends_with(b"/");
+        let trimmed = raw_path.strip_suffix(b"/").unwrap_or(raw_path);
+        let entry_path = bytes_to_path_buf(trimmed);
+        let covered_by_nested = nested_projects
+            .iter()
+            .any(|child| entry_path.starts_with(child));
+        let is_direct_nested_git = is_dir && project_root.join(&entry_path).join(".git").exists();
+        if !covered_by_nested && !is_direct_nested_git {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 fn parse_porcelain_z_status_in(
     stdout: &[u8],
     project_abs: Option<&Path>,
     nested_projects: &[PathBuf],
-) -> (Option<String>, usize) {
+    cancel: &RepoCancelToken,
+) -> Option<(Option<String>, usize)> {
     let mut branch = None;
     let mut dirty_files = 0usize;
     let mut parts = stdout.split(|&b| b == 0);
@@ -768,18 +968,27 @@ fn parse_porcelain_z_status_in(
             continue;
         }
         let is_rename_or_copy = matches!(rec[0], b'R' | b'C') || matches!(rec[1], b'R' | b'C');
-        // Skip untracked nested Git repositories (including nested `<project>`
-        // checkouts placed under an untracked intermediate directory) so parent
-        // projects are not falsely flagged dirty.
-        if rec.starts_with(b"?? ") && rec.ends_with(b"/") {
-            let rel_path = bytes_to_path_buf(&rec[3..rec.len() - 1]);
-            let is_known_nested = nested_projects
-                .iter()
-                .any(|child| child == &rel_path || child.starts_with(&rel_path));
-            let is_direct_nested_git = project_abs
-                .is_some_and(|root| root.join(&rel_path).join(".git").exists());
-            if is_known_nested || is_direct_nested_git {
+        // Skip untracked nested Git repositories so parent projects are not falsely
+        // flagged dirty. When a directory merely wraps a deeper nested `repo` project,
+        // expand it via `git status` so stray sibling files are still counted.
+        if let Some(dir_bytes) = rec.strip_prefix(b"?? ").and_then(|p| p.strip_suffix(b"/")) {
+            let rel_path = bytes_to_path_buf(dir_bytes);
+            let is_exact_nested = nested_projects.iter().any(|child| child == &rel_path);
+            let is_direct_nested_git =
+                project_abs.is_some_and(|root| root.join(&rel_path).join(".git").exists());
+            if is_exact_nested || is_direct_nested_git {
                 continue;
+            }
+            let wraps_nested = nested_projects
+                .iter()
+                .any(|child| child != &rel_path && child.starts_with(&rel_path));
+            if wraps_nested {
+                if let Some(root) = project_abs {
+                    if dir_contains_only_nested_untracked(root, &rel_path, nested_projects, cancel)?
+                    {
+                        continue;
+                    }
+                }
             }
         }
         dirty_files += 1;
@@ -788,7 +997,7 @@ fn parse_porcelain_z_status_in(
             let _ = parts.next();
         }
     }
-    (branch, dirty_files)
+    Some((branch, dirty_files))
 }
 
 fn run_git_dir_trimmed(git_dir: &Path, args: &[&str], cancel: &RepoCancelToken) -> Option<String> {
@@ -999,6 +1208,70 @@ fn count_local_commits(
     }
 }
 
+fn is_literal_full_ref(refname: &str) -> bool {
+    refname.starts_with("refs/")
+        && is_safe_relative_git_ref(refname)
+        && !refname
+            .bytes()
+            .any(|b| matches!(b, b'^' | b'~' | b'@' | b'{' | b'}' | b'*' | b'?' | b'['))
+}
+
+/// Parses `git rev-parse HEAD^{commit} <mref>^{commit} --` stdout, returning
+/// `Some(head_not_remote)` only when stdout holds two valid commit OIDs followed
+/// by the `--` separator.
+fn parse_rev_parse_head_manifest(stdout: &str) -> Option<bool> {
+    let mut lines = stdout.lines();
+    let head_sha = lines.next()?;
+    let manifest_sha = lines.next()?;
+    let sep = lines.next()?;
+    if sep != "--" || lines.next().is_some() {
+        return None;
+    }
+    if !is_git_oid(head_sha) || !is_git_oid(manifest_sha) {
+        return None;
+    }
+    Some(!head_sha.eq_ignore_ascii_case(manifest_sha))
+}
+
+enum HeadManifestProbe {
+    /// Both `HEAD` and `manifest_remote_ref` resolved to commits; holds `head_not_remote`.
+    Resolved(bool),
+    /// One or both refs were absent or did not peel to commits; fall back to `git show-ref`.
+    Fallback,
+    /// Scan cancellation was requested while probing.
+    Cancelled,
+}
+
+/// Resolves `HEAD` and `manifest_remote_ref` directly as commits in a single
+/// `git rev-parse` invocation so repositories with many refs/tags avoid dumping
+/// every ref via `git show-ref`.
+fn probe_head_and_manifest_commits(
+    abs_path: &Path,
+    manifest_remote_ref: &str,
+    cancel: &RepoCancelToken,
+) -> HeadManifestProbe {
+    if !is_literal_full_ref(manifest_remote_ref) {
+        return HeadManifestProbe::Fallback;
+    }
+    let manifest_spec = format!("{manifest_remote_ref}^{{commit}}");
+    // Omit `--verify` because Git restricts `--verify` to a single revision;
+    // append `--` so both arguments are parsed strictly as revisions rather than
+    // working-tree paths, exiting non-zero when either cannot peel to a commit.
+    let mut cmd = git_command(abs_path);
+    cmd.args(["rev-parse", "HEAD^{commit}", &manifest_spec, "--"]);
+    match run_fast_cancellable_output_capped(&mut cmd, Some(MAX_REV_PARSE_PROBE_BYTES), cancel) {
+        Ok(Some(out)) if out.status.success() && !out.stdout_truncated => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            match parse_rev_parse_head_manifest(&stdout) {
+                Some(head_not_remote) => HeadManifestProbe::Resolved(head_not_remote),
+                None => HeadManifestProbe::Fallback,
+            }
+        }
+        Ok(None) => HeadManifestProbe::Cancelled,
+        Ok(Some(_)) | Err(_) => HeadManifestProbe::Fallback,
+    }
+}
+
 /// Inspects one Git project inside `repo_top`, returning `None` if cancelled.
 #[cfg(test)]
 pub fn inspect_repo_project(
@@ -1009,11 +1282,32 @@ pub fn inspect_repo_project(
     inspect_repo_project_with_manifest_ref(repo_top, rel_path, None, &[], cancel, |_| {})
 }
 
+#[cfg(test)]
 fn inspect_repo_project_with_manifest_ref(
     repo_top: &Path,
     rel_path: &Path,
     manifest_remote_ref: Option<&str>,
     nested_projects: &[PathBuf],
+    cancel: &RepoCancelToken,
+    on_partial: impl FnMut(RepoProjectStatus),
+) -> Option<RepoProjectStatus> {
+    inspect_repo_project_inner(
+        repo_top,
+        rel_path,
+        manifest_remote_ref,
+        nested_projects,
+        None,
+        cancel,
+        on_partial,
+    )
+}
+
+fn inspect_repo_project_inner(
+    repo_top: &Path,
+    rel_path: &Path,
+    manifest_remote_ref: Option<&str>,
+    nested_projects: &[PathBuf],
+    prechecked_manifest_match: Option<bool>,
     cancel: &RepoCancelToken,
     mut on_partial: impl FnMut(RepoProjectStatus),
 ) -> Option<RepoProjectStatus> {
@@ -1021,55 +1315,94 @@ fn inspect_repo_project_with_manifest_ref(
         return None;
     }
     let abs_path = repo_top.join(rel_path);
+    let make_error_status = |msg: String| RepoProjectStatus {
+        rel_path: rel_path.to_path_buf(),
+        abs_path: abs_path.clone(),
+        branch: None,
+        dirty_files: 0,
+        head_not_remote: false,
+        local_commits: 0,
+        compare_ref: None,
+        used_tags_fallback: false,
+        error: Some(msg),
+        scanned: true,
+    };
     if !abs_path.is_dir() {
-        return Some(RepoProjectStatus {
-            rel_path: rel_path.to_path_buf(),
-            abs_path,
-            branch: None,
-            dirty_files: 0,
-            head_not_remote: false,
-            local_commits: 0,
-            compare_ref: None,
-            error: Some("Directory missing".into()),
-            scanned: true,
-        });
+        return Some(make_error_status("Directory missing".into()));
     }
 
-    let mut error: Option<String> = None;
-
     // 1. Check whether HEAD matches the manifest remote ref (or any remote/tag ref).
-    let mut show_ref_cmd = git_command(&abs_path);
-    show_ref_cmd.args(["show-ref", "--head", "--dereference"]);
-    let (head_not_remote, used_manifest_ref, used_tags_fallback) =
-        match run_fast_cancellable_output(&mut show_ref_cmd, cancel) {
+    //    Reuse the `files`-backend OID match when available, then probe `HEAD` and
+    //    `manifest_remote_ref` via `git rev-parse`, falling back to `git show-ref`
+    //    only when neither resolves the comparison.
+    let files_matched = match (manifest_remote_ref, prechecked_manifest_match) {
+        (Some(_), Some(matched)) => matched,
+        (Some(mref), None) => {
+            let git_dir = resolve_project_git_dir(
+                &repo_top.join(".repo").join("projects"),
+                repo_top,
+                rel_path,
+            );
+            let common_dir = resolve_common_git_dir(&git_dir);
+            check_files_head(&git_dir, &common_dir, Some(mref)).matches_manifest
+        }
+        (None, _) => false,
+    };
+    let fast_result = if files_matched {
+        Some((false, true, false))
+    } else if let Some(mref) = manifest_remote_ref {
+        match probe_head_and_manifest_commits(&abs_path, mref, cancel) {
+            HeadManifestProbe::Resolved(head_not_remote) => Some((head_not_remote, true, false)),
+            HeadManifestProbe::Fallback => None,
+            HeadManifestProbe::Cancelled => return None,
+        }
+    } else {
+        None
+    };
+
+    let (head_not_remote, used_manifest_ref, used_tags_fallback) = if let Some(res) = fast_result {
+        res
+    } else {
+        let mut show_ref_cmd = git_command(&abs_path);
+        show_ref_cmd.args(["show-ref", "--head", "--dereference"]);
+        match run_fast_cancellable_output_capped(
+            &mut show_ref_cmd,
+            Some(MAX_SCAN_STDOUT_BYTES),
+            cancel,
+        ) {
             Ok(Some(out)) => {
                 if out.status.success() {
+                    if out.stdout_truncated {
+                        return Some(make_error_status(format!(
+                            "git show-ref output exceeded {} MiB limit",
+                            MAX_SCAN_STDOUT_BYTES / (1024 * 1024)
+                        )));
+                    }
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let (_, not_remote, used_manifest, used_tags) =
                         parse_show_ref_head_remote_with_ref(&stdout, manifest_remote_ref);
                     (not_remote, used_manifest, used_tags)
                 } else if out.status.code() == Some(1)
                     && out.stdout.is_empty()
+                    && !out.stdout_truncated
                     && out.stderr.is_empty()
                 {
                     // Newly initialized repository with no refs / unborn HEAD.
                     (false, false, false)
                 } else {
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                    error = Some(if err.is_empty() {
+                    let msg = if err.is_empty() {
                         format!("git show-ref exited with {}", out.status)
                     } else {
                         err
-                    });
-                    (false, false, false)
+                    };
+                    return Some(make_error_status(msg));
                 }
             }
             Ok(None) => return None,
-            Err(err) => {
-                error = Some(format!("git show-ref failed: {err}"));
-                (false, false, false)
-            }
-        };
+            Err(err) => return Some(make_error_status(format!("git show-ref failed: {err}"))),
+        }
+    };
 
     // 2. When HEAD already differs from the manifest/remote ref, emit an early
     //    partial update with branch and ahead count before waiting on `git status`
@@ -1079,7 +1412,7 @@ fn inspect_repo_project_with_manifest_ref(
     } else {
         None
     };
-    let (local_commits, partial_branch) = if head_not_remote && error.is_none() {
+    let (local_commits, partial_branch) = if head_not_remote {
         let local_commits =
             count_local_commits(&abs_path, compare_ref.as_deref(), used_tags_fallback, cancel)?;
         let partial_branch = detect_current_branch(repo_top, rel_path, &abs_path, cancel)?;
@@ -1094,6 +1427,7 @@ fn inspect_repo_project_with_manifest_ref(
             head_not_remote: true,
             local_commits,
             compare_ref: compare_ref.clone(),
+            used_tags_fallback,
             error: None,
             scanned: false,
         });
@@ -1110,6 +1444,7 @@ fn inspect_repo_project_with_manifest_ref(
     // - `index.threads=2` bounds Git's internal preload-index pool so dozens of
     //   concurrent scans do not explode into hundreds of threads starving the UI.
     // - `--no-ahead-behind` skips expensive upstream rev-walks on stale tracking branches.
+    let mut error: Option<String> = None;
     let mut status_cmd = git_command(&abs_path);
     status_cmd.args([
         "-c",
@@ -1130,26 +1465,26 @@ fn inspect_repo_project_with_manifest_ref(
         match run_fast_cancellable_output(&mut status_cmd, cancel) {
             Ok(Some(out)) => {
                 if out.status.success() {
-                    let (branch, dirty) =
-                        parse_porcelain_z_status_in(&out.stdout, Some(&abs_path), nested_projects);
+                    let (branch, dirty) = parse_porcelain_z_status_in(
+                        &out.stdout,
+                        Some(&abs_path),
+                        nested_projects,
+                        cancel,
+                    )?;
                     (true, branch, dirty)
                 } else {
-                    if error.is_none() {
-                        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                        error = Some(if err.is_empty() {
-                            format!("git status exited with {}", out.status)
-                        } else {
-                            err
-                        });
-                    }
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    error = Some(if err.is_empty() {
+                        format!("git status exited with {}", out.status)
+                    } else {
+                        err
+                    });
                     (false, None, 0)
                 }
             }
             Ok(None) => return None,
             Err(err) => {
-                if error.is_none() {
-                    error = Some(format!("git status failed: {err}"));
-                }
+                error = Some(format!("git status failed: {err}"));
                 (false, None, 0)
             }
         };
@@ -1167,6 +1502,7 @@ fn inspect_repo_project_with_manifest_ref(
         head_not_remote,
         local_commits,
         compare_ref,
+        used_tags_fallback,
         error,
         scanned: true,
     })
@@ -1316,14 +1652,17 @@ fn is_git_oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn read_small_text_file(path: &Path, max_bytes: u64) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
+fn read_small_text_from_file(file: fs::File, max_bytes: u64) -> Option<String> {
     let mut buf = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
     if buf.len() as u64 > max_bytes {
         return None;
     }
     String::from_utf8(buf).ok()
+}
+
+fn read_small_text_file(path: &Path, max_bytes: u64) -> Option<String> {
+    read_small_text_from_file(fs::File::open(path).ok()?, max_bytes)
 }
 
 /// Streams `packed-refs` using a single file handle and bounded read budget so
@@ -1402,14 +1741,22 @@ fn resolve_files_ref(common_dir: &Path, refname: &str, depth: u8) -> Option<Stri
     {
         return None;
     }
-    if let Some(raw) = read_small_text_file(&common_dir.join(refname), MAX_SMALL_REF_FILE_BYTES) {
-        let val = raw.trim();
-        if let Some(target) = val.strip_prefix("ref:") {
-            return resolve_files_ref(common_dir, target.trim(), depth + 1);
+    // Only fall through to `packed-refs` when the loose ref genuinely does not
+    // exist; permission errors, oversized files, or invalid UTF-8 fail closed.
+    match fs::File::open(common_dir.join(refname)) {
+        Ok(file) => {
+            let raw = read_small_text_from_file(file, MAX_SMALL_REF_FILE_BYTES)?;
+            let val = raw.trim();
+            if let Some(target) = val.strip_prefix("ref:") {
+                return resolve_files_ref(common_dir, target.trim(), depth + 1);
+            }
+            is_git_oid(val).then(|| val.to_owned())
         }
-        return is_git_oid(val).then(|| val.to_owned());
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            lookup_packed_ref(&common_dir.join("packed-refs"), refname)
+        }
+        Err(_) => None,
     }
-    lookup_packed_ref(&common_dir.join("packed-refs"), refname)
 }
 
 /// Resolves the Git metadata directory for `rel`, checking `.repo/projects/<rel>.git`
@@ -1481,54 +1828,102 @@ fn is_deprioritized_project(rel: &Path) -> bool {
     )
 }
 
+/// Result of inspecting a project's `files`-backend `HEAD` against `manifest_remote_ref`.
+struct FilesHeadCheck {
+    /// `true` when `HEAD` is on a local branch or its resolved OID differs from
+    /// `manifest_remote_ref`.
+    likely_changed: bool,
+    /// `true` only when `HEAD` and `manifest_remote_ref` both resolve to the
+    /// exact same OID without spawning `git`.
+    matches_manifest: bool,
+}
+
+fn check_files_head(
+    git_dir: &Path,
+    common_dir: &Path,
+    manifest_remote_ref: Option<&str>,
+) -> FilesHeadCheck {
+    let default = FilesHeadCheck {
+        likely_changed: false,
+        matches_manifest: false,
+    };
+    if common_dir.join("reftable").is_dir() {
+        return default;
+    }
+    let Some(raw_head) = read_small_text_file(&git_dir.join("HEAD"), MAX_SMALL_REF_FILE_BYTES)
+    else {
+        return default;
+    };
+    let head = raw_head.trim();
+    let (on_local_branch, head_oid) = if let Some(target) = head.strip_prefix("ref:") {
+        let target = target.trim();
+        let on_branch = local_branch_name(target).is_some();
+        let oid = on_branch
+            .then(|| resolve_files_ref(common_dir, target, 0))
+            .flatten();
+        (on_branch, oid)
+    } else if is_git_oid(head) {
+        (false, Some(head.to_owned()))
+    } else {
+        (false, None)
+    };
+    let manifest_oid = match (head_oid.as_ref(), manifest_remote_ref) {
+        (Some(_), Some(mref)) => resolve_files_ref(common_dir, mref, 0),
+        _ => None,
+    };
+    let (matches_manifest, differs_from_manifest) =
+        match (head_oid.as_deref(), manifest_oid.as_deref()) {
+            (Some(h), Some(m)) => {
+                let same = m.eq_ignore_ascii_case(h);
+                (same, !same)
+            }
+            _ => (false, false),
+        };
+    FilesHeadCheck {
+        likely_changed: on_local_branch || differs_from_manifest,
+        matches_manifest,
+    }
+}
+
 /// Checks lightweight Git-dir metadata (without spawning subprocesses) to decide
-/// whether `git_dir` is likely to have local commits, a checked-out branch, or
-/// staged/in-progress changes. Only affects scan priority; every project is still
-/// fully inspected.
-fn is_project_likely_changed(
+/// `(likely_changed, head_matches_manifest)`. Only `likely_changed` affects scan
+/// priority; `head_matches_manifest` lets project inspection skip spawning `git`
+/// for ref comparison when `files`-backend metadata already proves an exact match.
+fn classify_project_for_scan(
     git_dir: &Path,
     index_mtime: Option<SystemTime>,
     manifest_remote_ref: Option<&str>,
     sync_mtime: Option<SystemTime>,
-) -> bool {
+) -> (bool, bool) {
     if IN_PROGRESS_GIT_STATES
         .iter()
         .any(|marker| git_dir.join(marker).exists())
     {
-        return true;
+        return (true, false);
     }
     // Detect backend per project using the common Git dir so mixed `files` /
     // `reftable` workspaces and linked worktrees (`commondir`) are handled accurately.
     let common_dir = resolve_common_git_dir(git_dir);
     if common_dir.join("reftable").is_dir() {
         if git_dir.join("COMMIT_EDITMSG").exists() {
-            return true;
+            return (true, false);
         }
         // Check `index` rather than `reftable/tables.list` because background Git
         // maintenance compacts reftables without any local working-tree change.
-        if let (Some(idx_mt), Some(sync_mt)) = (index_mtime, sync_mtime) {
-            if idx_mt > sync_mt {
-                return true;
-            }
-        }
-        return false;
+        let index_newer = index_mtime
+            .zip(sync_mtime)
+            .is_some_and(|(idx_mt, sync_mt)| idx_mt > sync_mt);
+        return (index_newer, false);
     }
-    let Some(raw_head) = read_small_text_file(&git_dir.join("HEAD"), MAX_SMALL_REF_FILE_BYTES)
-    else {
-        return false;
-    };
-    let head = raw_head.trim();
-    if let Some(target) = head.strip_prefix("ref:") {
-        return local_branch_name(target).is_some();
-    }
-    if is_git_oid(head) {
-        if let Some(mref) = manifest_remote_ref {
-            if let Some(manifest_oid) = resolve_files_ref(&common_dir, mref, 0) {
-                return !manifest_oid.eq_ignore_ascii_case(head);
-            }
-        }
-    }
-    false
+    let head = check_files_head(git_dir, &common_dir, manifest_remote_ref);
+    (head.likely_changed, head.matches_manifest)
+}
+
+struct ScanWorkPlan {
+    order: Vec<usize>,
+    /// Indexed by project position in `paths`; `true` when `files`-backend metadata
+    /// already confirmed `HEAD` resolves to `manifest_remote_ref`.
+    head_matches_manifest: Vec<bool>,
 }
 
 /// Orders project indices into three priority tiers — likely-changed (0), normal
@@ -1537,48 +1932,67 @@ fn is_project_likely_changed(
 /// likely-changed repos surface quickly without leaving large repos straggling
 /// at the tail of a tier. UI rows remain keyed by alphabetical index. Returns
 /// `None` if cancelled during the metadata pre-scan.
-fn compute_scan_work_order(
+fn compute_scan_work_plan(
     repo_top: &Path,
     paths: &[PathBuf],
     manifest_remote_ref: Option<&str>,
     cancel: &RepoCancelToken,
-) -> Option<Vec<usize>> {
+) -> Option<ScanWorkPlan> {
     if cancel.is_cancelled() {
         return None;
     }
     let projects_git_root = repo_top.join(".repo").join("projects");
     let sync_mtime = detect_last_sync_mtime(repo_top);
-    let mut ranked: Vec<(u8, u64, usize)> = paths
+    let mut ranked: Vec<(u8, u64, usize, bool)> = paths
         .par_iter()
         .enumerate()
         .map(|(idx, rel)| {
             if cancel.is_cancelled() {
-                return (2, 0, idx);
+                return (2, 0, idx, false);
             }
             let git_dir = resolve_project_git_dir(&projects_git_root, repo_top, rel);
             let index_meta = fs::metadata(git_dir.join("index")).ok();
             let index_size = index_meta.as_ref().map_or(0, fs::Metadata::len);
             let index_mtime = index_meta.and_then(|m| m.modified().ok());
-            let tier = if is_project_likely_changed(
+            let (likely_changed, matches_manifest) = classify_project_for_scan(
                 &git_dir,
                 index_mtime,
                 manifest_remote_ref,
                 sync_mtime,
-            ) {
+            );
+            let tier = if likely_changed {
                 0
             } else if is_deprioritized_project(rel) {
                 2
             } else {
                 1
             };
-            (tier, index_size, idx)
+            (tier, index_size, idx, matches_manifest)
         })
         .collect();
     if cancel.is_cancelled() {
         return None;
     }
+    let mut head_matches_manifest = vec![false; paths.len()];
+    for &(_, _, idx, matched) in &ranked {
+        head_matches_manifest[idx] = matched;
+    }
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
-    Some(ranked.into_iter().map(|(_, _, idx)| idx).collect())
+    let order = ranked.into_iter().map(|(_, _, idx, _)| idx).collect();
+    Some(ScanWorkPlan {
+        order,
+        head_matches_manifest,
+    })
+}
+
+#[cfg(test)]
+fn compute_scan_work_order(
+    repo_top: &Path,
+    paths: &[PathBuf],
+    manifest_remote_ref: Option<&str>,
+    cancel: &RepoCancelToken,
+) -> Option<Vec<usize>> {
+    compute_scan_work_plan(repo_top, paths, manifest_remote_ref, cancel).map(|plan| plan.order)
 }
 
 /// Dynamically pops work items from `work_order` across `worker_threads`
@@ -1898,7 +2312,7 @@ fn run_repo_scan_worker(
             notifier.request_repaint();
         }
     };
-    let scan_one = |idx: usize| {
+    let scan_one = |idx: usize, head_matches_manifest: bool| {
         let parent = &paths[idx];
         let mut nested_children = Vec::new();
         for other in &paths[idx + 1..] {
@@ -1910,11 +2324,12 @@ fn run_repo_scan_worker(
                 break;
             }
         }
-        let Some(status) = inspect_repo_project_with_manifest_ref(
+        let Some(status) = inspect_repo_project_inner(
             &repo_top,
             parent,
             manifest_remote_ref.as_deref(),
             &nested_children,
+            Some(head_matches_manifest),
             &cancel,
             |partial| push_status(idx, partial),
         ) else {
@@ -1924,12 +2339,14 @@ fn run_repo_scan_worker(
     };
 
     let run_scan = || {
-        let Some(work_order) =
-            compute_scan_work_order(&repo_top, &paths, manifest_remote_ref.as_deref(), &cancel)
+        let Some(plan) =
+            compute_scan_work_plan(&repo_top, &paths, manifest_remote_ref.as_deref(), &cancel)
         else {
             return;
         };
-        dispatch_scan_work(&work_order, worker_threads, &cancel, scan_one);
+        dispatch_scan_work(&plan.order, worker_threads, &cancel, |idx| {
+            scan_one(idx, plan.head_matches_manifest[idx]);
+        });
     };
     struct FlushDoneGuard<'a>(&'a Mutex<BatchState>, &'a Condvar);
     impl Drop for FlushDoneGuard<'_> {
@@ -2021,49 +2438,81 @@ fn run_command_bounded_stdout(
     if cancel.is_cancelled() {
         return Err("Preview cancelled.".into());
     }
+    // On Unix, isolate preview commands in their own session/process group so
+    // cancellation or stdout-cap truncation terminates grandchildren inheriting
+    // stdout/stderr.
+    configure_isolated_process_group(cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to spawn process: {err}"))?;
-    if !cancel.register_pid(child.id()) {
+    let Some(mut child) = spawn_with_etxtbsy_retry(cmd, cancel)
+        .map_err(|err| format!("Failed to spawn process: {err}"))?
+    else {
+        return Err("Preview cancelled.".into());
+    };
+    if !cancel.register_pid_with_mode(child.id(), true) {
+        kill_process_group(child.id());
         cancel.terminate_and_clear(&mut child);
         return Err("Preview cancelled.".into());
     }
-    let stderr_collector = child
-        .stderr
-        .take()
-        .and_then(|stderr| spawn_stderr_collector(stderr, SUBPROCESS_STDERR_CAP));
-    let mut buf = Vec::new();
-    let mut truncated = false;
-    if let Some(mut stdout) = child.stdout.take() {
-        let mut chunk = [0u8; 8192];
-        loop {
-            if cancel.is_cancelled() {
-                drop(stdout);
+
+    #[cfg(unix)]
+    let (mut buf, err_buf, truncated, status) = {
+        let drained = match drain_pipes_poll(
+            child.stdout.take(),
+            child.stderr.take(),
+            StdoutLimit::StopOnOverflow(max_bytes),
+            cancel,
+        ) {
+            Ok(Some(drained)) => drained,
+            Ok(None) => {
                 cancel.terminate_and_clear(&mut child);
-                let _ = finish_stderr(
-                    stderr_collector,
-                    SUBPROCESS_STDERR_CAP,
-                    SUBPROCESS_STDERR_DRAIN_WAIT,
-                );
                 return Err("Preview cancelled.".into());
             }
-            match stdout.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let room = max_bytes.saturating_sub(buf.len());
-                    if n <= room {
-                        buf.extend_from_slice(&chunk[..n]);
-                    } else {
-                        buf.extend_from_slice(&chunk[..room]);
-                        truncated = true;
-                        let _ = child.kill();
-                        break;
-                    }
+            Err(err) => {
+                cancel.terminate_and_clear(&mut child);
+                if cancel.is_cancelled() {
+                    return Err("Preview cancelled.".into());
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                return Err(format!("Failed reading command output: {err}"));
+            }
+        };
+        let status = if drained.stdout_truncated {
+            cancel.terminate_and_clear(&mut child);
+            if cancel.is_cancelled() {
+                return Err("Preview cancelled.".into());
+            }
+            None
+        } else {
+            let Some(status) = cancel
+                .wait_and_clear(&mut child)
+                .map_err(|err| format!("Failed waiting for command: {err}"))?
+            else {
+                return Err("Preview cancelled.".into());
+            };
+            Some(status)
+        };
+        (
+            drained.stdout,
+            drained.stderr,
+            drained.stdout_truncated,
+            status,
+        )
+    };
+
+    #[cfg(not(unix))]
+    let (mut buf, err_buf, truncated, status) = {
+        let stderr_collector = child
+            .stderr
+            .take()
+            .and_then(|stderr| spawn_stderr_collector(stderr, SUBPROCESS_STDERR_CAP));
+        let (buf, truncated) = if let Some(mut stdout) = child.stdout.take() {
+            match read_stdout_with_limit(
+                &mut stdout,
+                StdoutLimit::StopOnOverflow(max_bytes),
+                cancel,
+            ) {
+                Ok(pair) => pair,
                 Err(err) => {
                     drop(stdout);
                     cancel.terminate_and_clear(&mut child);
@@ -2072,28 +2521,50 @@ fn run_command_bounded_stdout(
                         SUBPROCESS_STDERR_CAP,
                         SUBPROCESS_STDERR_DRAIN_WAIT,
                     );
+                    if cancel.is_cancelled() {
+                        return Err("Preview cancelled.".into());
+                    }
                     return Err(format!("Failed reading command output: {err}"));
                 }
             }
+        } else {
+            (Vec::new(), false)
+        };
+        if cancel.is_cancelled() {
+            cancel.terminate_and_clear(&mut child);
+            let _ = finish_stderr(
+                stderr_collector,
+                SUBPROCESS_STDERR_CAP,
+                SUBPROCESS_STDERR_DRAIN_WAIT,
+            );
+            return Err("Preview cancelled.".into());
         }
-    }
-    let Some(status) = cancel
-        .wait_and_clear(&mut child)
-        .map_err(|err| format!("Failed waiting for command: {err}"))?
-    else {
-        let _ = finish_stderr(
+        let status = if truncated {
+            cancel.terminate_and_clear(&mut child);
+            None
+        } else {
+            let Some(status) = cancel
+                .wait_and_clear(&mut child)
+                .map_err(|err| format!("Failed waiting for command: {err}"))?
+            else {
+                let _ = finish_stderr(
+                    stderr_collector,
+                    SUBPROCESS_STDERR_CAP,
+                    SUBPROCESS_STDERR_DRAIN_WAIT,
+                );
+                return Err("Preview cancelled.".into());
+            };
+            Some(status)
+        };
+        let err_buf = finish_stderr(
             stderr_collector,
             SUBPROCESS_STDERR_CAP,
             SUBPROCESS_STDERR_DRAIN_WAIT,
         );
-        return Err("Preview cancelled.".into());
+        (buf, err_buf, truncated, status)
     };
-    let err_buf = finish_stderr(
-        stderr_collector,
-        SUBPROCESS_STDERR_CAP,
-        SUBPROCESS_STDERR_DRAIN_WAIT,
-    );
-    if !truncated && !status.success() {
+
+    if let Some(status) = status.filter(|s| !s.success()) {
         let err = String::from_utf8_lossy(&err_buf).trim().to_owned();
         return Err(if err.is_empty() {
             format!("git exited with {status}")
@@ -2168,6 +2639,7 @@ fn build_repo_project_preview(
     head_not_remote: bool,
     local_commits: usize,
     compare_ref: Option<&str>,
+    used_tags_fallback: bool,
     cancel: &RepoCancelToken,
 ) -> Option<String> {
     if cancel.is_cancelled() {
@@ -2229,6 +2701,9 @@ fn build_repo_project_preview(
             local_args.push(mref);
         } else {
             local_args.push("--remotes");
+            if used_tags_fallback {
+                local_args.push("--tags");
+            }
         }
         local_args.push("--");
         if let Ok((text, truncated)) =
@@ -2252,6 +2727,10 @@ fn build_repo_project_preview(
             out.push_str(&format!(
                 "\n\x1b[33mHEAD differs from {mref} (0 commits ahead).\x1b[0m\n"
             ));
+        } else if used_tags_fallback {
+            out.push_str(
+                "\n\x1b[33mHEAD does not match any tag ref (0 commits ahead of tags).\x1b[0m\n",
+            );
         } else {
             out.push_str(
                 "\n\x1b[33mHEAD does not match any remote ref (0 commits ahead of remotes).\x1b[0m\n",
@@ -2302,6 +2781,16 @@ pub struct RepoPreviewHandle {
     cancel: Arc<RepoCancelToken>,
 }
 
+impl RepoPreviewHandle {
+    #[cfg(test)]
+    pub(crate) fn from_rx(rx: Receiver<RepoPreviewResult>) -> Self {
+        Self {
+            rx,
+            cancel: Arc::new(RepoCancelToken::new()),
+        }
+    }
+}
+
 impl Drop for RepoPreviewHandle {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -2317,11 +2806,14 @@ pub fn spawn_repo_project_preview(
     head_not_remote: bool,
     local_commits: usize,
     compare_ref: Option<String>,
+    used_tags_fallback: bool,
 ) -> RepoPreviewHandle {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(RepoCancelToken::new());
+    let worker_tx = tx.clone();
     let worker_cancel = Arc::clone(&cancel);
-    let _ = thread::Builder::new()
+    let worker_notifier = notifier.clone();
+    if let Err(err) = thread::Builder::new()
         .name("contra-repo-preview".into())
         .spawn(move || {
             if let Some(text) = build_repo_project_preview(
@@ -2329,12 +2821,20 @@ pub fn spawn_repo_project_preview(
                 head_not_remote,
                 local_commits,
                 compare_ref.as_deref(),
+                used_tags_fallback,
                 &worker_cancel,
             ) {
-                let _ = tx.send(RepoPreviewResult { generation, text });
-                notifier.request_repaint();
+                let _ = worker_tx.send(RepoPreviewResult { generation, text });
+                worker_notifier.request_repaint();
             }
+        })
+    {
+        let _ = tx.send(RepoPreviewResult {
+            generation,
+            text: format!("Failed to start preview thread: {err}"),
         });
+        notifier.request_repaint();
+    }
     RepoPreviewHandle { rx, cancel }
 }
 
@@ -2694,8 +3194,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         init_repo_with_remote(tmp.path());
         let proj = tmp.path().join("proj");
-        let preview =
-            build_repo_project_preview(&proj, true, 0, None, &RepoCancelToken::new()).unwrap();
+        let preview = build_repo_project_preview(
+            &proj,
+            true,
+            0,
+            None,
+            false,
+            &RepoCancelToken::new(),
+        )
+        .unwrap();
         assert!(preview.contains("HEAD does not match any remote ref"));
         assert!(preview.contains("\x1b[36mRecent commits:\x1b[0m"));
 
@@ -3104,7 +3611,7 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
         fs::create_dir_all(rt_dirty.join("reftable")).unwrap();
         fs::write(rt_dirty.join("HEAD"), "ref: refs/heads/.invalid\n").unwrap();
         fs::write(rt_dirty.join("COMMIT_EDITMSG"), "wip\n").unwrap();
-        write_file_with_mtime(&rt_dirty.join("index"), &vec![0u8; 200], base_time);
+        write_file_with_mtime(&rt_dirty.join("index"), &[0u8; 200], base_time);
 
         let rt_clean = repo_projects.join("system/rt_clean.git");
         fs::create_dir_all(rt_clean.join("reftable")).unwrap();
@@ -3131,7 +3638,7 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
         // Updating `index` after sync MUST promote `rt_staged`.
         write_file_with_mtime(
             &rt_staged.join("index"),
-            &vec![0u8; 100],
+            &[0u8; 100],
             sync_time + Duration::from_secs(10),
         );
 
@@ -3195,7 +3702,7 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
 
         write_file_with_mtime(
             &rt_staged.join("index"),
-            &vec![0u8; 100],
+            &[0u8; 100],
             mount_time + ABFS_REMOUNT_GRACE + Duration::from_secs(1),
         );
         assert_eq!(ordered()[2], "system/rt_staged");
@@ -3271,8 +3778,15 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
         let full_head = run_git(&proj, &["rev-parse", "HEAD"]);
         assert_eq!(full_head.len(), 40);
 
-        let preview =
-            build_repo_project_preview(&proj, true, 1, None, &RepoCancelToken::new()).unwrap();
+        let preview = build_repo_project_preview(
+            &proj,
+            true,
+            1,
+            None,
+            false,
+            &RepoCancelToken::new(),
+        )
+        .unwrap();
         assert!(
             preview.contains(&full_head[..8]),
             "expected 8-char hash prefix in preview:\n{preview}"
@@ -3383,5 +3897,375 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
         assert_eq!(local_branch_name("refs/heads/.invalid"), None);
         assert_eq!(local_branch_name("refs/tags/v1"), None);
         assert_eq!(local_branch_name("refs/heads/feature/x"), Some("feature/x"));
+    }
+
+    #[test]
+    fn tags_fallback_persists_and_excludes_tagged_commits_in_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("tagged_only");
+        fs::create_dir_all(&proj).unwrap();
+        run_git(&proj, &["init", "-q", "-b", "main"]);
+        run_git(&proj, &["config", "user.email", "dev@example.com"]);
+        run_git(&proj, &["config", "user.name", "Dev"]);
+        fs::write(proj.join("f.txt"), "base\n").unwrap();
+        run_git(&proj, &["add", "f.txt"]);
+        run_git(&proj, &["commit", "-q", "-m", "base_commit"]);
+        fs::write(proj.join("f.txt"), "tagged\n").unwrap();
+        run_git(&proj, &["add", "f.txt"]);
+        run_git(&proj, &["commit", "-q", "-m", "tagged_commit"]);
+        run_git(&proj, &["tag", "v1"]);
+
+        let cancel = RepoCancelToken::new();
+        let at_tag = inspect_repo_project(tmp.path(), Path::new("tagged_only"), &cancel).unwrap();
+        assert!(!at_tag.head_not_remote);
+        assert_eq!(at_tag.local_commits, 0);
+        assert_eq!(at_tag.compare_ref, None);
+        assert!(at_tag.used_tags_fallback);
+
+        // One commit ahead of the sole tag persists `used_tags_fallback` and limits
+        // the preview's "Local commits" section to commits strictly ahead of `--tags`.
+        fs::write(proj.join("f.txt"), "ahead\n").unwrap();
+        run_git(&proj, &["add", "f.txt"]);
+        run_git(&proj, &["commit", "-q", "-m", "ahead_only_commit"]);
+        let ahead = inspect_repo_project(tmp.path(), Path::new("tagged_only"), &cancel).unwrap();
+        assert!(ahead.head_not_remote);
+        assert_eq!(ahead.local_commits, 1);
+        assert_eq!(ahead.compare_ref, None);
+        assert!(ahead.used_tags_fallback);
+
+        let preview = build_repo_project_preview(&proj, true, 1, None, true, &cancel).unwrap();
+        let local_section = preview
+            .split("Local commits (1):")
+            .nth(1)
+            .and_then(|rest| rest.split("Recent commits:").next())
+            .expect("expected Local commits section before Recent commits");
+        assert!(local_section.contains("ahead_only_commit"), "{local_section}");
+        assert!(!local_section.contains("tagged_commit"), "{local_section}");
+        assert!(!local_section.contains("base_commit"), "{local_section}");
+
+        // Detaching behind the tag reports 0 commits ahead of tags rather than remotes.
+        run_git(&proj, &["checkout", "-q", "--detach", "v1~1"]);
+        let behind = inspect_repo_project(tmp.path(), Path::new("tagged_only"), &cancel).unwrap();
+        assert!(behind.head_not_remote);
+        assert_eq!(behind.local_commits, 0);
+        assert!(behind.used_tags_fallback);
+        let behind_preview =
+            build_repo_project_preview(&proj, true, 0, None, true, &cancel).unwrap();
+        assert!(
+            behind_preview.contains("0 commits ahead of tags"),
+            "{behind_preview}"
+        );
+        assert!(
+            !behind_preview.contains("ahead of remotes"),
+            "{behind_preview}"
+        );
+    }
+
+    #[test]
+    fn files_fast_path_rev_parse_probe_and_show_ref_errors_behave_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let init_files_ok = Command::new("git")
+            .current_dir(&proj)
+            .args(["init", "--ref-format=files", "-q", "-b", "main"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !init_files_ok {
+            run_git(&proj, &["init", "-q", "-b", "main"]);
+        }
+        run_git(&proj, &["config", "user.email", "dev@example.com"]);
+        run_git(&proj, &["config", "user.name", "Dev"]);
+        fs::write(proj.join("a.txt"), "v1\n").unwrap();
+        run_git(&proj, &["add", "a.txt"]);
+        run_git(&proj, &["commit", "-q", "-m", "initial"]);
+        let git_dir = proj.join(".git");
+        let mref = "refs/remotes/m/main";
+        let cancel = RepoCancelToken::new();
+        let head_oid = run_git(&proj, &["rev-parse", "HEAD"]);
+        run_git(&proj, &["update-ref", mref, &head_oid]);
+
+        // Matching branch HEAD hits the files-backend match while preserving branch name.
+        assert!(check_files_head(&git_dir, &git_dir, Some(mref)).matches_manifest);
+        let plan =
+            compute_scan_work_plan(tmp.path(), &[PathBuf::from("proj")], Some(mref), &cancel)
+                .unwrap();
+        assert_eq!(plan.head_matches_manifest, vec![true]);
+        let on_branch = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            Some(mref),
+            &[],
+            &cancel,
+            |_| panic!("synced branch must not emit partial update"),
+        )
+        .unwrap();
+        assert!(!on_branch.head_not_remote);
+        assert_eq!(on_branch.branch.as_deref(), Some("main"));
+        assert_eq!(on_branch.compare_ref.as_deref(), Some(mref));
+        assert_eq!(on_branch.dirty_files, 0);
+
+        // Detached matching HEAD preserves `branch == None` and still detects dirty files.
+        run_git(&proj, &["checkout", "-q", "--detach", "HEAD"]);
+        fs::write(proj.join("dirty.txt"), "x\n").unwrap();
+        assert!(check_files_head(&git_dir, &git_dir, Some(mref)).matches_manifest);
+        let detached = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            Some(mref),
+            &[],
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(!detached.head_not_remote);
+        assert_eq!(detached.branch, None);
+        assert_eq!(detached.dirty_files, 1);
+        fs::remove_file(proj.join("dirty.txt")).unwrap();
+
+        // Unpeeled loose annotated tag OID differs from commit HEAD so files fast path
+        // falls through to `git rev-parse`, which peels `^{commit}` cleanly.
+        run_git(&proj, &["tag", "-a", "rel-tag", "-m", "release"]);
+        let tag_oid = run_git(&proj, &["rev-parse", "refs/tags/rel-tag"]);
+        assert_ne!(tag_oid, head_oid);
+        run_git(&proj, &["update-ref", "--no-deref", mref, &tag_oid]);
+        assert!(!check_files_head(&git_dir, &git_dir, Some(mref)).matches_manifest);
+        assert!(matches!(
+            probe_head_and_manifest_commits(&proj, mref, &cancel),
+            HeadManifestProbe::Resolved(false)
+        ));
+        let tagged_status = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            Some(mref),
+            &[],
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(!tagged_status.head_not_remote);
+        assert_eq!(tagged_status.compare_ref.as_deref(), Some(mref));
+
+        // Missing manifest ref triggers `Fallback` so `git show-ref` checks other remotes.
+        assert!(matches!(
+            probe_head_and_manifest_commits(&proj, "refs/remotes/m/missing", &cancel),
+            HeadManifestProbe::Fallback
+        ));
+        let fallback_status = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            Some("refs/remotes/m/missing"),
+            &[],
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(!fallback_status.head_not_remote);
+        assert_eq!(fallback_status.compare_ref, None);
+
+        // `parse_rev_parse_head_manifest` validates strict two-OID + `--` framing.
+        let oid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let oid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert_eq!(
+            parse_rev_parse_head_manifest(&format!("{oid_a}\n{oid_a}\n--\n")),
+            Some(false)
+        );
+        assert_eq!(
+            parse_rev_parse_head_manifest(&format!("{oid_a}\n{oid_b}\n--\n")),
+            Some(true)
+        );
+        assert_eq!(parse_rev_parse_head_manifest(&format!("{oid_a}\n{oid_b}\n")), None);
+        assert_eq!(parse_rev_parse_head_manifest("not-an-oid\nnot-an-oid\n--\n"), None);
+
+        // Fatal `git show-ref` error returns an error status without running `git status`.
+        let broken = tmp.path().join("broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join(".git"), "gitdir: nonexistent_git_dir\n").unwrap();
+        let broken_st = inspect_repo_project(tmp.path(), Path::new("broken"), &cancel).unwrap();
+        assert!(broken_st.scanned);
+        assert!(broken_st.error.is_some());
+        assert_eq!(broken_st.branch, None);
+        assert_eq!(broken_st.dirty_files, 0);
+
+        #[cfg(unix)]
+        {
+            // Capped output drains excess bytes so the child exits cleanly without blocking.
+            let mut big = Command::new("/bin/sh");
+            big.args([
+                "-c",
+                "dd if=/dev/zero bs=1024 count=96 2>/dev/null | tr '\\0' 'x'",
+            ]);
+            let capped = run_fast_cancellable_output_capped(&mut big, Some(512), &cancel)
+                .unwrap()
+                .expect("not cancelled");
+            assert!(capped.status.success());
+            assert_eq!(capped.stdout.len(), 512);
+            assert!(capped.stdout_truncated);
+
+            let mut exact = Command::new("/bin/sh");
+            exact.args(["-c", "dd if=/dev/zero bs=512 count=1 2>/dev/null | tr '\\0' 'y'"]);
+            let not_capped = run_fast_cancellable_output_capped(&mut exact, Some(512), &cancel)
+                .unwrap()
+                .expect("not cancelled");
+            assert!(not_capped.status.success());
+            assert_eq!(not_capped.stdout.len(), 512);
+            assert!(!not_capped.stdout_truncated);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_stdout_cancels_and_truncates_with_grandchild_holding_pipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        let cancel = Arc::new(RepoCancelToken::new());
+        let cancel_clone = Arc::clone(&cancel);
+        let pid_file_wait = pid_file.clone();
+        let killer = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(text) = fs::read_to_string(&pid_file_wait) {
+                    if let Ok(pid) = text.trim().parse::<u32>() {
+                        cancel_clone.cancel();
+                        return Some(pid);
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            cancel_clone.cancel();
+            None
+        });
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "sleep 30 & echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait",
+            "sh",
+        ])
+        .arg(&pid_file);
+        let start = Instant::now();
+        let res = run_command_bounded_stdout(&mut cmd, 4096, &cancel);
+        let grandchild_pid = killer.join().unwrap();
+        assert!(res.is_err(), "expected cancellation error, got {res:?}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        if let Some(gpid) = grandchild_pid {
+            extern "C" {
+                fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            let raw = std::ffi::c_int::try_from(gpid).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                // SAFETY: signal 0 only checks process existence.
+                let rc = unsafe { kill(raw, 0) };
+                if rc != 0 {
+                    exited = true;
+                    break;
+                }
+                #[cfg(target_os = "linux")]
+                if let Ok(stat) = fs::read_to_string(format!("/proc/{gpid}/stat")) {
+                    if stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')) {
+                        exited = true;
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(exited, "grandchild pid {gpid} survived cancellation");
+        }
+
+        // Overflow truncation also terminates a grandchild holding stdout open promptly.
+        let overflow_cancel = RepoCancelToken::new();
+        let mut overflow = Command::new("/bin/sh");
+        overflow.args([
+            "-c",
+            "sleep 30 & dd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\\0' 'a'; wait",
+        ]);
+        let start = Instant::now();
+        let (out, truncated) =
+            run_command_bounded_stdout(&mut overflow, 512, &overflow_cancel).unwrap();
+        assert!(truncated);
+        assert_eq!(out.len(), 512);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn nested_project_ancestor_ignores_gitignored_and_detects_stray_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo_with_remote(tmp.path());
+        let proj = tmp.path().join("proj");
+        fs::write(proj.join(".gitignore"), "*.ignored\n").unwrap();
+        run_git(&proj, &["add", ".gitignore"]);
+        run_git(&proj, &["commit", "-q", "-m", "ignore rule"]);
+        run_git(&proj, &["push", "-q", "origin", "main"]);
+
+        let nested = proj.join("outer/mid/sub");
+        fs::create_dir_all(&nested).unwrap();
+        run_git(&nested, &["init", "-q"]);
+        fs::write(nested.join("inside.txt"), "nested\n").unwrap();
+        fs::write(proj.join("outer/noise.ignored"), "ignored\n").unwrap();
+
+        let nested_list = [PathBuf::from("outer/mid/sub")];
+        let cancel = RepoCancelToken::new();
+        let clean = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            None,
+            &nested_list,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(clean.dirty_files, 0);
+        assert!(!clean.is_changed());
+
+        // Stray sibling file under the shared ancestor marks the parent dirty.
+        let stray = proj.join("outer/stray.txt");
+        fs::write(&stray, "untracked\n").unwrap();
+        let dirty = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            None,
+            &nested_list,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(dirty.dirty_files, 1);
+        assert!(dirty.is_changed());
+        fs::remove_file(&stray).unwrap();
+
+        // A sibling directory sharing only a string prefix (`sub_extra`) is still dirty.
+        let prefix_sibling = proj.join("outer/mid/sub_extra");
+        fs::create_dir_all(&prefix_sibling).unwrap();
+        fs::write(prefix_sibling.join("file.txt"), "stray\n").unwrap();
+        let dirty_prefix = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            None,
+            &nested_list,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(dirty_prefix.dirty_files, 1);
+        fs::remove_dir_all(&prefix_sibling).unwrap();
+
+        // An unlisted direct nested Git repository under the same ancestor stays clean.
+        let other_git = proj.join("outer/other_git");
+        fs::create_dir_all(&other_git).unwrap();
+        run_git(&other_git, &["init", "-q"]);
+        fs::write(other_git.join("inside.txt"), "nested\n").unwrap();
+        let still_clean = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            None,
+            &nested_list,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(still_clean.dirty_files, 0);
     }
 }

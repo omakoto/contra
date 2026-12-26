@@ -467,7 +467,13 @@ pub(super) fn show_custom_title_bar(
         };
     }
 
-    lock_focus_if_open(ctx, Some(menu_id));
+    let icon_id = cfg.scope_id.with("icon");
+    // Keep keyboard focus locked on the menu while it is open unless the app
+    // icon itself currently holds focus (so Enter/Space on the icon can toggle
+    // the menu closed without activating a menu item).
+    if !(menu_was_open && ctx.memory(|m| m.has_focus(icon_id))) {
+        lock_focus_if_open(ctx, Some(menu_id));
+    }
 
     let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
     let bar_height = (ctx.style().spacing.interact_size.y + 6.0).max(TITLEBAR_MIN_HEIGHT);
@@ -523,11 +529,7 @@ pub(super) fn show_custom_title_bar(
             );
             controls_rects.left = Some(icon_rect);
 
-            let icon_resp = ui.interact(
-                icon_rect,
-                cfg.scope_id.with("icon"),
-                egui::Sense::click(),
-            );
+            let icon_resp = ui.interact(icon_rect, icon_id, egui::Sense::click());
             let icon_bg = if menu_was_open || icon_resp.is_pointer_button_down_on() {
                 visuals.widgets.active.weak_bg_fill
             } else if icon_resp.hovered() {
@@ -600,12 +602,24 @@ pub(super) fn show_custom_title_bar(
                 let icon_anchor = egui::pos2(icon_rect.left(), full_rect.bottom());
                 let icon_primary_pressed = icon_resp.is_pointer_button_down_on()
                     && ui.input(|i| i.pointer.primary_pressed());
+                let icon_kb_click = icon_resp.clicked()
+                    && !icon_resp.clicked_by(egui::PointerButton::Primary)
+                    && ui.input(|i| i.modifiers.is_none());
+                if icon_kb_click {
+                    const ACTIVATE: &[(egui::Modifiers, egui::Key, ())] = &[
+                        (egui::Modifiers::NONE, egui::Key::Enter, ()),
+                        (egui::Modifiers::NONE, egui::Key::Space, ()),
+                    ];
+                    let _ = ui.input_mut(|i| crate::consume_exact_binding(i, ACTIVATE));
+                }
                 // Open on primary press (rather than release) when closed so a subsequent
                 // press on the icon while the menu is open dismisses cleanly without
                 // reopening on release. Keep `icon_resp` out of `show_context_menu`'s owner
                 // so holding the mouse button across a repaint frame does not satisfy
                 // `hovered && primary_down` and close the menu before mouse-up.
-                let open_at = if !menu_was_open && (cfg.open_system_menu || icon_primary_pressed) {
+                let open_at = if !menu_was_open
+                    && (cfg.open_system_menu || icon_primary_pressed || icon_kb_click)
+                {
                     Some(icon_anchor)
                 } else if !menu_was_open && icon_resp.secondary_clicked() {
                     Some(
@@ -615,6 +629,9 @@ pub(super) fn show_custom_title_bar(
                 } else {
                     None
                 };
+                if menu_was_open && icon_kb_click {
+                    crate::context_menu::close_any(ctx);
+                }
                 let outcome = show_context_menu(ui, &drag_resp, open_at, |menu| {
                     show_system_menu_items(menu, &cfg, &mut action);
                 });
@@ -684,9 +701,16 @@ pub(super) fn show_custom_title_bar(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ResizeBorderOutcome {
+    pub cursor: Option<egui::CursorIcon>,
+    pub started: bool,
+}
+
 /// Handles outer-edge resize cursors, `ViewportCommand::BeginResize`, and a
 /// subtle 1px frame outline when using the in-app borderless window chrome.
-/// Returns `true` when a compositor resize was initiated.
+/// Call before content panels so initiating a resize suppresses the primary
+/// press before downstream widgets can react to it.
 pub(super) fn handle_window_resize_borders(
     ctx: &egui::Context,
     scope_id: egui::Id,
@@ -694,9 +718,9 @@ pub(super) fn handle_window_resize_borders(
     is_fullscreen: bool,
     allow_close: bool,
     controls_rects: TitlebarControlRects,
-) -> bool {
+) -> ResizeBorderOutcome {
     if is_maximized || is_fullscreen {
-        return false;
+        return ResizeBorderOutcome::default();
     }
 
     let screen_rect = ctx.content_rect();
@@ -722,13 +746,13 @@ pub(super) fn handle_window_resize_borders(
     // Do not hijack an in-progress drag (e.g., text selection or scrollbar drag)
     // that started inside the window and crossed near an edge.
     if any_down && !primary_pressed {
-        return false;
+        return ResizeBorderOutcome::default();
     }
     let Some(pos) = hover_pos else {
-        return false;
+        return ResizeBorderOutcome::default();
     };
     if controls_rects.contains(pos) {
-        return false;
+        return ResizeBorderOutcome::default();
     }
     // Do not intercept pointer hovers/clicks over floating modals or popups
     // whose edges touch the viewport border.
@@ -736,15 +760,40 @@ pub(super) fn handle_window_resize_borders(
         .layer_id_at(pos)
         .is_some_and(|id| id.order > egui::Order::Background)
     {
-        return false;
+        return ResizeBorderOutcome::default();
     }
     if let Some(dir) = window_resize_direction(screen_rect, pos) {
-        ctx.set_cursor_icon(resize_cursor_icon(dir));
+        let cursor = resize_cursor_icon(dir);
+        ctx.set_cursor_icon(cursor);
         if primary_pressed && !allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
-            return true;
+            // Clear the primary press and cached pointer state so panels and
+            // content rendered later in this pass (and on a subsequent release)
+            // do not also act on the compositor resize grab.
+            ctx.input_mut(|i| {
+                i.events.retain(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                });
+                i.pointer = egui::PointerState::default();
+            });
+            ctx.stop_dragging();
+            return ResizeBorderOutcome {
+                cursor: Some(cursor),
+                started: true,
+            };
         }
+        return ResizeBorderOutcome {
+            cursor: Some(cursor),
+            started: false,
+        };
     }
-    false
+    ResizeBorderOutcome::default()
 }
 

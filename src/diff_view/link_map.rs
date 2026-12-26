@@ -18,10 +18,10 @@ const BEZIER_SEGMENTS: usize = 14;
 
 #[derive(Default)]
 pub(super) struct CachedDiffMap {
-
     pub(super) generation: u64,
     pub(super) pane_revision: u64,
     pub(super) wrap_width: Option<usize>,
+    pub(super) tab_width: usize,
     pub(super) total_vis_rows: usize,
     pub(super) buckets_len: usize,
     pub(super) runs: Vec<(usize, usize, ChunkVisual)>,

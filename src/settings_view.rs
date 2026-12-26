@@ -491,9 +491,75 @@ fn slot_spec(slot: FontSlot) -> FontSlotSpec {
 
 struct FontListState<'a> {
     fonts: Option<&'a [SystemFont]>,
+    catalog_generation: u64,
     scanning: bool,
     scan_error: Option<&'a str>,
     font_error: Option<&'a str>,
+}
+
+/// Caches lowercased font family names and matching indices for a single slot so
+/// steady-state frames avoid re-lowercasing or refiltering the catalog.
+#[derive(Default)]
+struct FontFilterCache {
+    initialized: bool,
+    catalog_generation: u64,
+    lowercase_families: Vec<String>,
+    scanning: bool,
+    query: String,
+    query_lower: String,
+    visible_indices: Vec<Option<usize>>,
+}
+
+impl FontFilterCache {
+    fn refresh(
+        &mut self,
+        fonts: Option<&[SystemFont]>,
+        catalog_generation: u64,
+        scanning: bool,
+        raw_query: &str,
+        default_label: &str,
+    ) {
+        let fonts_len = fonts.map_or(0, <[SystemFont]>::len);
+        let catalog_changed = !self.initialized
+            || self.catalog_generation != catalog_generation
+            || self.lowercase_families.len() != fonts_len;
+        if catalog_changed {
+            self.catalog_generation = catalog_generation;
+            self.lowercase_families = fonts
+                .map(|list| list.iter().map(|f| f.family.to_lowercase()).collect())
+                .unwrap_or_default();
+        }
+        let trimmed = raw_query.trim();
+        let query_changed = !self.initialized || self.query != trimmed;
+        if query_changed {
+            self.query.clear();
+            self.query.push_str(trimmed);
+            self.query_lower = trimmed.to_lowercase();
+        }
+        if catalog_changed || query_changed || self.scanning != scanning {
+            self.scanning = scanning;
+            self.visible_indices.clear();
+            if self.query_lower.is_empty()
+                || default_label.to_lowercase().contains(&self.query_lower)
+            {
+                self.visible_indices.push(None);
+            }
+            if !scanning {
+                for (idx, lower) in self.lowercase_families.iter().enumerate() {
+                    if self.query_lower.is_empty() || lower.contains(&self.query_lower) {
+                        self.visible_indices.push(Some(idx));
+                    }
+                }
+            }
+            self.initialized = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FontListScrollState {
+    offset_y: f32,
+    viewport_h: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -581,6 +647,8 @@ pub struct SettingsDialog {
     font_errors: [Option<String>; 3],
     font_queries: [String; 3],
     font_cursors: [usize; 3],
+    font_filter_caches: [FontFilterCache; 3],
+    font_list_scroll: [FontListScrollState; 3],
     theme_swatch_cursor: usize,
     filetype_query: String,
     shortcut_query: String,
@@ -609,7 +677,16 @@ impl Default for SettingsDialog {
     fn default() -> Self {
         let config_path_label = settings_path()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "(unavailable: no absolute XDG_CONFIG_HOME or HOME)".into());
+            .unwrap_or_else(|| {
+                #[cfg(windows)]
+                {
+                    "(unavailable: no absolute XDG_CONFIG_HOME, APPDATA, or HOME)".into()
+                }
+                #[cfg(not(windows))]
+                {
+                    "(unavailable: no absolute XDG_CONFIG_HOME or HOME)".into()
+                }
+            });
         let editor_env_hint = std::env::var("VISUAL")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -628,6 +705,8 @@ impl Default for SettingsDialog {
             font_errors: [None, None, None],
             font_queries: [String::new(), String::new(), String::new()],
             font_cursors: [0, 0, 0],
+            font_filter_caches: Default::default(),
+            font_list_scroll: Default::default(),
             theme_swatch_cursor: 0,
             filetype_query: String::new(),
             shortcut_query: String::new(),
@@ -1256,12 +1335,15 @@ impl SettingsDialog {
         let idx = slot.index();
         let list_state = FontListState {
             fonts: font_catalog.fonts_for(slot),
+            catalog_generation: font_catalog.generation(),
             scanning: font_catalog.is_scanning(),
             scan_error: font_catalog.scan_error(),
             font_error: self.font_errors[idx].as_deref(),
         };
         let query = &mut self.font_queries[idx];
         let cursor = &mut self.font_cursors[idx];
+        let filter_cache = &mut self.font_filter_caches[idx];
+        let scroll_state = &mut self.font_list_scroll[idx];
         let font_size = match slot {
             FontSlot::Editor => &mut settings.font_size,
             FontSlot::Tree => &mut settings.tree_font_size,
@@ -1280,6 +1362,8 @@ impl SettingsDialog {
                 family,
                 query,
                 cursor,
+                filter_cache,
+                scroll_state,
                 &list_state,
                 palette,
                 focus_tracker,
@@ -3099,6 +3183,8 @@ fn show_font_picker(
     selected_family: &mut Option<String>,
     query_buf: &mut String,
     cursor: &mut usize,
+    filter_cache: &mut FontFilterCache,
+    scroll_state: &mut FontListScrollState,
     list_state: &FontListState<'_>,
     palette: &Palette,
     focus_tracker: &mut FocusTracker,
@@ -3134,25 +3220,17 @@ fn show_font_picker(
     focus_tracker.track(&filter_resp);
     ui.add_space(4.0);
 
-    let query = query_buf.trim().to_lowercase();
-    let default_lower = spec.default_label.to_lowercase();
-    let mut visible: Vec<Option<&str>> = Vec::new();
-    if query.is_empty() || default_lower.contains(&query) {
-        visible.push(None);
-    }
-    if !list_state.scanning {
-        if let Some(fonts) = list_state.fonts {
-            for font in fonts {
-                if query.is_empty() || font.family.to_lowercase().contains(&query) {
-                    visible.push(Some(font.family.as_str()));
-                }
-            }
-        }
-    }
+    filter_cache.refresh(
+        list_state.fonts,
+        list_state.catalog_generation,
+        list_state.scanning,
+        query_buf,
+        spec.default_label,
+    );
 
     let listbox_id = ui.id().with("settings_font_listbox");
     let jumped_from_filter = filter_resp.has_focus()
-        && !visible.is_empty()
+        && !filter_cache.visible_indices.is_empty()
         && ui.input_mut(|i| {
             crate::consume_exact_binding(i, &[(Modifiers::NONE, Key::ArrowDown, ())]).is_some()
         });
@@ -3165,10 +3243,11 @@ fn show_font_picker(
         ui,
         listbox_id,
         spec.default_label,
-        &query,
-        &visible,
+        list_state.fonts.unwrap_or(&[]),
+        filter_cache,
         selected_family,
         cursor,
+        scroll_state,
         list_state.scanning,
         jumped_from_filter,
         palette,
@@ -3188,26 +3267,39 @@ fn show_font_picker(
     }
 }
 
-/// Renders the scrollable font list as a single keyboard Tab stop supporting
+/// Renders the virtualized scrollable font list as a single keyboard Tab stop supporting
 /// `ArrowUp`/`ArrowDown`/`PageUp`/`PageDown`/`Home`/`End` and `Enter`/`Space`.
 #[allow(clippy::too_many_arguments)]
 fn show_font_listbox(
     ui: &mut Ui,
     listbox_id: Id,
     default_label: &str,
-    query: &str,
-    visible: &[Option<&str>],
+    fonts: &[SystemFont],
+    filter_cache: &FontFilterCache,
     selected_family: &mut Option<String>,
     cursor: &mut usize,
+    scroll_state: &mut FontListScrollState,
     scanning: bool,
     jumped_from_filter: bool,
     palette: &Palette,
     focus_tracker: &mut FocusTracker,
 ) -> bool {
-    let selected_lower = selected_family.as_deref().map(str::to_lowercase);
-    let selected_visible_idx = visible.iter().position(|entry| match entry {
-        None => selected_family.is_none(),
-        Some(fam) => selected_lower.as_deref() == Some(fam.to_lowercase().as_str()),
+    const LIST_MAX_HEIGHT: f32 = 150.0;
+    let visible = &filter_cache.visible_indices;
+    let lowercase_families = &filter_cache.lowercase_families;
+    let selected_lower = selected_family
+        .as_deref()
+        .filter(|s| !s.is_ascii())
+        .map(str::to_lowercase);
+    let selected_visible_idx = visible.iter().position(|&entry| {
+        match (entry, selected_family.as_deref()) {
+            (None, None) => true,
+            (Some(font_idx), Some(sel)) => match selected_lower.as_deref() {
+                None => lowercase_families[font_idx].eq_ignore_ascii_case(sel),
+                Some(sel_lower) => lowercase_families[font_idx] == sel_lower,
+            },
+            _ => false,
+        }
     });
 
     let mut scroll_to_cursor = false;
@@ -3251,7 +3343,7 @@ fn show_font_listbox(
             (NONE, Key::Space, ()),
         ];
         if ui.input_mut(|i| crate::consume_exact_binding(i, ACTIVATE).is_some()) {
-            *selected_family = visible[*cursor].map(str::to_owned);
+            *selected_family = visible[*cursor].map(|font_idx| fonts[font_idx].family.clone());
         }
     }
 
@@ -3263,70 +3355,74 @@ fn show_font_listbox(
     let mut clicked_idx = None;
     let group_resp = group_frame
         .show(ui, |ui| {
-            ScrollArea::vertical()
+            let row_h = ui.spacing().interact_size.y;
+            let row_stride = row_h + ui.spacing().item_spacing.y;
+            let mut scroll_area = ScrollArea::vertical()
                 .id_salt("settings_font_list")
-                .max_height(150.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let row_h = ui.spacing().interact_size.y;
+                .max_height(LIST_MAX_HEIGHT)
+                .auto_shrink([false, false]);
+            if scroll_to_cursor && !visible.is_empty() {
+                let viewport_h = if scroll_state.viewport_h > 0.0 {
+                    scroll_state.viewport_h
+                } else {
+                    LIST_MAX_HEIGHT
+                };
+                if let Some(target_y) = crate::scroll_row_into_view(
+                    *cursor,
+                    scroll_state.offset_y,
+                    viewport_h,
+                    row_stride,
+                ) {
+                    scroll_area = scroll_area.vertical_scroll_offset(target_y);
+                }
+            }
+            let mut render_row = |ui: &mut Ui, idx: usize, row_w: f32| {
+                let entry = visible[idx];
+                let label = entry.map_or(default_label, |i| fonts[i].family.as_str());
+                if paint_font_listbox_row(
+                    ui,
+                    label,
+                    row_w,
+                    row_h,
+                    selected_visible_idx == Some(idx),
+                    listbox_has_focus_before && *cursor == idx,
+                    any_popup_open,
+                    palette,
+                ) {
+                    *selected_family = entry.map(|i| fonts[i].family.clone());
+                    *cursor = idx;
+                    clicked_idx = Some(idx);
+                    ui.memory_mut(|m| m.request_focus(listbox_id));
+                    ui.ctx().request_repaint();
+                }
+            };
+            let scroll_out = if scanning || visible.is_empty() {
+                scroll_area.show(ui, |ui| {
                     let row_w = ui.available_width().max(120.0);
-                    for (idx, entry) in visible.iter().enumerate() {
-                        let label = entry.unwrap_or(default_label);
-                        let is_selected = selected_visible_idx == Some(idx);
-                        let is_cursor = listbox_has_focus_before && *cursor == idx;
-                        let (rect, row_resp) =
-                            ui.allocate_exact_size(vec2(row_w, row_h), egui::Sense::hover());
-                        let visuals = ui.visuals();
-                        if is_selected {
-                            ui.painter()
-                                .rect_filled(rect, 2.0, visuals.selection.bg_fill);
-                        } else if is_cursor || row_resp.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, 2.0, visuals.widgets.hovered.weak_bg_fill);
-                        }
-                        if is_cursor {
-                            ui.painter().rect_stroke(
-                                rect,
-                                2.0,
-                                Stroke::new(1.0_f32, palette.accent_color()),
-                                StrokeKind::Inside,
-                            );
-                        }
-                        let text_color = if is_selected {
-                            visuals.strong_text_color()
-                        } else {
-                            visuals.text_color()
-                        };
-                        ui.painter_at(rect.shrink2(vec2(6.0, 0.0))).text(
-                            egui::pos2(rect.left() + 6.0, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            label,
-                            TextStyle::Body.resolve(ui.style()),
-                            text_color,
-                        );
-                        if scroll_to_cursor && *cursor == idx {
-                            row_resp.scroll_to_me(None);
-                        }
-                        if !any_popup_open
-                            && row_resp.hovered()
-                            && ui.input(|i| i.pointer.primary_clicked())
-                        {
-                            *selected_family = entry.map(str::to_owned);
-                            *cursor = idx;
-                            clicked_idx = Some(idx);
-                            ui.memory_mut(|m| m.request_focus(listbox_id));
-                            ui.ctx().request_repaint();
-                        }
+                    for idx in 0..visible.len() {
+                        render_row(ui, idx, row_w);
                     }
                     if scanning {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(RichText::new("Scanning system fonts...").color(palette.muted));
+                            ui.label(
+                                RichText::new("Scanning system fonts...").color(palette.muted),
+                            );
                         });
-                    } else if visible.is_empty() && !query.is_empty() {
+                    } else if !filter_cache.query_lower.is_empty() {
                         ui.label(RichText::new("No matching fonts.").color(palette.muted));
                     }
-                });
+                })
+            } else {
+                scroll_area.show_rows(ui, row_h, visible.len(), |ui, row_range| {
+                    let row_w = ui.available_width().max(120.0);
+                    for idx in row_range {
+                        render_row(ui, idx, row_w);
+                    }
+                })
+            };
+            scroll_state.offset_y = scroll_out.state.offset.y;
+            scroll_state.viewport_h = scroll_out.inner_rect.height().max(row_h);
         })
         .response;
 
@@ -3341,6 +3437,49 @@ fn show_font_listbox(
     }
     focus_tracker.track(&listbox_resp);
     listbox_resp.has_focus()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_font_listbox_row(
+    ui: &mut Ui,
+    label: &str,
+    row_w: f32,
+    row_h: f32,
+    is_selected: bool,
+    is_cursor: bool,
+    any_popup_open: bool,
+    palette: &Palette,
+) -> bool {
+    let (rect, row_resp) = ui.allocate_exact_size(vec2(row_w, row_h), egui::Sense::hover());
+    let visuals = ui.visuals();
+    if is_selected {
+        ui.painter()
+            .rect_filled(rect, 2.0, visuals.selection.bg_fill);
+    } else if is_cursor || row_resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 2.0, visuals.widgets.hovered.weak_bg_fill);
+    }
+    if is_cursor {
+        ui.painter().rect_stroke(
+            rect,
+            2.0,
+            Stroke::new(1.0_f32, palette.accent_color()),
+            StrokeKind::Inside,
+        );
+    }
+    let text_color = if is_selected {
+        visuals.strong_text_color()
+    } else {
+        visuals.text_color()
+    };
+    ui.painter_at(rect.shrink2(vec2(6.0, 0.0))).text(
+        egui::pos2(rect.left() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        TextStyle::Body.resolve(ui.style()),
+        text_color,
+    );
+    !any_popup_open && row_resp.hovered() && ui.input(|i| i.pointer.primary_clicked())
 }
 
 fn show_theme_picker(
@@ -6170,5 +6309,152 @@ mod tests {
             );
         });
         assert_eq!(disabled_spawns.get(), 0);
+    }
+
+    #[test]
+    fn font_filter_cache_reuses_lowercase_entries_and_invalidates_on_changes() {
+        let make_font = |name: &str| SystemFont {
+            family: name.into(),
+            path: std::path::PathBuf::from(format!("/fake/{name}.ttf")),
+            index: 0,
+        };
+        let fonts = vec![
+            make_font("DejaVu Sans Mono"),
+            make_font("JetBrains Mono"),
+            make_font("Café Serif"),
+        ];
+        let mut cache = FontFilterCache::default();
+
+        // While scanning, only the built-in default row is listed.
+        cache.refresh(None, 0, true, "", "Built-in (Hack)");
+        assert_eq!(cache.visible_indices, vec![None]);
+        assert!(cache.lowercase_families.is_empty());
+
+        // Populating the catalog caches lowercased family names and exposes all rows.
+        cache.refresh(Some(&fonts), 1, false, "", "Built-in (Hack)");
+        assert_eq!(
+            cache.visible_indices,
+            vec![None, Some(0), Some(1), Some(2)]
+        );
+        let lower_ptr = cache.lowercase_families.as_ptr();
+        let vis_ptr = cache.visible_indices.as_ptr();
+
+        // Identical trimmed query and catalog generation reuse existing allocations.
+        cache.refresh(Some(&fonts), 1, false, "   ", "Built-in (Hack)");
+        assert_eq!(cache.lowercase_families.as_ptr(), lower_ptr);
+        assert_eq!(cache.visible_indices.as_ptr(), vis_ptr);
+
+        // Changing query updates visible indices without reallocating lowercase_families.
+        cache.refresh(Some(&fonts), 1, false, "MONO", "Built-in (Hack)");
+        assert_eq!(cache.visible_indices, vec![Some(0), Some(1)]);
+        assert_eq!(cache.lowercase_families.as_ptr(), lower_ptr);
+
+        cache.refresh(Some(&fonts), 1, false, "CAFÉ", "Built-in (Hack)");
+        assert_eq!(cache.visible_indices, vec![Some(2)]);
+
+        // Advancing catalog generation refreshes the cached lowercase family list.
+        let updated = vec![make_font("Fira Code"), make_font("Source Code Pro")];
+        cache.refresh(Some(&updated), 2, false, "fira", "Built-in (Hack)");
+        assert_eq!(cache.lowercase_families, vec!["fira code", "source code pro"]);
+        assert_eq!(cache.visible_indices, vec![Some(0)]);
+    }
+
+    #[test]
+    fn settings_font_listbox_virtualizes_and_scrolls_to_far_cursor() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let palette = Palette::dark();
+        let mock_fonts: Vec<SystemFont> = (0..500)
+            .map(|i| SystemFont {
+                family: format!("MockFont {i:03}"),
+                path: std::path::PathBuf::from(format!("/fake/mock_{i:03}.ttf")),
+                index: 0,
+            })
+            .collect();
+        let font_catalog = FontCatalogState::from_catalog(crate::fonts::FontCatalog {
+            monospace: mock_fonts.clone(),
+            all: mock_fonts,
+        });
+        let mut dialog = SettingsDialog {
+            open: true,
+            active_tab: SettingsTab::Ui,
+            ..SettingsDialog::default()
+        };
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+
+        let slot_idx = FontSlot::Editor.index();
+        ctx.memory_mut(|m| m.request_focus(Id::new(SETTINGS_ACTIVE_TAB_ID)));
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        let mut found_filter = false;
+        for _ in 0..20 {
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &palette,
+                &font_catalog,
+                vec![key_evt(Key::Tab, Modifiers::NONE)],
+            );
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &palette,
+                &font_catalog,
+                vec![egui::Event::Text("Mock".into())],
+            );
+            if !dialog.font_queries[slot_idx].is_empty() {
+                found_filter = true;
+                break;
+            }
+        }
+        assert!(found_filter, "Tab must reach font filter TextEdit");
+        dialog.font_queries[slot_idx].clear();
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+
+        // Jump into the listbox, press End to scroll to the last row, then confirm with Enter.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::ArrowDown, Modifiers::NONE)],
+        );
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::End, Modifiers::NONE)],
+        );
+        assert_eq!(dialog.font_cursors[slot_idx], 500);
+        assert!(
+            dialog.font_list_scroll[slot_idx].offset_y > 0.0,
+            "End must scroll virtualized font listbox down to the last row"
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Enter, Modifiers::NONE)],
+        );
+        assert_eq!(settings.font_family.as_deref(), Some("MockFont 499"));
+
+        // Pressing Home returns both the cursor and scroll offset to the top.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Home, Modifiers::NONE)],
+        );
+        assert_eq!(dialog.font_cursors[slot_idx], 0);
+        assert_eq!(dialog.font_list_scroll[slot_idx].offset_y, 0.0);
     }
 }

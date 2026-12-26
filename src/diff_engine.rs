@@ -19,7 +19,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::filters::{CompiledTextFilters, TextFilterRule};
 use crate::move_detect::{detect_moves, move_effective_whitespace_mode};
-use crate::text_buf::{diff_line_count_of_rope, read_chunk_full, rope_slice_stripped, strip_eol};
+use crate::text_buf::{
+    diff_line_count_of_rope, line_eol_str, read_chunk_full, rope_slice_stripped,
+    rope_slice_stripped_len_bytes, strip_eol,
+};
 use crate::tree_list::FileLineDelta;
 
 const MAX_INLINE_CHUNK_LINES: usize = 64;
@@ -251,6 +254,7 @@ pub struct DiffResult {
     pub pairs: Vec<Vec<DiffChunk>>,
     pub three_way_conflict_count: usize,
     pub elapsed_ms: f32,
+    pub text_filter_warning: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -361,26 +365,28 @@ fn normalize_rope_line(slice: RopeSlice<'_>, mode: WhitespaceMode) -> String {
     }
 }
 
-fn prepare_filtered_rope<'a>(rope: &'a Rope, filters: &CompiledTextFilters) -> Cow<'a, Rope> {
+fn prepare_filtered_rope<'a>(rope: &'a Rope, filters: &CompiledTextFilters) -> (Cow<'a, Rope>, bool) {
     if filters.is_empty() {
-        return Cow::Borrowed(rope);
+        return (Cow::Borrowed(rope), false);
     }
     let text: Cow<'_, str> = rope
         .slice(..)
         .as_str()
         .map(Cow::Borrowed)
         .unwrap_or_else(|| Cow::Owned(rope.to_string()));
-    match filters.apply_if_matched(&text) {
+    let (filtered, had_error) = filters.apply_if_matched_checked(&text);
+    let cow = match filtered {
         Some(filtered) => Cow::Owned(Rope::from_str(&filtered)),
         None => Cow::Borrowed(rope),
-    }
+    };
+    (cow, had_error)
 }
 
 #[cfg(test)]
 pub fn compute_pair_diff(left: &Rope, right: &Rope, options: &DiffOptions) -> Vec<DiffChunk> {
     let filters = CompiledTextFilters::compile(&options.text_filters);
-    let fl = prepare_filtered_rope(left, &filters);
-    let fr = prepare_filtered_rope(right, &filters);
+    let (fl, _) = prepare_filtered_rope(left, &filters);
+    let (fr, _) = prepare_filtered_rope(right, &filters);
     let mut chunks = compute_pair_diff_prepared(
         fl.as_ref(),
         diff_line_count_of_rope(left),
@@ -460,7 +466,7 @@ fn compute_pair_diff_prepared(
 }
 
 fn is_blank_rope_line(rope: &Rope, line: usize) -> bool {
-    line < rope.len_lines() && rope_slice_stripped(rope.line(line)).trim().is_empty()
+    line < rope.len_lines() && rope.line(line).chars().all(char::is_whitespace)
 }
 
 fn chunk_has_non_blank_line(rope: &Rope, range: Range<usize>) -> bool {
@@ -517,9 +523,14 @@ pub fn compute_diff(
     let started = Instant::now();
     let filters = CompiledTextFilters::compile(&options.text_filters);
     let orig_counts: Vec<usize> = ropes.iter().map(diff_line_count_of_rope).collect();
+    let mut text_filter_warning = false;
     let effective: Vec<Cow<'_, Rope>> = ropes
         .iter()
-        .map(|r| prepare_filtered_rope(r, &filters))
+        .map(|r| {
+            let (cow, had_error) = prepare_filtered_rope(r, &filters);
+            text_filter_warning |= had_error;
+            cow
+        })
         .collect();
     let (pairs, three_way_conflict_count) = if effective.len() == 3 {
         let (mut left_mid, mut mid_right) = rayon::join(
@@ -619,6 +630,7 @@ pub fn compute_diff(
         pairs,
         three_way_conflict_count,
         elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+        text_filter_warning,
     }
 }
 
@@ -806,6 +818,7 @@ impl<'a> TokenSource for SliceTokens<'a> {
 /// Computes lazy word/token-level diff highlight ranges for a single `Replace`
 /// chunk. Returns `None` when the chunk exceeds safety bounds so minified or
 /// massive replacements do not stall UI rendering.
+#[cfg(test)]
 pub fn compute_inline_diff(
     left: &Rope,
     left_range: Range<usize>,
@@ -814,30 +827,58 @@ pub fn compute_inline_diff(
     whitespace_mode: WhitespaceMode,
     text_filters: &CompiledTextFilters,
 ) -> Option<InlineDiff> {
+    compute_inline_diff_checked(
+        left,
+        left_range,
+        right,
+        right_range,
+        whitespace_mode,
+        text_filters,
+    )
+    .0
+}
+
+/// Same as inline diff computation, also reporting whether any active text
+/// filter aborted at runtime (for example, exceeding its backtrack limit).
+pub(crate) fn compute_inline_diff_checked(
+    left: &Rope,
+    left_range: Range<usize>,
+    right: &Rope,
+    right_range: Range<usize>,
+    whitespace_mode: WhitespaceMode,
+    text_filters: &CompiledTextFilters,
+) -> (Option<InlineDiff>, bool) {
     if left_range.is_empty()
         || right_range.is_empty()
         || left_range.len() > MAX_INLINE_CHUNK_LINES
         || right_range.len() > MAX_INLINE_CHUNK_LINES
     {
-        return None;
+        return (None, false);
     }
 
-    let left_strs = collect_stripped_lines(left, left_range.clone(), MAX_INLINE_CHUNK_BYTES)?;
+    let Some(left_strs) = collect_stripped_lines(left, left_range.clone(), MAX_INLINE_CHUNK_BYTES)
+    else {
+        return (None, false);
+    };
     let left_bytes: usize = left_strs.iter().map(|(s, _)| s.len()).sum();
-    let right_strs = collect_stripped_lines(
+    let Some(right_strs) = collect_stripped_lines(
         right,
         right_range.clone(),
         MAX_INLINE_CHUNK_BYTES.saturating_sub(left_bytes),
-    )?;
+    ) else {
+        return (None, false);
+    };
 
     let left_total = diff_line_count_of_rope(left);
     let right_total = diff_line_count_of_rope(right);
+    let mut had_error = false;
     let left_tokens = tokenize_lines(
         &left_strs,
         left_range.start == 0,
         left_range.end >= left_total,
         whitespace_mode,
         text_filters,
+        &mut had_error,
     );
     let right_tokens = tokenize_lines(
         &right_strs,
@@ -845,6 +886,7 @@ pub fn compute_inline_diff(
         right_range.end >= right_total,
         whitespace_mode,
         text_filters,
+        &mut had_error,
     );
     let input = InternedInput::new(SliceTokens(&left_tokens), SliceTokens(&right_tokens));
 
@@ -856,26 +898,7 @@ pub fn compute_inline_diff(
         record_token_spans(&left_tokens[before.start as usize..before.end as usize], &mut result.left_lines);
         record_token_spans(&right_tokens[after.start as usize..after.end as usize], &mut result.right_lines);
     });
-    Some(result)
-}
-
-fn line_eol_str(slice: ropey::RopeSlice<'_>) -> &'static str {
-    let n = slice.len_chars();
-    if n == 0 {
-        return "";
-    }
-    let last = slice.char(n - 1);
-    if last == '\n' {
-        if n >= 2 && slice.char(n - 2) == '\r' {
-            "\r\n"
-        } else {
-            "\n"
-        }
-    } else if last == '\r' {
-        "\r"
-    } else {
-        ""
-    }
+    (Some(result), had_error)
 }
 
 fn collect_stripped_lines(
@@ -891,11 +914,12 @@ fn collect_stripped_lines(
             continue;
         }
         let line_slice = rope.line(line_idx);
-        let stripped = rope_slice_stripped(line_slice);
-        used += stripped.len();
-        if used > budget {
+        let stripped_len = rope_slice_stripped_len_bytes(line_slice);
+        if stripped_len > budget.saturating_sub(used) {
             return None;
         }
+        let stripped = rope_slice_stripped(line_slice);
+        used += stripped_len;
         out.push((stripped, line_eol_str(line_slice)));
     }
     Some(out)
@@ -907,10 +931,13 @@ fn tokenize_lines<'a>(
     at_file_end: bool,
     whitespace_mode: WhitespaceMode,
     text_filters: &CompiledTextFilters,
+    had_filter_error: &mut bool,
 ) -> Vec<InlineToken<'a>> {
     let mut tokens = Vec::new();
     let mut line_raw: Vec<(bool, Range<usize>, &'a str)> = Vec::new();
-    let per_line_kept = text_filters.apply_chunk_with_origin(lines, at_file_start, at_file_end);
+    let (per_line_kept, had_error) =
+        text_filters.apply_chunk_with_origin_checked(lines, at_file_start, at_file_end);
+    *had_filter_error |= had_error;
     for (line_offset, kept_ranges) in per_line_kept.into_iter().enumerate() {
         line_raw.clear();
         let line_body = lines[line_offset].0.as_ref();
@@ -1041,6 +1068,7 @@ struct DiffRequest {
 struct WorkerState {
     pending: Option<DiffRequest>,
     shutdown: bool,
+    dead: bool,
 }
 
 pub enum DiffWorkerEvent {
@@ -1079,6 +1107,7 @@ impl DiffWorker {
             Mutex::new(WorkerState {
                 pending: None,
                 shutdown: false,
+                dead: false,
             }),
             Condvar::new(),
         ));
@@ -1099,20 +1128,28 @@ impl DiffWorker {
         options: DiffOptions,
         debounce: Duration,
     ) {
-        if self.rx.is_none() {
-            let (shared, rx) = Self::spawn_thread(self.ctx.clone());
-            self.shared = shared;
-            self.rx = Some(rx);
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        state.pending = Some(DiffRequest {
+        let req = DiffRequest {
             generation,
             ropes,
             revisions,
             options,
             run_at: Instant::now() + debounce,
-        });
+        };
+        if self.rx.is_some() {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.dead {
+                state.pending = Some(req);
+                cvar.notify_one();
+                return;
+            }
+        }
+        let (shared, rx) = Self::spawn_thread(self.ctx.clone());
+        self.shared = shared;
+        self.rx = Some(rx);
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = Some(req);
         cvar.notify_one();
     }
 
@@ -1166,12 +1203,21 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
+struct WorkerDeadGuard<'a>(&'a Mutex<WorkerState>);
+
+impl Drop for WorkerDeadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).dead = true;
+    }
+}
+
 fn worker_loop(
     shared: Arc<(Mutex<WorkerState>, Condvar)>,
     tx: Sender<DiffWorkerEvent>,
     ctx: egui::Context,
 ) {
     let (lock, cvar) = &*shared;
+    let _dead_guard = WorkerDeadGuard(lock);
     loop {
         let req = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1951,6 +1997,7 @@ mod tests {
             Mutex::new(WorkerState {
                 pending: None,
                 shutdown: false,
+                dead: false,
             }),
             Condvar::new(),
         ));
@@ -1962,6 +2009,7 @@ mod tests {
             pairs: vec![Vec::new()],
             three_way_conflict_count: 0,
             elapsed_ms: 0.1,
+            text_filter_warning: false,
         }))
         .unwrap();
         drop(tx);
@@ -2195,5 +2243,66 @@ mod tests {
             diff_file_pair_delta(&left_txt, &right_txt, &|| true),
             None
         );
+    }
+
+    #[test]
+    fn diff_worker_respawns_when_dead_before_poll_and_marks_dead_on_exit() {
+        let dead_shared = Arc::new((
+            Mutex::new(WorkerState {
+                pending: None,
+                shutdown: false,
+                dead: true,
+            }),
+            Condvar::new(),
+        ));
+        let (_tx, rx) = mpsc::channel::<DiffWorkerEvent>();
+        let mut worker = DiffWorker {
+            ctx: egui::Context::default(),
+            shared: dead_shared,
+            rx: Some(rx),
+        };
+        worker.request(
+            7,
+            vec![Rope::from_str("left\n"), Rope::from_str("right\n")],
+            vec![1, 1],
+            DiffOptions::default(),
+            Duration::ZERO,
+        );
+        let mut got = None;
+        for _ in 0..80 {
+            if let Some(ev) = worker.poll_latest() {
+                got = Some(ev);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            got,
+            Some(DiffWorkerEvent::Result(DiffResult { generation: 7, .. }))
+        ));
+
+        let shared = Arc::clone(&worker.shared);
+        drop(worker);
+        for _ in 0..80 {
+            if shared.0.lock().unwrap_or_else(|e| e.into_inner()).dead {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(shared.0.lock().unwrap_or_else(|e| e.into_inner()).dead);
+    }
+
+    #[test]
+    fn is_blank_rope_line_and_collect_stripped_lines_respect_bounds_and_budget() {
+        let rope = Rope::from_str("   \t\r\n\u{3000}\nhello\r\nworld");
+        assert!(is_blank_rope_line(&rope, 0));
+        assert!(is_blank_rope_line(&rope, 1));
+        assert!(!is_blank_rope_line(&rope, 2));
+        assert!(!is_blank_rope_line(&rope, 99));
+
+        assert!(collect_stripped_lines(&rope, 2..3, 5).is_some());
+        assert!(collect_stripped_lines(&rope, 2..3, 4).is_none());
+        assert!(collect_stripped_lines(&rope, 2..4, 10).is_some());
+        assert!(collect_stripped_lines(&rope, 2..4, 9).is_none());
     }
 }

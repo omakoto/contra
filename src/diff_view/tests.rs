@@ -1512,6 +1512,7 @@ fn open_popup_blocks_editor_keyboard_and_escape_shortcut_and_header_scales_with_
                     false,
                     true,
                     true,
+                    false,
                     narrow_area,
                     &palette,
                 );
@@ -2463,6 +2464,7 @@ fn pane_header_lfs_checkbox_renders_only_for_lfs_panes_clicks_and_cancels_cleanl
                     false,
                     false,
                     true,
+                    false,
                     area,
                     &palette,
                 );
@@ -2491,6 +2493,7 @@ fn pane_header_lfs_checkbox_renders_only_for_lfs_panes_clicks_and_cancels_cleanl
                     false,
                     true,
                     true,
+                    false,
                     area,
                     &palette,
                 );
@@ -2520,6 +2523,7 @@ fn pane_header_lfs_checkbox_renders_only_for_lfs_panes_clicks_and_cancels_cleanl
                     false,
                     true,
                     true,
+                    false,
                     area,
                     &palette,
                 );
@@ -2616,6 +2620,7 @@ fn pane_header_lfs_checkbox_renders_only_for_lfs_panes_clicks_and_cancels_cleanl
                     false,
                     true,
                     true,
+                    false,
                     narrow,
                     &palette,
                 );
@@ -3756,4 +3761,601 @@ fn diff_view_ime_preedit_blocks_tab_and_find_bar_shortcuts() {
     // Subsequent Escape (no preedit) closes Find bar normally.
     run_frame(&mut tab, vec![key(Key::Escape, Modifiers::NONE)]);
     assert!(!tab.find_open);
+}
+
+#[test]
+fn cancel_or_disconnect_initial_file_load_guards_against_save_and_reload_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.txt");
+    let right_path = dir.path().join("right.txt");
+    fs::write(&left_path, "important left\n").unwrap();
+    fs::write(&right_path, "important right\n").unwrap();
+
+    let make_specs = || {
+        vec![
+            PaneSpec {
+                label: "left.txt".into(),
+                path: Some(left_path.clone()),
+                save_path: Some(left_path.clone()),
+                source: PaneSource::File(left_path.clone()),
+                reload_source: None,
+            },
+            PaneSpec {
+                label: "right.txt".into(),
+                path: Some(right_path.clone()),
+                save_path: Some(right_path.clone()),
+                source: PaneSource::File(right_path.clone()),
+                reload_source: None,
+            },
+        ]
+    };
+
+    let ctx = egui::Context::default();
+    let prefs_init = FileDiffSettings::default();
+    let (_hold_tx, hold_rx) = mpsc::channel();
+    let mut tab = FileDiffTab::new_with_prefetched(
+        &ctx,
+        4201,
+        "left | right".into(),
+        make_specs(),
+        Some(PrefetchedFileLoad {
+            rx: hold_rx,
+            cancel: Arc::new(LfsCancelToken::new()),
+        }),
+        FileDiffConfig {
+            prefs: &prefs_init,
+            trim_blank_lines: false,
+            text_filters: Vec::new(),
+            filetype_mappings: &[],
+            theme_id: ThemeId::Dark,
+        },
+    );
+    assert!(tab.is_loading());
+    assert_eq!(tab.has_loaded, vec![false, false]);
+    assert!(!tab.panes[0].read_only);
+
+    let mut prefs = FileDiffSettings::default();
+    let mut appearance = TestAppearance::default();
+    let palette = Palette::dark();
+    let ext = ExternalEditorConfig {
+        use_default_system_editor: true,
+        command: String::new(),
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+    let mut run_key = |tab: &mut FileDiffTab, key: Key, modifiers: Modifiers| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(
+                        ui,
+                        &mut prefs,
+                        &mut diff_appearance,
+                        &palette,
+                        0,
+                        EditorViewOptions::default(),
+                        &ext,
+                        true,
+                    );
+                });
+            },
+        );
+    };
+
+    run_key(&mut tab, Key::Escape, Modifiers::NONE);
+    assert!(!tab.is_loading());
+    assert_eq!(tab.status_message.as_deref(), Some("Cancelled file load."));
+    for pane in &tab.panes {
+        assert!(pane.read_only);
+        assert_eq!(
+            pane.notice.as_deref(),
+            Some("File load cancelled; press Reload (Ctrl+R) to load.")
+        );
+    }
+
+    // Ctrl+S must not truncate the existing files on disk.
+    run_key(&mut tab, Key::S, Modifiers::COMMAND);
+    assert_eq!(fs::read_to_string(&left_path).unwrap(), "important left\n");
+    assert_eq!(fs::read_to_string(&right_path).unwrap(), "important right\n");
+
+    // Reloading later restores contents and editability.
+    tab.reload_files(&ctx);
+    wait_for_tab_load(&mut tab);
+    assert_eq!(tab.has_loaded, vec![true, true]);
+    assert!(!tab.panes[0].read_only);
+    assert_eq!(tab.panes[0].notice, None);
+    assert_eq!(tab.panes[0].buf.rope().to_string(), "important left\n");
+
+    // Disconnected initial loader also marks unloaded panes read-only with a notice.
+    let (drop_tx, drop_rx) = mpsc::channel();
+    drop(drop_tx);
+    let mut disc_tab = FileDiffTab::new_with_prefetched(
+        &ctx,
+        4202,
+        "left | right".into(),
+        make_specs(),
+        Some(PrefetchedFileLoad {
+            rx: drop_rx,
+            cancel: Arc::new(LfsCancelToken::new()),
+        }),
+        FileDiffConfig {
+            prefs: &prefs_init,
+            trim_blank_lines: false,
+            text_filters: Vec::new(),
+            filetype_mappings: &[],
+            theme_id: ThemeId::Dark,
+        },
+    );
+    disc_tab.poll_background();
+    assert!(disc_tab.panes[0].read_only);
+    assert!(disc_tab.panes[0]
+        .notice
+        .as_deref()
+        .is_some_and(|n| n.contains("terminated unexpectedly")));
+}
+
+#[test]
+fn undo_and_redo_preserve_history_while_loading_and_restore_after_cancel() {
+    let ctx = egui::Context::default();
+    let mut tab = make_two_way_tab(&ctx, "a\nb\n", "x\ny\n");
+    let seq0 = tab.panes[0].buf.undo_seq();
+    assert!(tab.panes[0].apply_hunk(0..1, "A\n"));
+    tab.record_pane_edit(0, seq0);
+    let seq1 = tab.panes[1].buf.undo_seq();
+    assert!(tab.panes[1].apply_hunk(0..1, "X\n"));
+    tab.record_pane_edit(1, seq1);
+    assert!(tab.undo_last());
+    assert_eq!(tab.undo_history, vec![0]);
+    assert_eq!(tab.redo_history, vec![1]);
+
+    let (_tx, rx) = mpsc::channel();
+    tab.loader_rx = Some(rx);
+    tab.panes[0].loading = true;
+    assert!(!tab.can_undo());
+    assert!(!tab.can_redo());
+    assert!(!tab.undo_last());
+    assert!(!tab.redo_last());
+    assert_eq!(tab.undo_history, vec![0]);
+    assert_eq!(tab.redo_history, vec![1]);
+    assert_eq!(tab.panes[0].buf.rope().to_string(), "A\nb\n");
+    assert_eq!(tab.panes[1].buf.rope().to_string(), "x\ny\n");
+
+    assert!(tab.cancel_active_load());
+    assert!(tab.can_undo());
+    assert!(tab.can_redo());
+    assert!(tab.redo_last());
+    assert_eq!(tab.panes[1].buf.rope().to_string(), "X\ny\n");
+    assert!(tab.undo_last());
+    assert!(tab.undo_last());
+    assert_eq!(tab.panes[0].buf.rope().to_string(), "a\nb\n");
+    assert_eq!(tab.panes[1].buf.rope().to_string(), "x\ny\n");
+}
+
+#[test]
+fn swap_panes_under_asymmetric_wrap_to_window_preserves_logical_lines() {
+    let ctx = egui::Context::default();
+    let common = format!("{}\n", "c".repeat(200)).repeat(300);
+    let pad = format!("{}\n", "p".repeat(200)).repeat(60);
+    let mut tab = make_two_way_tab(&ctx, &common, &format!("{pad}{common}"));
+    tab.lock_scroll = true;
+    let mut prefs = FileDiffSettings::default();
+    let mut appearance = TestAppearance {
+        wrap_lines: true,
+        wrap_to_window: true,
+        ..TestAppearance::default()
+    };
+    appearance.pane_splits.set(2, &[0.3]);
+    let palette = Palette::dark();
+    let ext = ExternalEditorConfig {
+        use_default_system_editor: true,
+        command: String::new(),
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 600.0));
+    let mut run_frame = |tab: &mut FileDiffTab| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(
+                        ui,
+                        &mut prefs,
+                        &mut diff_appearance,
+                        &palette,
+                        0,
+                        EditorViewOptions::default(),
+                        &ext,
+                        true,
+                    );
+                });
+            },
+        );
+    };
+
+    run_frame(&mut tab);
+    run_frame(&mut tab);
+    assert_ne!(tab.last_wrap_width[0], tab.last_wrap_width[1]);
+
+    let row_h = tab.last_row_height;
+    let bias = tab.last_viewport_h * 0.35;
+    let y0 = tab.panes[0].fractional_line_to_visual_row(100.0) * row_h - bias;
+    let y1 = tab.panes[1].fractional_line_to_visual_row(160.0) * row_h - bias;
+    tab.panes[0].set_scroll_y(y0);
+    tab.panes[1].set_scroll_y(y1);
+    tab.snapshot_scrolls();
+    run_frame(&mut tab);
+
+    let before_left = tab.panes[0].visual_row_to_fractional_line((tab.panes[0].scroll_y + bias) / row_h);
+    let before_right = tab.panes[1].visual_row_to_fractional_line((tab.panes[1].scroll_y + bias) / row_h);
+    assert!((before_right - before_left).abs() > 40.0);
+
+    tab.swap_left_and_right_panes();
+    // Keep `applied_generation < min_generation` across the render frame so re-anchoring
+    // deterministically exercises the independent per-pane path before diffing completes.
+    tab.min_generation = tab.next_generation + 10;
+    run_frame(&mut tab);
+
+    let after_left = tab.panes[0].visual_row_to_fractional_line((tab.panes[0].scroll_y + bias) / row_h);
+    let after_right = tab.panes[1].visual_row_to_fractional_line((tab.panes[1].scroll_y + bias) / row_h);
+    assert!(
+        (after_left - before_right).abs() < 1.5,
+        "swapped left pane jumped: before={before_right}, after={after_left}"
+    );
+    assert!(
+        (after_right - before_left).abs() < 1.5,
+        "swapped right pane jumped: before={before_left}, after={after_right}"
+    );
+}
+
+#[test]
+fn loading_chrome_defers_pending_jump_first_until_first_show_with_real_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("a.txt");
+    let right_path = dir.path().join("b.txt");
+    let head = format!("{}\n", "a".repeat(180)).repeat(100);
+    let tail = format!("{}\n", "b".repeat(180)).repeat(60);
+    fs::write(&left_path, format!("{head}LEFT\n{tail}")).unwrap();
+    fs::write(&right_path, format!("{head}RIGHT\n{tail}")).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut tab = FileDiffTab::new(
+        &ctx,
+        4203,
+        "a | b".into(),
+        vec![
+            PaneSpec {
+                label: "a.txt".into(),
+                path: Some(left_path.clone()),
+                save_path: Some(left_path),
+                source: PaneSource::File(dir.path().join("a.txt")),
+                reload_source: None,
+            },
+            PaneSpec {
+                label: "b.txt".into(),
+                path: Some(right_path.clone()),
+                save_path: Some(right_path),
+                source: PaneSource::File(dir.path().join("b.txt")),
+                reload_source: None,
+            },
+        ],
+        &FileDiffSettings::default(),
+        false,
+        Vec::new(),
+        &[],
+        ThemeId::Dark,
+    );
+    let palette = Palette::dark();
+    let splits = crate::settings::DiffPaneSplits::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+    for _ in 0..300 {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tab.show_loading_chrome(ui, &splits, &palette);
+                });
+            },
+        );
+        if !tab.is_loading() && !tab.diff_pending {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!tab.is_loading() && !tab.diff_pending);
+    assert!(tab.pending_jump_first);
+    assert!(!tab.layout_initialized);
+    assert_eq!(tab.view.active_nav, None);
+    assert_eq!(tab.panes[0].scroll_y, 0.0);
+    assert_eq!(tab.panes[0].cursor.line, 0);
+
+    let mut prefs = FileDiffSettings::default();
+    let mut appearance = TestAppearance {
+        font_size: 22.0,
+        wrap_lines: true,
+        wrap_to_window: false,
+        wrap_width: 40,
+        ..TestAppearance::default()
+    };
+    let ext = ExternalEditorConfig {
+        use_default_system_editor: true,
+        command: String::new(),
+    };
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut diff_appearance = appearance.borrow();
+                tab.show(
+                    ui,
+                    &mut prefs,
+                    &mut diff_appearance,
+                    &palette,
+                    0,
+                    EditorViewOptions::default(),
+                    &ext,
+                    true,
+                );
+            });
+        },
+    );
+    assert!(!tab.pending_jump_first);
+    assert!(tab.layout_initialized);
+    assert_eq!(tab.view.active_nav, Some(0));
+    assert_eq!(tab.panes[0].cursor.line, 100);
+    assert!(tab.panes[0].line_to_visual_start(100) > 100);
+    let placeholder_scroll = (100.0 * 17.0 - 400.0 * 0.35_f32).max(0.0);
+    assert!(
+        tab.panes[0].scroll_y > placeholder_scroll * 2.0,
+        "expected jump using wrapped real metrics, got scroll_y={}",
+        tab.panes[0].scroll_y
+    );
+}
+
+#[test]
+fn pane_header_defers_syntax_resolution_when_disabled_or_deferred() {
+    let ctx = egui::Context::default();
+    let mut tab = FileDiffTab::new(
+        &ctx,
+        4204,
+        "a.rs | b.rs".into(),
+        vec![
+            PaneSpec {
+                label: "a.rs".into(),
+                path: Some(PathBuf::from("a.rs")),
+                save_path: None,
+                source: PaneSource::Empty {
+                    notice: None,
+                    read_only: false,
+                },
+                reload_source: None,
+            },
+            PaneSpec {
+                label: "b.rs".into(),
+                path: Some(PathBuf::from("b.rs")),
+                save_path: None,
+                source: PaneSource::Empty {
+                    notice: None,
+                    read_only: false,
+                },
+                reload_source: None,
+            },
+        ],
+        &FileDiffSettings::default(),
+        false,
+        Vec::new(),
+        &[],
+        ThemeId::Dark,
+    );
+    let mut prefs = FileDiffSettings::default();
+    let mut appearance = TestAppearance {
+        syntax_highlight: false,
+        ..TestAppearance::default()
+    };
+    let palette = Palette::dark();
+    let ext = ExternalEditorConfig {
+        use_default_system_editor: true,
+        command: String::new(),
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+    let mut run = |tab: &mut FileDiffTab, app_syn: bool, opts_syn: bool| {
+        appearance.syntax_highlight = app_syn;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(
+                        ui,
+                        &mut prefs,
+                        &mut diff_appearance,
+                        &palette,
+                        0,
+                        EditorViewOptions {
+                            syntax_highlight: opts_syn,
+                            ..EditorViewOptions::default()
+                        },
+                        &ext,
+                        true,
+                    );
+                });
+            },
+        );
+    };
+
+    assert!(!tab.panes[0].syntax.has_resolved_target());
+    run(&mut tab, false, false);
+    assert!(!tab.panes[0].syntax.has_resolved_target());
+    run(&mut tab, true, false);
+    assert!(!tab.panes[0].syntax.has_resolved_target());
+    run(&mut tab, true, true);
+    assert!(tab.panes[0].syntax.has_resolved_target());
+}
+
+#[test]
+fn text_filter_backtrack_limit_surfaces_warning_once_per_filter_config() {
+    let ctx = egui::Context::default();
+    let left = format!("ok\n{}\n", "ab".repeat(28));
+    let mut tab = make_two_way_tab(&ctx, &left, "ok\nother\n");
+    let runaway = TextFilterRule {
+        active: true,
+        name: "Runaway".into(),
+        pattern: r"^(?:ok|(?i)(?:a|b|ab)*(?>c))".into(),
+    };
+    let direct = crate::diff_engine::compute_diff(
+        1,
+        &[tab.panes[0].buf.rope().clone(), tab.panes[1].buf.rope().clone()],
+        vec![1, 1],
+        DiffOptions {
+            text_filters: vec![runaway.clone()],
+            ..DiffOptions::default()
+        },
+    );
+    assert!(direct.text_filter_warning);
+
+    let wait_diff = |tab: &mut FileDiffTab| {
+        for _ in 0..400 {
+            tab.poll_background();
+            if !tab.diff_pending {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for diff");
+    };
+
+    tab.set_text_filter_options(false, vec![runaway.clone()]);
+    tab.schedule_diff(Duration::ZERO);
+    wait_diff(&mut tab);
+    assert_eq!(tab.status_message.as_deref(), Some(TEXT_FILTER_WARNING_MSG));
+
+    tab.status_message = None;
+    tab.schedule_diff(Duration::ZERO);
+    wait_diff(&mut tab);
+    assert_eq!(tab.status_message, None);
+
+    tab.set_text_filter_options(false, Vec::new());
+    tab.set_text_filter_options(false, vec![runaway]);
+    tab.schedule_diff(Duration::ZERO);
+    wait_diff(&mut tab);
+    assert_eq!(tab.status_message.as_deref(), Some(TEXT_FILTER_WARNING_MSG));
+}
+
+#[test]
+fn find_and_replace_enter_require_shortcuts_enabled_and_diffmap_tracks_tab_width() {
+    let ctx = egui::Context::default();
+    let mut tab = make_two_way_tab(&ctx, "foo\nfoo\n", "foo\nfoo\n");
+    let mut prefs = FileDiffSettings::default();
+    let mut appearance = TestAppearance::default();
+    let palette = Palette::dark();
+    let ext = ExternalEditorConfig {
+        use_default_system_editor: true,
+        command: String::new(),
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+    let mut run = |tab: &mut FileDiffTab,
+                   appearance: &mut TestAppearance,
+                   opts: EditorViewOptions,
+                   events: Vec<egui::Event>,
+                   shortcuts_enabled: bool| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show(
+                        ui,
+                        &mut prefs,
+                        &mut diff_appearance,
+                        &palette,
+                        0,
+                        opts,
+                        &ext,
+                        shortcuts_enabled,
+                    );
+                });
+            },
+        );
+    };
+    let enter = || egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+
+    tab.find_open = true;
+    tab.find_query = "foo".into();
+    tab.find_focus_pending = true;
+    run(&mut tab, &mut appearance, EditorViewOptions::default(), vec![], true);
+    tab.panes[0].search_match = None;
+    run(&mut tab, &mut appearance, EditorViewOptions::default(), vec![enter()], false);
+    assert_eq!(tab.panes[0].search_match, None);
+
+    tab.find_replace_mode = true;
+    tab.replace_query = "bar".into();
+    tab.replace_focus_pending = true;
+    tab.panes[0].anchor = Some(crate::text_buf::Pos { line: 0, col: 0 });
+    tab.panes[0].cursor = crate::text_buf::Pos { line: 0, col: 3 };
+    run(&mut tab, &mut appearance, EditorViewOptions::default(), vec![], true);
+    run(&mut tab, &mut appearance, EditorViewOptions::default(), vec![enter()], false);
+    assert_eq!(tab.panes[0].buf.rope().to_string(), "foo\nfoo\n");
+
+    // Diffmap cache invalidates when `tab_width` changes even if `total_visual_rows` is unchanged.
+    let line_a = "\txxxx\n";
+    let line_b = "1234\tx\n";
+    let left = format!("{}DIFF_L\n{}", line_a.repeat(20), line_b.repeat(20));
+    let right = format!("{}DIFF_R\n{}", line_a.repeat(20), line_b.repeat(20));
+    let mut map_tab = make_two_way_tab(&ctx, &left, &right);
+    let mut map_appearance = TestAppearance {
+        wrap_lines: true,
+        wrap_to_window: false,
+        wrap_width: 8,
+        ..TestAppearance::default()
+    };
+    let opts4 = EditorViewOptions {
+        tab_width: 4,
+        ..EditorViewOptions::default()
+    };
+    let opts6 = EditorViewOptions {
+        tab_width: 6,
+        ..EditorViewOptions::default()
+    };
+    run(&mut map_tab, &mut map_appearance, opts4, vec![], true);
+    let rows_4 = map_tab.panes[0].total_visual_rows();
+    let runs_4 = map_tab.diffmap_cache[0].runs.clone();
+    assert!(!runs_4.is_empty());
+    assert_eq!(map_tab.diffmap_cache[0].tab_width, 4);
+
+    run(&mut map_tab, &mut map_appearance, opts6, vec![], true);
+    assert_eq!(map_tab.panes[0].total_visual_rows(), rows_4);
+    assert_eq!(map_tab.diffmap_cache[0].tab_width, 6);
+    assert_ne!(map_tab.diffmap_cache[0].runs, runs_4);
 }

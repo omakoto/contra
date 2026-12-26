@@ -2,8 +2,49 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 use super::{chunk_paths_for_argv, git_literal_command, GitEntry, GitSide, GitStatusKind};
+
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(windows)]
+type FileId = PathBuf;
+#[cfg(not(any(unix, windows)))]
+#[derive(PartialEq, Eq, Hash)]
+enum FileId {}
+
+/// Returns a platform-specific on-disk identity without following Unix leaf symlinks,
+/// or `None` when the path cannot be inspected.
+fn file_identity(path: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        fs::canonicalize(path).ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(test)]
+pub(super) fn same_file_on_disk(a: &Path, b: &Path) -> bool {
+    file_identity(a).is_some_and(|id| file_identity(b).as_ref() == Some(&id))
+}
+
+fn collect_restored_file_ids(repo_root: &Path, restore_paths: &[&Path]) -> HashSet<FileId> {
+    restore_paths
+        .iter()
+        .filter_map(|src| file_identity(&repo_root.join(src)))
+        .collect()
+}
 
 /// Removes a single regular file or symlink from the working tree, refusing to
 /// recursively delete directories (such as submodules or nested git repos).
@@ -54,10 +95,12 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
                 candidate_renamed_dests.push(&entry.rel_path);
             }
         }
-        // Never remove a rename destination that is also being restored in the same batch.
+        // Never remove a rename destination that is also being restored in the same batch,
+        // and deduplicate repeated destinations so each path is processed once.
+        let mut seen_dests: HashSet<&Path> = HashSet::new();
         let renamed_dests: Vec<&Path> = candidate_renamed_dests
             .into_iter()
-            .filter(|dest| !restore_set.contains(dest))
+            .filter(|dest| !restore_set.contains(dest) && seen_dests.insert(dest))
             .collect();
 
         // Force literal pathspecs so filenames containing glob characters (`*`, `?`,
@@ -102,9 +145,13 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
         }
 
         // Remove destination files created by renames from both index (when reverting
-        // to a tree) and working tree.
+        // to a tree) and working tree. Only unlink destinations whose index removal
+        // succeeded, and skip paths that refer to the same on-disk file as a restored
+        // source (such as case-only renames on case-insensitive filesystems).
+        let mut failed_dests: HashSet<&Path> = HashSet::new();
         if !renamed_dests.is_empty() {
-            if matches!(left, GitSide::Tree { .. }) {
+            let dests_to_unlink = if matches!(left, GitSide::Tree { .. }) {
+                let mut unstaged = Vec::with_capacity(renamed_dests.len());
                 for chunk in chunk_paths_for_argv(&renamed_dests) {
                     let mut rm_cmd = git_literal_command(repo_root);
                     rm_cmd.args(["rm", "--cached", "--ignore-unmatch", "-q", "--"]);
@@ -112,25 +159,46 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
                         rm_cmd.arg(p);
                     }
                     match rm_cmd.output() {
-                        Ok(rm_out) if rm_out.status.success() => {}
+                        Ok(rm_out) if rm_out.status.success() => {
+                            unstaged.extend_from_slice(chunk);
+                        }
                         Ok(rm_out) => {
                             let stderr = String::from_utf8_lossy(&rm_out.stderr);
                             errors.push(format!("git rm --cached failed: {}", stderr.trim()));
+                            failed_dests.extend(chunk.iter().copied());
                         }
                         Err(err) => {
                             errors.push(format!("Failed to unstage renamed path: {err}"));
+                            failed_dests.extend(chunk.iter().copied());
                         }
                     }
                 }
-            }
-            for dest in renamed_dests {
-                let abs_dest = repo_root.join(dest);
-                if let Err(err) = remove_worktree_file_only(&abs_dest) {
-                    errors.push(err);
+                unstaged
+            } else {
+                renamed_dests
+            };
+            if !dests_to_unlink.is_empty() {
+                let restored_ids = collect_restored_file_ids(repo_root, &restore_paths);
+                for dest in dests_to_unlink {
+                    let abs_dest = repo_root.join(dest);
+                    if file_identity(&abs_dest).is_some_and(|id| restored_ids.contains(&id)) {
+                        continue;
+                    }
+                    if let Err(err) = remove_worktree_file_only(&abs_dest) {
+                        errors.push(err);
+                        failed_dests.insert(dest);
+                    }
                 }
             }
         }
-        total += group.len();
+        for entry in &group {
+            let dest_failed = matches!(entry.kind, GitStatusKind::Renamed)
+                && entry.rel_path != entry.left_path()
+                && failed_dests.contains(entry.rel_path.as_path());
+            if !dest_failed {
+                total += 1;
+            }
+        }
     }
     if !errors.is_empty() {
         return Err(if total > 0 {

@@ -10,8 +10,10 @@ use eframe::egui::{
     ViewportCommand,
 };
 
-use crate::syntax::{CompiledFiletypeMappings, SyntaxCache, SyntaxRow, SyntaxSelection};
-use crate::text_buf::{char_to_byte_idx, DiskStamp, EditGroup, Pos, TextBuffer};
+use crate::syntax::{
+    CompiledFiletypeMappings, SyntaxCache, SyntaxRow, SyntaxSelection, MAX_FIRST_LINE_DETECT_BYTES,
+};
+use crate::text_buf::{DiskStamp, EditGroup, Pos, TextBuffer};
 use crate::theme::{Palette, ThemeId};
 
 mod line_layout;
@@ -317,7 +319,7 @@ impl EditorPane {
         syntax_hint: Option<&PathBuf>,
         mappings: &CompiledFiletypeMappings,
     ) {
-        let first_line = (buf.editor_line_count() > 0).then(|| buf.line_text(0).into_owned());
+        let first_line = buf.first_line_prefix(MAX_FIRST_LINE_DETECT_BYTES);
         self.estimated_max_cols = buf.estimate_max_line_cols(INITIAL_WIDTH_SAMPLE_LINES).max(40);
         self.max_line_px = 0.0;
         self.buf = buf;
@@ -336,7 +338,7 @@ impl EditorPane {
     }
 
     pub fn refresh_syntax_target(&mut self, mappings: &CompiledFiletypeMappings) {
-        let first_line = (self.buf.editor_line_count() > 0).then(|| self.buf.line_text(0).into_owned());
+        let first_line = self.buf.first_line_prefix(MAX_FIRST_LINE_DETECT_BYTES);
         let prev_epoch = self.syntax.epoch();
         let hint = self.syntax_hint.as_deref().or(self.path.as_deref());
         self.syntax.set_target(hint, first_line.as_deref(), mappings);
@@ -465,6 +467,9 @@ impl EditorPane {
             .save_to_path(&target)
             .map_err(|err| format!("Failed to save {}: {err}", target.display()))?;
         self.disk_stamp = DiskStamp::from_path(&target);
+        if self.path.is_none() || self.save_path.as_ref() == self.path.as_ref() {
+            self.notice = None;
+        }
         Ok(())
     }
 
@@ -486,11 +491,12 @@ impl EditorPane {
             .save_to_path(&target)
             .map_err(|err| format!("Failed to save {}: {err}", target.display()))?;
         self.disk_stamp = DiskStamp::from_path(&target);
+        self.notice = None;
         self.label = crate::path_display_name(&target);
         self.path = Some(target.clone());
         self.save_path = Some(target.clone());
         self.syntax_hint = Some(target.clone());
-        let first_line = (self.buf.editor_line_count() > 0).then(|| self.buf.line_text(0).into_owned());
+        let first_line = self.buf.first_line_prefix(MAX_FIRST_LINE_DETECT_BYTES);
         self.syntax
             .set_target(Some(target.as_path()), first_line.as_deref(), mappings);
         self.syntax.invalidate_from(0);
@@ -1233,7 +1239,18 @@ impl EditorPane {
                 seg_range
             };
             let syntax_spans = syntax_rows.get(offset).map(Vec::as_slice).unwrap_or(&[]);
-            let (jobs, tab_map, vis_len) = build_line_layout_jobs_for_row(
+            // Entries remaining in `galley_cache` already match the current `cache_epoch`,
+            // so reuse any cached `TabMap` when building missing segments or refreshed styles.
+            let (reusable_tab_map, mut segments) = match self.galley_cache.remove(&row) {
+                Some(entry) if existing_valid => (entry.tab_map, entry.segments),
+                Some(entry) => (entry.tab_map, HashMap::new()),
+                None => (None, HashMap::new()),
+            };
+            let cached_has_tab = reusable_tab_map
+                .is_some()
+                .then_some(true)
+                .or_else(|| self.wrap_layout.line_has_tab(row, self.buf.revision()));
+            let (jobs, new_tab_map, vis_len) = build_line_layout_jobs_for_row(
                 &self.buf,
                 row,
                 syntax_spans,
@@ -1244,16 +1261,14 @@ impl EditorPane {
                 wrap_width,
                 tab_width,
                 view_opts.show_whitespace,
+                cached_has_tab,
+                reusable_tab_map.as_ref(),
                 build_range,
             );
-            let mut segments = if existing_valid {
-                self.galley_cache
-                    .remove(&row)
-                    .map(|e| e.segments)
-                    .unwrap_or_default()
-            } else {
-                HashMap::with_capacity(jobs.len())
-            };
+            let tab_map = reusable_tab_map.or(new_tab_map);
+            if segments.is_empty() {
+                segments.reserve(jobs.len());
+            }
             for (seg_idx, job) in jobs {
                 if segments.contains_key(&seg_idx) {
                     continue;
@@ -1341,7 +1356,7 @@ impl EditorPane {
                 let is_last_seg = wrap_width.is_none_or(|w| seg_idx + 1 >= entry.vis_len.max(1).div_ceil(w));
 
                 let cursor_col_in_seg = (focused && self.cursor.line == row).then(|| {
-                    let cursor_vis = entry.raw_to_vis(self.cursor.col);
+                    let cursor_vis = entry.raw_to_vis(self.cursor.col).min(entry.vis_len);
                     vis_col_to_segment(cursor_vis, entry.vis_len, wrap_width)
                 })
                 .and_then(|(cur_seg, col_in_seg)| (cur_seg == seg_idx).then_some(col_in_seg));
@@ -1652,12 +1667,15 @@ impl EditorPane {
                 let col_in_seg = galley
                     .cursor_from_pos(vec2(local_x, row_height * 0.5))
                     .index;
-                let vis = seg_start_vis + col_in_seg;
+                // Clamp to `entry.vis_len` so clicks on a synthetic unwrapped truncation
+                // suffix cannot jump the caret into hidden columns on tab-free lines.
+                let vis = (seg_start_vis + col_in_seg).min(entry.vis_len);
                 entry.tab_map.as_ref().map_or(vis, |m| m.vis_to_raw(vis))
             } else {
                 let char_w = ui.fonts_mut(|f| f.glyph_width(font_id, 'M')).max(4.0);
                 let est = (local_x / char_w).round() as usize;
-                let vis = seg_start_vis + wrap_width.map_or(est, |w| est.min(w));
+                let vis = (seg_start_vis + wrap_width.map_or(est, |w| est.min(w)))
+                    .min(entry.vis_len);
                 entry.tab_map.as_ref().map_or(vis, |m| m.vis_to_raw(vis))
             }
         } else {
@@ -1694,8 +1712,7 @@ impl EditorPane {
         }
         self.ime_preedit = None;
         let normalized = self.buf.normalize_text_eols(text);
-        self.insert_text(&normalized, EditGroup::Discrete);
-        true
+        self.insert_text(&normalized, EditGroup::Discrete)
     }
 
     fn caret_context_menu_anchor(
@@ -1711,7 +1728,7 @@ impl EditorPane {
         let line = self.cursor.line.min(line_count.saturating_sub(1));
         let wrap_width = view_opts.active_wrap_width();
         let (seg_idx, x_local) = if let Some(entry) = self.galley_cache.get(&line) {
-            let cursor_vis = entry.raw_to_vis(self.cursor.col);
+            let cursor_vis = entry.raw_to_vis(self.cursor.col).min(entry.vis_len);
             let (seg, col_in_seg) = vis_col_to_segment(cursor_vis, entry.vis_len, wrap_width);
             let x = entry
                 .segments
@@ -1910,8 +1927,7 @@ impl EditorPane {
                         } else {
                             EditGroup::Discrete
                         };
-                        self.insert_text(&clean, group);
-                        out.edited = true;
+                        out.edited |= self.insert_text(&clean, group);
                     }
                 }
                 Event::Ime(egui::ImeEvent::Preedit(text)) if self.is_editable() => {
@@ -1931,8 +1947,7 @@ impl EditorPane {
                         .collect();
                     if !clean.is_empty() {
                         let normalized = self.buf.normalize_text_eols(&clean);
-                        self.insert_text(&normalized, EditGroup::Discrete);
-                        out.edited = true;
+                        out.edited |= self.insert_text(&normalized, EditGroup::Discrete);
                     }
                 }
                 Event::Ime(egui::ImeEvent::Disabled) => {
@@ -2073,8 +2088,7 @@ impl EditorPane {
                     }
                 };
                 let eol = self.buf.eol_for_boundary(start, end);
-                self.insert_text(eol, EditGroup::Discrete);
-                out.edited = true;
+                out.edited |= self.insert_text(eol, EditGroup::Discrete);
             }
             Key::Tab if self.is_editable() => {
                 if mods.shift {
@@ -2086,11 +2100,9 @@ impl EditorPane {
                     let (vis_col, _) =
                         line_raw_to_vis_col(&self.buf, self.cursor.line, self.cursor.col, tab_width);
                     let spaces = tab_advance(vis_col, tab_width);
-                    self.insert_text(&" ".repeat(spaces), EditGroup::Discrete);
-                    out.edited = true;
+                    out.edited |= self.insert_text(&" ".repeat(spaces), EditGroup::Discrete);
                 } else {
-                    self.insert_text("\t", EditGroup::Discrete);
-                    out.edited = true;
+                    out.edited |= self.insert_text("\t", EditGroup::Discrete);
                 }
             }
             Key::Backspace if self.is_editable() => {
@@ -2143,7 +2155,7 @@ impl EditorPane {
         true
     }
 
-    fn insert_text(&mut self, text: &str, group: EditGroup) {
+    fn insert_text(&mut self, text: &str, group: EditGroup) -> bool {
         self.ime_preedit = None;
         let (start, end) = match self.selection() {
             Some((a, b)) => (self.buf.pos_to_char(a), self.buf.pos_to_char(b)),
@@ -2152,13 +2164,18 @@ impl EditorPane {
                 (c, c)
             }
         };
+        let prev_rev = self.buf.revision();
         self.cursor = self
             .buf
             .replace_chars(start..end, text, self.cursor, self.anchor, group);
-        self.wrap_layout.sync_current(&self.buf);
+        let changed = self.buf.revision() != prev_rev;
+        if changed {
+            self.wrap_layout.sync_current(&self.buf);
+        }
         self.anchor = None;
         self.desired_col = None;
         self.pending_scroll_to_cursor = true;
+        changed
     }
 
     fn delete_selection(&mut self) {
@@ -2292,14 +2309,19 @@ impl EditorPane {
         (vis_row, seg_idx, col_in_seg)
     }
 
-    fn pos_for_visual_row(&self, target_vis_row: usize, want_col_in_seg: usize) -> Pos {
+    fn pos_for_visual_row(
+        &self,
+        target_vis_row: usize,
+        want_col_in_seg: usize,
+        moving_down: bool,
+    ) -> Pos {
         let line_count = self.buf.editor_line_count();
         let (line, seg_idx) = self.wrap_layout.visual_row_to_line(target_vis_row, line_count);
         let tab_width = self.wrap_layout.tab_width;
         match self.wrap_layout.wrap_width {
             None => Pos {
                 line,
-                col: want_col_in_seg.min(self.buf.line_len_chars(line)),
+                col: line_vis_to_raw_col(&self.buf, line, want_col_in_seg, tab_width),
             },
             Some(width) => {
                 let vis_len = line_visual_len(&self.buf, line, tab_width);
@@ -2312,12 +2334,22 @@ impl EditorPane {
                 };
                 let target_vis = (seg_start + want_col_in_seg).min(max_vis);
                 let mut col = line_vis_to_raw_col(&self.buf, line, target_vis, tab_width);
-                // If a tab straddles a wrap boundary, advance past it so vertical
-                // navigation into a continuation segment stays on that segment.
+                // Advance past a tab starting before this continuation segment when
+                // moving downward, or when the next character still sits on this
+                // segment, so upward movement escapes tabs spanning whole segments
+                // without skipping reachable continuation segments.
                 if seg_idx > 0 {
                     let (actual_vis, _) = line_raw_to_vis_col(&self.buf, line, col, tab_width);
                     if actual_vis < seg_start {
-                        col = (col + 1).min(self.buf.line_len_chars(line));
+                        let next_col = (col + 1).min(self.buf.line_len_chars(line));
+                        let next_in_seg = moving_down || {
+                            let (next_vis, _) =
+                                line_raw_to_vis_col(&self.buf, line, next_col, tab_width);
+                            vis_col_to_segment(next_vis, vis_len, Some(width)).0 == seg_idx
+                        };
+                        if next_in_seg {
+                            col = next_col;
+                        }
                     }
                 }
                 Pos { line, col }
@@ -2345,16 +2377,14 @@ impl EditorPane {
         let wrap_width = self.wrap_layout.wrap_width;
         let (cur_vis_row, _, cur_col_in_seg) = self.cursor_visual_location(wrap_width);
         let cur_first = (prev_scroll / row_height).floor().max(0.0) as usize;
-        let want_col = self
-            .desired_col
-            .unwrap_or(if wrap_width.is_some() { cur_col_in_seg } else { self.cursor.col });
+        let want_col = self.desired_col.unwrap_or(cur_col_in_seg);
         let cursor_in_view = cur_vis_row >= cur_first && cur_vis_row <= cur_first + page_rows;
         let target_vis_row = if cursor_in_view {
             (cur_vis_row as isize + direction * page_rows as isize).clamp(0, max_vis as isize) as usize
         } else {
             ((new_scroll / row_height).floor().max(0.0) as usize).min(max_vis)
         };
-        let target = self.pos_for_visual_row(target_vis_row, want_col);
+        let target = self.pos_for_visual_row(target_vis_row, want_col, direction > 0);
         self.move_cursor(target, extend_selection, false);
         self.desired_col = Some(want_col);
         self.set_scroll_y(new_scroll);
@@ -2364,12 +2394,10 @@ impl EditorPane {
     fn move_vertical(&mut self, delta: isize, extend_selection: bool) {
         let wrap_width = self.wrap_layout.wrap_width;
         let (cur_vis_row, _, cur_col_in_seg) = self.cursor_visual_location(wrap_width);
-        let want_col = self
-            .desired_col
-            .unwrap_or(if wrap_width.is_some() { cur_col_in_seg } else { self.cursor.col });
+        let want_col = self.desired_col.unwrap_or(cur_col_in_seg);
         let max_vis = self.total_visual_rows().saturating_sub(1) as isize;
         let next_vis_row = (cur_vis_row as isize + delta).clamp(0, max_vis) as usize;
-        let target = self.pos_for_visual_row(next_vis_row, want_col);
+        let target = self.pos_for_visual_row(next_vis_row, want_col, delta > 0);
         self.move_cursor(target, extend_selection, false);
         self.desired_col = Some(want_col);
     }
@@ -2423,9 +2451,14 @@ impl EditorPane {
         if row != start.line || row != end.line {
             return None;
         }
-        let line = self.buf.line_text(row);
-        let b0 = char_to_byte_idx(&line, start.col);
-        let b1 = char_to_byte_idx(&line, end.col);
+        let rope = self.buf.rope();
+        if row >= rope.len_lines() {
+            return None;
+        }
+        let max_col = self.buf.line_len_chars(row);
+        let slice = rope.line(row);
+        let b0 = slice.char_to_byte(start.col.min(max_col));
+        let b1 = slice.char_to_byte(end.col.min(max_col));
         (b0 < b1).then_some(b0..b1)
     }
 }

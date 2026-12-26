@@ -6,13 +6,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use ropey::{Rope, RopeSlice};
+use ropey::{Rope, RopeBuilder, RopeSlice};
 
+pub const MAX_TEXT_LOAD_BYTES: usize = 128 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
+const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
 const EOL_PROBE_CHARS: usize = 64 * 1024;
 const MAX_UNDO_ENTRIES: usize = 500;
 const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
 const COALESCE_WINDOW: Duration = Duration::from_millis(600);
+const MAX_SYMLINK_HOPS: usize = 40;
+const ASCII_CI_FAST_NEEDLE_MIN: usize = 16;
+const ASCII_CI_FAST_HAYSTACK_MIN: usize = 256;
 
 /// Zero-based line and character (Unicode scalar value) offset within a line,
 /// excluding trailing line-ending characters.
@@ -129,10 +134,39 @@ pub enum EditGroup {
 }
 
 #[derive(Clone, Debug)]
-struct EditRecord {
+struct TextEdit {
     start_char: usize,
     deleted: String,
     inserted: String,
+}
+
+impl TextEdit {
+    fn byte_len(&self) -> usize {
+        self.deleted.len() + self.inserted.len()
+    }
+}
+
+#[derive(Clone, Debug)]
+enum EditPayload {
+    Single(TextEdit),
+    /// Non-overlapping edits stored in descending `start_char` order of the
+    /// pre-edit buffer so forward application leaves earlier indices intact
+    /// and reverse application restores the exact prior buffer.
+    Batch(Vec<TextEdit>),
+}
+
+impl EditPayload {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Single(edit) => edit.byte_len(),
+            Self::Batch(edits) => edits.iter().map(TextEdit::byte_len).sum(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EditRecord {
+    payload: EditPayload,
     cursor_before: Pos,
     anchor_before: Option<Pos>,
     cursor_after: Pos,
@@ -143,7 +177,7 @@ struct EditRecord {
 
 impl EditRecord {
     fn byte_len(&self) -> usize {
-        self.deleted.len() + self.inserted.len()
+        self.payload.byte_len()
     }
 }
 
@@ -207,6 +241,22 @@ impl TextBuffer {
         }
     }
 
+    pub fn too_large_load_outcome(limit: usize) -> LoadOutcome {
+        let limit_label = if limit >= 1024 * 1024 {
+            format!("{} MiB", limit.div_ceil(1024 * 1024))
+        } else {
+            format!("{limit} bytes")
+        };
+        LoadOutcome {
+            buffer: Self::new(),
+            notice: Some(format!(
+                "File exceeds the {limit_label} limit; display and editing disabled."
+            )),
+            read_only: true,
+            disk_stamp: DiskStamp::Untracked,
+        }
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> LoadOutcome {
         let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
         if bytes[..probe_len].contains(&0) {
@@ -236,34 +286,99 @@ impl TextBuffer {
         let disk_stamp = meta
             .as_ref()
             .map_or(DiskStamp::Untracked, DiskStamp::from_metadata);
-        // Probe the first 8 KiB before reading the rest so large binary files bail early,
-        // and read non-binary streams in a single pass so FIFOs and process substitutions
-        // work even when the input contains invalid UTF-8.
+        let is_regular = meta.as_ref().is_some_and(|m| m.file_type().is_file());
+        let meta_len = meta.as_ref().map(fs::Metadata::len);
+        Self::load_from_reader_with_limit(
+            &mut file,
+            is_regular,
+            meta_len,
+            disk_stamp,
+            MAX_TEXT_LOAD_BYTES,
+        )
+    }
+
+    fn load_from_reader_with_limit(
+        reader: &mut impl Read,
+        is_regular: bool,
+        meta_len: Option<u64>,
+        disk_stamp: DiskStamp,
+        max_bytes: usize,
+    ) -> io::Result<LoadOutcome> {
+        // Probe the first 8 KiB before rejecting oversized regular files so huge
+        // binary files report as binary, and stream the remainder directly into
+        // `RopeBuilder` in a single pass so FIFOs work even with invalid UTF-8.
         let mut probe = [0u8; BINARY_PROBE_BYTES];
-        let read_len = read_chunk_full(&mut file, &mut probe)?;
+        let probe_cap = BINARY_PROBE_BYTES.min(max_bytes.saturating_add(1));
+        let read_len = read_chunk_full(reader, &mut probe[..probe_cap])?;
         if probe[..read_len].contains(&0) {
-            return Ok(LoadOutcome {
-                buffer: Self::new(),
-                notice: Some("Binary file (contains NUL bytes); display and editing disabled.".into()),
-                read_only: true,
-                disk_stamp,
-            });
+            let mut outcome = Self::binary_load_outcome();
+            outcome.disk_stamp = disk_stamp;
+            return Ok(outcome);
         }
-        let reserve_hint = meta
-            .as_ref()
-            .filter(|m| m.file_type().is_file())
-            .map_or(read_len, |m| m.len().min(64 * 1024 * 1024) as usize)
-            .max(read_len);
-        let mut raw = Vec::with_capacity(reserve_hint);
-        raw.extend_from_slice(&probe[..read_len]);
-        file.read_to_end(&mut raw)?;
-        let mut outcome = Self::from_bytes(&raw);
-        outcome.disk_stamp = disk_stamp;
-        if !outcome.read_only && meta.as_ref().is_none_or(|m| !m.file_type().is_file()) {
-            outcome.read_only = true;
-            outcome.notice = Some("Opened read-only (non-regular file / stream).".into());
+        if read_len > max_bytes
+            || (is_regular && meta_len.is_some_and(|len| len > max_bytes as u64))
+        {
+            let mut outcome = Self::too_large_load_outcome(max_bytes);
+            outcome.disk_stamp = disk_stamp;
+            return Ok(outcome);
         }
-        Ok(outcome)
+
+        let mut builder = RopeBuilder::new();
+        let mut had_invalid_utf8 = false;
+        let mut pending_len =
+            decode_utf8_stream_chunk(&mut probe, read_len, &mut builder, &mut had_invalid_utf8);
+
+        if read_len == probe_cap {
+            let mut buf = vec![0u8; 3 + STREAM_READ_CHUNK_BYTES];
+            buf[..pending_len].copy_from_slice(&probe[..pending_len]);
+            let mut total_read = read_len;
+            let remaining_cap = (max_bytes - read_len) as u64 + 1;
+            let mut limited = reader.by_ref().take(remaining_cap);
+            loop {
+                let n = read_chunk_full(&mut limited, &mut buf[pending_len..])?;
+                if n == 0 {
+                    break;
+                }
+                total_read += n;
+                if total_read > max_bytes {
+                    let mut outcome = Self::too_large_load_outcome(max_bytes);
+                    outcome.disk_stamp = disk_stamp;
+                    return Ok(outcome);
+                }
+                pending_len = decode_utf8_stream_chunk(
+                    &mut buf,
+                    pending_len + n,
+                    &mut builder,
+                    &mut had_invalid_utf8,
+                );
+            }
+        }
+
+        if pending_len > 0 {
+            had_invalid_utf8 = true;
+            builder.append("\u{FFFD}");
+        }
+
+        let buffer = Self::from_rope(builder.finish());
+        let (read_only, notice) = if had_invalid_utf8 {
+            (
+                true,
+                Some("Invalid UTF-8 bytes detected; opened read-only with lossy decoding.".into()),
+            )
+        } else if !is_regular {
+            (
+                true,
+                Some("Opened read-only (non-regular file / stream).".into()),
+            )
+        } else {
+            (false, None)
+        };
+        Ok(LoadOutcome {
+            buffer,
+            notice,
+            read_only,
+            disk_stamp,
+        })
     }
 
     pub fn save_to_path(&mut self, path: &Path) -> io::Result<()> {
@@ -323,6 +438,42 @@ impl TextBuffer {
             return Cow::Borrowed("");
         }
         rope_slice_stripped(self.rope.line(line))
+    }
+
+    pub fn stripped_line_len_bytes(&self, line_idx: usize) -> usize {
+        if line_idx >= self.rope.len_lines() {
+            return 0;
+        }
+        rope_slice_stripped_len_bytes(self.rope.line(line_idx))
+    }
+
+    /// Returns a UTF-8 char-boundary prefix of the first line (excluding any
+    /// trailing line break) of at most `max_bytes` bytes without cloning the
+    /// entire line, or `None` when the buffer is empty.
+    pub fn first_line_prefix(&self, max_bytes: usize) -> Option<String> {
+        if self.rope.len_bytes() == 0 {
+            return None;
+        }
+        let slice = self.rope.line(0);
+        let limit = rope_slice_stripped_len_bytes(slice).min(max_bytes);
+        if limit == 0 {
+            return Some(String::new());
+        }
+        let mut out = String::with_capacity(limit.min(4096));
+        for chunk in slice.chunks() {
+            let remaining = limit - out.len();
+            if remaining == 0 {
+                break;
+            }
+            if chunk.len() <= remaining {
+                out.push_str(chunk);
+            } else {
+                let take = floor_char_boundary(chunk, remaining);
+                out.push_str(&chunk[..take]);
+                break;
+            }
+        }
+        Some(out)
     }
 
     pub fn line_len_chars(&self, line: usize) -> usize {
@@ -419,12 +570,7 @@ impl TextBuffer {
         let cursor_after = self.char_to_pos(start_char + inserted_chars);
         let now = Instant::now();
 
-        self.redo.clear();
-        if let Some(saved) = self.saved_undo_depth {
-            if saved > self.undo.len() {
-                self.saved_undo_depth = None;
-            }
-        }
+        self.clear_redo();
 
         let merged = self.try_coalesce_edit(
             start_char,
@@ -435,21 +581,18 @@ impl TextBuffer {
             now,
         );
         if !merged {
-            let record = EditRecord {
-                start_char,
-                deleted,
-                inserted: inserted.to_owned(),
+            self.push_edit_record(
+                EditPayload::Single(TextEdit {
+                    start_char,
+                    deleted,
+                    inserted: inserted.to_owned(),
+                }),
                 cursor_before,
                 anchor_before,
                 cursor_after,
-                anchor_after: None,
                 group,
-                timestamp: now,
-            };
-            self.undo_bytes += record.byte_len();
-            self.undo.push(record);
-            self.undo_seq = self.undo_seq.wrapping_add(1);
-            self.trim_undo_history();
+                now,
+            );
         }
 
         cursor_after
@@ -481,7 +624,7 @@ impl TextBuffer {
             text.push_str(eol);
         }
 
-        let mut start_char = if start == 0 {
+        let start_char = if start == 0 {
             0
         } else if start == total {
             self.rope.len_chars()
@@ -494,23 +637,7 @@ impl TextBuffer {
             self.rope.line_to_char(end)
         };
 
-        // Prevent a standalone '\r' before `start_char` or a '\n' at `end_char`
-        // from fusing across the edit boundary into a single CRLF line break.
-        let prev_is_cr = start_char > 0 && self.rope.char(start_char - 1) == '\r';
-        let next_is_lf = end_char < self.rope.len_chars() && self.rope.char(end_char) == '\n';
-        if text.is_empty() {
-            if prev_is_cr && next_is_lf {
-                start_char -= 1;
-                text.push('\n');
-            }
-        } else {
-            if prev_is_cr && text.starts_with('\n') {
-                text.insert(0, '\r');
-            }
-            if next_is_lf && text.ends_with('\r') {
-                text.push('\n');
-            }
-        }
+        let start_char = self.adjust_for_cr_lf_boundary(start_char, end_char, &mut text);
 
         let prev_rev = self.revision;
         self.replace_chars(
@@ -573,15 +700,56 @@ impl TextBuffer {
         Some(landing)
     }
 
+    /// Adjusts `start_char` and `text` so editing across `start_char..end_char`
+    /// never fuses a standalone preceding `'\r'` or following `'\n'` into a
+    /// single CRLF line break (preserving logical line counts under `cr_lines`).
+    fn adjust_for_cr_lf_boundary(
+        &self,
+        start_char: usize,
+        end_char: usize,
+        text: &mut String,
+    ) -> usize {
+        let next_is_lf = end_char < self.rope.len_chars() && self.rope.char(end_char) == '\n';
+        self.adjust_for_cr_lf_boundary_with_next(start_char, next_is_lf, text)
+    }
+
+    fn adjust_for_cr_lf_boundary_with_next(
+        &self,
+        mut start_char: usize,
+        next_is_lf: bool,
+        text: &mut String,
+    ) -> usize {
+        let prev_is_cr = start_char > 0 && self.rope.char(start_char - 1) == '\r';
+        if text.is_empty() {
+            if prev_is_cr && next_is_lf {
+                start_char -= 1;
+                text.push('\n');
+            }
+        } else {
+            if prev_is_cr && text.starts_with('\n') {
+                text.insert(0, '\r');
+            }
+            if next_is_lf && text.ends_with('\r') {
+                text.push('\n');
+            }
+        }
+        start_char
+    }
+
     pub fn undo(&mut self) -> Option<(Pos, Option<Pos>)> {
         let record = self.undo.pop()?;
         self.undo_bytes = self.undo_bytes.saturating_sub(record.byte_len());
-        let ins_chars = record.inserted.chars().count();
-        self.apply_rope_edit(
-            record.start_char,
-            record.start_char + ins_chars,
-            &record.deleted,
-        );
+        match &record.payload {
+            EditPayload::Single(edit) => {
+                let ins_chars = edit.inserted.chars().count();
+                self.apply_rope_edit(
+                    edit.start_char,
+                    edit.start_char + ins_chars,
+                    &edit.deleted,
+                );
+            }
+            EditPayload::Batch(edits) => self.undo_rope_batch(edits),
+        }
         let result = (record.cursor_before, record.anchor_before);
         self.redo.push(record);
         Some(result)
@@ -589,12 +757,17 @@ impl TextBuffer {
 
     pub fn redo(&mut self) -> Option<(Pos, Option<Pos>)> {
         let record = self.redo.pop()?;
-        let del_chars = record.deleted.chars().count();
-        self.apply_rope_edit(
-            record.start_char,
-            record.start_char + del_chars,
-            &record.inserted,
-        );
+        match &record.payload {
+            EditPayload::Single(edit) => {
+                let del_chars = edit.deleted.chars().count();
+                self.apply_rope_edit(
+                    edit.start_char,
+                    edit.start_char + del_chars,
+                    &edit.inserted,
+                );
+            }
+            EditPayload::Batch(edits) => self.apply_rope_batch(edits),
+        }
         let result = (record.cursor_after, record.anchor_after);
         self.undo_bytes += record.byte_len();
         self.undo.push(record);
@@ -841,7 +1014,8 @@ impl TextBuffer {
             return None;
         }
         let line_count = self.editor_line_count();
-        let needle_lower = (!case_sensitive && !query.is_ascii()).then(|| query.to_lowercase());
+        let needle_lower =
+            (!case_sensitive && !query.is_ascii()).then(|| lowercase_per_char(query));
         let from = self.clamp_pos(from);
 
         for step in 0..=line_count {
@@ -894,8 +1068,13 @@ impl TextBuffer {
         if query.is_empty() {
             return (0, cursor_before);
         }
+        let normalized_repl = normalize_eols(replacement, self.line_ending);
+        if case_sensitive && query == normalized_repl {
+            return (0, cursor_before);
+        }
         let line_count = self.editor_line_count();
-        let needle_lower = (!case_sensitive && !query.is_ascii()).then(|| query.to_lowercase());
+        let needle_lower =
+            (!case_sensitive && !query.is_ascii()).then(|| lowercase_per_char(query));
         let mut matches: Vec<Range<usize>> = Vec::new();
         let mut line_matches: Vec<(usize, usize)> = Vec::new();
         for line in 0..line_count {
@@ -915,32 +1094,66 @@ impl TextBuffer {
         if matches.is_empty() {
             return (0, cursor_before);
         }
-        let normalized_repl = normalize_eols(replacement, self.line_ending);
-        let first_start = matches.first().unwrap().start;
-        let last_end = matches.last().unwrap().end;
-        let mut spliced = String::new();
-        let mut cursor_char = first_start;
-        for m in &matches {
-            if m.start > cursor_char {
-                for chunk in self.rope.slice(cursor_char..m.start).chunks() {
-                    spliced.push_str(chunk);
-                }
-            }
-            spliced.push_str(&normalized_repl);
-            cursor_char = m.end;
-        }
         let count = matches.len();
-        let prev_rev = self.revision;
-        let after = self.replace_chars(
-            first_start..last_end,
-            &spliced,
-            cursor_before,
-            anchor_before,
-            EditGroup::Discrete,
-        );
-        if self.revision == prev_rev {
+        // Record only the individual matched spans in descending `start_char`
+        // order so unchanged text between distant matches is neither copied nor
+        // retained in undo history. Track the immediately-following frontier of
+        // the already-queued suffix so adjacent matches deleting into `'\n'`
+        // (or synthesizing a leading `'\n'`) still prevent standalone `'\r'`
+        // from fusing into CRLF.
+        let rope_len = self.rope.len_chars();
+        let mut suffix_start = rope_len;
+        let mut suffix_is_lf = false;
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(count);
+        for m in matches.into_iter().rev() {
+            let next_is_lf = if m.end == suffix_start {
+                suffix_is_lf
+            } else {
+                m.end < rope_len && self.rope.char(m.end) == '\n'
+            };
+            let mut inserted = normalized_repl.clone();
+            let start_char =
+                self.adjust_for_cr_lf_boundary_with_next(m.start, next_is_lf, &mut inserted);
+            suffix_start = start_char;
+            suffix_is_lf = if inserted.is_empty() {
+                next_is_lf
+            } else {
+                inserted.starts_with('\n')
+            };
+            let deleted_slice = self.rope.slice(start_char..m.end);
+            if deleted_slice == inserted.as_str() {
+                continue;
+            }
+            edits.push(TextEdit {
+                start_char,
+                deleted: deleted_slice.to_string(),
+                inserted,
+            });
+        }
+        if edits.is_empty() {
             return (0, cursor_before);
         }
+        let (payload, after) = if edits.len() == 1 {
+            let edit = edits.pop().unwrap();
+            let start_char = edit.start_char;
+            let del_chars = edit.deleted.chars().count();
+            let ins_chars = edit.inserted.chars().count();
+            self.apply_rope_edit(start_char, start_char + del_chars, &edit.inserted);
+            (EditPayload::Single(edit), self.char_to_pos(start_char + ins_chars))
+        } else {
+            let end_post = batch_post_end_char(&edits);
+            self.apply_rope_batch(&edits);
+            (EditPayload::Batch(edits), self.char_to_pos(end_post))
+        };
+        self.clear_redo();
+        self.push_edit_record(
+            payload,
+            cursor_before,
+            anchor_before,
+            after,
+            EditGroup::Discrete,
+            Instant::now(),
+        );
         (count, after)
     }
 
@@ -975,24 +1188,29 @@ impl TextBuffer {
         if last.group != group || now.duration_since(last.timestamp) > COALESCE_WINDOW {
             return false;
         }
-        let last_ins_chars = last.inserted.chars().count();
+        let EditPayload::Single(last_edit) = &mut last.payload else {
+            return false;
+        };
+        let last_ins_chars = last_edit.inserted.chars().count();
         match group {
             EditGroup::InsertWord
-                if deleted.is_empty() && start_char == last.start_char + last_ins_chars =>
+                if deleted.is_empty() && start_char == last_edit.start_char + last_ins_chars =>
             {
-                last.inserted.push_str(inserted);
+                last_edit.inserted.push_str(inserted);
                 self.undo_bytes += inserted.len();
             }
             EditGroup::DeleteBack
                 if inserted.is_empty()
-                    && start_char + deleted.chars().count() == last.start_char =>
+                    && start_char + deleted.chars().count() == last_edit.start_char =>
             {
-                last.deleted.insert_str(0, deleted);
-                last.start_char = start_char;
+                last_edit.deleted.insert_str(0, deleted);
+                last_edit.start_char = start_char;
                 self.undo_bytes += deleted.len();
             }
-            EditGroup::DeleteForward if inserted.is_empty() && start_char == last.start_char => {
-                last.deleted.push_str(deleted);
+            EditGroup::DeleteForward
+                if inserted.is_empty() && start_char == last_edit.start_char =>
+            {
+                last_edit.deleted.push_str(deleted);
                 self.undo_bytes += deleted.len();
             }
             _ => return false,
@@ -1001,6 +1219,30 @@ impl TextBuffer {
         last.timestamp = now;
         self.trim_undo_history();
         true
+    }
+
+    fn push_edit_record(
+        &mut self,
+        payload: EditPayload,
+        cursor_before: Pos,
+        anchor_before: Option<Pos>,
+        cursor_after: Pos,
+        group: EditGroup,
+        timestamp: Instant,
+    ) {
+        let record = EditRecord {
+            payload,
+            cursor_before,
+            anchor_before,
+            cursor_after,
+            anchor_after: None,
+            group,
+            timestamp,
+        };
+        self.undo_bytes += record.byte_len();
+        self.undo.push(record);
+        self.undo_seq = self.undo_seq.wrapping_add(1);
+        self.trim_undo_history();
     }
 
     fn trim_undo_history(&mut self) {
@@ -1014,17 +1256,57 @@ impl TextBuffer {
     }
 
     fn apply_rope_edit(&mut self, start_char: usize, end_char: usize, inserted: &str) {
+        self.apply_rope_mutation(start_char, end_char, |rope| {
+            rope.remove(start_char..end_char);
+            if !inserted.is_empty() {
+                rope.insert(start_char, inserted);
+            }
+        });
+    }
+
+    fn apply_rope_batch(&mut self, edits: &[TextEdit]) {
+        let first_start = edits.last().expect("batch edit is non-empty").start_char;
+        let latest = &edits[0];
+        let last_end = latest.start_char + latest.deleted.chars().count();
+        self.apply_rope_mutation(first_start, last_end, |rope| {
+            for edit in edits {
+                let del_chars = edit.deleted.chars().count();
+                rope.remove(edit.start_char..edit.start_char + del_chars);
+                if !edit.inserted.is_empty() {
+                    rope.insert(edit.start_char, &edit.inserted);
+                }
+            }
+        });
+    }
+
+    fn undo_rope_batch(&mut self, edits: &[TextEdit]) {
+        let first_start = edits.last().expect("batch edit is non-empty").start_char;
+        let last_end = batch_post_end_char(edits);
+        self.apply_rope_mutation(first_start, last_end, |rope| {
+            for edit in edits.iter().rev() {
+                let ins_chars = edit.inserted.chars().count();
+                rope.remove(edit.start_char..edit.start_char + ins_chars);
+                if !edit.deleted.is_empty() {
+                    rope.insert(edit.start_char, &edit.deleted);
+                }
+            }
+        });
+    }
+
+    fn apply_rope_mutation(
+        &mut self,
+        first_start: usize,
+        last_end: usize,
+        mutate: impl FnOnce(&mut Rope),
+    ) {
         let old_line_count = self.editor_line_count();
-        let mut start_line = self.rope.char_to_line(start_char);
+        let mut start_line = self.rope.char_to_line(first_start);
         // Editing immediately after a CR can split or fuse a CRLF sequence on the preceding line.
-        if start_char > 0 && self.rope.char(start_char - 1) == '\r' {
+        if first_start > 0 && self.rope.char(first_start - 1) == '\r' {
             start_line = start_line.saturating_sub(1);
         }
-        let old_end_line = (self.rope.char_to_line(end_char) + 1).min(old_line_count);
-        self.rope.remove(start_char..end_char);
-        if !inserted.is_empty() {
-            self.rope.insert(start_char, inserted);
-        }
+        let old_end_line = (self.rope.char_to_line(last_end) + 1).min(old_line_count);
+        mutate(&mut self.rope);
         let new_line_count = self.editor_line_count();
         let line_delta = new_line_count as isize - old_line_count as isize;
         let new_end_line =
@@ -1139,6 +1421,81 @@ pub fn read_chunk_full(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usi
     Ok(total)
 }
 
+fn batch_post_end_char(edits: &[TextEdit]) -> usize {
+    let latest = &edits[0];
+    let shift: isize = edits[1..]
+        .iter()
+        .map(|e| e.inserted.chars().count() as isize - e.deleted.chars().count() as isize)
+        .sum();
+    (latest.start_char as isize + shift) as usize + latest.inserted.chars().count()
+}
+
+/// Decodes valid UTF-8 from `buf[..filled]` into `builder`, emitting `'\u{FFFD}'`
+/// for invalid sequences and shifting any incomplete trailing sequence (1..=3
+/// bytes) to the front of `buf`, returning its byte length.
+fn decode_utf8_stream_chunk(
+    buf: &mut [u8],
+    filled: usize,
+    builder: &mut RopeBuilder,
+    had_invalid_utf8: &mut bool,
+) -> usize {
+    let mut offset = 0usize;
+    while offset < filled {
+        match std::str::from_utf8(&buf[offset..filled]) {
+            Ok(valid) => {
+                builder.append(valid);
+                return 0;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    let valid = std::str::from_utf8(&buf[offset..offset + valid_up_to])
+                        .expect("prefix before valid_up_to is valid UTF-8");
+                    builder.append(valid);
+                }
+                offset += valid_up_to;
+                match err.error_len() {
+                    Some(bad_len) => {
+                        *had_invalid_utf8 = true;
+                        builder.append("\u{FFFD}");
+                        offset += bad_len;
+                    }
+                    None => {
+                        let rem = filled - offset;
+                        debug_assert!(rem <= 3);
+                        buf.copy_within(offset..filled, 0);
+                        return rem;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+pub(crate) fn line_eol_str(slice: RopeSlice<'_>) -> &'static str {
+    let n = slice.len_chars();
+    if n == 0 {
+        return "";
+    }
+    let last = slice.char(n - 1);
+    if last == '\n' {
+        if n >= 2 && slice.char(n - 2) == '\r' {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    } else if last == '\r' {
+        "\r"
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn rope_slice_stripped_len_bytes(slice: RopeSlice<'_>) -> usize {
+    slice.len_bytes().saturating_sub(line_eol_str(slice).len())
+}
+
 pub fn rope_slice_stripped(slice: RopeSlice<'_>) -> Cow<'_, str> {
     match Cow::from(slice) {
         Cow::Borrowed(s) => Cow::Borrowed(strip_eol(s)),
@@ -1182,13 +1539,43 @@ impl StartBound {
     }
 }
 
+/// Lowercases `s` one scalar at a time so needle and haystack use the same
+/// mapping without contextual word-final differences such as `'Σ' -> 'ς'`.
+fn lowercase_per_char(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        for lc in ch.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+/// Maps each starting byte of `lowercase_per_char(raw)` to its corresponding raw
+/// scalar index in `raw`, using `usize::MAX` for interior bytes of a scalar or
+/// its multi-scalar lowercase expansion.
+fn build_lower_byte_to_raw_char(raw: &str, lower_len: usize) -> Vec<usize> {
+    let mut map = vec![usize::MAX; lower_len + 1];
+    let mut byte_pos = 0usize;
+    let mut raw_col = 0usize;
+    for ch in raw.chars() {
+        map[byte_pos] = raw_col;
+        for lc in ch.to_lowercase() {
+            byte_pos += lc.len_utf8();
+        }
+        raw_col += 1;
+    }
+    map[byte_pos] = raw_col;
+    map
+}
+
 /// Returns `true` when `text` matches `query` in full using the same case-folding
 /// rules as `TextBuffer::find_next`.
 pub fn text_matches_query(text: &str, query: &str, case_sensitive: bool) -> bool {
     if query.is_empty() {
         return false;
     }
-    let needle_lower = (!case_sensitive && !query.is_ascii()).then(|| query.to_lowercase());
+    let needle_lower = (!case_sensitive && !query.is_ascii()).then(|| lowercase_per_char(query));
     find_in_line(
         text,
         query,
@@ -1245,6 +1632,14 @@ fn find_all_in_line(
     if raw.is_ascii() && query.is_ascii() {
         let rb = raw.as_bytes();
         let qb = query.as_bytes();
+        if qb.len() >= ASCII_CI_FAST_NEEDLE_MIN && rb.len() >= ASCII_CI_FAST_HAYSTACK_MIN {
+            let raw_lower = raw.to_ascii_lowercase();
+            let query_lower = query.to_ascii_lowercase();
+            for (byte_start, _) in raw_lower.match_indices(&query_lower) {
+                out.push((byte_start, byte_start + qb.len()));
+            }
+            return;
+        }
         let mut i = 0usize;
         while i + qb.len() <= rb.len() {
             if rb[i..i + qb.len()].eq_ignore_ascii_case(qb) {
@@ -1260,32 +1655,22 @@ fn find_all_in_line(
     let needle = match needle_lower {
         Some(n) => n,
         None => {
-            needle_owned = query.to_lowercase();
+            needle_owned = lowercase_per_char(query);
             &needle_owned
         }
     };
-    let mut lower = String::with_capacity(raw.len());
-    let mut byte_to_raw_char: Vec<Option<usize>> = Vec::with_capacity(raw.len() + 1);
-    let mut raw_char_count = 0usize;
-    for ch in raw.chars() {
-        let start_len = lower.len();
-        for lc in ch.to_lowercase() {
-            lower.push(lc);
-        }
-        byte_to_raw_char.resize(lower.len(), None);
-        byte_to_raw_char[start_len] = Some(raw_char_count);
-        raw_char_count += 1;
+    let lower = lowercase_per_char(raw);
+    if !lower.contains(needle) {
+        return;
     }
-    byte_to_raw_char.push(Some(raw_char_count));
-
+    let byte_to_raw_char = build_lower_byte_to_raw_char(raw, lower.len());
     let mut min_col = 0usize;
     for (byte_start, matched) in lower.match_indices(needle) {
-        let byte_end = byte_start + matched.len();
-        let (Some(col_start), Some(col_end)) =
-            (byte_to_raw_char[byte_start], byte_to_raw_char[byte_end])
-        else {
+        let col_start = byte_to_raw_char[byte_start];
+        let col_end = byte_to_raw_char[byte_start + matched.len()];
+        if col_start == usize::MAX || col_end == usize::MAX {
             continue;
-        };
+        }
         if col_start >= min_col && col_end > col_start {
             out.push((col_start, col_end));
             min_col = col_end;
@@ -1301,29 +1686,64 @@ fn find_in_line(
     case_sensitive: bool,
     backwards: bool,
 ) -> Option<(usize, usize)> {
+    if query.is_empty() || raw.is_empty() {
+        return None;
+    }
     if case_sensitive {
         let q_chars = query.chars().count();
-        let mut prev_byte = 0usize;
-        let mut prev_col = 0usize;
-        let mut best = None;
-        for (byte_start, _) in raw.match_indices(query) {
-            prev_col += raw[prev_byte..byte_start].chars().count();
-            prev_byte = byte_start;
-            let col_start = prev_col;
-            if bound.accepts(col_start) {
-                best = Some((col_start, col_start + q_chars));
-                if !backwards {
-                    break;
+        if backwards {
+            // Allow matches that start before `limit` to extend past it.
+            let search_end = match bound {
+                StartBound::Before(0) => return None,
+                StartBound::Before(limit) => {
+                    let max_start_byte = char_to_byte_idx(raw, limit - 1);
+                    floor_char_boundary(raw, max_start_byte.saturating_add(query.len()))
                 }
-            }
+                StartBound::Any | StartBound::AtOrAfter(_) => raw.len(),
+            };
+            let byte_start = raw[..search_end].rfind(query)?;
+            let col_start = raw[..byte_start].chars().count();
+            return bound
+                .accepts(col_start)
+                .then_some((col_start, col_start + q_chars));
         }
-        return best;
+        let (min_col, min_byte) = match bound {
+            StartBound::AtOrAfter(limit) => (limit, char_to_byte_idx(raw, limit)),
+            StartBound::Any | StartBound::Before(_) => (0, 0),
+        };
+        let rel = raw[min_byte..].find(query)?;
+        let col_start = min_col + raw[min_byte..min_byte + rel].chars().count();
+        return bound
+            .accepts(col_start)
+            .then_some((col_start, col_start + q_chars));
     }
     if raw.is_ascii() && query.is_ascii() {
         let rb = raw.as_bytes();
         let qb = query.as_bytes();
         if qb.len() > rb.len() {
             return None;
+        }
+        if qb.len() >= ASCII_CI_FAST_NEEDLE_MIN && rb.len() >= ASCII_CI_FAST_HAYSTACK_MIN {
+            let raw_lower = raw.to_ascii_lowercase();
+            let query_lower = query.to_ascii_lowercase();
+            if backwards {
+                let search_end = match bound {
+                    StartBound::Before(0) => return None,
+                    StartBound::Before(limit) => {
+                        (limit - 1).saturating_add(qb.len()).min(rb.len())
+                    }
+                    StartBound::Any | StartBound::AtOrAfter(_) => rb.len(),
+                };
+                let pos = raw_lower[..search_end].rfind(&query_lower)?;
+                return bound.accepts(pos).then_some((pos, pos + qb.len()));
+            }
+            let min_pos = match bound {
+                StartBound::AtOrAfter(limit) => limit.min(rb.len()),
+                StartBound::Any | StartBound::Before(_) => 0,
+            };
+            let rel = raw_lower[min_pos..].find(&query_lower)?;
+            let pos = min_pos + rel;
+            return bound.accepts(pos).then_some((pos, pos + qb.len()));
         }
         let max_start = rb.len() - qb.len();
         let matches_at = |i: usize| rb[i..i + qb.len()].eq_ignore_ascii_case(qb);
@@ -1342,38 +1762,35 @@ fn find_in_line(
     let needle = match needle_lower {
         Some(n) => n,
         None => {
-            needle_owned = query.to_lowercase();
+            needle_owned = lowercase_per_char(query);
             &needle_owned
         }
     };
-    let mut lower = String::with_capacity(raw.len());
-    let mut byte_to_raw_char: Vec<Option<usize>> = Vec::with_capacity(raw.len() + 1);
-    let mut raw_char_count = 0usize;
-    for ch in raw.chars() {
-        let start_len = lower.len();
-        for lc in ch.to_lowercase() {
-            lower.push(lc);
-        }
-        byte_to_raw_char.resize(lower.len(), None);
-        byte_to_raw_char[start_len] = Some(raw_char_count);
-        raw_char_count += 1;
-    }
-    byte_to_raw_char.push(Some(raw_char_count));
-
+    let lower = lowercase_per_char(raw);
+    let mut next_match = Some(lower.find(needle)?);
+    let byte_to_raw_char = build_lower_byte_to_raw_char(raw, lower.len());
     let mut best = None;
-    for (byte_start, matched) in lower.match_indices(needle) {
-        let byte_end = byte_start + matched.len();
-        let (Some(col_start), Some(col_end)) =
-            (byte_to_raw_char[byte_start], byte_to_raw_char[byte_end])
-        else {
-            continue;
-        };
-        if bound.accepts(col_start) {
-            best = Some((col_start, col_end));
-            if !backwards {
-                break;
+    while let Some(byte_start) = next_match {
+        let col_start = byte_to_raw_char[byte_start];
+        let col_end = byte_to_raw_char[byte_start + needle.len()];
+        if col_start != usize::MAX && col_end != usize::MAX {
+            if let StartBound::Before(limit) = bound {
+                if col_start >= limit {
+                    break;
+                }
+            }
+            if bound.accepts(col_start) {
+                best = Some((col_start, col_end));
+                if !backwards {
+                    break;
+                }
             }
         }
+        let Some(ch) = lower[byte_start..].chars().next() else {
+            break;
+        };
+        let next_cursor = byte_start + ch.len_utf8();
+        next_match = lower[next_cursor..].find(needle).map(|rel| next_cursor + rel);
     }
     best
 }
@@ -1388,17 +1805,7 @@ pub fn write_file_atomic(
     let target = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
             Ok(resolved) => resolved,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let link = fs::read_link(path)?;
-                if link.is_absolute() {
-                    link
-                } else {
-                    path.parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."))
-                        .join(link)
-                }
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => resolve_dangling_symlink(path)?,
             Err(err) => return Err(err),
         },
         _ => path.to_path_buf(),
@@ -1433,6 +1840,34 @@ pub fn write_file_atomic(
         return Err(err);
     }
     Ok(())
+}
+
+fn resolve_dangling_symlink(path: &Path) -> io::Result<PathBuf> {
+    let mut cur = path.to_path_buf();
+    for hop in 0..=MAX_SYMLINK_HOPS {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if hop == MAX_SYMLINK_HOPS {
+                    return Err(io::Error::other(
+                        "Too many levels of symbolic links while resolving save target",
+                    ));
+                }
+                let link = fs::read_link(&cur)?;
+                cur = if link.is_absolute() {
+                    link
+                } else {
+                    cur.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link)
+                };
+            }
+            Ok(_) => return Ok(cur),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(cur),
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop always returns at or before MAX_SYMLINK_HOPS")
 }
 
 fn create_sibling_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
@@ -1877,5 +2312,288 @@ mod tests {
         assert_eq!(enter_mixed.line_ending(), LineEnding::Lf);
         let pos_after_cr = enter_mixed.pos_to_char(Pos { line: 2, col: 0 });
         assert_eq!(enter_mixed.eol_for_boundary(pos_after_cr, pos_after_cr), "\r\n");
+    }
+
+    #[test]
+    fn stripped_len_and_first_line_prefix_handle_eols_and_utf8() {
+        let empty = TextBuffer::new();
+        assert_eq!(empty.stripped_line_len_bytes(0), 0);
+        assert_eq!(empty.stripped_line_len_bytes(5), 0);
+        assert_eq!(empty.first_line_prefix(16), None);
+
+        let buf = TextBuffer::from_str_content("aé🦀\r\nsecond\r");
+        assert_eq!(buf.stripped_line_len_bytes(0), 1 + 2 + 4);
+        assert_eq!(buf.stripped_line_len_bytes(1), 6);
+        assert_eq!(buf.stripped_line_len_bytes(99), 0);
+        assert_eq!(buf.first_line_prefix(0).as_deref(), Some(""));
+        assert_eq!(buf.first_line_prefix(2).as_deref(), Some("a"));
+        assert_eq!(buf.first_line_prefix(3).as_deref(), Some("aé"));
+        assert_eq!(buf.first_line_prefix(6).as_deref(), Some("aé"));
+        assert_eq!(buf.first_line_prefix(7).as_deref(), Some("aé🦀"));
+        assert_eq!(buf.first_line_prefix(100).as_deref(), Some("aé🦀"));
+
+        let blank_line = TextBuffer::from_str_content("\r\nbody");
+        assert_eq!(blank_line.first_line_prefix(10).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn search_handles_greek_sigma_overlaps_and_large_ascii_ci() {
+        // Per-char lowercasing keeps 'Σ' consistent with haystack mapping instead of final 'ς'.
+        let sigma = TextBuffer::from_str_content("ΟΣ οσ");
+        assert_eq!(
+            sigma.find_next("ΟΣ", Pos { line: 0, col: 0 }, false, false),
+            Some((Pos { line: 0, col: 0 }, Pos { line: 0, col: 2 }))
+        );
+        assert_eq!(
+            sigma.find_next("ΟΣ", Pos { line: 0, col: 1 }, false, false),
+            Some((Pos { line: 0, col: 3 }, Pos { line: 0, col: 5 }))
+        );
+        assert!(text_matches_query("ΟΣ", "ΟΣ", false));
+        assert!(text_matches_query("ΟΣ", "οσ", false));
+
+        // Overlapping matches work forward and backward for case-sensitive and Unicode CI search.
+        let aaa = TextBuffer::from_str_content("aaa");
+        assert_eq!(
+            aaa.find_next("aa", Pos { line: 0, col: 1 }, true, false),
+            Some((Pos { line: 0, col: 1 }, Pos { line: 0, col: 3 }))
+        );
+        assert_eq!(
+            aaa.find_next("aa", Pos { line: 0, col: 2 }, true, true),
+            Some((Pos { line: 0, col: 1 }, Pos { line: 0, col: 3 }))
+        );
+        let alpha = TextBuffer::from_str_content("ΑαΑ");
+        assert_eq!(
+            alpha.find_next("αα", Pos { line: 0, col: 1 }, false, false),
+            Some((Pos { line: 0, col: 1 }, Pos { line: 0, col: 3 }))
+        );
+        assert_eq!(
+            alpha.find_next("αα", Pos { line: 0, col: 2 }, false, true),
+            Some((Pos { line: 0, col: 1 }, Pos { line: 0, col: 3 }))
+        );
+        let alpha_cs = TextBuffer::from_str_content("ααα");
+        assert_eq!(
+            alpha_cs.find_next("αα", Pos { line: 0, col: 2 }, true, true),
+            Some((Pos { line: 0, col: 1 }, Pos { line: 0, col: 3 }))
+        );
+
+        // Large ASCII case-insensitive path (needle >= 16, haystack >= 256) handles overlaps and replace_all.
+        let needle = "AbCd".repeat(4);
+        let mut text = "x".repeat(300);
+        text.push_str(&"abcd".repeat(5)); // overlapping matches at 300 and 304
+        let mut big = TextBuffer::from_str_content(&text);
+        assert_eq!(
+            big.find_next(&needle, Pos { line: 0, col: 301 }, false, false),
+            Some((Pos { line: 0, col: 304 }, Pos { line: 0, col: 320 }))
+        );
+        assert_eq!(
+            big.find_next(&needle, Pos { line: 0, col: 305 }, false, true),
+            Some((Pos { line: 0, col: 304 }, Pos { line: 0, col: 320 }))
+        );
+        assert_eq!(
+            big.find_next(&needle, Pos { line: 0, col: 304 }, false, true),
+            Some((Pos { line: 0, col: 300 }, Pos { line: 0, col: 316 }))
+        );
+        let (count, _) = big.replace_all(&needle, "Z", false, Pos::default(), None);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn streaming_load_enforces_limit_and_preserves_split_utf8() {
+        let too_large = TextBuffer::too_large_load_outcome(MAX_TEXT_LOAD_BYTES);
+        assert!(too_large.read_only);
+        assert!(too_large.notice.as_deref().is_some_and(|n| n.contains("128 MiB")));
+        assert_eq!(too_large.buffer.rope().len_bytes(), 0);
+
+        // Binary probe takes precedence over regular-file size exceeding the limit.
+        let mut bin_reader = io::Cursor::new(b"hdr\0payload");
+        let bin = TextBuffer::load_from_reader_with_limit(
+            &mut bin_reader,
+            true,
+            Some((MAX_TEXT_LOAD_BYTES + 1) as u64),
+            DiskStamp::Missing,
+            MAX_TEXT_LOAD_BYTES,
+        )
+        .unwrap();
+        assert!(bin.read_only);
+        assert!(bin.notice.as_deref().is_some_and(|n| n.contains("Binary")));
+        assert_eq!(bin.disk_stamp, DiskStamp::Missing);
+
+        // Regular file metadata over the limit is rejected immediately.
+        let mut txt_reader = io::Cursor::new(b"plain text");
+        let over_meta = TextBuffer::load_from_reader_with_limit(
+            &mut txt_reader,
+            true,
+            Some(100),
+            DiskStamp::Missing,
+            50,
+        )
+        .unwrap();
+        assert!(over_meta.read_only);
+        assert!(over_meta.notice.as_deref().is_some_and(|n| n.contains("exceeds")));
+        assert_eq!(over_meta.disk_stamp, DiskStamp::Missing);
+
+        // A 4-byte UTF-8 character straddling the probe boundary decodes without replacement.
+        let mut split_valid = vec![b'a'; BINARY_PROBE_BYTES - 1];
+        split_valid.extend_from_slice("🦀\r\nok".as_bytes());
+        let valid_len = split_valid.len();
+        let mut valid_reader = io::Cursor::new(&split_valid);
+        let loaded = TextBuffer::load_from_reader_with_limit(
+            &mut valid_reader,
+            true,
+            Some(valid_len as u64),
+            DiskStamp::Untracked,
+            valid_len,
+        )
+        .unwrap();
+        assert!(!loaded.read_only);
+        assert!(loaded.notice.is_none());
+        assert_eq!(loaded.buffer.line_ending(), LineEnding::CrLf);
+        assert!(loaded.buffer.rope().to_string().ends_with("🦀\r\nok"));
+
+        // Exceeding the limit by one byte during streaming returns too_large_load_outcome.
+        let mut over_stream_reader = io::Cursor::new(&split_valid);
+        let over_stream = TextBuffer::load_from_reader_with_limit(
+            &mut over_stream_reader,
+            false,
+            None,
+            DiskStamp::Untracked,
+            valid_len - 1,
+        )
+        .unwrap();
+        assert!(over_stream.read_only);
+        assert!(over_stream.notice.as_deref().is_some_and(|n| n.contains("exceeds")));
+
+        // Truncated UTF-8 at EOF and invalid bytes split across the probe boundary become U+FFFD.
+        let mut split_invalid = vec![b'x'; BINARY_PROBE_BYTES - 1];
+        split_invalid.extend_from_slice(&[0xF0, b' ', 0xE2, 0x82]);
+        let mut invalid_reader = io::Cursor::new(&split_invalid);
+        let invalid = TextBuffer::load_from_reader_with_limit(
+            &mut invalid_reader,
+            true,
+            Some(split_invalid.len() as u64),
+            DiskStamp::Untracked,
+            split_invalid.len(),
+        )
+        .unwrap();
+        assert!(invalid.read_only);
+        assert!(invalid.buffer.rope().to_string().ends_with("\u{FFFD} \u{FFFD}"));
+    }
+
+    #[test]
+    fn replace_all_stores_sparse_batch_undo_and_avoids_cr_lf_fusion() {
+        let gap = "m".repeat(20_000);
+        let initial = format!("foo {gap}\nbar foo\n");
+        let mut buf = TextBuffer::from_str_content(&initial);
+        let rev_before = buf.revision();
+        let (count, after) = buf.replace_all("foo", "quux", true, Pos::default(), None);
+        assert_eq!(count, 2);
+        assert_eq!(buf.revision(), rev_before + 1);
+        assert_eq!(after, Pos { line: 1, col: 8 });
+        assert_eq!(buf.rope().to_string(), format!("quux {gap}\nbar quux\n"));
+        assert!(
+            buf.undo_bytes < 100,
+            "batch undo should not copy unchanged text: undo_bytes={}",
+            buf.undo_bytes
+        );
+        assert_eq!(
+            buf.last_edit_span(),
+            Some((
+                buf.revision(),
+                LineEditSpan {
+                    start_line: 0,
+                    old_end_line: 2,
+                    new_end_line: 2,
+                }
+            ))
+        );
+
+        assert!(buf.undo().is_some());
+        assert_eq!(buf.rope().to_string(), initial);
+        assert!(!buf.is_dirty());
+        assert!(buf.redo().is_some());
+        assert_eq!(buf.rope().to_string(), format!("quux {gap}\nbar quux\n"));
+        assert!(buf.is_dirty());
+
+        // Replacing text between a standalone '\r' and '\n' preserves logical line counts.
+        let mut del_mid = TextBuffer::from_str_content("h\na\rb\nc\n");
+        let (c1, _) = del_mid.replace_all("b", "", true, Pos::default(), None);
+        assert_eq!(c1, 1);
+        assert_eq!(del_mid.diff_line_count(), 4);
+        assert_eq!(del_mid.line_text(1), "a");
+        assert_eq!(del_mid.line_text(2), "");
+        assert_eq!(del_mid.line_text(3), "c");
+        assert!(del_mid.undo().is_some());
+        assert_eq!(del_mid.rope().to_string(), "h\na\rb\nc\n");
+
+        let mut ins_lf = TextBuffer::from_str_content("h\na\rb\nc\n");
+        let (c2, _) = ins_lf.replace_all("b", "\n", true, Pos::default(), None);
+        assert_eq!(c2, 1);
+        assert_eq!(ins_lf.diff_line_count(), 5);
+        assert_eq!(ins_lf.line_text(2), "");
+        assert_eq!(ins_lf.line_text(3), "");
+        assert!(ins_lf.undo().is_some());
+        assert_eq!(ins_lf.rope().to_string(), "h\na\rb\nc\n");
+
+        // CR-dominant buffer exercises the trailing-'\r' branch when replacing
+        // text directly before an LF terminator.
+        let mut ins_cr = TextBuffer::from_str_content("h\ra\rb\nc\r");
+        let (c3, _) = ins_cr.replace_all("b", "\n", true, Pos::default(), None);
+        assert_eq!(c3, 1);
+        assert_eq!(ins_cr.diff_line_count(), 5);
+        assert!(ins_cr.undo().is_some());
+        assert_eq!(ins_cr.rope().to_string(), "h\ra\rb\nc\r");
+
+        // Adjacent deletions between standalone '\r' and '\n' must not fuse into CRLF.
+        for (input, expected_lines) in [("h\raa\nb\n", 3), ("h\ra\ra\nb\n", 4)] {
+            let mut buf = TextBuffer::from_str_content(input);
+            let (replaced, _) = buf.replace_all("a", "", true, Pos::default(), None);
+            assert_eq!(replaced, 2, "input={input:?}");
+            assert_eq!(buf.diff_line_count(), expected_lines, "input={input:?}");
+            assert!(buf.undo().is_some(), "input={input:?}");
+            assert_eq!(buf.rope().to_string(), input);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_resolves_chained_dangling_symlinks_and_rejects_loops() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let target = dir.path().join("final.txt");
+        let link2 = sub.join("link2");
+        let link1 = dir.path().join("link1");
+        std::os::unix::fs::symlink("../final.txt", &link2).unwrap();
+        std::os::unix::fs::symlink("sub/link2", &link1).unwrap();
+
+        write_file_atomic(&link1, false, |w| w.write_all(b"saved")).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"saved");
+        assert!(fs::symlink_metadata(&link1).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(&link2).unwrap().file_type().is_symlink());
+
+        // A chain exceeding MAX_SYMLINK_HOPS fails with an error.
+        let loop_dir = dir.path().join("chain");
+        fs::create_dir(&loop_dir).unwrap();
+        for i in 0..=MAX_SYMLINK_HOPS {
+            let link = loop_dir.join(format!("l{i}"));
+            let next = if i == MAX_SYMLINK_HOPS {
+                "missing_target".to_owned()
+            } else {
+                format!("l{}", i + 1)
+            };
+            std::os::unix::fs::symlink(next, &link).unwrap();
+        }
+        let head = loop_dir.join("l0");
+        let err = resolve_dangling_symlink(&head).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("symbolic links"));
+        let write_err = write_file_atomic(&head, false, |w| w.write_all(b"nope")).unwrap_err();
+        // `fs::canonicalize` maps `ELOOP` directly to `ErrorKind::FilesystemLoop` on
+        // modern Unix kernels, while the dangling-chain fallback emits `ErrorKind::Other`.
+        assert!(
+            write_err.kind() == io::ErrorKind::Other
+                || format!("{:?}", write_err.kind()) == "FilesystemLoop",
+            "unexpected error kind: {write_err:?}"
+        );
     }
 }

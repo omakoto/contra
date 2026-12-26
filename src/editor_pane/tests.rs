@@ -1,6 +1,6 @@
 use super::line_layout::{
     build_line_layout_jobs, build_line_layout_jobs_for_row, expand_tabs, slice_char_segments,
-    splice_preedit_into_layout_job,
+    splice_preedit_into_layout_job, MAX_UNWRAPPED_LAYOUT_BYTES, TRUNCATED_LINE_SUFFIX,
 };
 use super::wrap_layout::WrapLayout;
 use super::*;
@@ -1944,6 +1944,8 @@ fn wrapped_windowed_layout_matches_full_line_layout_with_and_without_whitespace(
             Some(12),
             4,
             show_ws,
+            None,
+            None,
             2..5,
         );
         let (full_jobs, _, full_vis_len) = build_line_layout_jobs(
@@ -1972,4 +1974,380 @@ fn wrapped_windowed_layout_matches_full_line_layout_with_and_without_whitespace(
             }
         }
     }
+}
+
+#[test]
+fn wrap_layout_caches_visual_lengths_across_width_changes_and_edits() {
+    let mut initial = String::new();
+    for i in 0..150 {
+        if i % 11 == 0 {
+            initial.push('\n');
+            continue;
+        }
+        if i % 3 == 0 {
+            initial.push('\t');
+        }
+        initial.push_str(&"ab".repeat(i % 9 + 1));
+        if i % 5 == 0 {
+            initial.push_str("\t日本語");
+        }
+        initial.push('\n');
+    }
+    let mut buf = TextBuffer::from_str_content(&initial);
+    let mut layout = WrapLayout::default();
+
+    let verify_sweep = |buf: &TextBuffer, layout: &mut WrapLayout| {
+        let lc = buf.editor_line_count();
+        for tab_w in [4usize, 8, 2] {
+            for wrap_w in [Some(1), Some(4), Some(7), Some(13), Some(40), Some(200), None, Some(10)]
+            {
+                layout.sync(buf, wrap_w, tab_w);
+                let mut reference = WrapLayout::default();
+                reference.sync(buf, wrap_w, tab_w);
+                assert_eq!(
+                    layout.total_visual_rows(lc),
+                    reference.total_visual_rows(lc),
+                    "total mismatch for wrap_w={wrap_w:?}, tab_w={tab_w}"
+                );
+                for line in 0..=lc {
+                    assert_eq!(
+                        layout.line_to_visual_start(line, lc),
+                        reference.line_to_visual_start(line, lc),
+                        "line_to_visual_start mismatch at line {line} wrap_w={wrap_w:?} tab_w={tab_w}"
+                    );
+                }
+                if wrap_w.is_some() {
+                    for line in 0..lc {
+                        assert_eq!(
+                            layout.line_has_tab(line, buf.revision()),
+                            reference.line_has_tab(line, buf.revision()),
+                            "line_has_tab mismatch at line {line}"
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    verify_sweep(&buf, &mut layout);
+
+    // Line 1 is initially tab-free ("abab"); inserting and removing a tab updates `line_has_tab`.
+    layout.sync(&buf, Some(10), 4);
+    assert_eq!(layout.line_has_tab(1, buf.revision()), Some(false));
+    let p1 = buf.pos_to_char(Pos { line: 1, col: 2 });
+    buf.replace_chars(p1..p1, "\t", Pos::default(), None, EditGroup::Discrete);
+    layout.sync(&buf, Some(10), 4);
+    assert_eq!(layout.line_has_tab(1, buf.revision()), Some(true));
+    verify_sweep(&buf, &mut layout);
+
+    layout.sync(&buf, Some(10), 4);
+    buf.replace_chars(p1..p1 + 1, "", Pos::default(), None, EditGroup::Discrete);
+    layout.sync(&buf, Some(10), 4);
+    assert_eq!(layout.line_has_tab(1, buf.revision()), Some(false));
+
+    // Multi-line insert and delete keep cached lengths consistent across subsequent width changes.
+    let p64 = buf.pos_to_char(Pos { line: 64, col: 0 });
+    buf.replace_chars(p64..p64, "\tadded\nplain\n\t\twide\n", Pos::default(), None, EditGroup::Discrete);
+    layout.sync(&buf, Some(10), 4);
+    verify_sweep(&buf, &mut layout);
+
+    let d0 = buf.pos_to_char(Pos { line: 63, col: 0 });
+    let d1 = buf.pos_to_char(Pos { line: 68, col: 0 });
+    layout.sync(&buf, Some(10), 4);
+    buf.replace_chars(d0..d1, "", Pos::default(), None, EditGroup::Discrete);
+    layout.sync(&buf, Some(10), 4);
+    verify_sweep(&buf, &mut layout);
+}
+
+#[test]
+fn layout_jobs_skip_space_tab_map_reuse_tab_map_truncate_unwrapped_and_search_span() {
+    let palette = Palette::for_theme(ThemeId::Dark);
+    let font_id = FontId::monospace(13.0);
+
+    // Tab-free lines with whitespace visible avoid allocating a 1:1 TabMap.
+    let (ws_jobs, ws_tab_map, ws_vis_len) =
+        build_line_layout_jobs("a b c", &[], &[], None, &font_id, &palette, None, 4, true, 0..1);
+    assert!(ws_tab_map.is_none());
+    assert_eq!(ws_vis_len, 5);
+    assert_eq!(ws_jobs[0].1.text, "a·b·c");
+
+    // Reusing a cached TabMap on wrapped tabbed lines matches full expansion across straddling tabs.
+    for (line, wrap_w, tab_w) in [
+        ("12345678\txy\t日本語 alpha\tbeta\n", 10usize, 4usize),
+        ("\t\ta\tb\n", 4, 6),
+        ("\ta\n", 8, 16),
+    ] {
+        let buf = TextBuffer::from_str_content(line);
+        let raw = buf.line_text(0);
+        let syntax_spans = vec![(0..raw.len().min(9), Color32::RED)];
+        let inline_spans = vec![(raw.len().min(4)..raw.len().min(14), Color32::YELLOW)];
+        let search_span = Some(raw.len().min(6)..raw.len().min(12));
+        for show_ws in [false, true] {
+            let (_, cached_map, full_vis_len) = build_line_layout_jobs(
+                &raw,
+                &syntax_spans,
+                &inline_spans,
+                search_span.as_ref(),
+                &font_id,
+                &palette,
+                Some(wrap_w),
+                tab_w,
+                show_ws,
+                0..1,
+            );
+            let cached_map = cached_map.expect("tabbed line should produce a TabMap");
+            for seg_range in [0..1, 1..2, 2..3, 0..2, 1..4] {
+                let (reused_jobs, returned_map, reused_vis_len) = build_line_layout_jobs_for_row(
+                    &buf,
+                    0,
+                    &syntax_spans,
+                    &inline_spans,
+                    search_span.as_ref(),
+                    &font_id,
+                    &palette,
+                    Some(wrap_w),
+                    tab_w,
+                    show_ws,
+                    Some(true),
+                    Some(&cached_map),
+                    seg_range.clone(),
+                );
+                let (ref_jobs, _, _) = build_line_layout_jobs(
+                    &raw,
+                    &syntax_spans,
+                    &inline_spans,
+                    search_span.as_ref(),
+                    &font_id,
+                    &palette,
+                    Some(wrap_w),
+                    tab_w,
+                    show_ws,
+                    seg_range,
+                );
+                assert!(returned_map.is_none());
+                assert_eq!(reused_vis_len, full_vis_len);
+                assert_eq!(reused_jobs.len(), ref_jobs.len());
+                for ((ri, rj), (fi, fj)) in reused_jobs.iter().zip(ref_jobs.iter()) {
+                    assert_eq!(ri, fi);
+                    assert_eq!(rj.text, fj.text);
+                    assert_eq!(rj.sections.len(), fj.sections.len());
+                    for (rs, fs) in rj.sections.iter().zip(fj.sections.iter()) {
+                        assert_eq!(rs.byte_range, fs.byte_range);
+                        assert_eq!(rs.format.color, fs.format.color);
+                        assert_eq!(rs.format.background, fs.format.background);
+                    }
+                }
+            }
+        }
+    }
+
+    // Oversized unwrapped lines truncate at a UTF-8 boundary and append a muted suffix verbatim.
+    let mut long = "a".repeat(MAX_UNWRAPPED_LAYOUT_BYTES - 1);
+    long.push_str("étail\n");
+    let long_buf = TextBuffer::from_str_content(&long);
+    let past_cap_span = [(0..MAX_UNWRAPPED_LAYOUT_BYTES + 10, Color32::GREEN)];
+    let (trunc_jobs, _, _) = build_line_layout_jobs_for_row(
+        &long_buf,
+        0,
+        &past_cap_span,
+        &[],
+        None,
+        &font_id,
+        &palette,
+        None,
+        4,
+        true,
+        Some(false),
+        None,
+        0..1,
+    );
+    assert_eq!(trunc_jobs.len(), 1);
+    let job = &trunc_jobs[0].1;
+    assert_eq!(
+        job.text.len(),
+        (MAX_UNWRAPPED_LAYOUT_BYTES - 1) + TRUNCATED_LINE_SUFFIX.len()
+    );
+    assert!(job.text.ends_with(TRUNCATED_LINE_SUFFIX));
+    let last_sec = job.sections.last().expect("suffix section expected");
+    assert_eq!(&job.text[last_sec.byte_range.clone()], TRUNCATED_LINE_SUFFIX);
+    assert_eq!(last_sec.format.color, palette.muted);
+
+    // `search_span_for_row` computes clamped UTF-8 byte offsets without allocating the line.
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("s".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(TextBuffer::from_str_content("aé🦀z\nnext\n"), None, &mappings);
+    pane.search_match = Some((Pos { line: 0, col: 1 }, Pos { line: 0, col: 3 }));
+    assert_eq!(pane.search_span_for_row(0), Some(1..7));
+    pane.search_match = Some((Pos { line: 0, col: 2 }, Pos { line: 0, col: 99 }));
+    assert_eq!(pane.search_span_for_row(0), Some(3..8));
+    pane.search_match = Some((Pos { line: 0, col: 0 }, Pos { line: 1, col: 1 }));
+    assert_eq!(pane.search_span_for_row(0), None);
+    assert_eq!(pane.search_span_for_row(50), None);
+}
+
+#[test]
+fn save_and_save_as_clear_notice_only_for_matching_writable_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mappings = CompiledFiletypeMappings::default();
+    let path_a = dir.path().join("a.txt");
+    let path_b = dir.path().join("b.txt");
+    let path_c = dir.path().join("c.txt");
+
+    // Saving when `path == save_path` clears the notice.
+    let mut pane = EditorPane::new(
+        "a.txt".into(),
+        Some(path_a.clone()),
+        Some(path_a.clone()),
+        false,
+        &mappings,
+        ThemeId::Dark,
+    );
+    pane.notice = Some("missing".into());
+    pane.save().unwrap();
+    assert_eq!(pane.notice, None);
+
+    // Saving to a distinct `save_path` (`--output`) preserves the notice.
+    pane.save_path = Some(path_b.clone());
+    pane.notice = Some("input missing".into());
+    pane.save().unwrap();
+    assert_eq!(pane.notice.as_deref(), Some("input missing"));
+
+    // Saving when `path` is `None` clears the notice.
+    pane.path = None;
+    pane.save().unwrap();
+    assert_eq!(pane.notice, None);
+
+    // Writable `save_as` clears the notice; read-only `save_as` preserves it.
+    pane.notice = Some("stale".into());
+    assert!(pane.save_as(path_c, &mappings).unwrap());
+    assert_eq!(pane.notice, None);
+
+    pane.read_only = true;
+    pane.notice = Some("keep ro notice".into());
+    assert!(!pane.save_as(path_b, &mappings).unwrap());
+    assert_eq!(pane.notice.as_deref(), Some("keep ro notice"));
+}
+
+#[test]
+fn vertical_nav_escapes_wide_wrapped_tab_and_tracks_visual_col_unwrapped() {
+    let ctx = egui::Context::default();
+    let mappings = CompiledFiletypeMappings::default();
+
+    // Wrapped tab wider than wrap_width: ArrowUp from 'a' on seg 2 escapes to raw col 0.
+    let id_wrap = Id::new("test_wide_tab_wrap");
+    let mut wrap_pane = EditorPane::new("w".into(), None, None, false, &mappings, ThemeId::Dark);
+    wrap_pane.set_buffer(TextBuffer::from_str_content("\ta"), None, &mappings);
+    let wrap_opts = EditorViewOptions {
+        wrap_lines: true,
+        wrap_width: 8,
+        tab_width: 16,
+        ..EditorViewOptions::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut wrap_pane, id_wrap, RawInput::default(), true, wrap_opts);
+    run_pane_frame_with_opts(&ctx, &mut wrap_pane, id_wrap, RawInput::default(), false, wrap_opts);
+    wrap_pane.cursor = Pos { line: 0, col: 1 };
+    let up = RawInput {
+        events: vec![key_event(Key::ArrowUp)],
+        ..Default::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut wrap_pane, id_wrap, up, false, wrap_opts);
+    assert_eq!(wrap_pane.cursor, Pos { line: 0, col: 0 });
+    let down = RawInput {
+        events: vec![key_event(Key::ArrowDown)],
+        ..Default::default()
+    };
+    run_pane_frame_with_opts(&ctx, &mut wrap_pane, id_wrap, down, false, wrap_opts);
+    assert_eq!(wrap_pane.cursor, Pos { line: 0, col: 1 });
+
+    // Unwrapped vertical navigation tracks visual columns across tabs.
+    let ctx2 = egui::Context::default();
+    let id_unwrap = Id::new("test_unwrapped_tab_nav");
+    let mut pane = EditorPane::new("u".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(TextBuffer::from_str_content("\tx\n012345\n"), None, &mappings);
+    let opts = EditorViewOptions {
+        wrap_lines: false,
+        tab_width: 4,
+        ..EditorViewOptions::default()
+    };
+    run_pane_frame_with_opts(&ctx2, &mut pane, id_unwrap, RawInput::default(), true, opts);
+    run_pane_frame_with_opts(&ctx2, &mut pane, id_unwrap, RawInput::default(), false, opts);
+    pane.cursor = Pos { line: 0, col: 1 };
+    run_pane_frame_with_opts(
+        &ctx2,
+        &mut pane,
+        id_unwrap,
+        RawInput {
+            events: vec![key_event(Key::ArrowDown)],
+            ..Default::default()
+        },
+        false,
+        opts,
+    );
+    assert_eq!(pane.cursor, Pos { line: 1, col: 4 });
+    run_pane_frame_with_opts(
+        &ctx2,
+        &mut pane,
+        id_unwrap,
+        RawInput {
+            events: vec![key_event(Key::ArrowUp)],
+            ..Default::default()
+        },
+        false,
+        opts,
+    );
+    assert_eq!(pane.cursor, Pos { line: 0, col: 1 });
+}
+
+#[test]
+fn noop_paste_text_and_ime_commit_do_not_mark_edited() {
+    let ctx = egui::Context::default();
+    let id = Id::new("test_noop_edits");
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("n".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(TextBuffer::from_str_content("ab"), None, &mappings);
+    run_pane_frame(&ctx, &mut pane, id, RawInput::default(), true);
+    run_pane_frame(&ctx, &mut pane, id, RawInput::default(), false);
+
+    let out_paste = run_pane_frame(
+        &ctx,
+        &mut pane,
+        id,
+        RawInput {
+            events: vec![Event::Paste(String::new())],
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(!out_paste.edited);
+    assert!(!pane.buf.is_dirty());
+
+    pane.anchor = Some(Pos { line: 0, col: 0 });
+    pane.cursor = Pos { line: 0, col: 2 };
+    let out_text = run_pane_frame(
+        &ctx,
+        &mut pane,
+        id,
+        RawInput {
+            events: vec![Event::Text("ab".into())],
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(!out_text.edited);
+    assert!(!pane.buf.is_dirty());
+
+    pane.anchor = Some(Pos { line: 0, col: 0 });
+    pane.cursor = Pos { line: 0, col: 2 };
+    let out_ime = run_pane_frame(
+        &ctx,
+        &mut pane,
+        id,
+        RawInput {
+            events: vec![Event::Ime(egui::ImeEvent::Commit("ab".into()))],
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(!out_ime.edited);
+    assert!(!pane.buf.is_dirty());
 }

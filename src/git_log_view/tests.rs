@@ -6,7 +6,9 @@ use crate::editor_pane::EditorViewOptions;
 use crate::external_editor::ExternalEditorConfig;
 
 use super::ansi::ansi_to_layout_job;
-use super::modals::{ExternalSyncOutcome, MAX_MUTATION_LOG_BYTES, TRUNCATED_LOG_BANNER};
+use super::modals::{
+    ExternalSyncOutcome, MAX_MUTATION_LOG_BYTES, MAX_MUTATION_LOG_HIGH_WATER, TRUNCATED_LOG_BANNER,
+};
 use super::*;
 
 #[test]
@@ -804,7 +806,8 @@ fn mutation_modal_buttons_disconnect_scroll_and_tail_truncation() {
         "clicking Close after failure should close the dialog"
     );
 
-    // 2. Tail-preserving truncation keeps newest lines and handles multi-byte UTF-8 safely.
+    // 2. Tail-preserving truncation uses hysteresis (trimming only past the high-water
+    // mark), coalesces batched appends, keeps newest lines, and handles UTF-8 safely.
     let (_tx2, rx2) = std::sync::mpsc::channel();
     let handle2 = GitLogMutationHandle::from_parts(
         rx2,
@@ -813,11 +816,21 @@ fn mutation_modal_buttons_disconnect_scroll_and_tail_truncation() {
     let mut state = MutationModalState::new(99, "t".into(), "a".into(), handle2);
     let repeated = "日本語line\n".repeat(45_000);
     state.append_output(&repeated);
-    state.append_output("FINAL_ERROR_LINE\n");
+    assert!(
+        state.log.len() > MAX_MUTATION_LOG_BYTES
+            && state.log.len() <= MAX_MUTATION_LOG_HIGH_WATER,
+        "buffer between target and high-water mark should not trim yet"
+    );
+    assert!(!state.log.starts_with(TRUNCATED_LOG_BANNER));
+    state.append_batch(&[repeated.as_str(), "FINAL_ERROR_LINE\n"]);
     assert!(state.log.len() <= MAX_MUTATION_LOG_BYTES);
     assert!(state.log.starts_with(TRUNCATED_LOG_BANNER));
     assert!(state.log.ends_with("FINAL_ERROR_LINE\n"));
     assert_eq!(state.log.matches(TRUNCATED_LOG_BANNER).count(), 1);
+    let cap_after_trim = state.log.capacity();
+    state.append_output("TAIL\n");
+    assert_eq!(state.log.capacity(), cap_after_trim);
+    assert!(state.log.ends_with("TAIL\n"));
 }
 
 #[test]
@@ -1345,8 +1358,20 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
         "disabled context menu Amend item must not open amend modal on pushed commit"
     );
 
-    // Dismiss the context menu and select the local commit (row 0): clicking enabled
-    // Amend msg button opens amend modal.
+    let wait_for_amend_prep = |tab: &mut GitLogTab| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tab.pending_amend_prepare.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            tab.poll_background(&ctx);
+        }
+        assert!(
+            tab.pending_amend_prepare.is_none(),
+            "timed out waiting for async amend preparation"
+        );
+    };
+
+    // Dismiss the context menu; Ctrl+I and Ctrl+M short-circuit on the pushed commit
+    // (row 1) without spawning background prep tasks.
     let esc = egui::RawInput {
         events: vec![egui::Event::Key {
             key: Key::Escape,
@@ -1357,25 +1382,6 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
         }],
         ..Default::default()
     };
-    let _ = pump(&mut tab, &mut preview_h, esc);
-    tab.set_selected_row(Some(0));
-    let out_local = pump(&mut tab, &mut preview_h, egui::RawInput::default());
-    let amend_pos_local = find_text(&out_local.shapes, &|t| t == "Amend msg (Ctrl+M)")
-        .expect("Amend msg toolbar button should be rendered");
-    click(
-        &mut tab,
-        &mut preview_h,
-        amend_pos_local,
-        egui::PointerButton::Primary,
-    );
-    assert!(
-        tab.amend_modal.is_some(),
-        "enabled Amend msg button should open amend modal on local commit"
-    );
-
-    // Keyboard shortcuts: Ctrl+M opens Amend modal and Ctrl+I starts Inject prep;
-    // unbound Ctrl+G / Ctrl+K do not trigger either action.
-    tab.amend_modal = None;
     let cmd_key = |key: Key| egui::RawInput {
         events: vec![egui::Event::Key {
             key,
@@ -1386,6 +1392,43 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
         }],
         ..Default::default()
     };
+    let _ = pump(&mut tab, &mut preview_h, esc);
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::I));
+    assert!(tab.inject_prep_rx.is_none());
+    assert!(tab
+        .status_message
+        .as_deref()
+        .is_some_and(|m| m.contains("remote")));
+    tab.status_message = None;
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::M));
+    assert!(tab.pending_amend_prepare.is_none());
+    assert!(tab.amend_modal.is_none());
+    assert!(tab
+        .status_message
+        .as_deref()
+        .is_some_and(|m| m.contains("remote")));
+    tab.status_message = None;
+
+    // Select the local commit (row 0): clicking enabled Amend msg button opens amend modal.
+    tab.set_selected_row(Some(0));
+    let out_local = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let amend_pos_local = find_text(&out_local.shapes, &|t| t == "Amend msg (Ctrl+M)")
+        .expect("Amend msg toolbar button should be rendered");
+    click(
+        &mut tab,
+        &mut preview_h,
+        amend_pos_local,
+        egui::PointerButton::Primary,
+    );
+    wait_for_amend_prep(&mut tab);
+    assert!(
+        tab.amend_modal.is_some(),
+        "enabled Amend msg button should open amend modal on local commit"
+    );
+
+    // Keyboard shortcuts: Ctrl+M opens Amend modal and Ctrl+I starts Inject prep;
+    // unbound Ctrl+G / Ctrl+K do not trigger either action.
+    tab.amend_modal = None;
     let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::G));
     assert!(tab.amend_modal.is_none());
     assert!(tab.status_message.is_none());
@@ -1395,6 +1438,7 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
     assert!(tab.status_message.is_none());
 
     let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::M));
+    wait_for_amend_prep(&mut tab);
     assert!(
         tab.amend_modal.is_some(),
         "Ctrl+M should open amend modal on local commit"
@@ -1427,7 +1471,8 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
     run_git(work_dir.path(), &["checkout", "-q", "main"]);
     run_git(work_dir.path(), &["merge", "-q", "--no-ff", "side", "-m", "merge"]);
     tab.rows = vec![GitLogRow::Commit(local_commit)];
-    tab.start_amend_for_row(0, ThemeId::Dark);
+    tab.start_amend_for_row(&ctx, 0, ThemeId::Dark);
+    wait_for_amend_prep(&mut tab);
     assert!(tab.amend_modal.is_none());
     assert!(tab
         .status_message
@@ -2129,4 +2174,407 @@ fn preview_splitter_is_draggable_when_commit_list_scrolls_horizontally() {
         });
     }
     assert!((tab.viewport_h - min_viewport_h).abs() <= 1.0, "{}", tab.viewport_h);
+}
+
+#[test]
+fn ansi_to_layout_job_handles_mid_sgr_truncation_before_reset() {
+    let palette = Palette::dark();
+    let font = FontId::monospace(12.0);
+    let job = ansi_to_layout_job(
+        "\x1b[31mred\x1b[32\x1b[m\n... [preview truncated] ...",
+        &font,
+        &palette,
+    );
+    assert_eq!(job.text, "red\n... [preview truncated] ...");
+    assert_eq!(job.sections[0].format.color, palette.status_deleted);
+    assert_eq!(job.sections[1].format.color, palette.editor_text);
+
+    let bare = ansi_to_layout_job("\x1b[32\x1b[m\nok", &font, &palette);
+    assert_eq!(bare.text, "\nok");
+    assert_eq!(bare.sections[0].format.color, palette.editor_text);
+}
+
+#[test]
+fn amend_modal_clears_transient_read_error_when_unchanged_file_reads_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let palette = Palette::dark();
+    let editor_cfg = AmendEditorConfig {
+        font_size: 13.0,
+        font_generation: 0,
+        view_opts: EditorViewOptions::default(),
+        wrap_to_window: true,
+    };
+    let ext_cfg = noop_external_editor();
+
+    let mut state = AmendModalState::new(sample_commit(), "Valid message\n", ThemeId::Dark);
+    state.open_in_external_editor(&ext_cfg);
+
+    // Simulate a transient open/read error where `disk_stamp` and on-disk bytes
+    // remain identical to the previously captured valid UTF-8 content.
+    let err_msg = "Failed to read external editor file: transient I/O error".to_owned();
+    state.external_file.as_mut().unwrap().last_read_error = Some(err_msg.clone());
+    state.notice = Some((err_msg, true));
+
+    assert_eq!(
+        state.sync_from_external_file(true),
+        ExternalSyncOutcome::Unchanged
+    );
+    assert!(
+        state.external_read_error().is_none(),
+        "clean read of unchanged valid UTF-8 should clear a transient read error"
+    );
+    assert!(state.notice.is_none());
+
+    // Confirm Apply (Ctrl+Enter) is unblocked after recovery.
+    let mut tab = GitLogTab::new(&ctx, 201, dir.path().to_path_buf(), None);
+    tab.load_handle = None;
+    tab.amend_modal = Some(state);
+    let ctrl_enter = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(ctrl_enter, |ctx| {
+        tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+    });
+    assert!(tab.amend_modal.is_none());
+    assert!(tab.mutation_modal.is_some());
+}
+
+#[test]
+fn poll_mutation_deduplicates_per_pass_and_drains_finished_past_frame_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut tab = GitLogTab::new(&ctx, 202, dir.path().to_path_buf(), None);
+    tab.load_handle = None;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    tab.start_mutation(
+        "Test".into(),
+        "Running...".into(),
+        GitLogMutationHandle::from_parts(rx, Arc::new(crate::git_vcs::LfsCancelToken::new())),
+    );
+    tx.send(GitLogMutationEvent::Output("first\n".into())).unwrap();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        tab.poll_mutation_for_frame(ctx);
+        assert_eq!(tab.mutation_modal.as_ref().unwrap().log, "first\n");
+        tx.send(GitLogMutationEvent::Output("second\n".into())).unwrap();
+        tab.poll_mutation_for_frame(ctx);
+        assert_eq!(
+            tab.mutation_modal.as_ref().unwrap().log,
+            "first\n",
+            "second poll in the same egui pass should be skipped"
+        );
+    });
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        tab.poll_mutation_for_frame(ctx);
+    });
+    assert_eq!(tab.mutation_modal.as_ref().unwrap().log, "first\nsecond\n");
+
+    for _ in 0..(MAX_MUTATION_EVENTS_PER_FRAME + 100) {
+        tx.send(GitLogMutationEvent::Output("x\n".into())).unwrap();
+    }
+    tx.send(GitLogMutationEvent::Finished(
+        GitLogMutationOutcome::Succeeded {
+            summary: "all done".into(),
+            has_warnings: false,
+        },
+    ))
+    .unwrap();
+    tab.poll_mutation(&ctx);
+    assert!(
+        tab.mutation_modal.is_none(),
+        "close-check drain must reach Finished queued behind >512 Output events"
+    );
+    assert_eq!(tab.status_message.as_deref(), Some("all done"));
+}
+
+#[test]
+fn refresh_preserves_scroll_while_loading_and_scrolls_restored_row_into_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+
+    let commits: Vec<GitLogCommit> = (0..100)
+        .map(|i| GitLogCommit {
+            full_hash: format!("{i:040x}"),
+            short_hash: format!("{i:07x}"),
+            subject: format!("Commit {i}"),
+            ..sample_commit()
+        })
+        .collect();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut tab = GitLogTab::new_with_stream(
+        203,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx),
+    );
+    tx.send(GitLogEvent::CommitsBatch(commits.clone())).unwrap();
+    tx.send(GitLogEvent::Done { elapsed_ms: 1.0 }).unwrap();
+
+    let mut preview_h = 200.0;
+    let pump = |tab: &mut GitLogTab, preview_h: &mut f32| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 500.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let _ = tab.show(ui, &palette, 13.0, 0, preview_h, true);
+            });
+        });
+    };
+
+    pump(&mut tab, &mut preview_h);
+    tab.set_selected_row(Some(60));
+    tab.pending_scroll_to = Some(800.0);
+    pump(&mut tab, &mut preview_h);
+    let saved_scroll = tab.scroll_y;
+    assert!(saved_scroll > 0.0);
+
+    // During refresh while rows are still empty, scroll_y is not overwritten with 0.0.
+    tab.refresh(&ctx);
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    tab.load_handle = Some(GitLogStreamHandle::from_receiver(rx2));
+    pump(&mut tab, &mut preview_h);
+    assert!(tab.rows.is_empty());
+    assert!(
+        tab.scroll_y > 0.0,
+        "scroll_y should remain preserved while reloading empty rows"
+    );
+
+    // Once commits arrive and restore row 60, the list scrolls row 60 into view.
+    tx2.send(GitLogEvent::CommitsBatch(commits)).unwrap();
+    tx2.send(GitLogEvent::Done { elapsed_ms: 1.0 }).unwrap();
+    pump(&mut tab, &mut preview_h);
+    pump(&mut tab, &mut preview_h);
+    assert_eq!(tab.selected_row, Some(60));
+    let stride = tab.last_row_stride.unwrap();
+    let row_top = 60.0 * stride;
+    let row_bottom = row_top + stride;
+    assert!(
+        row_top >= tab.scroll_y - 1.0 && row_bottom <= tab.scroll_y + tab.viewport_h + 1.0,
+        "restored row 60 ({row_top}..{row_bottom}) should be visible in {}..{}",
+        tab.scroll_y,
+        tab.scroll_y + tab.viewport_h
+    );
+}
+
+#[test]
+fn activate_row_builds_diff_request_asynchronously() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "init"]);
+    let head = git(&["rev-parse", "HEAD"]);
+
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+    let mut tab = GitLogTab::new(&ctx, 204, root.to_path_buf(), None);
+    tab.load_handle = None;
+    tab.rows = vec![GitLogRow::Commit(GitLogCommit {
+        full_hash: head.clone(),
+        short_hash: head[..7].to_owned(),
+        ..sample_commit()
+    })];
+
+    assert!(tab.activate_row(&ctx, 0).is_none());
+    assert!(tab.pending_diff_open.is_some());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tab.pending_diff_open.is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        tab.poll_background(&ctx);
+    }
+    assert!(tab.pending_diff_open.is_none());
+
+    let mut preview_h = 200.0;
+    let mut opened = None;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            opened = tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+        });
+    });
+    let diff = opened.expect("completed background diff request should be emitted by show()");
+    assert_eq!(
+        std::fs::canonicalize(diff.request.repo_root).unwrap(),
+        std::fs::canonicalize(root).unwrap()
+    );
+}
+
+#[test]
+fn inject_modal_virtualizes_debounces_and_respects_list_focus_with_submodule_picker() {
+    use crate::git_log::{DirtyFileItem, PreparedInjectData};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+    let editor_cfg = AmendEditorConfig {
+        font_size: 13.0,
+        font_generation: 0,
+        view_opts: EditorViewOptions::default(),
+        wrap_to_window: true,
+    };
+    let ext_cfg = noop_external_editor();
+    let mut tab = GitLogTab::new(&ctx, 205, dir.path().to_path_buf(), None);
+    tab.load_handle = None;
+
+    let files: Vec<DirtyFileItem> = (0..500)
+        .map(|i| DirtyFileItem {
+            status_xy: "??".into(),
+            path: PathBuf::from(format!("file_{i:03}.txt")),
+            orig_path: None,
+            is_untracked: true,
+        })
+        .collect();
+    let injectable = vec![true; files.len()];
+    tab.inject_modal = Some(InjectModalState::new(PreparedInjectData {
+        commit: sample_commit(),
+        files,
+        injectable,
+    }));
+
+    let key_evt = |key: Key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let run_with_other_btn = |tab: &mut GitLogTab,
+                              events: Vec<egui::Event>,
+                              focus_other: bool|
+     -> (Id, bool) {
+        let mut other_id = Id::new("unset");
+        let mut other_clicked = false;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            // Render modal before the auxiliary button so keys consumed by the modal
+            // cannot reach the button, verifying non-list focus yields Space/Enter.
+            tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+            CentralPanel::default().show(ctx, |ui| {
+                let resp = ui.button("ExternalAction");
+                other_id = resp.id;
+                if focus_other {
+                    resp.request_focus();
+                }
+                other_clicked = resp.clicked();
+            });
+        });
+        (other_id, other_clicked)
+    };
+
+    // Settle initial focus and arm `inject_files_focus`'s lock filter after the new
+    // Window's sizing pass and focus-lock repaint.
+    for _ in 0..3 {
+        run_with_other_btn(&mut tab, vec![], false);
+    }
+    let inject_focus_id = tab.id.with("inject_files_focus");
+    assert_eq!(ctx.memory(|m| m.focused()), Some(inject_focus_id));
+    assert_eq!(tab.inject_modal.as_ref().unwrap().preview_generation, 1);
+
+    // ArrowDown debounces the preview instead of spawning immediately; Space toggles.
+    run_with_other_btn(&mut tab, vec![key_evt(Key::ArrowDown)], false);
+    {
+        let modal = tab.inject_modal.as_ref().unwrap();
+        assert_eq!(modal.selected_idx, 1);
+        assert_eq!(modal.preview_generation, 1);
+        assert!(modal.preview_debounce.is_some());
+    }
+    let focused_after_down = ctx.memory(|m| m.focused());
+    std::thread::sleep(PREVIEW_DEBOUNCE + Duration::from_millis(10));
+    run_with_other_btn(&mut tab, vec![key_evt(Key::Space)], false);
+    {
+        let modal = tab.inject_modal.as_mut().unwrap();
+        assert_eq!(modal.preview_generation, 2);
+        assert!(
+            modal.checked[1],
+            "inject={inject_focus_id:?} after_down={focused_after_down:?} after_space={:?} sel={}",
+            ctx.memory(|m| m.focused()),
+            modal.selected_idx
+        );
+        assert_eq!(modal.checked_count, 1);
+        modal.select_all();
+        assert_eq!(modal.checked_count, 500);
+        modal.select_none();
+        assert_eq!(modal.checked_count, 0);
+    }
+
+    // End jumps to the last virtualized row and scrolls the list down.
+    run_with_other_btn(&mut tab, vec![key_evt(Key::End)], false);
+    assert_eq!(tab.inject_modal.as_ref().unwrap().selected_idx, 499);
+    assert!(tab.inject_modal.as_ref().unwrap().scroll_y > 0.0);
+
+    // Tab leaves the inject list focus lock (`tab: false`).
+    run_with_other_btn(&mut tab, vec![key_evt(Key::Tab)], false);
+    run_with_other_btn(&mut tab, vec![], false);
+    assert_ne!(ctx.memory(|m| m.focused()), Some(inject_focus_id));
+
+    // When another button holds focus, Space activates that button without toggling row 499.
+    let (other_id, _) = run_with_other_btn(&mut tab, vec![], true);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(other_id));
+    let (_, clicked) = run_with_other_btn(&mut tab, vec![key_evt(Key::Space)], false);
+    assert!(clicked);
+    assert!(!tab.inject_modal.as_ref().unwrap().checked[499]);
+    tab.inject_modal = None;
+
+    // Submodule picker yields Enter when another button holds focus.
+    tab.submodules = vec![SubmoduleInfo {
+        rel_path: PathBuf::from("libs/alpha"),
+        abs_path: dir.path().join("libs/alpha"),
+        dirty: false,
+    }];
+    tab.submodule_picker = Some(SubmodulePickerState {
+        selected: 0,
+        request_focus: true,
+    });
+    run_with_other_btn(&mut tab, vec![], false);
+    run_with_other_btn(&mut tab, vec![], false);
+    let sub_focus_id = tab.id.with("submodule_picker_focus");
+    assert_eq!(ctx.memory(|m| m.focused()), Some(sub_focus_id));
+    let (other_id2, _) = run_with_other_btn(&mut tab, vec![], true);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(other_id2));
+    let (_, enter_clicked) = run_with_other_btn(&mut tab, vec![key_evt(Key::Enter)], false);
+    assert!(enter_clicked);
+    assert!(
+        tab.submodule_picker.is_some(),
+        "Enter on a focused button must not activate the submodule picker list"
+    );
 }

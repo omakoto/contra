@@ -1,11 +1,11 @@
 use std::io::{Read as _, Write as _};
-use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, pos2, vec2, Align, CentralPanel, FontId, Id, Key, Label, Modifiers, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui, Window,
+    self, pos2, vec2, Align, CentralPanel, EventFilter, FontId, Id, Key, Label, Layout, Modifiers,
+    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui, Window,
 };
 
 use crate::editor_pane::{
@@ -17,7 +17,7 @@ use crate::fonts::tree_font_metrics;
 use crate::git_log::{
     create_private_temp_file, spawn_amend_commit_message, spawn_dirty_file_preview,
     spawn_inject_files, strip_commit_message_comments, DirtyFileItem, GitLogCommit,
-    GitLogMutationHandle, GitLogPreviewResult,
+    GitLogMutationHandle, GitLogPreviewResult, GitLogTaskHandle, PreparedInjectData,
 };
 use crate::syntax::CompiledFiletypeMappings;
 use crate::text_buf::{DiskStamp, TextBuffer};
@@ -28,6 +28,7 @@ use super::GitLogTab;
 
 const EXTERNAL_AMEND_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) const MAX_MUTATION_LOG_BYTES: usize = 512 * 1024;
+pub(super) const MAX_MUTATION_LOG_HIGH_WATER: usize = MAX_MUTATION_LOG_BYTES * 2;
 pub(super) const TRUNCATED_LOG_BANNER: &str = "[earlier output truncated]\n";
 
 /// Editor presentation settings forwarded from `ContraApp` to the Git log's
@@ -48,6 +49,7 @@ fn apply_amend_shortcut_pressed(input: &mut egui::InputState) -> bool {
 
 pub(super) struct SubmodulePickerState {
     pub(super) selected: usize,
+    pub(super) request_focus: bool,
 }
 
 pub(super) struct InjectModalState {
@@ -57,12 +59,233 @@ pub(super) struct InjectModalState {
     pub(super) files: Vec<DirtyFileItem>,
     pub(super) injectable: Vec<bool>,
     pub(super) checked: Vec<bool>,
+    pub(super) checked_count: usize,
     pub(super) selected_idx: usize,
+    pub(super) scroll_y: f32,
+    pub(super) viewport_h: f32,
+    pub(super) pending_scroll_to: Option<f32>,
+    pub(super) request_focus: bool,
     pub(super) preview_generation: u64,
     pub(super) preview_loaded_idx: Option<usize>,
+    pub(super) preview_debounce: Option<(usize, Instant)>,
     pub(super) preview_text: String,
     pub(super) preview_galley_cache: PreviewGalleyCache,
-    pub(super) preview_rx: Option<Receiver<GitLogPreviewResult>>,
+    pub(super) preview_handle: Option<GitLogTaskHandle<GitLogPreviewResult>>,
+}
+
+impl InjectModalState {
+    pub(super) fn new(prepared: PreparedInjectData) -> Self {
+        let default_checked = prepared.files.len() == 1
+            && prepared.injectable.first().copied().unwrap_or(false);
+        let checked = vec![default_checked; prepared.files.len()];
+        Self {
+            target_hash: prepared.commit.full_hash,
+            target_short: prepared.commit.short_hash,
+            target_subject: prepared.commit.subject,
+            files: prepared.files,
+            injectable: prepared.injectable,
+            checked,
+            checked_count: usize::from(default_checked),
+            selected_idx: 0,
+            scroll_y: 0.0,
+            viewport_h: 180.0,
+            pending_scroll_to: None,
+            request_focus: true,
+            preview_generation: 0,
+            preview_loaded_idx: None,
+            preview_debounce: None,
+            preview_text: String::new(),
+            preview_galley_cache: None,
+            preview_handle: None,
+        }
+    }
+
+    pub(super) fn set_checked(&mut self, idx: usize, value: bool) {
+        let allowed = value && self.injectable.get(idx).copied().unwrap_or(false);
+        if let Some(slot) = self.checked.get_mut(idx) {
+            if *slot != allowed {
+                *slot = allowed;
+                if allowed {
+                    self.checked_count += 1;
+                } else {
+                    self.checked_count = self.checked_count.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn toggle_checked(&mut self, idx: usize) {
+        let cur = self.checked.get(idx).copied().unwrap_or(false);
+        self.set_checked(idx, !cur);
+    }
+
+    pub(super) fn select_all(&mut self) {
+        let mut count = 0usize;
+        for (checked, &can_inject) in self.checked.iter_mut().zip(self.injectable.iter()) {
+            *checked = can_inject;
+            if can_inject {
+                count += 1;
+            }
+        }
+        self.checked_count = count;
+    }
+
+    pub(super) fn select_none(&mut self) {
+        self.checked.fill(false);
+        self.checked_count = 0;
+    }
+
+    fn poll_preview(&mut self) {
+        let Some(handle) = &self.preview_handle else {
+            return;
+        };
+        match handle.rx.try_recv() {
+            Ok(res) => {
+                self.preview_handle = None;
+                if res.generation == self.preview_generation {
+                    self.preview_text = res.text;
+                    self.preview_galley_cache = None;
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.preview_handle = None;
+                self.preview_text = "Diff preview worker terminated unexpectedly.".into();
+                self.preview_galley_cache = None;
+            }
+        }
+    }
+
+    fn ensure_preview(&mut self, ctx: &egui::Context, repo_root: &Path) {
+        if self.files.is_empty() {
+            return;
+        }
+        if self.preview_loaded_idx == Some(self.selected_idx) {
+            self.preview_debounce = None;
+            return;
+        }
+        // Load immediately when the modal opens; debounce rapid selection changes and
+        // cancel superseded preview subprocesses while waiting for selection to settle.
+        // Clear `preview_loaded_idx` when cancelling an in-flight worker so returning to
+        // that row within the debounce window reloads it.
+        if self.preview_loaded_idx.is_some() || self.preview_debounce.is_some() {
+            let now = Instant::now();
+            match self.preview_debounce {
+                Some((pending_idx, deadline)) if pending_idx == self.selected_idx => {
+                    if now < deadline {
+                        ctx.request_repaint_after(deadline - now);
+                        return;
+                    }
+                }
+                _ => {
+                    if self.preview_handle.take().is_some() {
+                        self.preview_loaded_idx = None;
+                    }
+                    self.preview_debounce = Some((self.selected_idx, now + super::PREVIEW_DEBOUNCE));
+                    ctx.request_repaint_after(super::PREVIEW_DEBOUNCE);
+                    return;
+                }
+            }
+        }
+        self.preview_debounce = None;
+        self.preview_loaded_idx = Some(self.selected_idx);
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.preview_text = "Loading diff preview...".into();
+        self.preview_galley_cache = None;
+        self.preview_handle = None;
+        self.preview_handle = Some(spawn_dirty_file_preview(
+            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.preview_generation,
+            repo_root.to_path_buf(),
+            self.files[self.selected_idx].clone(),
+        ));
+    }
+}
+
+/// Focuses `list_focus_id` when a modal opens or nothing is focused and locks
+/// arrow keys onto it while keeping `Tab` unlocked for buttons. Returns `true`
+/// when keyboard shortcuts for the list should be handled by the caller.
+fn apply_modal_list_focus_lock(ctx: &egui::Context, list_focus_id: Id, request_focus: bool) -> bool {
+    let focused_now = ctx.memory(|m| m.focused());
+    let focus_on_list = request_focus || focused_now.is_none_or(|id| id == list_focus_id);
+    let mut needs_lock_repaint = false;
+    if focus_on_list {
+        ctx.memory_mut(|m| {
+            if m.focused().is_none() || (request_focus && m.focused() != Some(list_focus_id)) {
+                m.request_focus(list_focus_id);
+            }
+            if m.focused() == Some(list_focus_id) {
+                if m.had_focus_last_frame(list_focus_id) {
+                    m.set_focus_lock_filter(
+                        list_focus_id,
+                        EventFilter {
+                            tab: false,
+                            vertical_arrows: true,
+                            horizontal_arrows: true,
+                            escape: false,
+                        },
+                    );
+                } else {
+                    needs_lock_repaint = true;
+                }
+            }
+        });
+    }
+    if needs_lock_repaint {
+        ctx.request_repaint();
+    }
+    focus_on_list
+}
+
+fn finish_modal_list_focus(ui: &Ui, rect: Rect, list_focus_id: Id, request_focus: &mut bool) {
+    // Register `list_focus_id` in egui's `used_ids` so it participates in Tab
+    // traversal and retains its arrow-key `EventFilter` across frames.
+    let resp = ui.interact(rect, list_focus_id, Sense::focusable_noninteractive());
+    if *request_focus && !ui.is_sizing_pass() {
+        *request_focus = false;
+        ui.memory_mut(|m| {
+            if m.focused() != Some(list_focus_id) {
+                m.request_focus(list_focus_id);
+            }
+        });
+        ui.ctx().request_repaint();
+    }
+    if resp.gained_focus()
+        || resp.lost_focus()
+        || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Tab)))
+    {
+        ui.ctx().request_repaint();
+    }
+}
+
+fn consume_modal_list_nav(ctx: &egui::Context, selected: &mut usize, len: usize) -> bool {
+    #[derive(Clone, Copy)]
+    enum Nav {
+        Down,
+        Up,
+        Home,
+        End,
+    }
+    const BINDINGS: &[(Modifiers, Key, Nav)] = &[
+        (Modifiers::NONE, Key::ArrowDown, Nav::Down),
+        (Modifiers::NONE, Key::ArrowUp, Nav::Up),
+        (Modifiers::NONE, Key::Home, Nav::Home),
+        (Modifiers::NONE, Key::End, Nav::End),
+    ];
+    if len == 0 {
+        return false;
+    }
+    let Some(nav) = ctx.input_mut(|i| crate::consume_exact_binding(i, BINDINGS)) else {
+        return false;
+    };
+    let prev = *selected;
+    *selected = match nav {
+        Nav::Down => (*selected + 1).min(len - 1),
+        Nav::Up => selected.saturating_sub(1),
+        Nav::Home => 0,
+        Nav::End => len - 1,
+    };
+    *selected != prev
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +340,7 @@ pub(super) struct ExternalAmendFile {
     pub(super) path: PathBuf,
     disk_stamp: DiskStamp,
     last_disk_bytes: Vec<u8>,
-    last_read_error: Option<String>,
+    pub(super) last_read_error: Option<String>,
     last_poll: Instant,
 }
 
@@ -238,6 +461,20 @@ impl AmendModalState {
             Ok(_) => {
                 ext.disk_stamp = stamped;
                 if !stamp_changed && raw_bytes == ext.last_disk_bytes {
+                    if ext.last_read_error.is_none() {
+                        return ExternalSyncOutcome::Unchanged;
+                    }
+                    // Clear a latched transient open/read error once the file reads
+                    // back cleanly as valid UTF-8, while keeping persistent invalid
+                    // UTF-8 errors latched without re-emitting duplicate ReadErrors.
+                    if std::str::from_utf8(&raw_bytes).is_ok() {
+                        let prev_err = ext.last_read_error.take();
+                        if self.notice.as_ref().is_some_and(|(msg, is_err)| {
+                            *is_err && Some(msg.as_str()) == prev_err.as_deref()
+                        }) {
+                            self.notice = None;
+                        }
+                    }
                     return ExternalSyncOutcome::Unchanged;
                 }
                 ext.last_disk_bytes = raw_bytes;
@@ -557,32 +794,53 @@ impl MutationModalState {
         }
     }
 
-    /// Appends streamed output, evicting oldest lines from the front if the log
-    /// exceeds `MAX_MUTATION_LOG_BYTES` so the most recent error diagnostics stay visible.
+    /// Appends streamed output, evicting oldest lines in place once the buffer
+    /// exceeds `MAX_MUTATION_LOG_HIGH_WATER` so recent diagnostics stay visible
+    /// without reallocating or shifting on every chunk.
     pub(super) fn append_output(&mut self, chunk: &str) {
         if chunk.is_empty() {
             return;
         }
         self.log.push_str(chunk);
-        if self.log.len() > MAX_MUTATION_LOG_BYTES {
-            let keep_budget = MAX_MUTATION_LOG_BYTES.saturating_sub(TRUNCATED_LOG_BANNER.len());
-            let mut drop_at = self.log.len().saturating_sub(keep_budget);
-            while drop_at < self.log.len() && !self.log.is_char_boundary(drop_at) {
-                drop_at += 1;
-            }
-            if let Some(nl_rel) = self.log[drop_at..].find('\n') {
-                let after_nl = drop_at + nl_rel + 1;
-                if after_nl < self.log.len() {
-                    drop_at = after_nl;
-                }
-            }
-            let mut trimmed =
-                String::with_capacity(TRUNCATED_LOG_BANNER.len() + self.log.len() - drop_at);
-            trimmed.push_str(TRUNCATED_LOG_BANNER);
-            trimmed.push_str(&self.log[drop_at..]);
-            self.log = trimmed;
-        }
+        self.trim_log_if_needed();
         self.scroll_to_bottom = true;
+    }
+
+    /// Appends a batch of streamed output chunks and trims at most once.
+    pub(super) fn append_batch<S: AsRef<str>>(&mut self, chunks: &[S]) {
+        let total: usize = chunks.iter().map(|c| c.as_ref().len()).sum();
+        if total == 0 {
+            return;
+        }
+        self.log.reserve(total);
+        for chunk in chunks {
+            self.log.push_str(chunk.as_ref());
+        }
+        self.trim_log_if_needed();
+        self.scroll_to_bottom = true;
+    }
+
+    fn trim_log_if_needed(&mut self) {
+        if self.log.len() <= MAX_MUTATION_LOG_HIGH_WATER {
+            return;
+        }
+        let keep_budget = MAX_MUTATION_LOG_BYTES.saturating_sub(TRUNCATED_LOG_BANNER.len());
+        let mut drop_at = self.log.len().saturating_sub(keep_budget);
+        while drop_at < self.log.len() && !self.log.is_char_boundary(drop_at) {
+            drop_at += 1;
+        }
+        if let Some(nl_rel) = self.log[drop_at..].find('\n') {
+            let after_nl = drop_at + nl_rel + 1;
+            if after_nl < self.log.len() {
+                drop_at = after_nl;
+            }
+        }
+        // Replace the evicted prefix in place so the existing allocation is reused
+        // with a single shift instead of cloning the retained tail.
+        self.log.replace_range(..drop_at, TRUNCATED_LOG_BANNER);
+        if self.log.capacity() > MAX_MUTATION_LOG_HIGH_WATER * 2 {
+            self.log.shrink_to(MAX_MUTATION_LOG_HIGH_WATER);
+        }
     }
 }
 
@@ -603,7 +861,7 @@ impl GitLogTab {
     }
 
     fn show_mutation_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
-        self.poll_mutation(ctx);
+        self.poll_mutation_for_frame(ctx);
         let Some(mut state) = self.mutation_modal.take() else {
             return;
         };
@@ -997,71 +1255,29 @@ impl GitLogTab {
         }
         state.selected_idx = state.selected_idx.min(state.files.len() - 1);
 
-        if let Some(rx) = &state.preview_rx {
-            match rx.try_recv() {
-                Ok(res) => {
-                    state.preview_rx = None;
-                    if res.generation == state.preview_generation {
-                        state.preview_text = res.text;
-                        state.preview_galley_cache = None;
-                    }
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    state.preview_rx = None;
-                }
-            }
-        }
+        state.poll_preview();
 
+        let list_focus_id = self.id.with("inject_files_focus");
         let mut close_modal = false;
         let mut do_inject = false;
         let mut kb_moved = false;
 
         if ctx.input_mut(crate::escape_shortcut_pressed) {
             close_modal = true;
-        } else {
+        } else if apply_modal_list_focus_lock(ctx, list_focus_id, state.request_focus) {
             let len = state.files.len();
-            let prev = state.selected_idx;
-            ctx.input(|i| {
-                if !i.modifiers.command && !i.modifiers.alt {
-                    if i.key_pressed(Key::ArrowDown) {
-                        state.selected_idx = (state.selected_idx + 1).min(len - 1);
-                    } else if i.key_pressed(Key::ArrowUp) {
-                        state.selected_idx = state.selected_idx.saturating_sub(1);
-                    } else if i.key_pressed(Key::Home) {
-                        state.selected_idx = 0;
-                    } else if i.key_pressed(Key::End) {
-                        state.selected_idx = len - 1;
-                    }
-                }
-            });
-            kb_moved = state.selected_idx != prev;
+            kb_moved = consume_modal_list_nav(ctx, &mut state.selected_idx, len);
             const SPACE: &[(Modifiers, Key, ())] = &[(Modifiers::NONE, Key::Space, ())];
-            if ctx.input_mut(|i| crate::consume_exact_binding(i, SPACE).is_some())
-                && state
-                    .injectable
-                    .get(state.selected_idx)
-                    .copied()
-                    .unwrap_or(false)
-            {
-                state.checked[state.selected_idx] = !state.checked[state.selected_idx];
+            if ctx.input_mut(|i| crate::consume_exact_binding(i, SPACE).is_some()) {
+                state.toggle_checked(state.selected_idx);
             }
         }
 
-        if state.preview_loaded_idx != Some(state.selected_idx) {
-            state.preview_loaded_idx = Some(state.selected_idx);
-            state.preview_generation = state.preview_generation.wrapping_add(1);
-            state.preview_text = "Loading diff preview...".into();
-            state.preview_galley_cache = None;
-            state.preview_rx = Some(spawn_dirty_file_preview(
-                crate::RepaintNotifier::from_ctx(ctx.clone()),
-                state.preview_generation,
-                self.repo_root.clone(),
-                state.files[state.selected_idx].clone(),
-            ));
+        if !close_modal {
+            state.ensure_preview(ctx, &self.repo_root);
         }
 
-        let checked_count = state.checked.iter().filter(|&&c| c).count();
+        let selected_before_window = state.selected_idx;
         let mut open = !close_modal;
         if open {
             Window::new(format!(
@@ -1083,34 +1299,46 @@ impl GitLogTab {
                             .color(palette.muted),
                     );
                     if ui.small_button("Select All").clicked() {
-                        for (checked, &can_inject) in
-                            state.checked.iter_mut().zip(state.injectable.iter())
-                        {
-                            *checked = can_inject;
-                        }
+                        state.select_all();
                     }
                     if ui.small_button("Select None").clicked() {
-                        state.checked.fill(false);
+                        state.select_none();
                     }
                 });
                 ui.add_space(4.0);
-                ScrollArea::vertical()
+                let row_height = metrics.row_height.max(ui.spacing().interact_size.y);
+                let row_stride = row_height + ui.spacing().item_spacing.y;
+                if kb_moved {
+                    state.pending_scroll_to = crate::scroll_row_into_view(
+                        state.selected_idx,
+                        state.scroll_y,
+                        state.viewport_h,
+                        row_stride,
+                    );
+                }
+                let mut scroll = ScrollArea::vertical()
                     .id_salt(self.id.with("inject_files_scroll"))
                     .max_height(180.0)
-                    .show(ui, |ui| {
-                        for (idx, item) in state.files.iter().enumerate() {
-                            let is_sel = idx == state.selected_idx;
-                            let can_inject =
-                                state.injectable.get(idx).copied().unwrap_or(false);
-                            if !can_inject {
-                                state.checked[idx] = false;
-                            }
-                            let row_resp = ui.horizontal(|ui| {
+                    .auto_shrink([false, true]);
+                if let Some(y) = state.pending_scroll_to.take() {
+                    scroll = scroll.vertical_scroll_offset(y);
+                }
+                let file_count = state.files.len();
+                let scroll_out = scroll.show_rows(ui, row_height, file_count, |ui, range| {
+                    for idx in range {
+                        let is_sel = idx == state.selected_idx;
+                        let can_inject = state.injectable.get(idx).copied().unwrap_or(false);
+                        let mut is_checked = can_inject && state.checked[idx];
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), row_height),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
                                 let cb = ui.add_enabled(
                                     can_inject,
-                                    egui::Checkbox::without_text(&mut state.checked[idx]),
+                                    egui::Checkbox::without_text(&mut is_checked),
                                 );
                                 if cb.changed() {
+                                    state.set_checked(idx, is_checked);
                                     state.selected_idx = idx;
                                 }
                                 if !can_inject {
@@ -1118,6 +1346,7 @@ impl GitLogTab {
                                         "Cannot inject conflicted entries, staged changes deleted on disk, or index-only deletions where an untracked file exists on disk.",
                                     );
                                 }
+                                let item = &state.files[idx];
                                 let badge_color = if item.is_untracked {
                                     palette.status_added
                                 } else if item.status_xy.contains('D') {
@@ -1139,16 +1368,20 @@ impl GitLogTab {
                                 let resp = ui.selectable_label(is_sel, label_text);
                                 if resp.clicked() {
                                     state.selected_idx = idx;
+                                    ui.memory_mut(|m| m.request_focus(list_focus_id));
                                 }
-                                if is_sel && kb_moved {
-                                    resp.scroll_to_me(None);
-                                }
-                            });
-                            if row_resp.response.clicked() {
-                                state.selected_idx = idx;
-                            }
-                        }
-                    });
+                            },
+                        );
+                    }
+                });
+                state.scroll_y = scroll_out.state.offset.y;
+                state.viewport_h = scroll_out.inner_rect.height().max(row_height);
+                finish_modal_list_focus(
+                    ui,
+                    scroll_out.inner_rect,
+                    list_focus_id,
+                    &mut state.request_focus,
+                );
 
                 ui.separator();
                 let preview_galley = cached_preview_galley(
@@ -1169,6 +1402,7 @@ impl GitLogTab {
                     });
 
                 ui.add_space(6.0);
+                let checked_count = state.checked_count;
                 ui.horizontal(|ui| {
                     let inject_label = format!("Inject ({checked_count})");
                     if ui
@@ -1186,6 +1420,7 @@ impl GitLogTab {
         }
 
         if do_inject {
+            state.preview_handle = None;
             let selected_items: Vec<DirtyFileItem> = state
                 .files
                 .into_iter()
@@ -1208,6 +1443,9 @@ impl GitLogTab {
                 ctx.request_repaint();
             }
         } else if open && !close_modal {
+            if state.selected_idx != selected_before_window {
+                state.ensure_preview(ctx, &self.repo_root);
+            }
             self.inject_modal = Some(state);
         }
     }
@@ -1221,40 +1459,35 @@ impl GitLogTab {
         }
         picker.selected = picker.selected.min(self.submodules.len() - 1);
 
+        let list_focus_id = self.id.with("submodule_picker_focus");
         let mut chosen: Option<PathBuf> = None;
         let mut close_modal = false;
         let mut kb_moved = false;
 
         if ctx.input_mut(crate::escape_shortcut_pressed) {
             close_modal = true;
-        } else {
+        } else if apply_modal_list_focus_lock(ctx, list_focus_id, picker.request_focus) {
             let len = self.submodules.len();
             let prev_sel = picker.selected;
-            ctx.input(|i| {
-                if !i.modifiers.command && !i.modifiers.alt {
-                    if i.key_pressed(Key::ArrowDown) {
-                        picker.selected = (picker.selected + 1).min(len - 1);
-                    } else if i.key_pressed(Key::ArrowUp) {
-                        picker.selected = picker.selected.saturating_sub(1);
-                    } else if i.key_pressed(Key::Home) {
-                        picker.selected = 0;
-                    } else if i.key_pressed(Key::End) {
-                        picker.selected = len - 1;
+            kb_moved = consume_modal_list_nav(ctx, &mut picker.selected, len);
+            if !kb_moved {
+                ctx.input(|i| {
+                    if !i.modifiers.command && !i.modifiers.alt {
+                        // Type-ahead: a typed character jumps to the first submodule
+                        // whose path starts with it.
+                        let typed = i.events.iter().find_map(|event| match event {
+                            egui::Event::Text(text) => text.chars().next(),
+                            _ => None,
+                        });
+                        if let Some(idx) = typed.and_then(|ch| {
+                            crate::git_log::find_submodule_by_initial(&self.submodules, ch)
+                        }) {
+                            picker.selected = idx;
+                        }
                     }
-                    // Type-ahead: a typed character jumps to the first submodule
-                    // whose path starts with it.
-                    let typed = i.events.iter().find_map(|event| match event {
-                        egui::Event::Text(text) => text.chars().next(),
-                        _ => None,
-                    });
-                    if let Some(idx) = typed.and_then(|ch| {
-                        crate::git_log::find_submodule_by_initial(&self.submodules, ch)
-                    }) {
-                        picker.selected = idx;
-                    }
-                }
-            });
-            kb_moved = picker.selected != prev_sel;
+                });
+                kb_moved = picker.selected != prev_sel;
+            }
             const ENTER: &[(Modifiers, Key, ())] = &[(Modifiers::NONE, Key::Enter, ())];
             if ctx.input_mut(|i| crate::consume_exact_binding(i, ENTER).is_some()) {
                 chosen = Some(self.submodules[picker.selected].abs_path.clone());
@@ -1278,7 +1511,7 @@ impl GitLogTab {
                             .color(palette.muted),
                     );
                     ui.add_space(4.0);
-                    ScrollArea::vertical()
+                    let scroll_out = ScrollArea::vertical()
                         .id_salt(self.id.with("submodule_picker_scroll"))
                         .max_height(240.0)
                         .show(ui, |ui| {
@@ -1306,9 +1539,16 @@ impl GitLogTab {
                                     close_modal = true;
                                 } else if resp.clicked() {
                                     picker.selected = idx;
+                                    ui.memory_mut(|m| m.request_focus(list_focus_id));
                                 }
                             }
                         });
+                    finish_modal_list_focus(
+                        ui,
+                        scroll_out.inner_rect,
+                        list_focus_id,
+                        &mut picker.request_focus,
+                    );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("Open").clicked() {

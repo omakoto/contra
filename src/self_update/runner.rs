@@ -288,10 +288,14 @@ fn run_in_app_update_worker(
     };
 
     if !cancel.register_pid_graceful(child.id()) {
-        cancel.terminate_gracefully_and_clear(&mut child, CANCEL_GRACE);
+        let status = cancel.terminate_gracefully_and_clear(&mut child, CANCEL_GRACE);
         #[cfg(windows)]
         super::restore_windows_exe_if_missing(renamed);
-        return InAppUpdateResult::Cancelled;
+        return if status.is_some_and(|s| s.success()) {
+            InAppUpdateResult::Succeeded
+        } else {
+            InAppUpdateResult::Cancelled
+        };
     }
 
     let stdout_done = child
@@ -305,7 +309,12 @@ fn run_in_app_update_worker(
 
     let outcome = loop {
         if cancel.is_cancelled() {
-            cancel.terminate_gracefully_and_clear(&mut child, CANCEL_GRACE);
+            let status = cancel.terminate_gracefully_and_clear(&mut child, CANCEL_GRACE);
+            // Report success when `cargo install` already exited 0 before the
+            // cancellation signal took effect so the update cache is invalidated.
+            if status.is_some_and(|s| s.success()) {
+                break InAppUpdateResult::Succeeded;
+            }
             break InAppUpdateResult::Cancelled;
         }
         match cancel.try_wait_and_clear(&mut child) {

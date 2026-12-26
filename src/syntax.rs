@@ -1,6 +1,6 @@
 use std::ops::Range;
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui::Color32;
@@ -9,13 +9,14 @@ use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter, Them
 use syntect::parsing::{ParseState, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet};
 
 use crate::filters::{expand_braces, CompiledGlob};
-use crate::text_buf::TextBuffer;
+use crate::text_buf::{floor_char_boundary, TextBuffer};
 use crate::theme::{apply_text_gamma, ThemeId};
 #[cfg(test)]
 use crate::theme::DEFAULT_TEXT_COLOR_GAMMA;
 
 const CHECKPOINT_STRIDE: usize = 256;
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
+pub const MAX_FIRST_LINE_DETECT_BYTES: usize = 1024;
 const CATCHUP_BUDGET: Duration = Duration::from_millis(6);
 
 pub const PLAIN_TEXT_SYNTAX_NAME: &str = "Plain Text";
@@ -88,26 +89,39 @@ impl FiletypePattern {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct CompiledFiletypeRule {
     patterns: Vec<FiletypePattern>,
-    /// `None` explicitly maps matching files to Plain Text; `Some(idx)` selects a syntect syntax.
-    syntax_index: Option<usize>,
+    syntax_name: String,
+    /// Cached result of `resolve_syntax_name(&syntax_name)` populated on first
+    /// matching path so compiling rules avoids loading bundled syntax assets:
+    /// `None` means unknown syntax, `Some(None)` selects Plain Text, and
+    /// `Some(Some(idx))` selects a bundled syntax index.
+    resolved: OnceLock<Option<Option<usize>>>,
+}
+
+impl CompiledFiletypeRule {
+    fn syntax_index(&self) -> Option<Option<usize>> {
+        *self
+            .resolved
+            .get_or_init(|| resolve_syntax_name(&self.syntax_name))
+    }
 }
 
 /// Precompiled ordered list of active user filetype-to-syntax mapping rules.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledFiletypeMappings {
-    rules: Vec<CompiledFiletypeRule>,
+    rules: Arc<[CompiledFiletypeRule]>,
 }
 
 impl CompiledFiletypeMappings {
     pub fn compile(rules: &[FiletypeMappingRule]) -> Self {
         let mut compiled = Vec::new();
         for rule in rules.iter().filter(|r| r.active) {
-            let Some(target) = resolve_syntax_name(&rule.syntax) else {
+            let syntax_name = rule.syntax.trim();
+            if syntax_name.is_empty() {
                 continue;
-            };
+            }
             let mut patterns = Vec::new();
             for token in rule.pattern.split_whitespace() {
                 for expanded in expand_braces(token) {
@@ -119,11 +133,14 @@ impl CompiledFiletypeMappings {
             if !patterns.is_empty() {
                 compiled.push(CompiledFiletypeRule {
                     patterns,
-                    syntax_index: target,
+                    syntax_name: syntax_name.to_owned(),
+                    resolved: OnceLock::new(),
                 });
             }
         }
-        Self { rules: compiled }
+        Self {
+            rules: Arc::from(compiled),
+        }
     }
 
     /// Resolves `path` against active custom rules in order.
@@ -135,9 +152,11 @@ impl CompiledFiletypeMappings {
         }
         let file_name = path.file_name()?.to_str()?;
         let ext = path.extension().and_then(|e| e.to_str());
-        for rule in &self.rules {
+        for rule in self.rules.iter() {
             if rule.patterns.iter().any(|pat| pat.matches(file_name, ext)) {
-                return Some(rule.syntax_index);
+                if let Some(target) = rule.syntax_index() {
+                    return Some(target);
+                }
             }
         }
         None
@@ -308,10 +327,38 @@ pub fn validate_filetype_mapping_syntax(syntax: &str) -> Result<(), String> {
     }
 }
 
+struct PendingTarget {
+    path: Option<PathBuf>,
+    first_line: Option<String>,
+    mappings: CompiledFiletypeMappings,
+}
+
+impl PendingTarget {
+    fn new(
+        path: Option<&Path>,
+        first_line: Option<&str>,
+        mappings: &CompiledFiletypeMappings,
+    ) -> Self {
+        Self {
+            path: path.map(Path::to_path_buf),
+            first_line: first_line.map(|line| truncate_first_line(line).to_owned()),
+            mappings: mappings.clone(),
+        }
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.first_line == other.first_line
+            && Arc::ptr_eq(&self.mappings.rules, &other.mappings.rules)
+    }
+}
+
 /// Incrementally checkpointed `syntect` highlighter so opening or jumping deep
-/// into large files stays responsive.
+/// into large files stays responsive. Auto-detection of the target syntax is
+/// deferred until the detected language is actually needed.
 pub struct SyntaxCache {
-    detected_syntax_index: Option<usize>,
+    pending_target: PendingTarget,
+    detected_syntax: OnceLock<Option<usize>>,
     selection: SyntaxSelection,
     theme_id: ThemeId,
     checkpoints: Vec<(ParseState, HighlightState)>,
@@ -325,9 +372,9 @@ impl SyntaxCache {
         mappings: &CompiledFiletypeMappings,
         theme_id: ThemeId,
     ) -> Self {
-        let detected_syntax_index = detect_syntax_index(path, first_line, mappings);
         Self {
-            detected_syntax_index,
+            pending_target: PendingTarget::new(path, first_line, mappings),
+            detected_syntax: OnceLock::new(),
             selection: SyntaxSelection::Auto,
             theme_id,
             checkpoints: Vec::new(),
@@ -341,23 +388,38 @@ impl SyntaxCache {
         first_line: Option<&str>,
         mappings: &CompiledFiletypeMappings,
     ) {
-        let prev_active = self.active_syntax_index();
-        self.detected_syntax_index = detect_syntax_index(path, first_line, mappings);
-        if self.active_syntax_index() != prev_active {
+        let next_target = PendingTarget::new(path, first_line, mappings);
+        if self.pending_target.same_target(&next_target) {
+            return;
+        }
+        let was_resolved = self.detected_syntax.get().is_some();
+        self.pending_target = next_target;
+        self.detected_syntax = OnceLock::new();
+        // Reset conservatively when Auto mode had already resolved a target so callers
+        // drop stale checkpoints/galleys without forcing syntax assets to load eagerly.
+        if self.selection == SyntaxSelection::Auto && was_resolved {
             self.reset();
         }
     }
 
     pub fn set_selection(&mut self, selection: SyntaxSelection) {
-        let prev_active = self.active_syntax_index();
+        if self.selection == selection {
+            return;
+        }
+        let prev_active = self.active_syntax_index_if_resolved();
         self.selection = selection;
-        if self.active_syntax_index() != prev_active {
+        let next_active = self.active_syntax_index_if_resolved();
+        if prev_active.is_none() || next_active != prev_active {
             self.reset();
         }
     }
 
     pub fn selection(&self) -> SyntaxSelection {
         self.selection
+    }
+
+    pub fn has_resolved_target(&self) -> bool {
+        self.detected_syntax.get().is_some()
     }
 
     pub fn set_theme(&mut self, theme_id: ThemeId) {
@@ -390,7 +452,7 @@ impl SyntaxCache {
     }
 
     pub fn detected_syntax_name(&self) -> &'static str {
-        self.detected_syntax_index
+        self.detected_syntax_index()
             .and_then(|idx| assets().syntax_by_index(idx))
             .map(|(_, s)| s.name.as_str())
             .unwrap_or(PLAIN_TEXT_SYNTAX_NAME)
@@ -398,9 +460,27 @@ impl SyntaxCache {
 
     pub fn active_syntax_index(&self) -> Option<usize> {
         match self.selection {
-            SyntaxSelection::Auto => self.detected_syntax_index,
+            SyntaxSelection::Auto => self.detected_syntax_index(),
             SyntaxSelection::PlainText => None,
             SyntaxSelection::Syntax(idx) => Some(idx),
+        }
+    }
+
+    fn detected_syntax_index(&self) -> Option<usize> {
+        *self.detected_syntax.get_or_init(|| {
+            detect_syntax_index(
+                self.pending_target.path.as_deref(),
+                self.pending_target.first_line.as_deref(),
+                &self.pending_target.mappings,
+            )
+        })
+    }
+
+    fn active_syntax_index_if_resolved(&self) -> Option<Option<usize>> {
+        match self.selection {
+            SyntaxSelection::Auto => self.detected_syntax.get().copied(),
+            SyntaxSelection::PlainText => Some(None),
+            SyntaxSelection::Syntax(idx) => Some(Some(idx)),
         }
     }
 
@@ -502,8 +582,7 @@ impl SyntaxCache {
 
         let mut rows = Vec::with_capacity(count);
         for line_idx in visible {
-            let text = buf.line_text(line_idx);
-            let raw_len = text.len();
+            let raw_len = buf.stripped_line_len_bytes(line_idx);
             if raw_len == 0 {
                 // Feed the newline into the parser even on empty lines so line-terminated
                 // grammar scopes (e.g. backslash continuations) close before checkpoints.
@@ -514,6 +593,7 @@ impl SyntaxCache {
             } else if raw_len > MAX_HIGHLIGHT_LINE_BYTES {
                 rows.push(vec![(0..raw_len, default_color)]);
             } else {
+                let text = buf.line_text(line_idx);
                 scratch.clear();
                 scratch.push_str(&text);
                 scratch.push('\n');
@@ -574,10 +654,10 @@ fn advance_line(
     parse_state: &mut ParseState,
     hl_state: &mut HighlightState,
 ) {
-    let text = buf.line_text(line_idx);
-    if text.len() > MAX_HIGHLIGHT_LINE_BYTES {
+    if buf.stripped_line_len_bytes(line_idx) > MAX_HIGHLIGHT_LINE_BYTES {
         return;
     }
+    let text = buf.line_text(line_idx);
     scratch.clear();
     scratch.push_str(&text);
     scratch.push('\n');
@@ -593,7 +673,7 @@ fn plain_spans(
 ) -> Vec<SyntaxRow> {
     visible
         .map(|line_idx| {
-            let len = buf.line_text(line_idx).len();
+            let len = buf.stripped_line_len_bytes(line_idx);
             if len == 0 {
                 Vec::new()
             } else {
@@ -603,15 +683,31 @@ fn plain_spans(
         .collect()
 }
 
+fn truncate_first_line(line: &str) -> &str {
+    &line[..floor_char_boundary(line, MAX_FIRST_LINE_DETECT_BYTES)]
+}
+
 fn detect_syntax_index(
     path: Option<&Path>,
     first_line: Option<&str>,
     mappings: &CompiledFiletypeMappings,
 ) -> Option<usize> {
+    detect_syntax_index_with(path, first_line, mappings, assets)
+}
+
+fn detect_syntax_index_with(
+    path: Option<&Path>,
+    first_line: Option<&str>,
+    mappings: &CompiledFiletypeMappings,
+    load_assets: impl FnOnce() -> &'static SyntaxAssets,
+) -> Option<usize> {
+    if path.is_none() && first_line.is_none_or(str::is_empty) {
+        return None;
+    }
     if let Some(custom) = path.and_then(|p| mappings.resolve(p)) {
         return custom;
     }
-    let assets = assets();
+    let assets = load_assets();
     let (idx, found) = path
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
@@ -623,6 +719,7 @@ fn detect_syntax_index(
         })
         .or_else(|| {
             first_line
+                .map(truncate_first_line)
                 .and_then(|line| assets.find_syntax(|ss| ss.find_syntax_by_first_line(line)))
         })?;
     if is_plain_text_name(&found.name) {
@@ -1180,6 +1277,157 @@ cc_library {
                 && dark_comment.g() < base_comment.g()
                 && dark_comment.b() < base_comment.b(),
             "gamma < 1.0 must darken syntax highlight foreground ({base_comment:?} -> {dark_comment:?})"
+        );
+    }
+
+    #[test]
+    fn compiled_mappings_and_detect_defer_asset_loading_until_needed() {
+        let mappings = CompiledFiletypeMappings::compile(&[
+            FiletypeMappingRule {
+                active: true,
+                pattern: "*.plain".into(),
+                syntax: PLAIN_TEXT_SYNTAX_NAME.into(),
+            },
+            FiletypeMappingRule {
+                active: true,
+                pattern: "*.fallback".into(),
+                syntax: "UnknownLanguage".into(),
+            },
+            FiletypeMappingRule {
+                active: true,
+                pattern: "*.fallback".into(),
+                syntax: "Python".into(),
+            },
+        ]);
+        assert!(mappings.rules.iter().all(|r| r.resolved.get().is_none()));
+
+        // Missing path/first line and explicit Plain Text overrides never load syntax assets.
+        assert_eq!(
+            detect_syntax_index_with(None, None, &mappings, || panic!("must not load assets")),
+            None
+        );
+        assert_eq!(
+            detect_syntax_index_with(None, Some(""), &mappings, || {
+                panic!("must not load assets")
+            }),
+            None
+        );
+        assert_eq!(
+            detect_syntax_index_with(
+                Some(Path::new("notes.plain")),
+                None,
+                &mappings,
+                || panic!("must not load assets"),
+            ),
+            None
+        );
+        assert_eq!(mappings.rules[0].resolved.get(), Some(&Some(None)));
+        assert!(mappings.rules[1].resolved.get().is_none());
+        assert!(mappings.rules[2].resolved.get().is_none());
+
+        // Unknown syntax rules are skipped in favor of subsequent matching rules.
+        let expected_py = resolve_syntax_name("Python");
+        assert_eq!(mappings.resolve(Path::new("script.fallback")), expected_py);
+        assert_eq!(mappings.rules[1].resolved.get(), Some(&None));
+        assert_eq!(mappings.rules[2].resolved.get(), Some(&expected_py));
+    }
+
+    #[test]
+    fn syntax_cache_defers_detection_truncates_first_line_and_tracks_epoch() {
+        let empty = CompiledFiletypeMappings::default();
+        let long_utf8 = format!("a{}", "🦀".repeat(MAX_FIRST_LINE_DETECT_BYTES / 4));
+        assert_eq!(long_utf8.len(), MAX_FIRST_LINE_DETECT_BYTES + 1);
+        assert_eq!(
+            truncate_first_line(&long_utf8).len(),
+            MAX_FIRST_LINE_DETECT_BYTES - 3
+        );
+
+        let mut cache = SyntaxCache::new(
+            Some(Path::new("main.rs")),
+            Some(&long_utf8),
+            &empty,
+            ThemeId::Dark,
+        );
+        assert!(!cache.has_resolved_target());
+        assert_eq!(
+            cache.pending_target.first_line.as_deref().map(str::len),
+            Some(MAX_FIRST_LINE_DETECT_BYTES - 3)
+        );
+        let epoch0 = cache.epoch();
+
+        // Changing target while still unresolved keeps detection deferred and leaves epoch intact.
+        cache.set_target(
+            Some(Path::new("tool")),
+            Some(&format!(
+                "#!/usr/bin/env python3 {}",
+                "a".repeat(MAX_FIRST_LINE_DETECT_BYTES * 2)
+            )),
+            &empty,
+        );
+        assert!(!cache.has_resolved_target());
+        assert_eq!(cache.epoch(), epoch0);
+
+        // Switching to PlainText does not force target resolution.
+        cache.set_selection(SyntaxSelection::PlainText);
+        assert!(!cache.has_resolved_target());
+        assert_eq!(cache.active_syntax_index(), None);
+        assert!(!cache.has_resolved_target());
+
+        cache.set_selection(SyntaxSelection::Auto);
+        assert_eq!(cache.syntax_name(), "Python");
+        assert!(cache.has_resolved_target());
+        let resolved_epoch = cache.epoch();
+
+        // Re-setting an identical target (with the same Arc mappings) is a no-op.
+        cache.set_target(
+            Some(Path::new("tool")),
+            Some(&format!(
+                "#!/usr/bin/env python3 {}",
+                "a".repeat(MAX_FIRST_LINE_DETECT_BYTES * 2)
+            )),
+            &empty,
+        );
+        assert!(cache.has_resolved_target());
+        assert_eq!(cache.epoch(), resolved_epoch);
+
+        // Changing target after resolution resets epoch and clears the cached target lazily.
+        cache.set_target(Some(Path::new("main.rs")), None, &empty);
+        assert!(!cache.has_resolved_target());
+        assert_ne!(cache.epoch(), resolved_epoch);
+        assert_eq!(cache.syntax_name(), "Rust");
+
+        // Under manual override, changing target leaves epoch untouched.
+        let py_idx = selectable_syntaxes()
+            .iter()
+            .find(|s| s.name == "Python")
+            .unwrap()
+            .index;
+        cache.set_selection(SyntaxSelection::Syntax(py_idx));
+        let manual_epoch = cache.epoch();
+        cache.set_target(Some(Path::new("data.json")), None, &empty);
+        assert_eq!(cache.epoch(), manual_epoch);
+        assert!(!cache.has_resolved_target());
+    }
+
+    #[test]
+    fn oversized_lines_emit_single_plain_span_and_skip_parsing() {
+        let empty = CompiledFiletypeMappings::default();
+        let long_line = "x".repeat(MAX_HIGHLIGHT_LINE_BYTES + 128);
+        let src = format!("{long_line}\nlet ok = 1;\n");
+        let buf = TextBuffer::from_str_content(&src);
+        let default_color = Color32::from_rgb(9, 8, 7);
+        let mut cache = SyntaxCache::new(Some(Path::new("main.rs")), None, &empty, ThemeId::Dark);
+
+        let (rows, needs_more) = cache.highlight_visible(&buf, 0..2, default_color);
+        assert!(!needs_more);
+        assert_eq!(rows[0], vec![(0..long_line.len(), default_color)]);
+        assert!(rows[1].len() > 1);
+        assert_eq!(
+            plain_spans(&buf, 0..2, default_color),
+            vec![
+                vec![(0..long_line.len(), default_color)],
+                vec![(0.."let ok = 1;".len(), default_color)],
+            ]
         );
     }
 }

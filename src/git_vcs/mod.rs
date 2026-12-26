@@ -34,14 +34,15 @@ pub use lfs::{
     fetch_local_lfs_object, find_local_lfs_object, format_byte_size, parse_lfs_pointer,
     LfsCancelToken, LfsFetchError, LfsPointer, MAX_LFS_POINTER_BYTES,
 };
-use parse::{parse_diff_numstat_z, parse_diff_raw_z_checked};
+use parse::{parse_diff_numstat_z, parse_diff_raw_z_checked, parse_porcelain_v2_z};
 #[cfg(test)]
 pub use parse::parse_diff_raw_z;
+#[cfg(test)]
 pub use parse::parse_porcelain_z;
 pub use tree::{
     any_matching_dir_entry, build_git_tree, collect_all_git_dir_paths,
-    collect_initial_expanded_dirs, collect_matching_dir_entries, flatten_git_tree, FlatGitRow,
-    GitEntry, GitStatusKind, GitTreeFilter, GitTreeNode,
+    collect_initial_expanded_dirs, collect_matching_dir_entries, flatten_git_tree,
+    row_is_untracked, FlatGitRow, GitEntry, GitStatusKind, GitTreeFilter, GitTreeNode,
 };
 
 /// Well-known SHA-1 of Git's empty tree object (`git hash-object -t tree /dev/null`),
@@ -264,7 +265,9 @@ pub(crate) fn normalize_canonical_path(path: PathBuf) -> PathBuf {
     path
 }
 
-const GIT_PATH_OVERRIDE_ENVS: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"];
+/// Repository-discovery override variables preserved by `sanitize_git_env`
+/// (`GIT_DIR` and `GIT_WORK_TREE` are intentionally stripped for subprocess isolation).
+const GIT_PATH_OVERRIDE_ENVS: &[&str] = &["GIT_CEILING_DIRECTORIES"];
 
 fn has_git_path_override_env() -> bool {
     GIT_PATH_OVERRIDE_ENVS
@@ -274,8 +277,9 @@ fn has_git_path_override_env() -> bool {
 
 /// Fast pure-Rust repository root lookup that walks ancestors for a `.git`
 /// directory or gitfile without spawning a `git` subprocess. Returns `None`
-/// when Git path overrides (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_CEILING_DIRECTORIES`)
-/// are active, when `path` is inside `.git`, or when no `.git` marker is found.
+/// when `GIT_CEILING_DIRECTORIES` is active (while `GIT_DIR` and `GIT_WORK_TREE`
+/// are ignored to match `sanitize_git_env`), when `path` is inside `.git`, or
+/// when no `.git` marker is found.
 pub fn find_repo_root_fast(path: &Path) -> Option<PathBuf> {
     if has_git_path_override_env() {
         return None;
@@ -327,9 +331,9 @@ fn find_repo_root_via_git(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// Returns `Some(repo_root)` when `path` exists inside a Git working tree, or `None`
-/// otherwise. Avoids spawning `git` outside repositories unless Git path
-/// environment overrides (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_CEILING_DIRECTORIES`)
-/// are active.
+/// otherwise. Avoids spawning `git` outside repositories unless
+/// `GIT_CEILING_DIRECTORIES` is active (`GIT_DIR` and `GIT_WORK_TREE` are stripped
+/// by `sanitize_git_env`).
 pub fn try_find_repo_root(path: &Path) -> Option<PathBuf> {
     if !path.exists() {
         return None;
@@ -491,7 +495,9 @@ fn run_cancellable_output(
         return Ok(None);
     }
     configure_isolated_process_group(cmd);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     if !cancel.register_pid(child.id()) {
         cancel.terminate_and_clear(&mut child);
@@ -617,10 +623,12 @@ fn run_git_status_cancellable(
     repo_root: &Path,
     cancel: &LfsCancelToken,
 ) -> Result<Option<Vec<GitEntry>>, String> {
+    // `--porcelain=v2` includes HEAD/index/stage modes inline so `160000` gitlinks
+    // are filtered without spawning follow-up `ls-files` or `ls-tree` processes.
     let mut cmd = git_command(repo_root);
     cmd.args([
         "status",
-        "--porcelain=v1",
+        "--porcelain=v2",
         "-z",
         "-uall",
         "--ignore-submodules=all",
@@ -634,95 +642,7 @@ fn run_git_status_cancellable(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git status failed: {}", stderr.trim()));
     }
-    let mut entries = parse_porcelain_z(repo_root, &output.stdout);
-    let gitlinks = collect_gitlink_paths(repo_root, &entries, cancel);
-    if cancel.is_cancelled() {
-        return Ok(None);
-    }
-    if !gitlinks.is_empty() {
-        entries.retain(|e| {
-            !gitlinks.contains(&e.rel_path)
-                && e.orig_path
-                    .as_ref()
-                    .is_none_or(|orig| !gitlinks.contains(orig))
-        });
-    }
-    Ok(Some(entries))
-}
-
-/// Identifies `160000` gitlink (submodule) paths among tracked status entries so
-/// staged or deleted submodules are omitted consistently with `git diff --raw`.
-fn collect_gitlink_paths(
-    repo_root: &Path,
-    entries: &[GitEntry],
-    cancel: &LfsCancelToken,
-) -> HashSet<PathBuf> {
-    let mut candidates: Vec<&Path> = Vec::new();
-    for entry in entries {
-        if entry.kind != GitStatusKind::Untracked {
-            candidates.push(entry.rel_path.as_path());
-            if let Some(orig) = entry.orig_path.as_deref() {
-                candidates.push(orig);
-            }
-        }
-    }
-    let mut gitlinks = HashSet::new();
-    if candidates.is_empty() || cancel.is_cancelled() {
-        return gitlinks;
-    }
-
-    // Query in bounded literal-pathspec batches so large dirty trees never exceed
-    // OS argv limits and glob characters in filenames match only exact paths.
-    let batches = chunk_paths_for_argv(&candidates);
-    for chunk in &batches {
-        if cancel.is_cancelled() {
-            return gitlinks;
-        }
-        let mut ls_files = git_literal_command(repo_root);
-        ls_files.args(["ls-files", "-z", "--stage", "--"]);
-        for p in *chunk {
-            ls_files.arg(p);
-        }
-        if let Ok(Some(out)) = run_cancellable_output(&mut ls_files, cancel) {
-            if out.status.success() {
-                collect_mode_160000_records(&out.stdout, &mut gitlinks);
-            }
-        }
-    }
-
-    // Also inspect `HEAD` so a submodule staged for deletion (`D  submod`) whose
-    // index entry and working directory are already gone is still detected as `160000`.
-    if !cancel.is_cancelled() && has_head_commit(repo_root) {
-        for chunk in &batches {
-            if cancel.is_cancelled() {
-                return gitlinks;
-            }
-            let mut ls_tree = git_literal_command(repo_root);
-            ls_tree.args(["ls-tree", "-z", "HEAD", "--"]);
-            for p in *chunk {
-                ls_tree.arg(p);
-            }
-            if let Ok(Some(out)) = run_cancellable_output(&mut ls_tree, cancel) {
-                if out.status.success() {
-                    collect_mode_160000_records(&out.stdout, &mut gitlinks);
-                }
-            }
-        }
-    }
-    gitlinks
-}
-
-fn collect_mode_160000_records(raw: &[u8], out: &mut HashSet<PathBuf>) {
-    for record in raw.split(|&b| b == 0) {
-        if record.starts_with(b"160000 ") {
-            if let Some(tab_pos) = record.iter().position(|&b| b == b'\t') {
-                let path_bytes = &record[tab_pos + 1..];
-                if !path_bytes.is_empty() {
-                    out.insert(bytes_to_path_buf(path_bytes));
-                }
-            }
-        }
-    }
+    Ok(Some(parse_porcelain_v2_z(repo_root, &output.stdout)))
 }
 
 fn build_git_diff_command(
@@ -883,7 +803,6 @@ fn run_all_submodules_scan(
     let mut repos: Vec<PathBuf> = vec![PathBuf::new()];
     repos.extend(get_submodule_paths(toplevel));
 
-    let head_args = [OsString::from("HEAD")];
     for sub in repos {
         if cancel.is_cancelled() {
             return Ok(None);
@@ -893,15 +812,16 @@ fn run_all_submodules_scan(
         } else {
             toplevel.join(&sub)
         };
-        let mut sub_entries = if has_head_commit(&sub_abs) {
-            let Some(entries) =
-                run_git_diff_raw(&sub_abs, &sub_abs, &sub, &head_args, no_rename_detection, cancel)?
-            else {
-                return Ok(None);
-            };
-            entries
+        let base = if has_head_commit(&sub_abs) {
+            "HEAD"
         } else {
-            Vec::new()
+            EMPTY_TREE_SHA
+        };
+        let diff_args = [OsString::from(base), OsString::from("--")];
+        let Some(mut sub_entries) =
+            run_git_diff_raw(&sub_abs, &sub_abs, &sub, &diff_args, no_rename_detection, cancel)?
+        else {
+            return Ok(None);
         };
         if !append_untracked_entries(&sub_abs, &sub_abs, &sub, &[], &mut sub_entries, cancel)? {
             return Ok(None);
@@ -929,17 +849,30 @@ pub(crate) fn get_submodule_paths(toplevel: &Path) -> Vec<PathBuf> {
     if !output.status.success() {
         return Vec::new();
     }
+    let Ok(canon_toplevel) = std::fs::canonicalize(toplevel) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
     let mut subs = Vec::new();
     for record in output.stdout.split(|&b| b == 0) {
-        if let Some(nl_pos) = record.iter().position(|&b| b == b'\n') {
-            let value = &record[nl_pos + 1..];
-            if value.is_empty() {
-                continue;
-            }
-            let sub_path = bytes_to_path_buf(value);
-            if toplevel.join(&sub_path).join(".git").exists() {
-                subs.push(sub_path);
-            }
+        let Some(nl_pos) = record.iter().position(|&b| b == b'\n') else {
+            continue;
+        };
+        let sub_path = bytes_to_path_buf(&record[nl_pos + 1..]);
+        let Ok(candidate) = crate::dir_diff::checked_child_path(toplevel, &sub_path) else {
+            continue;
+        };
+        if !candidate.join(".git").exists() {
+            continue;
+        }
+        let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canon_cand.starts_with(&canon_toplevel) || canon_cand == canon_toplevel {
+            continue;
+        }
+        if seen.insert(canon_cand) {
+            subs.push(sub_path);
         }
     }
     subs
@@ -964,12 +897,35 @@ pub enum GitBlobLoad {
     Missing,
 }
 
+fn blob_too_large_error(max_bytes: usize) -> String {
+    crate::text_buf::TextBuffer::too_large_load_outcome(max_bytes)
+        .notice
+        .unwrap_or_else(|| {
+            format!("File exceeds the {max_bytes} byte limit; display and editing disabled.")
+        })
+}
+
 /// Streams a Git blob via `git cat-file blob`, probing the first 8 KiB for NUL
-/// bytes and terminating early on binary blobs instead of buffering them in RAM.
+/// bytes and terminating early on binary blobs or blobs exceeding
+/// `MAX_TEXT_LOAD_BYTES` instead of buffering them unboundedly in RAM.
 pub fn read_git_blob_probed(
     repo_root: &Path,
     spec: &OsStr,
     cancel: &LfsCancelToken,
+) -> Result<GitBlobLoad, String> {
+    read_git_blob_probed_with_limit(
+        repo_root,
+        spec,
+        cancel,
+        crate::text_buf::MAX_TEXT_LOAD_BYTES,
+    )
+}
+
+fn read_git_blob_probed_with_limit(
+    repo_root: &Path,
+    spec: &OsStr,
+    cancel: &LfsCancelToken,
+    max_bytes: usize,
 ) -> Result<GitBlobLoad, String> {
     if cancel.is_cancelled() {
         return Err("Cancelled reading Git blob.".into());
@@ -977,7 +933,9 @@ pub fn read_git_blob_probed(
     let mut cmd = git_command(repo_root);
     cmd.arg("cat-file")
         .arg("blob")
+        .arg("--")
         .arg(spec)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_isolated_process_group(&mut cmd);
@@ -998,10 +956,11 @@ pub fn read_git_blob_probed(
         .and_then(|stderr| spawn_stderr_collector(stderr, SUBPROCESS_STDERR_CAP));
 
     let mut probe = [0u8; GIT_BLOB_BINARY_PROBE_BYTES];
+    let probe_cap = GIT_BLOB_BINARY_PROBE_BYTES.min(max_bytes.saturating_add(1));
     let mut probe_len = 0usize;
     let mut hit_eof = false;
-    while probe_len < probe.len() {
-        match stdout_pipe.read(&mut probe[probe_len..]) {
+    while probe_len < probe_cap {
+        match stdout_pipe.read(&mut probe[probe_len..probe_cap]) {
             Ok(0) => {
                 hit_eof = true;
                 break;
@@ -1025,20 +984,30 @@ pub fn read_git_blob_probed(
             }
         }
     }
+    if probe_len > max_bytes {
+        drop(stdout_pipe);
+        cancel.terminate_and_clear(&mut child);
+        return Err(blob_too_large_error(max_bytes));
+    }
 
     let mut bytes = Vec::with_capacity(probe_len);
     bytes.extend_from_slice(&probe[..probe_len]);
     if !hit_eof {
-        if let Err(err) = stdout_pipe.read_to_end(&mut bytes) {
-            drop(stdout_pipe);
+        let remaining_plus_one = (max_bytes - probe_len).saturating_add(1) as u64;
+        if let Err(err) = stdout_pipe.take(remaining_plus_one).read_to_end(&mut bytes) {
             cancel.terminate_and_clear(&mut child);
             if cancel.is_cancelled() {
                 return Err("Cancelled reading Git blob.".into());
             }
             return Err(format!("Failed to read git cat-file output: {err}"));
         }
+        if bytes.len() > max_bytes {
+            cancel.terminate_and_clear(&mut child);
+            return Err(blob_too_large_error(max_bytes));
+        }
+    } else {
+        drop(stdout_pipe);
     }
-    drop(stdout_pipe);
     let status = match wait_cancellable_child(cancel, &mut child) {
         Ok(Some(status)) => status,
         Ok(None) => return Err("Cancelled reading Git blob.".into()),
@@ -1063,14 +1032,75 @@ pub fn read_git_blob_probed(
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitDeltaPoll {
+    Pending,
+    Completed,
+    Disconnected,
+}
+
+/// Handle to a background Git line-delta scan. Separate tracked and untracked
+/// channels let `LineDeltaBatcher` be reused while keeping duplicate tree paths
+/// (such as `D  foo` alongside `?? foo`) tagged distinctly via `is_untracked`.
 pub struct GitLineDeltaHandle {
-    pub rx: Receiver<LineDeltaMsg>,
+    tracked_rx: Receiver<LineDeltaMsg>,
+    untracked_rx: Receiver<LineDeltaMsg>,
+    tracked_finished: bool,
+    untracked_finished: bool,
     cancel: Arc<LfsCancelToken>,
+}
+
+fn drain_delta_channel(
+    rx: &Receiver<LineDeltaMsg>,
+    finished: &mut bool,
+    is_untracked: bool,
+    on_item: &mut impl FnMut(PathBuf, bool, FileLineDelta),
+) -> bool {
+    if *finished {
+        return true;
+    }
+    loop {
+        match rx.try_recv() {
+            Ok(LineDeltaMsg::Batch(items)) => {
+                for (path, delta) in items {
+                    on_item(path, is_untracked, delta);
+                }
+            }
+            Ok(LineDeltaMsg::Finished) => {
+                *finished = true;
+                return true;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return false,
+            Err(mpsc::TryRecvError::Empty) => return true,
+        }
+    }
 }
 
 impl GitLineDeltaHandle {
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    pub fn poll(&mut self, mut on_item: impl FnMut(PathBuf, bool, FileLineDelta)) -> GitDeltaPoll {
+        let tracked_ok = drain_delta_channel(
+            &self.tracked_rx,
+            &mut self.tracked_finished,
+            false,
+            &mut on_item,
+        );
+        let untracked_ok = drain_delta_channel(
+            &self.untracked_rx,
+            &mut self.untracked_finished,
+            true,
+            &mut on_item,
+        );
+        if !tracked_ok || !untracked_ok {
+            GitDeltaPoll::Disconnected
+        } else if self.tracked_finished && self.untracked_finished {
+            GitDeltaPoll::Completed
+        } else {
+            GitDeltaPoll::Pending
+        }
     }
 }
 
@@ -1195,7 +1225,8 @@ fn stream_untracked_line_deltas(
 fn stream_all_submodules_line_deltas(
     entries: &[GitEntry],
     no_rename_detection: bool,
-    batcher: &LineDeltaBatcher,
+    tracked_batcher: &LineDeltaBatcher,
+    untracked_batcher: &LineDeltaBatcher,
     cancel: &LfsCancelToken,
 ) {
     let mut groups: Vec<(PathBuf, Vec<&GitEntry>)> = Vec::new();
@@ -1218,34 +1249,43 @@ fn stream_all_submodules_line_deltas(
         }
         if let Some(numstat) = run_status_numstat(sub_root, no_rename_detection, cancel) {
             let batch = map_tracked_numstat(sub_entries, &numstat, false);
-            if !batcher.push_many(batch) {
+            if !tracked_batcher.push_many(batch) {
                 cancel.cancel();
             }
         }
     });
-    stream_untracked_line_deltas(&untracked, batcher, cancel);
+    stream_untracked_line_deltas(&untracked, untracked_batcher, cancel);
 }
 
 /// Spawns a cancellable background worker that computes per-file line deltas
 /// (`+added, -removed` or `Binary`) for `entries` and streams updates back to
-/// `GitVcsTab` asynchronously via `LineDeltaMsg`.
+/// `GitVcsTab` asynchronously, keeping tracked and untracked entries separate.
 pub fn spawn_git_line_deltas(
     ctx: egui::Context,
     request: GitDiffRequest,
     entries: Vec<GitEntry>,
 ) -> GitLineDeltaHandle {
-    let (tx, rx) = mpsc::channel();
+    let (tracked_tx, tracked_rx) = mpsc::channel();
+    let (untracked_tx, untracked_rx) = mpsc::channel();
     let cancel = Arc::new(LfsCancelToken::new());
     let cancel_worker = Arc::clone(&cancel);
     if entries.is_empty() {
-        let _ = tx.send(LineDeltaMsg::Finished);
-        return GitLineDeltaHandle { rx, cancel };
+        let _ = tracked_tx.send(LineDeltaMsg::Finished);
+        let _ = untracked_tx.send(LineDeltaMsg::Finished);
+        return GitLineDeltaHandle {
+            tracked_rx,
+            untracked_rx,
+            tracked_finished: false,
+            untracked_finished: false,
+            cancel,
+        };
     }
 
     let _ = thread::Builder::new()
         .name("contra-git-line-deltas".into())
         .spawn(move || {
-            let batcher = LineDeltaBatcher::new(tx, ctx);
+            let tracked_batcher = LineDeltaBatcher::new(tracked_tx, ctx.clone());
+            let untracked_batcher = LineDeltaBatcher::new(untracked_tx, ctx);
             match &request.mode {
                 GitDiffMode::Status => {
                     let (tracked, untracked) = partition_tracked_untracked(&entries);
@@ -1269,13 +1309,13 @@ pub fn spawn_git_line_deltas(
                                 }
                             }
                             let batch = map_tracked_numstat(&tracked, &numstat, true);
-                            if !batcher.push_many(batch) {
+                            if !tracked_batcher.push_many(batch) {
                                 cancel_worker.cancel();
                                 return;
                             }
                         }
                     }
-                    stream_untracked_line_deltas(&untracked, &batcher, &cancel_worker);
+                    stream_untracked_line_deltas(&untracked, &untracked_batcher, &cancel_worker);
                 }
                 GitDiffMode::Diff {
                     work_dir,
@@ -1293,14 +1333,18 @@ pub fn spawn_git_line_deltas(
                             &cancel_worker,
                         ) {
                             let batch = map_tracked_numstat(&tracked, &numstat, false);
-                            if !batcher.push_many(batch) {
+                            if !tracked_batcher.push_many(batch) {
                                 cancel_worker.cancel();
                                 return;
                             }
                         }
                     }
                     if *include_untracked && request.right.is_worktree() {
-                        stream_untracked_line_deltas(&untracked, &batcher, &cancel_worker);
+                        stream_untracked_line_deltas(
+                            &untracked,
+                            &untracked_batcher,
+                            &cancel_worker,
+                        );
                     }
                 }
                 GitDiffMode::AllSubmodules {
@@ -1309,17 +1353,25 @@ pub fn spawn_git_line_deltas(
                     stream_all_submodules_line_deltas(
                         &entries,
                         *no_rename_detection,
-                        &batcher,
+                        &tracked_batcher,
+                        &untracked_batcher,
                         &cancel_worker,
                     );
                 }
             }
             if !cancel_worker.is_cancelled() {
-                batcher.finish();
+                tracked_batcher.finish();
+                untracked_batcher.finish();
             }
         });
 
-    GitLineDeltaHandle { rx, cancel }
+    GitLineDeltaHandle {
+        tracked_rx,
+        untracked_rx,
+        tracked_finished: false,
+        untracked_finished: false,
+        cancel,
+    }
 }
 
 /// Reads the raw bytes of a Git blob specification (e.g. `HEAD:src/main.rs` or

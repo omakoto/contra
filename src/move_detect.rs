@@ -28,6 +28,7 @@ const MIN_FUZZY_LINE_COVERAGE: f32 = 0.60;
 const MAX_FUZZY_RARE_OCCURRENCES: usize = 32;
 const MAX_FUZZY_CANDIDATES_PER_SEG: usize = 8;
 const MAX_DP_CELLS: usize = 40_000;
+const MAX_TOTAL_DP_CELLS: usize = 2_000_000;
 const FUZZY_BAND_HALF_WIDTH: usize = 32;
 
 /// Returns the effective whitespace comparison mode used when matching moved blocks
@@ -185,6 +186,80 @@ struct FuzzyDpResult {
     aligned_pairs: Vec<(usize, usize)>,
 }
 
+#[derive(Default)]
+struct FuzzyDpScratch {
+    scores: Vec<f32>,
+    trace: Vec<u8>,
+}
+
+impl FuzzyDpScratch {
+    fn reset(&mut self, total_cells: usize) {
+        self.scores.clear();
+        self.scores.resize(total_cells, 0.0);
+        self.trace.clear();
+        self.trace.resize(total_cells, 0);
+    }
+}
+
+/// Incremental two-sided token multiset backed by a sparse-reset table so
+/// adjacent-block coalescing computes exact Dice similarity in O(added tokens).
+#[derive(Default)]
+struct TokenMultiset {
+    counts: Vec<(u32, u32)>,
+    dirty: Vec<u32>,
+    shared: usize,
+    len_a: usize,
+    len_b: usize,
+}
+
+impl TokenMultiset {
+    fn ensure_vocab(&mut self, vocab_size: usize) {
+        if self.counts.len() < vocab_size {
+            self.counts.resize(vocab_size, (0, 0));
+        }
+    }
+
+    fn clear(&mut self) {
+        for id in self.dirty.drain(..) {
+            self.counts[id as usize] = (0, 0);
+        }
+        self.shared = 0;
+        self.len_a = 0;
+        self.len_b = 0;
+    }
+
+    fn add_lines(&mut self, toks: &[FuzzyLineTokens], range: Range<usize>, left: bool) {
+        for line in &toks[range] {
+            for &id in &line.sorted_tokens {
+                let entry = &mut self.counts[id as usize];
+                if entry.0 == 0 && entry.1 == 0 {
+                    self.dirty.push(id);
+                }
+                if left {
+                    if entry.0 < entry.1 {
+                        self.shared += 1;
+                    }
+                    entry.0 += 1;
+                    self.len_a += 1;
+                } else {
+                    if entry.1 < entry.0 {
+                        self.shared += 1;
+                    }
+                    entry.1 += 1;
+                    self.len_b += 1;
+                }
+            }
+        }
+    }
+
+    fn dice(&self) -> f32 {
+        if self.len_a == 0 || self.len_b == 0 {
+            return 0.0;
+        }
+        (2.0 * self.shared as f32) / (self.len_a + self.len_b) as f32
+    }
+}
+
 /// Detects moved blocks across `chunks`, splitting partially moved chunks and
 /// linking each moved source (`Delete`) chunk with its counterpart destination
 /// (`Insert`) chunk while preserving chunk ordering and non-overlap invariants.
@@ -245,6 +320,7 @@ pub fn detect_moves(
             &mut right_sides,
             &left_toks,
             &right_toks,
+            word_interner.len(),
         );
         extend_match_edges(
             &mut matches,
@@ -674,9 +750,12 @@ fn coalesce_adjacent_matches(
     right_sides: &mut [ChunkSideLines],
     left_toks: &[Vec<FuzzyLineTokens>],
     right_toks: &[Vec<FuzzyLineTokens>],
+    vocab_size: usize,
 ) {
     matches.sort_by_key(|m| (m.ci, m.cj, m.l_rel.start, m.r_rel.start));
     let mut merged: Vec<MatchedBlock> = Vec::with_capacity(matches.len());
+    let mut multiset = TokenMultiset::default();
+    let mut multiset_valid = false;
     for m in matches.drain(..) {
         if let Some(prev) = merged.last_mut() {
             if prev.ci == m.ci
@@ -691,29 +770,34 @@ fn coalesce_adjacent_matches(
                     && left_sides[m.ci].used[gap_l.clone()].iter().all(|&u| !u)
                     && right_sides[m.cj].used[gap_r.clone()].iter().all(|&u| !u)
                 {
-                    let combined_l = prev.l_rel.start..m.l_rel.end;
-                    let combined_r = prev.r_rel.start..m.r_rel.end;
-                    let sim = block_token_similarity(
-                        &left_toks[m.ci],
-                        combined_l.clone(),
-                        &right_toks[m.cj],
-                        combined_r.clone(),
-                    );
-                    if sim >= MIN_FUZZY_BLOCK_SIM {
+                    if !multiset_valid {
+                        multiset.ensure_vocab(vocab_size);
+                        multiset.clear();
+                        multiset.add_lines(&left_toks[prev.ci], prev.l_rel.clone(), true);
+                        multiset.add_lines(&right_toks[prev.cj], prev.r_rel.clone(), false);
+                        multiset_valid = true;
+                    }
+                    multiset.add_lines(&left_toks[m.ci], prev.l_rel.end..m.l_rel.end, true);
+                    multiset.add_lines(&right_toks[m.cj], prev.r_rel.end..m.r_rel.end, false);
+                    if multiset.dice() >= MIN_FUZZY_BLOCK_SIM {
                         for u in &mut left_sides[m.ci].used[gap_l] {
                             *u = true;
                         }
                         for u in &mut right_sides[m.cj].used[gap_r] {
                             *u = true;
                         }
-                        prev.l_rel = combined_l;
-                        prev.r_rel = combined_r;
+                        prev.l_rel.end = m.l_rel.end;
+                        prev.r_rel.end = m.r_rel.end;
                         prev.edited = true;
                         continue;
                     }
                 }
             }
         }
+        // `m` becomes the new tail block, so invalidate the cached counts; any
+        // prior `prev` and rejected gap/candidate tokens are cleared sparsely
+        // before loading `m` if the next block is eligible to merge.
+        multiset_valid = false;
         merged.push(m);
     }
     *matches = merged;
@@ -893,17 +977,42 @@ fn find_fuzzy_matches(
         }
     }
 
+    // Count matching rare words across left unused segments so high-frequency
+    // tokens are suppressed symmetrically on both sides during diagonal voting.
+    let mut left_word_counts: HashMap<u32, usize> = HashMap::new();
+    for seg in &left_segs {
+        for line_off in seg.rel.clone() {
+            for &word_id in &left_toks[seg.chunk_idx][line_off].rare_words {
+                if right_word_index
+                    .get(&word_id)
+                    .is_some_and(|p| p.len() <= MAX_FUZZY_RARE_OCCURRENCES)
+                {
+                    let count = left_word_counts.entry(word_id).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+    }
+
     let mut heap: BinaryHeap<FuzzyCandidate> = BinaryHeap::new();
-    for l_seg in &left_segs {
-        // Vote on candidate right segments and diagonals (rel_r - rel_l).
+    let mut dp_scratch = FuzzyDpScratch::default();
+    let mut remaining_dp_cells = MAX_TOTAL_DP_CELLS;
+    'segments: for l_seg in &left_segs {
+        if remaining_dp_cells == 0 {
+            break;
+        }
+        // Vote on candidate right segments and per-segment diagonals (rel_r - rel_l).
         let mut seg_hits: HashMap<usize, usize> = HashMap::new();
-        let mut diag_votes: HashMap<(usize, isize), usize> = HashMap::new();
+        let mut diag_votes: HashMap<usize, HashMap<isize, usize>> = HashMap::new();
         for (l_off, line_off) in l_seg.rel.clone().enumerate() {
             for &word_id in &left_toks[l_seg.chunk_idx][line_off].rare_words {
                 let Some(postings) = right_word_index.get(&word_id) else {
                     continue;
                 };
-                if postings.len() > MAX_FUZZY_RARE_OCCURRENCES {
+                if postings.len() > MAX_FUZZY_RARE_OCCURRENCES
+                    || left_word_counts.get(&word_id).copied().unwrap_or(0)
+                        > MAX_FUZZY_RARE_OCCURRENCES
+                {
                     continue;
                 }
                 for &(r_seg_idx, r_off) in postings {
@@ -912,7 +1021,11 @@ fn find_fuzzy_matches(
                     }
                     *seg_hits.entry(r_seg_idx).or_insert(0) += 1;
                     let diag = r_off as isize - l_off as isize;
-                    *diag_votes.entry((r_seg_idx, diag)).or_insert(0) += 1;
+                    *diag_votes
+                        .entry(r_seg_idx)
+                        .or_default()
+                        .entry(diag)
+                        .or_insert(0) += 1;
                 }
             }
         }
@@ -925,12 +1038,18 @@ fn find_fuzzy_matches(
         ranked.truncate(MAX_FUZZY_CANDIDATES_PER_SEG);
 
         for (r_seg_idx, _) in ranked {
+            if remaining_dp_cells == 0 {
+                break 'segments;
+            }
             let r_seg = &right_segs[r_seg_idx];
             let best_diag = diag_votes
-                .iter()
-                .filter(|&(&(idx, _), _)| idx == r_seg_idx)
-                .max_by_key(|&(&(_, diag), &votes)| (votes, Reverse(diag.unsigned_abs())))
-                .map(|(&(_, diag), _)| diag)
+                .get(&r_seg_idx)
+                .and_then(|diags| {
+                    diags
+                        .iter()
+                        .max_by_key(|&(&diag, &votes)| (votes, Reverse(diag.unsigned_abs())))
+                        .map(|(&diag, _)| diag)
+                })
                 .unwrap_or(0);
 
             if let Some(cand) = align_fuzzy_subwindow(
@@ -942,6 +1061,8 @@ fn find_fuzzy_matches(
                 &right_sides[r_seg.chunk_idx].lines,
                 &left_toks[l_seg.chunk_idx],
                 &right_toks[r_seg.chunk_idx],
+                &mut dp_scratch,
+                &mut remaining_dp_cells,
             ) {
                 heap.push(cand);
             }
@@ -988,11 +1109,24 @@ fn align_fuzzy_subwindow(
     r_lines: &[LineMeta],
     l_toks: &[FuzzyLineTokens],
     r_toks: &[FuzzyLineTokens],
+    scratch: &mut FuzzyDpScratch,
+    remaining_dp_cells: &mut usize,
 ) -> Option<FuzzyCandidate> {
-    let dp = run_fuzzy_dp(l_seg, r_seg, best_diag, l_lines, r_lines, l_toks, r_toks)?;
+    let dp = run_fuzzy_dp(
+        l_seg,
+        r_seg,
+        best_diag,
+        l_lines,
+        r_lines,
+        l_toks,
+        r_toks,
+        scratch,
+        remaining_dp_cells,
+    )?;
     validate_fuzzy_candidate(chunks, l_seg, r_seg, dp, l_lines, r_lines, l_toks, r_toks)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_fuzzy_dp(
     l_seg: &UnusedSeg,
     r_seg: &UnusedSeg,
@@ -1001,6 +1135,8 @@ fn run_fuzzy_dp(
     r_lines: &[LineMeta],
     l_toks: &[FuzzyLineTokens],
     r_toks: &[FuzzyLineTokens],
+    scratch: &mut FuzzyDpScratch,
+    remaining_dp_cells: &mut usize,
 ) -> Option<FuzzyDpResult> {
     let l_len = l_seg.rel.len();
     let r_len = r_seg.rel.len();
@@ -1008,10 +1144,11 @@ fn run_fuzzy_dp(
         return None;
     }
 
-    // Use full local alignment for moderate segments; restrict to an active row
-    // window around the best-voted diagonal when the full matrix exceeds budget
-    // so large-left/small-right and small-left/large-right behave symmetrically.
-    let use_band = l_len.saturating_mul(r_len) > MAX_DP_CELLS;
+    // Use full local alignment only when both sides fit within one band width
+    // and the per-pair cell limit; otherwise restrict to an active row window
+    // around the best-voted diagonal so asymmetric segments stay bounded and symmetric.
+    let use_band = l_len.saturating_mul(r_len) > MAX_DP_CELLS
+        || l_len.max(r_len) > 2 * FUZZY_BAND_HALF_WIDTH;
     let (i_start, i_end, band_half, cols) = if use_band {
         let active_span = l_len.min(r_len).max(1);
         let half = (MAX_DP_CELLS / active_span / 2).clamp(8, FUZZY_BAND_HALF_WIDTH);
@@ -1031,13 +1168,15 @@ fn run_fuzzy_dp(
     let row_base = i_start - 1;
     let rows = (i_end - row_base) + 1;
     let total_cells = rows.checked_mul(cols)?;
-    if total_cells > MAX_DP_CELLS * 2 {
+    if total_cells > MAX_DP_CELLS * 2 || total_cells > *remaining_dp_cells {
         return None;
     }
+    *remaining_dp_cells -= total_cells;
 
     // Backtrack codes: 0 = stop, 1 = diag, 2 = up (skip left), 3 = left (skip right)
-    let mut scores = vec![0.0_f32; total_cells];
-    let mut trace = vec![0u8; total_cells];
+    scratch.reset(total_cells);
+    let scores = &mut scratch.scores;
+    let trace = &mut scratch.trace;
     let mut best_score = 0.0_f32;
     let mut best_pos = (0usize, 0usize);
 
@@ -2115,5 +2254,230 @@ mod tests {
             chunks.iter().all(|c| c.moved.is_none()),
             "unrelated >2 KiB lines must not be matched as moved blocks: {chunks:?}"
         );
+    }
+
+    #[test]
+    fn token_multiset_matches_block_similarity_and_coalesces_across_rejections() {
+        let mut interner = HashMap::new();
+        let left_lines = [
+            "alpha_one",
+            "alpha_two",
+            "gap_shared gap_l",
+            "alpha_one alpha_three",
+            "la1 la2 la3 la4",
+            "lb1 lb2 lb3 lb4",
+            "lc1 lc2 lc3 lc4",
+            "ld1 ld2 ld3 ld4",
+            "tail_a",
+            "tgap_shared tgap_l",
+            "tail_b",
+        ];
+        let right_lines = [
+            "alpha_one",
+            "alpha_two",
+            "gap_shared gap_r",
+            "alpha_one alpha_three",
+            "ra1 ra2 ra3 ra4",
+            "rb1 rb2 rb3 rb4",
+            "rc1 rc2 rc3 rc4",
+            "rd1 rd2 rd3 rd4",
+            "tail_a",
+            "tgap_shared tgap_r",
+            "tail_b",
+        ];
+        let l_toks: Vec<FuzzyLineTokens> = left_lines
+            .iter()
+            .map(|s| tokenize_line_fuzzy(s, &mut interner))
+            .collect();
+        let r_toks: Vec<FuzzyLineTokens> = right_lines
+            .iter()
+            .map(|s| tokenize_line_fuzzy(s, &mut interner))
+            .collect();
+
+        let mut ms = TokenMultiset::default();
+        ms.ensure_vocab(interner.len());
+        assert_eq!(ms.dice(), 0.0);
+        for end in 1..=l_toks.len() {
+            ms.add_lines(&l_toks, (end - 1)..end, true);
+            ms.add_lines(&r_toks, (end - 1)..end, false);
+            assert_eq!(
+                ms.dice().to_bits(),
+                block_token_similarity(&l_toks, 0..end, &r_toks, 0..end).to_bits()
+            );
+        }
+        ms.clear();
+        ms.add_lines(&l_toks, 8..11, true);
+        ms.add_lines(&r_toks, 8..11, false);
+        assert_eq!(
+            ms.dice().to_bits(),
+            block_token_similarity(&l_toks, 8..11, &r_toks, 8..11).to_bits()
+        );
+
+        let make_side = |len: usize| ChunkSideLines {
+            lines: vec![
+                LineMeta {
+                    token_id: 0,
+                    alnum: 10,
+                    is_blank: false,
+                };
+                len
+            ],
+            used: vec![false; len],
+        };
+        let mut left_sides = vec![make_side(left_lines.len())];
+        let mut right_sides = vec![make_side(right_lines.len())];
+        for idx in [0, 1, 3, 8, 10] {
+            left_sides[0].used[idx] = true;
+            right_sides[0].used[idx] = true;
+        }
+        let mut matches = vec![
+            MatchedBlock {
+                ci: 0,
+                l_rel: 0..2,
+                cj: 0,
+                r_rel: 0..2,
+                edited: false,
+            },
+            MatchedBlock {
+                ci: 0,
+                l_rel: 3..4,
+                cj: 0,
+                r_rel: 3..4,
+                edited: false,
+            },
+            MatchedBlock {
+                ci: 0,
+                l_rel: 8..9,
+                cj: 0,
+                r_rel: 8..9,
+                edited: false,
+            },
+            MatchedBlock {
+                ci: 0,
+                l_rel: 10..11,
+                cj: 0,
+                r_rel: 10..11,
+                edited: false,
+            },
+        ];
+        coalesce_adjacent_matches(
+            &mut matches,
+            &mut left_sides,
+            &mut right_sides,
+            &[l_toks],
+            &[r_toks],
+            interner.len(),
+        );
+        // 0..2 merges with 3..4, rejects the noisy 4..8 gap, then resets cleanly and merges 8..9 with 10..11.
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].l_rel, 0..4);
+        assert_eq!(matches[0].r_rel, 0..4);
+        assert!(matches[0].edited);
+        assert_eq!(matches[1].l_rel, 8..11);
+        assert_eq!(matches[1].r_rel, 8..11);
+        assert!(matches[1].edited);
+    }
+
+    #[test]
+    fn fuzzy_dp_respects_budget_reuses_scratch_and_bands_moderately_asymmetric_segments() {
+        let mut interner = HashMap::new();
+        let l_toks = vec![
+            tokenize_line_fuzzy("let alpha_val = compute_metric(source_ctx, 10);", &mut interner),
+            tokenize_line_fuzzy("let beta_val = compute_metric(source_ctx, 20);", &mut interner),
+        ];
+        let r_toks = vec![
+            tokenize_line_fuzzy("let alpha_val = compute_metric(target_ctx, 11);", &mut interner),
+            tokenize_line_fuzzy("let beta_val = compute_metric(target_ctx, 21);", &mut interner),
+        ];
+        let meta = vec![
+            LineMeta {
+                token_id: 0,
+                alnum: 30,
+                is_blank: false,
+            };
+            2
+        ];
+        let seg = UnusedSeg {
+            chunk_idx: 0,
+            rel: 0..2,
+        };
+        let mut scratch = FuzzyDpScratch::default();
+        let mut empty_budget = 4usize; // 3x3 = 9 cells required
+        assert!(run_fuzzy_dp(
+            &seg,
+            &seg,
+            0,
+            &meta,
+            &meta,
+            &l_toks,
+            &r_toks,
+            &mut scratch,
+            &mut empty_budget
+        )
+        .is_none());
+        assert_eq!(empty_budget, 4);
+
+        let mut budget = 20usize;
+        let dp = run_fuzzy_dp(
+            &seg,
+            &seg,
+            0,
+            &meta,
+            &meta,
+            &l_toks,
+            &r_toks,
+            &mut scratch,
+            &mut budget,
+        );
+        assert!(dp.is_some());
+        assert_eq!(budget, 11);
+        let cap_after_first = scratch.scores.capacity();
+        assert!(run_fuzzy_dp(
+            &seg,
+            &seg,
+            0,
+            &meta,
+            &meta,
+            &l_toks,
+            &r_toks,
+            &mut scratch,
+            &mut budget,
+        )
+        .is_some());
+        assert_eq!(budget, 2);
+        assert_eq!(scratch.scores.capacity(), cap_after_first);
+
+        // Moderately asymmetric segments (120 vs 4) band when max length exceeds 2 * FUZZY_BAND_HALF_WIDTH.
+        let mut filler = String::new();
+        for i in 0..120 {
+            filler.push_str(&format!("let common_word_{i} = filler_value({i});\n"));
+        }
+        let target_a = "let alpha_val = compute_metric(source_ctx, first_key, 10);\n\
+                        let beta_val = compute_metric(source_ctx, second_key, 20);\n\
+                        let gamma_val = combine_metrics(alpha_val, beta_val, 100);\n\
+                        emit_telemetry_report(source_ctx, gamma_val, \"old_stage\");\n";
+        let target_b = "let alpha_val = compute_metric(target_ctx, first_key, 11);\n\
+                        let beta_val = compute_metric(target_ctx, second_key, 21);\n\
+                        let gamma_val = combine_metrics(alpha_val, beta_val, 200);\n\
+                        emit_telemetry_report(target_ctx, gamma_val, \"new_stage\");\n";
+        let anchor = "const ANCHOR_ONE: usize = 1;\n\
+                      const ANCHOR_TWO: usize = 2;\n\
+                      const ANCHOR_THREE: usize = 3;\n";
+        let opts = DiffOptions {
+            move_detection: MoveDetectionMode::Fuzzy,
+            ..DiffOptions::default()
+        };
+        let res_lr = compute_pair_diff(
+            &Rope::from_str(&format!("{filler}{target_a}{anchor}")),
+            &Rope::from_str(&format!("{anchor}{target_b}")),
+            &opts,
+        );
+        let res_rl = compute_pair_diff(
+            &Rope::from_str(&format!("{target_a}{anchor}")),
+            &Rope::from_str(&format!("{anchor}{filler}{target_b}")),
+            &opts,
+        );
+        assert!(res_lr.iter().any(|c| c.moved.is_some()));
+        assert!(res_rl.iter().any(|c| c.moved.is_some()));
     }
 }

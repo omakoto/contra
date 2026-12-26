@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -12,10 +12,11 @@ use eframe::egui::{
 };
 
 use crate::dir_diff::{
-    checked_child_path, collect_all_dir_paths, collect_changed_dir_paths, collect_dir_delta_tasks,
-    copy_entry, delete_entry, flatten_tree, populate_one_side_children, spawn_dir_line_deltas,
-    spawn_dir_scan, DirCompareOptions, DirCounts, DirFilter, DirLineDeltaHandle, DirNode,
-    DirScanHandle, EntryStatus, FlatDirRow,
+    apply_one_side_children, checked_child_path, collect_all_dir_paths, collect_changed_dir_paths,
+    collect_dir_delta_tasks, copy_entry_checked, delete_entry, flatten_tree, lazy_one_side_side,
+    read_one_side_children, spawn_dir_line_deltas, spawn_dir_scan, spawn_dir_scan_with_expanded,
+    tally_counts, DirCompareOptions, DirCounts, DirFilter, DirLineDeltaHandle, DirNode,
+    DirScanHandle, EntryStatus, ExpectedDestState, FlatDirRow,
 };
 use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledFileFilters, FileFilterRule};
@@ -44,6 +45,15 @@ struct DirCopyItem {
     src_is_dir: bool,
     dst_exists: bool,
     dst_is_dir: bool,
+}
+
+impl DirCopyItem {
+    fn expected_dest(&self) -> ExpectedDestState {
+        ExpectedDestState {
+            exists: self.dst_exists,
+            is_dir: self.dst_is_dir,
+        }
+    }
 }
 
 struct DirDeleteItem {
@@ -103,6 +113,28 @@ enum DirRowAction {
     DeleteRows(Vec<usize>),
 }
 
+struct DirExpandResult {
+    rel_path: PathBuf,
+    result: Result<Vec<DirNode>, String>,
+}
+
+/// Cached eligibility counts and target directories for an open multi-file
+/// context menu, avoiding repeated filesystem probes on every repaint frame.
+struct MultiMenuSnapshot {
+    key: (Id, u64, u64),
+    selected_rows: Vec<usize>,
+    openable_count: usize,
+    external_files: usize,
+    external_sides: usize,
+    left_dirs: Vec<PathBuf>,
+    right_dirs: Vec<PathBuf>,
+    left_present_rows: Vec<usize>,
+    right_present_rows: Vec<usize>,
+    copy_left_count: usize,
+    copy_right_count: usize,
+    delete_count: usize,
+}
+
 pub(crate) struct DirActionOutcome {
     pub(crate) status_message: String,
     pub(crate) rescan: bool,
@@ -121,8 +153,12 @@ pub struct DirDiffTab {
     expanded: HashSet<PathBuf>,
     has_completed_initial_scan: bool,
     flat_rows: Vec<FlatDirRow>,
+    flat_gen: u64,
     list: TreeListState,
     scan: Option<DirScanHandle>,
+    pending_expands: HashSet<PathBuf>,
+    expand_rxs: Vec<(PathBuf, Receiver<DirExpandResult>)>,
+    multi_menu_cache: Option<MultiMenuSnapshot>,
     delta_scans: Vec<DirLineDeltaHandle>,
     line_deltas: HashMap<PathBuf, FileLineDelta>,
     delta_scheduled: HashSet<PathBuf>,
@@ -186,8 +222,12 @@ impl DirDiffTab {
             expanded: HashSet::new(),
             has_completed_initial_scan: false,
             flat_rows: Vec::new(),
+            flat_gen: 0,
             list: TreeListState::new(),
             scan: Some(scan),
+            pending_expands: HashSet::new(),
+            expand_rxs: Vec::new(),
+            multi_menu_cache: None,
             delta_scans: Vec::new(),
             line_deltas: HashMap::new(),
             delta_scheduled: HashSet::new(),
@@ -279,7 +319,11 @@ impl DirDiffTab {
         // Clear pre-swap rows immediately so copy/delete shortcuts cannot act on
         // stale left/right orientation while the rescan is in flight.
         self.nodes.clear();
+        self.counts = DirCounts::default();
         self.flat_rows.clear();
+        self.flat_gen = self.flat_gen.wrapping_add(1);
+        self.multi_menu_cache = None;
+        self.clear_pending_expands();
         self.reset_line_deltas();
         self.list.clear_selection();
         self.pending_confirm = None;
@@ -311,6 +355,51 @@ impl DirDiffTab {
             .filter(|&idx| self.flat_rows.get(idx).is_some_and(|r| r.is_dir))
             .into_iter()
             .collect()
+    }
+
+    /// Computes `(can_copy_left, can_copy_right, can_delete)` directly from the
+    /// active selection without cloning selected row indices into a `Vec`.
+    fn selected_action_capabilities(&self) -> (bool, bool, bool) {
+        let len = self.flat_rows.len();
+        let mut selected = self
+            .list
+            .selected_files()
+            .iter()
+            .copied()
+            .filter(|&i| i < len);
+        if let Some(first) = selected.next() {
+            let second = selected.next();
+            let is_multi = second.is_some();
+            let mut can_left = false;
+            let mut can_right = false;
+            let mut can_delete = false;
+            for i in std::iter::once(first).chain(second).chain(selected) {
+                let row = &self.flat_rows[i];
+                can_left |= row_can_copy_left_in_batch(row, is_multi);
+                can_right |= row_can_copy_right_in_batch(row, is_multi);
+                can_delete |= row_can_delete(row);
+                if can_left && can_right && can_delete {
+                    break;
+                }
+            }
+            return (can_left, can_right, can_delete);
+        }
+        if self.list.has_hidden_selected_files() {
+            return (false, false, false);
+        }
+        match self
+            .list
+            .selected_row
+            .and_then(|idx| self.flat_rows.get(idx))
+            .filter(|r| r.is_dir)
+        {
+            Some(row) => (
+                row_can_copy_left_in_batch(row, false),
+                row_can_copy_right_in_batch(row, false),
+                row_can_delete(row),
+            ),
+            None => (false, false, false),
+        }
     }
 
     fn request_copy(&mut self, ctx: &egui::Context, to_right: bool) {
@@ -407,7 +496,7 @@ impl DirDiffTab {
                 let side = if to_right { "right" } else { "left" };
                 let outcome = if items.len() == 1 {
                     let item = &items[0];
-                    match copy_entry(&item.src, &item.dst) {
+                    match copy_entry_checked(&item.src, &item.dst, Some(item.expected_dest())) {
                         Ok(warning) => {
                             let status_message = match warning {
                                 None => format!("Copied {} to {side}.", item.rel_path.display()),
@@ -431,7 +520,7 @@ impl DirDiffTab {
                     let mut warnings = Vec::new();
                     let mut errors = Vec::new();
                     for item in &items {
-                        match copy_entry(&item.src, &item.dst) {
+                        match copy_entry_checked(&item.src, &item.dst, Some(item.expected_dest())) {
                             Ok(warning) => {
                                 copied += 1;
                                 if let Some(warn) = warning {
@@ -469,6 +558,9 @@ impl DirDiffTab {
             Ok(_) => {
                 if let Some(prev) = self.scan.take() {
                     prev.cancel.store(true, Ordering::Relaxed);
+                    // Restart the interrupted scan after the copy finishes even if
+                    // the copy fails and reports `rescan: false`.
+                    self.pending_rescan = true;
                 }
                 self.cancel_delta_scans();
                 self.action_rx = Some(("Copying...", rx));
@@ -498,25 +590,19 @@ impl DirDiffTab {
             }
             let left = checked_child_path(&self.left_root, &row.rel_path)
                 .ok()
-                .filter(|p| fs::symlink_metadata(p).is_ok());
+                .and_then(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)));
             let right = checked_child_path(&self.right_root, &row.rel_path)
                 .ok()
-                .filter(|p| fs::symlink_metadata(p).is_ok());
+                .and_then(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)));
             if left.is_none() && right.is_none() {
                 continue;
             }
-            let is_dir = left
-                .as_deref()
-                .and_then(|p| fs::symlink_metadata(p).ok())
-                .is_some_and(|m| m.file_type().is_dir())
-                || right
-                    .as_deref()
-                    .and_then(|p| fs::symlink_metadata(p).ok())
-                    .is_some_and(|m| m.file_type().is_dir());
+            let is_dir = left.as_ref().is_some_and(|(_, m)| m.file_type().is_dir())
+                || right.as_ref().is_some_and(|(_, m)| m.file_type().is_dir());
             items.push(DirDeleteItem {
                 rel_path: row.rel_path.clone(),
-                left,
-                right,
+                left: left.map(|(p, _)| p),
+                right: right.map(|(p, _)| p),
                 is_dir,
             });
         }
@@ -1095,21 +1181,141 @@ impl DirDiffTab {
         if let Some(prev) = self.scan.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
+        self.clear_pending_expands();
         self.cancel_delta_scans();
         self.cancelled = false;
-        self.scan = Some(spawn_dir_scan(
+        let expanded = if self.has_completed_initial_scan {
+            self.expanded.clone()
+        } else {
+            HashSet::new()
+        };
+        self.scan = Some(spawn_dir_scan_with_expanded(
             ctx.clone(),
             self.left_root.clone(),
             self.right_root.clone(),
             self.options.clone(),
+            expanded,
         ));
     }
 
     fn rebuild_flat(&mut self) {
         self.flat_rows = flatten_tree(&self.nodes, &self.expanded, &self.filter);
+        self.flat_gen = self.flat_gen.wrapping_add(1);
+        self.multi_menu_cache = None;
         let rows = &self.flat_rows;
         self.list
             .restore_selection(rows.len(), |i| (rows[i].rel_path.as_path(), rows[i].is_dir));
+    }
+
+    fn recompute_counts(&mut self) {
+        let mut counts = DirCounts::default();
+        tally_counts(&self.nodes, &mut counts);
+        self.counts = counts;
+    }
+
+    fn clear_pending_expands(&mut self) {
+        self.pending_expands.clear();
+        self.expand_rxs.clear();
+    }
+
+    fn start_lazy_expand(&mut self, ctx: &egui::Context, rel: PathBuf, is_left: bool) {
+        if !self.pending_expands.insert(rel.clone()) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let notifier = crate::RepaintNotifier::from_ctx(ctx.clone());
+        let left_root = self.left_root.clone();
+        let right_root = self.right_root.clone();
+        let filters = Arc::clone(&self.options.file_filters);
+        let worker_rel = rel.clone();
+        match thread::Builder::new()
+            .name("contra-dir-expand".into())
+            .spawn(move || {
+                let result = read_one_side_children(
+                    &worker_rel,
+                    is_left,
+                    &left_root,
+                    &right_root,
+                    &filters,
+                );
+                let _ = tx.send(DirExpandResult {
+                    rel_path: worker_rel,
+                    result,
+                });
+                notifier.request_repaint();
+            }) {
+            Ok(_) => self.expand_rxs.push((rel, rx)),
+            Err(err) => {
+                self.pending_expands.remove(&rel);
+                self.expanded.remove(&rel);
+                self.status_message = Some(format!("Failed to expand {}: {err}", rel.display()));
+            }
+        }
+    }
+
+    fn poll_expands(&mut self, ctx: &egui::Context) {
+        // Hold lazy-expand results while a copy/delete action is running so we do
+        // not mutate `self.nodes` mid-operation; a subsequent rescan discards them.
+        if self.action_rx.is_some() || self.expand_rxs.is_empty() {
+            return;
+        }
+        let mut completed = Vec::new();
+        let mut disconnected = Vec::new();
+        let pending = &mut self.pending_expands;
+        self.expand_rxs.retain(|(rel, rx)| match rx.try_recv() {
+            Ok(item) => {
+                pending.remove(rel);
+                completed.push(item);
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => {
+                pending.remove(rel);
+                disconnected.push(rel.clone());
+                false
+            }
+        });
+        let mut any_disconnected = false;
+        for rel in disconnected {
+            self.expanded.remove(&rel);
+            self.status_message = Some(format!(
+                "Folder expand worker terminated unexpectedly for {}.",
+                rel.display()
+            ));
+            any_disconnected = true;
+        }
+        let mut any_applied = false;
+        for item in completed {
+            if apply_one_side_children(&mut self.nodes, &item.rel_path, item.result) {
+                any_applied = true;
+            }
+        }
+        if any_applied {
+            self.recompute_counts();
+            self.rebuild_flat();
+            if self.scan.is_none() {
+                self.schedule_missing_line_deltas(ctx);
+            }
+        } else if any_disconnected {
+            self.rebuild_flat();
+        }
+    }
+
+    fn restart_pending_lazy_expands(&mut self, ctx: &egui::Context) -> bool {
+        let mut to_expand: Vec<(PathBuf, bool)> = self
+            .expanded
+            .iter()
+            .filter(|p| !self.pending_expands.contains(*p))
+            .filter_map(|p| lazy_one_side_side(&self.nodes, p).map(|is_left| (p.clone(), is_left)))
+            .collect();
+        if to_expand.is_empty() {
+            return false;
+        }
+        to_expand.sort_by_key(|(p, _)| p.components().count());
+        for (rel, is_left) in to_expand {
+            self.start_lazy_expand(ctx, rel, is_left);
+        }
+        true
     }
 
     fn cancel_delta_scans(&mut self) {
@@ -1158,6 +1364,7 @@ impl DirDiffTab {
     fn poll_scan(&mut self, ctx: &egui::Context) {
         self.poll_action(ctx);
         self.poll_line_deltas();
+        self.poll_expands(ctx);
         let Some(handle) = &self.scan else {
             return;
         };
@@ -1168,12 +1375,17 @@ impl DirDiffTab {
                 self.cancelled = result.cancelled;
                 if result.cancelled {
                     // Preserve any previously completed tree, counts, and expanded
-                    // folder state when a scan is cancelled mid-flight, and resume
-                    // any paused line-delta computation for the preserved tree.
+                    // folder state when a scan is cancelled mid-flight, re-queue any
+                    // still-lazy expanded folders whose workers were cancelled at scan
+                    // start, and resume paused line-delta computation.
+                    if self.restart_pending_lazy_expands(ctx) {
+                        self.rebuild_flat();
+                    }
                     self.schedule_missing_line_deltas(ctx);
                     return;
                 }
                 self.scan_error = None;
+                self.clear_pending_expands();
                 self.nodes = result.nodes;
                 self.counts = result.counts;
                 if !self.has_completed_initial_scan {
@@ -1181,23 +1393,13 @@ impl DirDiffTab {
                     self.expanded.clear();
                     collect_changed_dir_paths(&self.nodes, &mut self.expanded);
                 } else {
-                    // Preserve the user's expanded folders across rescans: re-populate
-                    // previously expanded one-sided subtrees top-down, then prune paths
-                    // that no longer exist as directories.
-                    let mut expanded_sorted: Vec<PathBuf> = self.expanded.iter().cloned().collect();
-                    expanded_sorted.sort_by_key(|p| p.components().count());
-                    for rel in &expanded_sorted {
-                        populate_one_side_children(
-                            &mut self.nodes,
-                            rel,
-                            &self.left_root,
-                            &self.right_root,
-                            &self.options.file_filters,
-                        );
-                    }
+                    // The background scan already populated directories that were
+                    // expanded when it started; prune removed directories and
+                    // asynchronously load any lazy folder expanded mid-scan.
                     let mut existing_dirs = HashSet::new();
                     collect_all_dir_paths(&self.nodes, &mut existing_dirs);
                     self.expanded.retain(|p| existing_dirs.contains(p));
+                    self.restart_pending_lazy_expands(ctx);
                 }
                 self.rebuild_flat();
                 self.reset_line_deltas();
@@ -1209,6 +1411,9 @@ impl DirDiffTab {
             Err(TryRecvError::Disconnected) => {
                 self.scan = None;
                 self.cancel_delta_scans();
+                if self.restart_pending_lazy_expands(ctx) {
+                    self.rebuild_flat();
+                }
                 self.scan_error = Some("Directory scan thread terminated unexpectedly.".into());
             }
         }
@@ -1223,22 +1428,17 @@ impl DirDiffTab {
     ) -> ToolbarOutcome {
         let mut out = ToolbarOutcome::default();
         let busy = self.action_rx.is_some();
-        let target_rows = self.selected_action_rows();
-        let is_multi = target_rows.len() > 1;
-        let can_copy_left = !busy
-            && target_rows
-                .iter()
-                .any(|&i| row_can_copy_left_in_batch(&self.flat_rows[i], is_multi));
-        let can_copy_right = !busy
-            && target_rows
-                .iter()
-                .any(|&i| row_can_copy_right_in_batch(&self.flat_rows[i], is_multi));
-        let can_delete = !busy && target_rows.iter().any(|&i| row_can_delete(&self.flat_rows[i]));
+        let (can_copy_left, can_copy_right, can_delete) = if busy {
+            (false, false, false)
+        } else {
+            self.selected_action_capabilities()
+        };
 
         ui.horizontal_wrapped(|ui| {
             if let Some((label, _)) = &self.action_rx {
-                ui.spinner();
-                ui.label(RichText::new(*label).color(palette.muted));
+                // Use a non-animated status label so software-GL sessions repaint
+                // only on throttled progress updates or completion.
+                ui.label(RichText::new(*label).color(palette.status_modified));
             } else if let Some(handle) = &self.scan {
                 if ui
                     .button("Cancel")
@@ -1247,9 +1447,11 @@ impl DirDiffTab {
                 {
                     handle.cancel.store(true, Ordering::Relaxed);
                 }
-                ui.spinner();
                 let count = handle.scanned.load(Ordering::Relaxed);
-                ui.label(RichText::new(format!("Scanning ({count} entries)...")).color(palette.muted));
+                ui.label(
+                    RichText::new(format!("Scanning ({count} entries)..."))
+                        .color(palette.status_modified),
+                );
             } else if ui
                 .button("Refresh")
                 .on_hover_text("Rescan left and right directories (Ctrl+R / F5)")
@@ -1352,6 +1554,7 @@ impl DirDiffTab {
                 .clicked()
             {
                 self.expanded.clear();
+                self.clear_pending_expands();
                 out.refilter = true;
             }
             let filter_input = crate::tree_list::show_filter_text_edit(
@@ -1462,7 +1665,7 @@ impl DirDiffTab {
 
     #[allow(clippy::too_many_arguments)]
     fn render_tree_row(
-        &self,
+        &mut self,
         ui: &mut Ui,
         row_pos: usize,
         palette: &Palette,
@@ -1496,9 +1699,13 @@ impl DirDiffTab {
                 .layout(Layout::right_to_left(Align::Center)),
         );
         row_ui.add_space(8.0);
-        let status_text = match &row.status {
-            EntryStatus::Error(msg) => format!("Error: {msg}"),
-            other => other.label().to_owned(),
+        let status_text = if row.is_dir && self.pending_expands.contains(&row.rel_path) {
+            "Loading...".to_owned()
+        } else {
+            match &row.status {
+                EntryStatus::Error(msg) => format!("Error: {msg}"),
+                other => other.label().to_owned(),
+            }
         };
         row_ui.label(
             RichText::new(status_text)
@@ -1575,94 +1782,163 @@ impl DirDiffTab {
         // menu is actually open so normal repaint frames avoid per-row stat syscalls.
         let open_at =
             open_context_menu.then(|| crate::context_menu::row_menu_anchor(ui, rect, indent + 24.0));
+        let owner_id = resp.id;
         crate::context_menu::show_context_menu(ui, &resp, open_at, |menu| {
-            self.show_row_context_menu(menu, row_pos, row_action);
+            self.show_row_context_menu(menu, row_pos, owner_id, row_action);
         })
     }
 
     fn show_row_context_menu(
-        &self,
+        &mut self,
         menu: &mut crate::context_menu::ContextMenuUi<'_>,
         row_pos: usize,
+        owner_id: Id,
         row_action: &mut Option<DirRowAction>,
     ) {
         if self.list.is_multi_context_menu(row_pos) {
-            self.show_multi_context_menu(menu, row_action);
+            self.show_multi_context_menu(menu, owner_id, row_action);
         } else {
+            self.multi_menu_cache = None;
             self.show_single_context_menu(menu, row_pos, row_action);
         }
     }
 
+    fn build_multi_menu_snapshot(&self, key: (Id, u64, u64)) -> MultiMenuSnapshot {
+        let selected_rows = self.selected_file_row_indices();
+        let mut openable_count = 0usize;
+        let mut external_files = 0usize;
+        let mut external_sides = 0usize;
+        let mut left_present_rows = Vec::new();
+        let mut right_present_rows = Vec::new();
+        let mut copy_left_count = 0usize;
+        let mut copy_right_count = 0usize;
+        let mut delete_count = 0usize;
+
+        for &i in &selected_rows {
+            let row = &self.flat_rows[i];
+            let left_ok = checked_child_path(&self.left_root, &row.rel_path)
+                .ok()
+                .is_some_and(|p| is_openable_regular_file(&p));
+            let right_ok = checked_child_path(&self.right_root, &row.rel_path)
+                .ok()
+                .is_some_and(|p| is_openable_regular_file(&p));
+            let can_open_diff = !row.is_dir
+                && match row.status {
+                    EntryStatus::Error(_) | EntryStatus::TypeMismatch => false,
+                    EntryStatus::LeftOnly => left_ok,
+                    EntryStatus::RightOnly => right_ok,
+                    EntryStatus::Same | EntryStatus::Modified => left_ok && right_ok,
+                };
+            if can_open_diff {
+                openable_count += 1;
+            }
+            if left_ok || right_ok {
+                external_files += 1;
+                external_sides += usize::from(left_ok) + usize::from(right_ok);
+            }
+            let (has_left, has_right) = self.row_side_presence(row);
+            if has_left {
+                left_present_rows.push(i);
+            }
+            if has_right {
+                right_present_rows.push(i);
+            }
+            if row_can_copy_left_in_batch(row, true) {
+                copy_left_count += 1;
+            }
+            if row_can_copy_right_in_batch(row, true) {
+                copy_right_count += 1;
+            }
+            if row_can_delete(row) {
+                delete_count += 1;
+            }
+        }
+
+        let left_dirs = unique_existing_dirs_for_rows(
+            &self.left_root,
+            selected_rows
+                .iter()
+                .map(|&i| (self.flat_rows[i].rel_path.as_path(), self.flat_rows[i].is_dir)),
+        );
+        let right_dirs = unique_existing_dirs_for_rows(
+            &self.right_root,
+            selected_rows
+                .iter()
+                .map(|&i| (self.flat_rows[i].rel_path.as_path(), self.flat_rows[i].is_dir)),
+        );
+
+        MultiMenuSnapshot {
+            key,
+            selected_rows,
+            openable_count,
+            external_files,
+            external_sides,
+            left_dirs,
+            right_dirs,
+            left_present_rows,
+            right_present_rows,
+            copy_left_count,
+            copy_right_count,
+            delete_count,
+        }
+    }
+
     fn show_multi_context_menu(
-        &self,
+        &mut self,
         menu: &mut crate::context_menu::ContextMenuUi<'_>,
+        owner_id: Id,
         row_action: &mut Option<DirRowAction>,
     ) {
         let busy = self.action_rx.is_some();
-        let selected_rows = self.selected_file_row_indices();
-        let count = selected_rows.len();
-        let openable_count = selected_rows
-            .iter()
-            .filter(|&&i| self.row_can_open_diff(&self.flat_rows[i]))
-            .count();
-        add_dir_menu_item(
+        let cache_key = (owner_id, self.list.selection_gen(), self.flat_gen);
+        if self.multi_menu_cache.as_ref().is_none_or(|c| c.key != cache_key) {
+            self.multi_menu_cache = Some(self.build_multi_menu_snapshot(cache_key));
+        }
+        let snap = self
+            .multi_menu_cache
+            .as_ref()
+            .expect("multi-menu snapshot initialized");
+        let flat_rows = &self.flat_rows;
+        let left_root = &self.left_root;
+        let right_root = &self.right_root;
+        let count = snap.selected_rows.len();
+
+        add_dir_menu_item_lazy(
             menu,
-            openable_count > 0,
-            &format_file_count_label("Open in Background", openable_count),
+            snap.openable_count > 0,
+            &format_file_count_label("Open in Background", snap.openable_count),
             Some("Enter"),
             None,
             Some("Only matching regular files can be opened in file diff"),
-            DirRowAction::OpenBackground(selected_rows.clone()),
+            || DirRowAction::OpenBackground(snap.selected_rows.clone()),
             row_action,
         );
-        let mut external_files = 0usize;
-        let mut external_sides = 0usize;
-        for &i in &selected_rows {
-            let rel = &self.flat_rows[i].rel_path;
-            let l = checked_child_path(&self.left_root, rel)
-                .ok()
-                .is_some_and(|p| is_openable_regular_file(&p));
-            let r = checked_child_path(&self.right_root, rel)
-                .ok()
-                .is_some_and(|p| is_openable_regular_file(&p));
-            if l || r {
-                external_files += 1;
-                external_sides += usize::from(l) + usize::from(r);
-            }
-        }
-        let external_label = if external_sides > external_files {
-            format!("Open in External Editor ({external_sides} files)")
+        let external_label = if snap.external_sides > snap.external_files {
+            format!("Open in External Editor ({} files)", snap.external_sides)
         } else {
-            format_file_count_label("Open in External Editor", external_files)
+            format_file_count_label("Open in External Editor", snap.external_files)
         };
-        add_dir_menu_item(
+        add_dir_menu_item_lazy(
             menu,
-            external_files > 0,
+            snap.external_files > 0,
             &external_label,
             Some("Shift+Ctrl+O"),
             None,
             Some("Selected files do not exist as regular files on disk"),
-            DirRowAction::OpenExternal(selected_rows.clone()),
+            || DirRowAction::OpenExternal(snap.selected_rows.clone()),
             row_action,
         );
-        self.add_open_side_dir_menu_items(menu, &selected_rows, true, row_action);
+        add_open_side_dir_menu_items_from_dirs(
+            menu,
+            [&snap.left_dirs, &snap.right_dirs],
+            true,
+            row_action,
+        );
 
         menu.separator();
-        let left_paths: Vec<String> = selected_rows
-            .iter()
-            .filter(|&&i| self.row_side_presence(&self.flat_rows[i]).0)
-            .map(|&i| {
-                crate::tree_list::full_path_for_copy(&self.left_root, &self.flat_rows[i].rel_path)
-            })
-            .collect();
-        let right_paths: Vec<String> = selected_rows
-            .iter()
-            .filter(|&&i| self.row_side_presence(&self.flat_rows[i]).1)
-            .map(|&i| {
-                crate::tree_list::full_path_for_copy(&self.right_root, &self.flat_rows[i].rel_path)
-            })
-            .collect();
-        let has_any_real = !left_paths.is_empty() || !right_paths.is_empty();
+        let left_count = snap.left_present_rows.len();
+        let right_count = snap.right_present_rows.len();
+        let has_any_real = left_count > 0 || right_count > 0;
         let copy_names_label = if has_any_real {
             format!("Copy Filenames ({count})")
         } else {
@@ -1673,118 +1949,116 @@ impl DirDiffTab {
         } else {
             "Copy Relative Paths".to_owned()
         };
-        add_dir_menu_item(
+        add_dir_menu_item_lazy(
             menu,
             has_any_real,
             &copy_names_label,
             None,
             None,
             None,
-            DirRowAction::CopyText {
+            || DirRowAction::CopyText {
                 label: format!("{count} filenames"),
-                text: selected_rows
+                text: snap
+                    .selected_rows
                     .iter()
-                    .map(|&i| self.flat_rows[i].name.as_str())
+                    .map(|&i| flat_rows[i].name.as_str())
                     .collect::<Vec<_>>()
                     .join("\n"),
             },
             row_action,
         );
-        add_dir_menu_item(
+        add_dir_menu_item_lazy(
             menu,
             has_any_real,
             &copy_rel_label,
             None,
             None,
             None,
-            DirRowAction::CopyText {
+            || DirRowAction::CopyText {
                 label: format!("{count} relative paths"),
-                text: selected_rows
+                text: snap
+                    .selected_rows
                     .iter()
-                    .map(|&i| self.flat_rows[i].rel_path.display().to_string())
+                    .map(|&i| flat_rows[i].rel_path.display().to_string())
                     .collect::<Vec<_>>()
                     .join("\n"),
             },
             row_action,
         );
-        let left_copy_label = match left_paths.len() {
+        let left_copy_label = match left_count {
             0 => "Copy Left Full Paths".to_owned(),
             1 => "Copy Left Full Path (1)".to_owned(),
             n => format!("Copy Left Full Paths ({n})"),
         };
-        let left_status_label = if left_paths.len() == 1 {
-            "left full path".to_owned()
-        } else {
-            format!("{} left full paths", left_paths.len())
-        };
-        add_dir_menu_item(
+        add_dir_menu_item_lazy(
             menu,
-            !left_paths.is_empty(),
+            left_count > 0,
             &left_copy_label,
             None,
             None,
             Some("None of the selected files exist on the left side"),
-            DirRowAction::CopyText {
-                label: left_status_label,
-                text: left_paths.join("\n"),
+            || {
+                let label = if left_count == 1 {
+                    "left full path".to_owned()
+                } else {
+                    format!("{left_count} left full paths")
+                };
+                DirRowAction::CopyText {
+                    label,
+                    text: join_full_paths_for_copy(left_root, flat_rows, &snap.left_present_rows),
+                }
             },
             row_action,
         );
-        let right_copy_label = match right_paths.len() {
+        let right_copy_label = match right_count {
             0 => "Copy Right Full Paths".to_owned(),
             1 => "Copy Right Full Path (1)".to_owned(),
             n => format!("Copy Right Full Paths ({n})"),
         };
-        let right_status_label = if right_paths.len() == 1 {
-            "right full path".to_owned()
-        } else {
-            format!("{} right full paths", right_paths.len())
-        };
-        add_dir_menu_item(
+        add_dir_menu_item_lazy(
             menu,
-            !right_paths.is_empty(),
+            right_count > 0,
             &right_copy_label,
             None,
             None,
             Some("None of the selected files exist on the right side"),
-            DirRowAction::CopyText {
-                label: right_status_label,
-                text: right_paths.join("\n"),
+            || {
+                let label = if right_count == 1 {
+                    "right full path".to_owned()
+                } else {
+                    format!("{right_count} right full paths")
+                };
+                DirRowAction::CopyText {
+                    label,
+                    text: join_full_paths_for_copy(
+                        right_root,
+                        flat_rows,
+                        &snap.right_present_rows,
+                    ),
+                }
             },
             row_action,
         );
 
         menu.separator();
-        let copy_left_count = selected_rows
-            .iter()
-            .filter(|&&i| row_can_copy_left_in_batch(&self.flat_rows[i], true))
-            .count();
-        let copy_right_count = selected_rows
-            .iter()
-            .filter(|&&i| row_can_copy_right_in_batch(&self.flat_rows[i], true))
-            .count();
-        let delete_count = selected_rows
-            .iter()
-            .filter(|&&i| row_can_delete(&self.flat_rows[i]))
-            .count();
-        let copy_left_label = if copy_left_count > 0 {
-            format!("Copy <- ({copy_left_count})")
+        let copy_left_label = if snap.copy_left_count > 0 {
+            format!("Copy <- ({})", snap.copy_left_count)
         } else {
             "Copy <-".to_owned()
         };
-        let copy_right_label = if copy_right_count > 0 {
-            format!("Copy -> ({copy_right_count})")
+        let copy_right_label = if snap.copy_right_count > 0 {
+            format!("Copy -> ({})", snap.copy_right_count)
         } else {
             "Copy ->".to_owned()
         };
-        let delete_label = if delete_count > 0 {
-            format!("Delete ({delete_count})...")
+        let delete_label = if snap.delete_count > 0 {
+            format!("Delete ({})...", snap.delete_count)
         } else {
             "Delete...".to_owned()
         };
-        add_dir_menu_item(
+        add_dir_menu_item_lazy(
             menu,
-            !busy && copy_left_count > 0,
+            !busy && snap.copy_left_count > 0,
             &copy_left_label,
             Some("Alt+Left"),
             Some("Copy selected files from right to left (Alt+Left)"),
@@ -1793,12 +2067,12 @@ impl DirDiffTab {
             } else {
                 "None of the selected files exist on the right side"
             }),
-            DirRowAction::CopyToLeft(selected_rows.clone()),
+            || DirRowAction::CopyToLeft(snap.selected_rows.clone()),
             row_action,
         );
-        add_dir_menu_item(
+        add_dir_menu_item_lazy(
             menu,
-            !busy && copy_right_count > 0,
+            !busy && snap.copy_right_count > 0,
             &copy_right_label,
             Some("Alt+Right"),
             Some("Copy selected files from left to right (Alt+Right)"),
@@ -1807,12 +2081,12 @@ impl DirDiffTab {
             } else {
                 "None of the selected files exist on the left side"
             }),
-            DirRowAction::CopyToRight(selected_rows.clone()),
+            || DirRowAction::CopyToRight(snap.selected_rows.clone()),
             row_action,
         );
-        add_dir_menu_item(
+        add_dir_menu_item_lazy(
             menu,
-            !busy && delete_count > 0,
+            !busy && snap.delete_count > 0,
             &delete_label,
             Some("Delete"),
             Some("Delete selected files from disk (Delete)"),
@@ -1821,7 +2095,7 @@ impl DirDiffTab {
             } else {
                 "Cannot delete error entries"
             }),
-            DirRowAction::DeleteRows(selected_rows),
+            || DirRowAction::DeleteRows(snap.selected_rows.clone()),
             row_action,
         );
     }
@@ -1891,7 +2165,15 @@ impl DirDiffTab {
                 row_action,
             );
         }
-        self.add_open_side_dir_menu_items(menu, &[row_pos], false, row_action);
+        let left_dir: Vec<PathBuf> =
+            existing_dir_for_row(&self.left_root, &row.rel_path, row.is_dir)
+                .into_iter()
+                .collect();
+        let right_dir: Vec<PathBuf> =
+            existing_dir_for_row(&self.right_root, &row.rel_path, row.is_dir)
+                .into_iter()
+                .collect();
+        add_open_side_dir_menu_items_from_dirs(menu, [&left_dir, &right_dir], false, row_action);
 
         menu.separator();
         add_dir_menu_item(
@@ -2001,70 +2283,6 @@ impl DirDiffTab {
         );
     }
 
-    fn add_open_side_dir_menu_items(
-        &self,
-        menu: &mut crate::context_menu::ContextMenuUi<'_>,
-        rows: &[usize],
-        multi: bool,
-        row_action: &mut Option<DirRowAction>,
-    ) {
-        let sides = [
-            (
-                &self.left_root,
-                "Open Left Directory",
-                "Open Left Directories",
-                "Directory does not exist on the left side",
-                "Directory does not exist on the left side.",
-                "None of the selected directories exist on the left side",
-                "None of the selected directories exist on the left side.",
-            ),
-            (
-                &self.right_root,
-                "Open Right Directory",
-                "Open Right Directories",
-                "Directory does not exist on the right side",
-                "Directory does not exist on the right side.",
-                "None of the selected directories exist on the right side",
-                "None of the selected directories exist on the right side.",
-            ),
-        ];
-        for (root, singular, plural, single_tip, single_msg, multi_tip, multi_msg) in sides {
-            let dirs = if multi {
-                unique_existing_dirs_for_rows(
-                    root,
-                    rows.iter()
-                        .map(|&i| (self.flat_rows[i].rel_path.as_path(), self.flat_rows[i].is_dir)),
-                )
-            } else {
-                let row = &self.flat_rows[rows[0]];
-                existing_dir_for_row(root, &row.rel_path, row.is_dir)
-                    .into_iter()
-                    .collect()
-            };
-            let label = if multi {
-                format_dir_count_label(singular, plural, dirs.len())
-            } else {
-                singular.to_owned()
-            };
-            let disabled_tip = if multi { multi_tip } else { single_tip };
-            let missing_msg = if multi && dirs.len() > 1 {
-                multi_msg
-            } else {
-                single_msg
-            };
-            add_dir_menu_item(
-                menu,
-                !dirs.is_empty(),
-                &label,
-                None,
-                None,
-                Some(disabled_tip),
-                DirRowAction::OpenDirectories { dirs, missing_msg },
-                row_action,
-            );
-        }
-    }
-
     fn apply_row_action(
         &mut self,
         ctx: &egui::Context,
@@ -2073,17 +2291,20 @@ impl DirDiffTab {
     ) -> Option<TreeOpenBatch<DirOpenAction>> {
         match action {
             Some(DirRowAction::ToggleDir(rel)) => {
-                if !self.expanded.remove(&rel) {
-                    let populated = populate_one_side_children(
-                        &mut self.nodes,
-                        &rel,
-                        &self.left_root,
-                        &self.right_root,
-                        &self.options.file_filters,
-                    );
-                    self.expanded.insert(rel);
-                    if populated {
-                        self.schedule_missing_line_deltas(ctx);
+                let lazy_side = lazy_one_side_side(&self.nodes, &rel);
+                if !self.filter.query.trim().is_empty() && lazy_side.is_none() {
+                    // Directories are auto-expanded by the active text filter, so
+                    // ignore toggles on non-lazy folders rather than mutating `expanded`.
+                    return None;
+                }
+                if self.expanded.remove(&rel) {
+                    if self.pending_expands.remove(&rel) {
+                        self.expand_rxs.retain(|(p, _)| p != &rel);
+                    }
+                } else {
+                    self.expanded.insert(rel.clone());
+                    if let Some(is_left) = lazy_side {
+                        self.start_lazy_expand(ctx, rel, is_left);
                     }
                 }
                 self.rebuild_flat();
@@ -2159,6 +2380,7 @@ impl DirDiffTab {
                 ui.ctx(),
                 &mut self.list.open_context_menu_id,
             );
+            self.multi_menu_cache = None;
         }
         let prefs_before = self.prefs();
         let popup_open =
@@ -2265,7 +2487,10 @@ impl DirDiffTab {
         let mut row_action: Option<DirRowAction> = None;
         if keys_active {
             if let Some(row) = self.list.selected_row.and_then(|i| self.flat_rows.get(i)) {
-                if row.is_dir {
+                let can_toggle = row.is_dir
+                    && (self.filter.query.trim().is_empty()
+                        || lazy_one_side_side(&self.nodes, &row.rel_path).is_some());
+                if can_toggle {
                     const DIR_ARROWS: &[(Modifiers, Key, bool)] = &[
                         (Modifiers::NONE, Key::ArrowRight, true),
                         (Modifiers::NONE, Key::ArrowLeft, false),
@@ -2319,6 +2544,9 @@ impl DirDiffTab {
         pending_kb_menu.finish_frame(ui.ctx());
         self.list.pending_keyboard_menu = pending_kb_menu;
         menu_tracker.finish(ui.ctx(), &mut self.list.open_context_menu_id);
+        if !self.list.is_context_menu_open() {
+            self.multi_menu_cache = None;
+        }
         self.list.sync_viewport(
             scroll_out.state.offset.y,
             scroll_out.inner_rect.height(),
@@ -2329,8 +2557,10 @@ impl DirDiffTab {
             let rows = &self.flat_rows;
             self.list
                 .handle_click(click, rows.len(), |i| (rows[i].rel_path.as_path(), rows[i].is_dir));
-            let tree_focus_id = self.id.with("tree_focus");
-            ui.ctx().memory_mut(|m| m.request_focus(tree_focus_id));
+            if !self.list.is_context_menu_open() {
+                let tree_focus_id = self.id.with("tree_focus");
+                ui.ctx().memory_mut(|m| m.request_focus(tree_focus_id));
+            }
             // Repaint immediately so selection highlights and toolbar buttons reflect the click.
             ui.ctx().request_repaint();
         }
@@ -2404,6 +2634,78 @@ impl Drop for DirDiffTab {
     }
 }
 
+fn join_full_paths_for_copy(root: &Path, flat_rows: &[FlatDirRow], indices: &[usize]) -> String {
+    let cwd = root
+        .is_relative()
+        .then(|| std::env::current_dir().ok())
+        .flatten();
+    indices
+        .iter()
+        .map(|&i| {
+            crate::tree_list::full_path_for_copy_with_cwd(
+                root,
+                &flat_rows[i].rel_path,
+                cwd.as_deref(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn add_open_side_dir_menu_items_from_dirs(
+    menu: &mut crate::context_menu::ContextMenuUi<'_>,
+    side_dirs: [&[PathBuf]; 2],
+    multi: bool,
+    row_action: &mut Option<DirRowAction>,
+) {
+    const SIDE_META: [(&str, &str, &str, &str, &str, &str); 2] = [
+        (
+            "Open Left Directory",
+            "Open Left Directories",
+            "Directory does not exist on the left side",
+            "Directory does not exist on the left side.",
+            "None of the selected directories exist on the left side",
+            "None of the selected directories exist on the left side.",
+        ),
+        (
+            "Open Right Directory",
+            "Open Right Directories",
+            "Directory does not exist on the right side",
+            "Directory does not exist on the right side.",
+            "None of the selected directories exist on the right side",
+            "None of the selected directories exist on the right side.",
+        ),
+    ];
+    for (dirs, (singular, plural, single_tip, single_msg, multi_tip, multi_msg)) in
+        side_dirs.into_iter().zip(SIDE_META)
+    {
+        let label = if multi {
+            format_dir_count_label(singular, plural, dirs.len())
+        } else {
+            singular.to_owned()
+        };
+        let disabled_tip = if multi { multi_tip } else { single_tip };
+        let missing_msg = if multi && dirs.len() > 1 {
+            multi_msg
+        } else {
+            single_msg
+        };
+        add_dir_menu_item_lazy(
+            menu,
+            !dirs.is_empty(),
+            &label,
+            None,
+            None,
+            Some(disabled_tip),
+            || DirRowAction::OpenDirectories {
+                dirs: dirs.to_vec(),
+                missing_msg,
+            },
+            row_action,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add_dir_menu_item(
     menu: &mut crate::context_menu::ContextMenuUi<'_>,
@@ -2415,12 +2717,35 @@ fn add_dir_menu_item(
     action: DirRowAction,
     row_action: &mut Option<DirRowAction>,
 ) {
+    add_dir_menu_item_lazy(
+        menu,
+        enabled,
+        label,
+        shortcut,
+        hover,
+        disabled_tip,
+        || action,
+        row_action,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_dir_menu_item_lazy(
+    menu: &mut crate::context_menu::ContextMenuUi<'_>,
+    enabled: bool,
+    label: &str,
+    shortcut: Option<&str>,
+    hover: Option<&str>,
+    disabled_tip: Option<&str>,
+    make_action: impl FnOnce() -> DirRowAction,
+    row_action: &mut Option<DirRowAction>,
+) {
     let mut btn = Button::new(label);
     if let Some(sc) = shortcut {
         btn = btn.shortcut_text(sc);
     }
     if menu.add_button(enabled, btn, hover, disabled_tip) {
-        *row_action = Some(action);
+        *row_action = Some(make_action());
     }
 }
 
@@ -2482,11 +2807,12 @@ fn format_size(size: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dir_diff::populate_one_side_children;
 
     fn wait_for_scan(ctx: &egui::Context, tab: &mut DirDiffTab) {
         for _ in 0..80 {
             tab.poll_scan(ctx);
-            if tab.action_rx.is_none() && tab.scan.is_none() {
+            if tab.action_rx.is_none() && tab.scan.is_none() && tab.pending_expands.is_empty() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -4683,7 +5009,7 @@ mod tests {
                            prefs: &mut DirDiffSettings,
                            filters: &mut Vec<FileFilterRule>| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !tab.delta_scans.is_empty() {
+            while !tab.pending_expands.is_empty() || !tab.delta_scans.is_empty() {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "timed out waiting for dir line deltas"
@@ -4845,5 +5171,400 @@ mod tests {
         assert_eq!(click_label("Filters"), [false, false]);
         assert_eq!(click_label("Objects"), [true, false]);
         assert_eq!(click_label("Backups"), [true, true], "menu should still be open");
+    }
+
+    #[test]
+    fn right_click_context_menu_does_not_steal_focus_back_to_tree() {
+        use crate::tree_list::test_support::find_text_center;
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::write(left.path().join("a.txt"), "l").unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let mut prefs = DirDiffSettings::default();
+        let mut filters = Vec::new();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            105,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &prefs,
+            &filters,
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let pos = find_text_center(&frame.shapes, &|t| t == "a.txt").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut filters,
+            pos,
+            egui::PointerButton::Secondary,
+        );
+        assert!(tab.list.is_context_menu_open());
+        let tree_focus_id = tab.id.with("tree_focus");
+        assert!(!ctx.memory(|m| m.has_focus(tree_focus_id)));
+    }
+
+    #[test]
+    fn multi_context_menu_caches_snapshot_until_closed() {
+        use crate::tree_list::test_support::{find_text_center, key_input};
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::write(left.path().join("a.txt"), "la").unwrap();
+        fs::write(left.path().join("b.txt"), "lb").unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let mut prefs = DirDiffSettings::default();
+        let mut filters = Vec::new();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            106,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &prefs,
+            &filters,
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut filters,
+            true,
+            key_input(Key::A, Modifiers::COMMAND),
+        );
+        let (frame, _) = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let pos = find_text_center(&frame.shapes, &|t| t == "a.txt").unwrap();
+        let _ = click_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut filters,
+            pos,
+            egui::PointerButton::Secondary,
+        );
+        let initial_key = tab
+            .multi_menu_cache
+            .as_ref()
+            .expect("multi-menu snapshot should be cached while open")
+            .key;
+        assert_eq!(tab.multi_menu_cache.as_ref().unwrap().openable_count, 2);
+
+        // Removing a file on disk while the menu stays open keeps the cached snapshot
+        // active instead of re-statting every selected file on subsequent frames.
+        fs::remove_file(left.path().join("b.txt")).unwrap();
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut filters,
+            true,
+            egui::RawInput::default(),
+        );
+        let cached = tab.multi_menu_cache.as_ref().unwrap();
+        assert_eq!(cached.key, initial_key);
+        assert_eq!(cached.openable_count, 2);
+
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut filters,
+            true,
+            key_input(Key::Escape, Modifiers::NONE),
+        );
+        assert!(!tab.list.is_context_menu_open());
+        assert!(tab.multi_menu_cache.is_none());
+    }
+
+    #[test]
+    fn active_scan_and_action_do_not_request_zero_delay_repaint() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let mut prefs = DirDiffSettings::default();
+        let mut filters = Vec::new();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            107,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &prefs,
+            &filters,
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        let (_scan_tx, scan_rx) = mpsc::channel();
+        tab.scan = Some(DirScanHandle {
+            rx: scan_rx,
+            scanned: Arc::new(std::sync::atomic::AtomicUsize::new(3)),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let mut last = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut filters,
+            true,
+            egui::RawInput::default(),
+        )
+        .0;
+        for _ in 0..3 {
+            last = pump_dir_tab(
+                &ctx,
+                &mut tab,
+                &mut prefs,
+                &mut filters,
+                true,
+                egui::RawInput::default(),
+            )
+            .0;
+        }
+        assert!(
+            !last
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero()),
+            "scanning toolbar should rely on throttled repaint instead of spinning every frame"
+        );
+
+        tab.scan = None;
+        let _action_tx = tab.start_test_in_flight_action();
+        for _ in 0..3 {
+            last = pump_dir_tab(
+                &ctx,
+                &mut tab,
+                &mut prefs,
+                &mut filters,
+                true,
+                egui::RawInput::default(),
+            )
+            .0;
+        }
+        assert!(
+            !last
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero()),
+            "in-flight action indicator should not request immediate per-frame repaints"
+        );
+    }
+
+    #[test]
+    fn async_lazy_expand_updates_counts_and_drops_stale_results_on_swap() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::create_dir_all(left.path().join("only_left")).unwrap();
+        fs::write(left.path().join("only_left/one.txt"), "1").unwrap();
+        fs::write(left.path().join("only_left/two.txt"), "2").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            108,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &DirDiffSettings::default(),
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+        assert_eq!(tab.counts.left_only, 1);
+
+        let (tx, rx) = mpsc::channel();
+        tab.pending_expands.insert(PathBuf::from("only_left"));
+        tab.expand_rxs.push((PathBuf::from("only_left"), rx));
+        tab.swap_roots(&ctx);
+        assert_eq!(tab.counts.same, 0);
+        assert_eq!(tab.counts.modified, 0);
+        assert_eq!(tab.counts.left_only, 0);
+        assert_eq!(tab.counts.right_only, 0);
+        assert_eq!(tab.counts.errors, 0);
+        assert!(tab.pending_expands.is_empty());
+        assert!(tab.expand_rxs.is_empty());
+        assert!(tx
+            .send(DirExpandResult {
+                rel_path: PathBuf::from("only_left"),
+                result: Ok(Vec::new()),
+            })
+            .is_err());
+
+        wait_for_scan(&ctx, &mut tab);
+        assert_eq!(tab.counts.right_only, 1);
+
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let _ = tab.apply_row_action(
+            &ctx,
+            Some(DirRowAction::ToggleDir(PathBuf::from("only_left"))),
+            &ext,
+        );
+        assert!(tab.pending_expands.contains(Path::new("only_left")));
+        wait_for_scan(&ctx, &mut tab);
+        assert_eq!(tab.counts.right_only, 2);
+        assert!(tab
+            .flat_rows
+            .iter()
+            .any(|r| r.rel_path == Path::new("only_left/one.txt")));
+    }
+
+    #[test]
+    fn copy_cancelling_in_flight_scan_reschedules_scan_even_on_failure() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let src = left.path().join("a.txt");
+        let dst = right.path().join("a.txt");
+        fs::write(&src, "from_left").unwrap();
+        fs::write(&dst, "already_there").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            109,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &DirDiffSettings::default(),
+            &[],
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        let (_scan_tx, scan_rx) = mpsc::channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tab.scan = Some(DirScanHandle {
+            rx: scan_rx,
+            scanned: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cancel: Arc::clone(&cancel),
+        });
+        tab.execute_copy_items(
+            &ctx,
+            true,
+            vec![DirCopyItem {
+                rel_path: PathBuf::from("a.txt"),
+                src,
+                dst: dst.clone(),
+                src_is_dir: false,
+                dst_exists: false,
+                dst_is_dir: false,
+            }],
+        );
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(tab.pending_rescan);
+        assert!(tab.scan.is_none());
+
+        for _ in 0..200 {
+            tab.poll_action(&ctx);
+            if !tab.is_mutating() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!tab.is_mutating());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "already_there");
+        assert!(tab
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Destination changed on disk")));
+        assert!(tab.scan.is_some());
+        wait_for_scan(&ctx, &mut tab);
+    }
+
+    #[test]
+    fn filter_active_ignores_non_lazy_dir_toggle_and_keeps_lazy_expand_working() {
+        use crate::tree_list::test_support::key_input;
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::create_dir_all(left.path().join("sub")).unwrap();
+        fs::create_dir_all(right.path().join("sub")).unwrap();
+        fs::write(left.path().join("sub/needle.txt"), "l").unwrap();
+        fs::write(right.path().join("sub/needle.txt"), "r").unwrap();
+        fs::create_dir_all(left.path().join("lazy_needle")).unwrap();
+        fs::write(left.path().join("lazy_needle/child.txt"), "c").unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let mut prefs = DirDiffSettings::default();
+        let mut filters = Vec::new();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            110,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &prefs,
+            &filters,
+        );
+        wait_for_scan(&ctx, &mut tab);
+
+        tab.expanded.clear();
+        tab.filter.query = "needle".into();
+        tab.rebuild_flat();
+
+        let sub_idx = tab
+            .flat_rows
+            .iter()
+            .position(|r| r.rel_path == Path::new("sub"))
+            .unwrap();
+        assert!(tab.flat_rows[sub_idx].expanded);
+        tab.set_selected_row(Some(sub_idx));
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut filters,
+            true,
+            key_input(Key::ArrowLeft, Modifiers::NONE),
+        );
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let _ = tab.apply_row_action(
+            &ctx,
+            Some(DirRowAction::ToggleDir(PathBuf::from("sub"))),
+            &ext,
+        );
+        assert!(!tab.expanded.contains(Path::new("sub")));
+
+        let lazy_idx = tab
+            .flat_rows
+            .iter()
+            .position(|r| r.rel_path == Path::new("lazy_needle"))
+            .unwrap();
+        tab.set_selected_row(Some(lazy_idx));
+        let _ = pump_dir_tab(
+            &ctx,
+            &mut tab,
+            &mut prefs,
+            &mut filters,
+            true,
+            key_input(Key::ArrowRight, Modifiers::NONE),
+        );
+        assert!(tab.expanded.contains(Path::new("lazy_needle")));
+        wait_for_scan(&ctx, &mut tab);
+        assert!(lazy_one_side_side(&tab.nodes, Path::new("lazy_needle")).is_none());
     }
 }

@@ -10,12 +10,12 @@ use eframe::egui::{
 
 use crate::fonts::{tree_font_metrics, TreeFontMetrics};
 use crate::git_log::{
-    build_all_submodules_diff_request, build_diff_request_for_targets, build_header_rows,
-    check_commit_on_remote, check_commit_rebase_range_clean, check_repo_ready_for_rewrite,
-    get_commit_message, spawn_git_log_preview, spawn_git_log_stream, spawn_prepare_inject,
+    build_all_submodules_diff_request, build_header_rows, spawn_build_diff_request,
+    spawn_git_log_preview, spawn_git_log_stream, spawn_prepare_amend, spawn_prepare_inject,
     CommitEditBlockReason, CommitEditability, DiffTarget, GitLogCommit, GitLogEvent,
     GitLogMutationEvent, GitLogMutationHandle, GitLogMutationOutcome, GitLogPreviewResult,
-    GitLogRow, GitLogStreamHandle, PreparedInjectData, SubmoduleInfo,
+    GitLogRow, GitLogStreamHandle, GitLogTaskHandle, PreparedAmendData, PreparedInjectData,
+    SubmoduleInfo,
 };
 use crate::git_vcs::GitDiffRequest;
 use crate::settings::{MAX_GIT_LOG_PREVIEW_HEIGHT, MIN_GIT_LOG_PREVIEW_HEIGHT};
@@ -37,6 +37,8 @@ use modals::{
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(75);
 const MAX_MUTATION_EVENTS_PER_FRAME: usize = 512;
 const MAX_MUTATION_BYTES_PER_FRAME: usize = 256 * 1024;
+const MAX_MUTATION_EVENTS_ON_DRAIN: usize = 8192;
+const MAX_MUTATION_BYTES_ON_DRAIN: usize = 16 * 1024 * 1024;
 
 pub struct GitLogOpenDiff {
     pub request: GitDiffRequest,
@@ -62,6 +64,17 @@ pub(super) struct CommitEditActionState {
 }
 
 
+struct PendingAmendPrepare {
+    generation: u64,
+    theme_id: ThemeId,
+    handle: GitLogTaskHandle<Result<PreparedAmendData, String>>,
+}
+
+struct PendingDiffOpen {
+    generation: u64,
+    handle: GitLogTaskHandle<Result<GitDiffRequest, String>>,
+}
+
 pub struct GitLogTab {
     id: Id,
     title: String,
@@ -84,15 +97,22 @@ pub struct GitLogTab {
     load_handle: Option<GitLogStreamHandle>,
     mutation_generation: u64,
     mutation_modal: Option<MutationModalState>,
+    last_mutation_poll_pass: Option<(egui::ViewportId, u64)>,
     preview_generation: u64,
     preview_loaded_key: Option<String>,
     preview_debounce: Option<(String, Instant)>,
     preview_text: String,
     preview_galley_cache: PreviewGalleyCache,
-    preview_rx: Option<Receiver<GitLogPreviewResult>>,
+    preview_handle: Option<GitLogTaskHandle<GitLogPreviewResult>>,
     inject_prep_rx: Option<Receiver<Result<PreparedInjectData, String>>>,
+    amend_prep_generation: u64,
+    pending_amend_prepare: Option<PendingAmendPrepare>,
+    diff_open_generation: u64,
+    pending_diff_open: Option<PendingDiffOpen>,
+    ready_open_diff: Option<GitLogOpenDiff>,
     scroll_y: f32,
     pending_scroll_to: Option<f32>,
+    pending_scroll_to_selected: bool,
     viewport_h: f32,
     last_row_stride: Option<f32>,
     submodule_picker: Option<SubmodulePickerState>,
@@ -161,15 +181,22 @@ impl GitLogTab {
             load_handle: Some(load_handle),
             mutation_generation: 0,
             mutation_modal: None,
+            last_mutation_poll_pass: None,
             preview_generation: 0,
             preview_loaded_key: None,
             preview_debounce: None,
             preview_text: String::new(),
             preview_galley_cache: None,
-            preview_rx: None,
+            preview_handle: None,
             inject_prep_rx: None,
+            amend_prep_generation: 0,
+            pending_amend_prepare: None,
+            diff_open_generation: 0,
+            pending_diff_open: None,
+            ready_open_diff: None,
             scroll_y: 0.0,
             pending_scroll_to: None,
+            pending_scroll_to_selected: false,
             viewport_h: 300.0,
             last_row_stride: None,
             submodule_picker: None,
@@ -284,13 +311,21 @@ impl GitLogTab {
             Some("Wait for the Git operation to finish (or cancel it) before closing.".into());
     }
 
+    fn clear_pending_tasks(&mut self) {
+        self.inject_prep_rx = None;
+        self.pending_amend_prepare = None;
+        self.pending_diff_open = None;
+        self.ready_open_diff = None;
+    }
+
     fn start_mutation(
         &mut self,
         title: String,
         activity_label: String,
         handle: GitLogMutationHandle,
     ) {
-        self.inject_prep_rx = None;
+        self.clear_pending_tasks();
+        self.last_mutation_poll_pass = None;
         self.mutation_generation = self.mutation_generation.wrapping_add(1);
         self.mutation_modal = Some(MutationModalState::new(
             self.mutation_generation,
@@ -307,8 +342,16 @@ impl GitLogTab {
     fn refresh(&mut self, ctx: &egui::Context) {
         self.load_handle = None;
         self.pending_restore_key = self.selected_key.clone();
+        let old_header_count = self.header_count;
         self.rows.clear();
         self.header_count = 0;
+        // Strip the outgoing header height before clearing `header_count` so
+        // `GitLogEvent::Meta` re-adding the same headers does not shift `scroll_y` down.
+        if old_header_count > 0 && self.scroll_y > 0.0 {
+            if let Some(stride) = self.last_row_stride {
+                self.scroll_y = (self.scroll_y - old_header_count as f32 * stride).max(0.0);
+            }
+        }
         self.upstream_bases.clear();
         self.commit_editability = CommitEditability::Loading;
         self.submodules.clear();
@@ -321,9 +364,10 @@ impl GitLogTab {
         self.preview_debounce = None;
         self.preview_text.clear();
         self.preview_galley_cache = None;
-        self.preview_rx = None;
-        self.inject_prep_rx = None;
+        self.preview_handle = None;
+        self.clear_pending_tasks();
         self.pending_scroll_to = None;
+        self.pending_scroll_to_selected = false;
         self.pending_keyboard_menu.clear();
         self.load_handle = Some(spawn_git_log_stream(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
@@ -357,15 +401,17 @@ impl GitLogTab {
         self.preview_debounce = None;
         self.preview_text.clear();
         self.preview_galley_cache = None;
-        self.preview_rx = None;
-        self.inject_prep_rx = None;
+        self.preview_handle = None;
+        self.clear_pending_tasks();
         self.scroll_y = 0.0;
         self.pending_scroll_to = None;
+        self.pending_scroll_to_selected = false;
         self.submodule_picker = None;
         self.inject_modal = None;
         self.amend_modal = None;
         self.stashed_amend_modal = None;
         self.mutation_modal = None;
+        self.last_mutation_poll_pass = None;
         self.repo_changed = true;
         self.pending_keyboard_menu.clear();
         self.load_handle = Some(spawn_git_log_stream(
@@ -384,7 +430,24 @@ impl GitLogTab {
         self.pending_keyboard_menu.clear();
     }
 
+    /// Drains queued mutation events aggressively so close checks observe a
+    /// `Finished` event even when many `Output` chunks are queued ahead of it.
     pub(crate) fn poll_mutation(&mut self, ctx: &egui::Context) {
+        self.poll_mutation_inner(ctx, true, false);
+    }
+
+    /// Polls at most once per egui pass during rendering so showing both the tab
+    /// body and its modal does not drain the mutation channel twice in one pass.
+    pub(super) fn poll_mutation_for_frame(&mut self, ctx: &egui::Context) {
+        self.poll_mutation_inner(ctx, false, true);
+    }
+
+    fn poll_mutation_inner(
+        &mut self,
+        ctx: &egui::Context,
+        drain_all: bool,
+        skip_if_polled_this_pass: bool,
+    ) {
         enum PollOutcome {
             None,
             MorePending,
@@ -393,16 +456,36 @@ impl GitLogTab {
             FinishedOpen,
         }
 
+        if self.mutation_modal.is_none() {
+            return;
+        }
+        let pass_key = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+        if skip_if_polled_this_pass && self.last_mutation_poll_pass == Some(pass_key) {
+            return;
+        }
+        self.last_mutation_poll_pass = Some(pass_key);
+
+        let max_events = if drain_all {
+            MAX_MUTATION_EVENTS_ON_DRAIN
+        } else {
+            MAX_MUTATION_EVENTS_PER_FRAME
+        };
+        let max_bytes = if drain_all {
+            MAX_MUTATION_BYTES_ON_DRAIN
+        } else {
+            MAX_MUTATION_BYTES_PER_FRAME
+        };
+
         let mut outcome = PollOutcome::None;
         if let Some(modal) = &mut self.mutation_modal {
             if let Some(handle) = modal.handle.take() {
+                handle.clear_repaint_pending();
                 let mut keep_handle = false;
                 let mut drained_events = 0usize;
                 let mut drained_bytes = 0usize;
+                let mut pending_chunks: Vec<String> = Vec::new();
                 loop {
-                    if drained_events >= MAX_MUTATION_EVENTS_PER_FRAME
-                        || drained_bytes >= MAX_MUTATION_BYTES_PER_FRAME
-                    {
+                    if drained_events >= max_events || drained_bytes >= max_bytes {
                         keep_handle = true;
                         outcome = PollOutcome::MorePending;
                         break;
@@ -411,7 +494,7 @@ impl GitLogTab {
                         Ok(GitLogMutationEvent::Output(chunk)) => {
                             drained_events += 1;
                             drained_bytes += chunk.len();
-                            modal.append_output(&chunk);
+                            pending_chunks.push(chunk);
                         }
                         Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Succeeded {
                             summary,
@@ -447,13 +530,16 @@ impl GitLogTab {
                         }
                         Err(TryRecvError::Disconnected) => {
                             let err = "Git operation worker terminated unexpectedly.".to_owned();
-                            modal.append_output(&format!("{err}\n"));
+                            pending_chunks.push(format!("{err}\n"));
                             modal.status = MutationStatus::Failed(err);
                             modal.scroll_to_bottom = true;
                             outcome = PollOutcome::FinishedOpen;
                             break;
                         }
                     }
+                }
+                if !pending_chunks.is_empty() && !matches!(outcome, PollOutcome::Succeeded(_)) {
+                    modal.append_batch(&pending_chunks);
                 }
                 if keep_handle {
                     modal.handle = Some(handle);
@@ -487,7 +573,7 @@ impl GitLogTab {
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
-        self.poll_mutation(ctx);
+        self.poll_mutation_for_frame(ctx);
 
         let mut finished = false;
         let mut events = Vec::new();
@@ -554,6 +640,7 @@ impl GitLogTab {
                             self.pending_restore_key = None;
                             self.user_selected = true;
                             self.set_selected_row(Some(pos));
+                            self.pending_scroll_to_selected = true;
                         } else {
                             self.set_selected_row((!self.rows.is_empty()).then_some(0));
                         }
@@ -592,6 +679,7 @@ impl GitLogTab {
                             self.pending_restore_key = None;
                             self.user_selected = true;
                             self.set_selected_row(Some(start_idx + rel));
+                            self.pending_scroll_to_selected = true;
                         } else if self.selected_row.is_none() && !self.rows.is_empty() {
                             self.set_selected_row(Some(0));
                         }
@@ -606,7 +694,9 @@ impl GitLogTab {
                 }
                 GitLogEvent::Done { elapsed_ms } => {
                     self.elapsed_ms = elapsed_ms;
-                    self.pending_restore_key = None;
+                    if self.pending_restore_key.take().is_some() && self.scroll_y > 0.0 {
+                        self.pending_scroll_to.get_or_insert(self.scroll_y);
+                    }
                     finished = true;
                     if let Some(base) = &self.base_target {
                         let still_exists = self
@@ -628,10 +718,10 @@ impl GitLogTab {
             }
         }
 
-        if let Some(rx) = &self.preview_rx {
-            match rx.try_recv() {
+        if let Some(handle) = &self.preview_handle {
+            match handle.rx.try_recv() {
                 Ok(result) => {
-                    self.preview_rx = None;
+                    self.preview_handle = None;
                     if result.generation == self.preview_generation {
                         self.preview_text = result.text;
                         self.preview_galley_cache = None;
@@ -639,7 +729,9 @@ impl GitLogTab {
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
-                    self.preview_rx = None;
+                    self.preview_handle = None;
+                    self.preview_text = "Preview worker terminated unexpectedly.".into();
+                    self.preview_galley_cache = None;
                 }
             }
         }
@@ -649,24 +741,11 @@ impl GitLogTab {
                 Ok(Ok(prepared)) => {
                     self.inject_prep_rx = None;
                     if !self.has_modal_open() {
-                        let default_checked = prepared.files.len() == 1
-                            && prepared.injectable.first().copied().unwrap_or(false);
-                        let checked = vec![default_checked; prepared.files.len()];
+                        self.pending_amend_prepare = None;
+                        self.pending_diff_open = None;
+                        self.ready_open_diff = None;
                         self.status_message = None;
-                        self.inject_modal = Some(InjectModalState {
-                            target_hash: prepared.commit.full_hash,
-                            target_short: prepared.commit.short_hash,
-                            target_subject: prepared.commit.subject,
-                            files: prepared.files,
-                            injectable: prepared.injectable,
-                            checked,
-                            selected_idx: 0,
-                            preview_generation: 0,
-                            preview_loaded_idx: None,
-                            preview_text: String::new(),
-                            preview_galley_cache: None,
-                            preview_rx: None,
-                        });
+                        self.inject_modal = Some(InjectModalState::new(prepared));
                     }
                     ctx.request_repaint();
                 }
@@ -682,6 +761,72 @@ impl GitLogTab {
                 }
             }
         }
+
+        if let Some(pending) = &self.pending_amend_prepare {
+            let generation = pending.generation;
+            let theme_id = pending.theme_id;
+            match pending.handle.rx.try_recv() {
+                Ok(Ok(prepared)) => {
+                    self.pending_amend_prepare = None;
+                    if generation == self.amend_prep_generation && !self.has_modal_open() {
+                        self.inject_prep_rx = None;
+                        self.pending_diff_open = None;
+                        self.ready_open_diff = None;
+                        self.status_message = None;
+                        self.amend_modal = Some(AmendModalState::new(
+                            prepared.commit,
+                            &prepared.message,
+                            theme_id,
+                        ));
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.pending_amend_prepare = None;
+                    if generation == self.amend_prep_generation && !err.is_empty() {
+                        self.status_message = Some(err);
+                    }
+                    ctx.request_repaint();
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_amend_prepare = None;
+                    if generation == self.amend_prep_generation {
+                        self.status_message = Some("Failed to inspect commit for amend.".into());
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+
+        if let Some(pending) = &self.pending_diff_open {
+            let generation = pending.generation;
+            match pending.handle.rx.try_recv() {
+                Ok(Ok(request)) => {
+                    self.pending_diff_open = None;
+                    if generation == self.diff_open_generation {
+                        self.status_message = None;
+                        self.ready_open_diff = Some(GitLogOpenDiff { request });
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.pending_diff_open = None;
+                    if generation == self.diff_open_generation && !err.is_empty() {
+                        self.status_message = Some(err);
+                    }
+                    ctx.request_repaint();
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_diff_open = None;
+                    if generation == self.diff_open_generation {
+                        self.status_message = Some("Failed to prepare diff request.".into());
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
     }
 
     fn ensure_preview_for_selection(&mut self, ctx: &egui::Context) {
@@ -690,7 +835,7 @@ impl GitLogTab {
             self.preview_debounce = None;
             self.preview_text.clear();
             self.preview_galley_cache = None;
-            self.preview_rx = None;
+            self.preview_handle = None;
             return;
         };
         let Some(row) = self.rows.get(idx) else {
@@ -702,8 +847,10 @@ impl GitLogTab {
             return;
         }
         // Load immediately on initial selection; debounce rapid selection changes
-        // (e.g. holding ArrowDown) so only the settled row spawns a `git show` worker.
-        if self.preview_loaded_key.is_some() {
+        // (e.g. holding ArrowDown) and cancel any superseded preview worker so only
+        // the settled row runs `git show`. Clear `preview_loaded_key` when cancelling
+        // an in-flight worker so bouncing back within the debounce window reloads it.
+        if self.preview_loaded_key.is_some() || self.preview_debounce.is_some() {
             let now = Instant::now();
             match &self.preview_debounce {
                 Some((pending_key, deadline)) if *pending_key == key => {
@@ -713,6 +860,9 @@ impl GitLogTab {
                     }
                 }
                 _ => {
+                    if self.preview_handle.take().is_some() {
+                        self.preview_loaded_key = None;
+                    }
                     self.preview_debounce = Some((key, now + PREVIEW_DEBOUNCE));
                     ctx.request_repaint_after(PREVIEW_DEBOUNCE);
                     return;
@@ -724,7 +874,8 @@ impl GitLogTab {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.preview_text = "Loading preview...".into();
         self.preview_galley_cache = None;
-        self.preview_rx = Some(spawn_git_log_preview(
+        self.preview_handle = None;
+        self.preview_handle = Some(spawn_git_log_preview(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
             self.preview_generation,
             self.repo_root.clone(),
@@ -765,8 +916,11 @@ impl GitLogTab {
         match row {
             GitLogRow::SubmodulesMenu => {
                 if !self.submodules.is_empty() {
-                    self.inject_prep_rx = None;
-                    self.submodule_picker = Some(SubmodulePickerState { selected: 0 });
+                    self.clear_pending_tasks();
+                    self.submodule_picker = Some(SubmodulePickerState {
+                        selected: 0,
+                        request_focus: true,
+                    });
                 }
                 None
             }
@@ -779,6 +933,8 @@ impl GitLogTab {
                 None
             }
             GitLogRow::AllSubmodules => {
+                self.pending_diff_open = None;
+                self.ready_open_diff = None;
                 let request = build_all_submodules_diff_request(&self.repo_root);
                 self.base_target = None;
                 Some(GitLogOpenDiff { request })
@@ -786,16 +942,19 @@ impl GitLogTab {
             GitLogRow::LocalChanges | GitLogRow::Commit(_) => {
                 let target = row.diff_target()?;
                 let base = self.base_target.take();
-                match build_diff_request_for_targets(&self.repo_root, base.as_ref(), &target) {
-                    Ok(request) => {
-                        self.status_message = None;
-                        Some(GitLogOpenDiff { request })
-                    }
-                    Err(err) => {
-                        self.status_message = Some(err);
-                        None
-                    }
-                }
+                self.diff_open_generation = self.diff_open_generation.wrapping_add(1);
+                self.ready_open_diff = None;
+                self.pending_diff_open = None;
+                self.pending_diff_open = Some(PendingDiffOpen {
+                    generation: self.diff_open_generation,
+                    handle: spawn_build_diff_request(
+                        crate::RepaintNotifier::from_ctx(ctx.clone()),
+                        self.repo_root.clone(),
+                        base,
+                        target,
+                    ),
+                });
+                None
             }
         }
     }
@@ -834,12 +993,14 @@ impl GitLogTab {
         match self.commit_editability.block_reason(&commit.full_hash) {
             None => {
                 let is_preparing_inject = self.inject_prep_rx.is_some();
+                let is_preparing_amend = self.pending_amend_prepare.is_some();
                 CommitEditActionState {
                     can_inject: !is_preparing_inject,
                     inject_disabled_tip: is_preparing_inject
                         .then_some("Checking uncommitted changes..."),
-                    can_amend: true,
-                    amend_disabled_tip: None,
+                    can_amend: !is_preparing_amend,
+                    amend_disabled_tip: is_preparing_amend
+                        .then_some("Checking commit for amend..."),
                 }
             }
             Some(CommitEditBlockReason::OnRemote) => CommitEditActionState {
@@ -879,6 +1040,25 @@ impl GitLogTab {
         }
     }
 
+    fn known_edit_block_message(&self, idx: usize, is_inject: bool) -> Option<&'static str> {
+        let GitLogRow::Commit(commit) = self.rows.get(idx)? else {
+            return None;
+        };
+        let reason = self.commit_editability.block_reason(&commit.full_hash)?;
+        if !matches!(
+            reason,
+            CommitEditBlockReason::OnRemote | CommitEditBlockReason::MergeInRebaseRange
+        ) {
+            return None;
+        }
+        let state = self.commit_edit_action_state(Some(commit));
+        if is_inject {
+            state.inject_disabled_tip
+        } else {
+            state.amend_disabled_tip
+        }
+    }
+
     fn start_inject_for_row(&mut self, ctx: &egui::Context, idx: usize) {
         if self.mutation_modal.is_some() || self.inject_prep_rx.is_some() {
             return;
@@ -887,6 +1067,7 @@ impl GitLogTab {
             self.status_message = Some("Select a commit to inject local changes into.".into());
             return;
         };
+        self.pending_amend_prepare = None;
         self.status_message = Some("Checking uncommitted changes...".into());
         self.inject_prep_rx = Some(spawn_prepare_inject(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
@@ -895,48 +1076,26 @@ impl GitLogTab {
         ));
     }
 
-    fn start_amend_for_row(&mut self, idx: usize, theme_id: ThemeId) {
-        if self.mutation_modal.is_some() {
+    fn start_amend_for_row(&mut self, ctx: &egui::Context, idx: usize, theme_id: ThemeId) {
+        if self.mutation_modal.is_some() || self.pending_amend_prepare.is_some() {
             return;
         }
         let Some(GitLogRow::Commit(commit)) = self.rows.get(idx).cloned() else {
             self.status_message = Some("Select a commit to amend its message.".into());
             return;
         };
-        if let Err(err) = check_repo_ready_for_rewrite(&self.repo_root) {
-            self.status_message = Some(err);
-            return;
-        }
-        match check_commit_on_remote(&self.repo_root, &commit.full_hash) {
-            Ok(true) => {
-                self.status_message =
-                    Some("Cannot amend commit message of commits already on remote.".into());
-                return;
-            }
-            Ok(false) => {}
-            Err(err) => {
-                self.status_message = Some(err);
-                return;
-            }
-        }
-        if let Err(err) = check_commit_rebase_range_clean(
-            &self.repo_root,
-            &commit.full_hash,
-            "Cannot amend this commit message because the rebase range contains merge commits.",
-        ) {
-            self.status_message = Some(err);
-            return;
-        }
-        let msg = match get_commit_message(&self.repo_root, &commit.full_hash) {
-            Ok(m) => m,
-            Err(err) => {
-                self.status_message = Some(err);
-                return;
-            }
-        };
         self.inject_prep_rx = None;
-        self.status_message = None;
-        self.amend_modal = Some(AmendModalState::new(commit, &msg, theme_id));
+        self.amend_prep_generation = self.amend_prep_generation.wrapping_add(1);
+        self.status_message = Some("Checking commit for amend...".into());
+        self.pending_amend_prepare = Some(PendingAmendPrepare {
+            generation: self.amend_prep_generation,
+            theme_id,
+            handle: spawn_prepare_amend(
+                crate::RepaintNotifier::from_ctx(ctx.clone()),
+                self.repo_root.clone(),
+                commit,
+            ),
+        });
     }
 
     /// Draws the toolbar chrome, persisted-height bottom preview panel, and commit
@@ -1028,9 +1187,10 @@ impl GitLogTab {
 
         let trigger = self.show_commit_list(ui, palette, &metrics, shortcuts_enabled);
 
-        let mut open_diff = None;
+        let mut open_diff = self.ready_open_diff.take();
         if let Some(trig) = trigger {
             self.pending_restore_key = None;
+            self.pending_scroll_to_selected = false;
             self.user_selected = true;
             match trig {
                 RowTrigger::Select(idx) => self.set_selected_row(Some(idx)),
@@ -1064,7 +1224,7 @@ impl GitLogTab {
                 }
                 RowTrigger::AmendMessage(idx) => {
                     self.set_selected_row(Some(idx));
-                    self.start_amend_for_row(idx, palette.id);
+                    self.start_amend_for_row(ui.ctx(), idx, palette.id);
                 }
             }
         }
@@ -1079,7 +1239,9 @@ impl GitLogTab {
         ui.horizontal(|ui| {
             let is_loading = self.load_handle.is_some();
             let is_mutating = self.is_mutating();
-            let is_preparing_inject = self.inject_prep_rx.is_some();
+            let is_preparing = self.inject_prep_rx.is_some()
+                || self.pending_amend_prepare.is_some()
+                || self.pending_diff_open.is_some();
             let edit_state = self.commit_edit_action_state(self.selected_commit());
             if ui
                 .add_enabled(!is_mutating, egui::Button::new("Refresh (F5)"))
@@ -1111,10 +1273,10 @@ impl GitLogTab {
                 if let Some(idx) = self.selected_row {
                     self.pending_restore_key = None;
                     self.user_selected = true;
-                    self.start_amend_for_row(idx, palette.id);
+                    self.start_amend_for_row(ui.ctx(), idx, palette.id);
                 }
             }
-            if is_loading || is_mutating || is_preparing_inject {
+            if is_loading || is_mutating || is_preparing {
                 ui.spinner();
             }
             if let Some(modal) = &self.mutation_modal {
@@ -1199,16 +1361,35 @@ impl GitLogTab {
                 let row_height = metrics.row_height;
                 let spacing_y = ui.spacing().item_spacing.y;
                 let row_stride = row_height + spacing_y;
+                let preserve_scroll = self.load_handle.is_some()
+                    && (self.rows.is_empty() || self.pending_restore_key.is_some());
                 let mut scroll_to = self.pending_scroll_to.take().or_else(|| {
-                    crate::rescale_list_scroll(
-                        &mut self.scroll_y,
-                        &mut self.last_row_stride,
-                        row_stride,
-                        spacing_y,
-                        self.rows.len(),
-                        self.viewport_h,
-                    )
+                    if preserve_scroll {
+                        None
+                    } else {
+                        crate::rescale_list_scroll(
+                            &mut self.scroll_y,
+                            &mut self.last_row_stride,
+                            row_stride,
+                            spacing_y,
+                            self.rows.len(),
+                            self.viewport_h,
+                        )
+                    }
                 });
+                if self.pending_scroll_to_selected {
+                    self.pending_scroll_to_selected = false;
+                    if let Some(idx) = self.selected_row {
+                        scroll_to = crate::scroll_row_into_view(
+                            idx,
+                            self.scroll_y,
+                            self.viewport_h,
+                            row_stride,
+                        )
+                        .or(scroll_to)
+                        .or_else(|| (self.scroll_y > 0.0).then_some(self.scroll_y));
+                    }
+                }
 
                 let popup_open =
                     egui::Popup::is_any_open(ui.ctx()) || self.is_context_menu_open();
@@ -1310,12 +1491,20 @@ impl GitLogTab {
                             }
                             LogKey::Inject => {
                                 if let Some(idx) = self.selected_row {
-                                    trigger = Some(RowTrigger::Inject(idx));
+                                    if let Some(tip) = self.known_edit_block_message(idx, true) {
+                                        self.status_message = Some(tip.to_owned());
+                                    } else {
+                                        trigger = Some(RowTrigger::Inject(idx));
+                                    }
                                 }
                             }
                             LogKey::AmendMessage => {
                                 if let Some(idx) = self.selected_row {
-                                    trigger = Some(RowTrigger::AmendMessage(idx));
+                                    if let Some(tip) = self.known_edit_block_message(idx, false) {
+                                        self.status_message = Some(tip.to_owned());
+                                    } else {
+                                        trigger = Some(RowTrigger::AmendMessage(idx));
+                                    }
                                 }
                             }
                             LogKey::OpenContextMenu => {
@@ -1410,7 +1599,12 @@ impl GitLogTab {
                     && ui
                         .ctx()
                         .memory(|m| m.focused().is_some_and(|id| id != list_focus_id));
-                self.scroll_y = out.state.offset.y;
+                // Keep the prior scroll offset across empty or partially streamed frames
+                // while a refresh is restoring the prior selection so the restored row
+                // anchors near the prior viewport.
+                if !preserve_scroll {
+                    self.scroll_y = out.state.offset.y;
+                }
                 self.viewport_h = out.inner_rect.height().max(row_height);
             });
         trigger

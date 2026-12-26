@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use super::{bytes_to_path_buf, git_command};
 
@@ -488,6 +490,10 @@ impl LfsCancelToken {
     }
 
     pub(crate) fn terminate_and_clear(&self, child: &mut Child) {
+        let _ = self.terminate_and_clear_with_status(child);
+    }
+
+    fn terminate_and_clear_with_status(&self, child: &mut Child) -> Option<ExitStatus> {
         let pid = child.id();
         #[cfg(windows)]
         {
@@ -513,14 +519,19 @@ impl LfsCancelToken {
             drop(guard);
         }
         let _ = child.kill();
-        let _ = child.wait();
+        child.wait().ok()
     }
 
     /// Gives `child` and its isolated process group up to `grace` after `SIGTERM` to
-    /// remove Git lockfiles and exit cleanly, polling both `child` and any remaining
-    /// grandchildren in `-pgid` (`kill(-pgid, 0)`) and escalating to `SIGKILL` if any
-    /// member of the process group is still alive after `grace`.
-    pub(crate) fn terminate_gracefully_and_clear(&self, child: &mut Child, grace: Duration) {
+    /// remove Git lockfiles and exit cleanly, keeping `child` unreaped until all
+    /// `-pgid` probing and `SIGKILL` escalation finish so the kernel cannot reuse
+    /// its PID/PGID while signals target the group. Returns the reaped `ExitStatus`
+    /// when `child.wait()` succeeds.
+    pub(crate) fn terminate_gracefully_and_clear(
+        &self,
+        child: &mut Child,
+        grace: Duration,
+    ) -> Option<ExitStatus> {
         #[cfg(unix)]
         {
             let pid = child.id();
@@ -541,51 +552,62 @@ impl LfsCancelToken {
             };
 
             if let Some(started) = started {
-                let mut child_reaped = false;
+                let mut child_exited = false;
                 loop {
                     {
                         let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
-                        if !child_reaped {
-                            if let Ok(Some(_)) = child.try_wait() {
-                                child_reaped = true;
-                            }
-                        }
-                        // In POSIX kernels, a PGID/SID cannot be reused for a new process
-                        // while any live member remains in that process group, so probing
-                        // `-pgid` remains race-free even after `child` itself exits.
-                        let group_alive = process_group_has_live_members(pid);
-                        if child_reaped && !group_alive {
+                        let already_hard = guard
+                            .iter()
+                            .find(|e| e.pid == pid)
+                            .is_none_or(|e| e.terminated);
+                        if already_hard {
                             let _ = remove_tracked_process(&mut guard, pid);
-                            return;
+                            break;
+                        }
+                        if !child_exited && child_has_exited_without_reaping(pid) {
+                            child_exited = true;
                         }
                         if started.elapsed() >= grace {
-                            let already_hard = remove_tracked_process(&mut guard, pid)
-                                .is_some_and(|e| e.terminated);
-                            if !already_hard && group_alive {
-                                terminate_process_tree(pid);
-                            }
+                            let _ = remove_tracked_process(&mut guard, pid);
+                            terminate_process_tree(pid);
                             break;
                         }
                     }
-                    thread::sleep(Duration::from_millis(10));
+                    if child_exited
+                        && !process_group_has_non_zombie_member(pid, started + grace)
+                    {
+                        let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+                        let already_hard = remove_tracked_process(&mut guard, pid)
+                            .is_some_and(|e| e.terminated);
+                        if !already_hard {
+                            // `child` is still unreaped, so its PGID remains reserved
+                            // and a final SIGKILL sweep cannot hit an unrelated process
+                            // or alter `child`'s recorded exit status.
+                            terminate_process_tree(pid);
+                        }
+                        drop(guard);
+                        return child.wait().ok();
+                    }
+                    thread::sleep(Duration::from_millis(if child_exited { 40 } else { 10 }));
                 }
-                if !child_reaped {
+                if !child_exited {
                     let _ = child.kill();
-                    let _ = child.wait();
                 }
-                let reap_wait = Instant::now();
-                while reap_wait.elapsed() < Duration::from_millis(250)
-                    && process_group_has_live_members(pid)
+                // Wait briefly while `child` remains unreaped so killed grandchildren
+                // have exited (and the PGID stays pinned) before returning.
+                let reap_deadline = Instant::now() + Duration::from_millis(250);
+                while Instant::now() < reap_deadline
+                    && process_group_has_non_zombie_member(pid, reap_deadline)
                 {
-                    thread::sleep(Duration::from_millis(5));
+                    thread::sleep(Duration::from_millis(20));
                 }
-                return;
+                return child.wait().ok();
             }
         }
         #[cfg(not(unix))]
         let _ = grace;
 
-        self.terminate_and_clear(child);
+        self.terminate_and_clear_with_status(child)
     }
 }
 
@@ -612,18 +634,179 @@ pub(crate) fn configure_isolated_process_group(cmd: &mut Command) {
 #[cfg(not(unix))]
 pub(crate) fn configure_isolated_process_group(_cmd: &mut Command) {}
 
-#[cfg(unix)]
-fn process_group_has_live_members(pid: u32) -> bool {
+/// Checks whether `pid` has transitioned to a zombie without reaping it, keeping
+/// its PID and PGID reserved while the caller finishes probing or signaling `-pgid`.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+))]
+fn child_has_exited_without_reaping(pid: u32) -> bool {
+    use std::ffi::c_int;
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+    ))]
+    const P_PID: c_int = 1;
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    const P_PID: c_int = 0;
+
+    const WNOHANG: c_int = 1;
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+    ))]
+    const WEXITED: c_int = 4;
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    const WEXITED: c_int = 0x0000_0010;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const WNOWAIT: c_int = 0x0100_0000;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const WNOWAIT: c_int = 0x0000_0020;
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    const WNOWAIT: c_int = 0x0000_0008;
+
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    type IdT = i64;
+    #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly")))]
+    type IdT = u32;
+
+    // `si_signo` sits at offset 0 of `siginfo_t` across all supported POSIX
+    // targets, and 128 bytes with 8-byte alignment covers the largest layout.
+    #[repr(C, align(8))]
+    struct RawSigInfo {
+        si_signo: c_int,
+        _pad: [u8; 124],
+    }
+
+    extern "C" {
+        fn waitid(idtype: c_int, id: IdT, infop: *mut RawSigInfo, options: c_int) -> c_int;
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    let id: IdT = i64::from(pid);
+    #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly")))]
+    let id: IdT = pid;
+
+    let mut info = RawSigInfo {
+        si_signo: 0,
+        _pad: [0u8; 124],
+    };
+    loop {
+        // SAFETY: `info` is zero-initialized, properly aligned, and sized for
+        // `siginfo_t`; `WNOWAIT | WNOHANG` inspects `pid` without reaping or blocking.
+        let rc = unsafe { waitid(P_PID, id, &mut info, WEXITED | WNOHANG | WNOWAIT) };
+        if rc == 0 {
+            return info.si_signo != 0;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+    ))
+))]
+fn child_has_exited_without_reaping(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn stat_entry_is_live_in_pgrp(stat: &str, pgid: i32) -> bool {
+    // Parse after the final `") "` because `comm` may contain spaces or parentheses.
+    let Some((_, rest)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    let mut fields = rest.split_ascii_whitespace();
+    let Some(state) = fields.next() else {
+        return false;
+    };
+    if matches!(state, "Z" | "X" | "x") {
+        return false;
+    }
+    let _ppid = fields.next();
+    fields
+        .next()
+        .and_then(|raw| raw.parse::<i32>().ok())
+        .is_some_and(|entry_pgrp| entry_pgrp == pgid)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_group_has_non_zombie_member(pid: u32, deadline: Instant) -> bool {
+    let Ok(pgid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pgid <= 1 {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir("/proc") else {
+        // Without procfs we cannot distinguish a zombie leader from live
+        // grandchildren while keeping `child` unreaped; wait out the bounded window.
+        return true;
+    };
+    let mut path_buf = String::with_capacity(32);
+    let mut stat_buf = [0u8; 256];
+    for entry in entries.flatten() {
+        if Instant::now() >= deadline {
+            return true;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        path_buf.clear();
+        path_buf.push_str("/proc/");
+        path_buf.push_str(name_str);
+        path_buf.push_str("/stat");
+        let Ok(mut file) = fs::File::open(&path_buf) else {
+            continue;
+        };
+        let Ok(n) = file.read(&mut stat_buf) else {
+            continue;
+        };
+        let stat = String::from_utf8_lossy(&stat_buf[..n]);
+        if stat_entry_is_live_in_pgrp(&stat, pgid) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn process_group_has_non_zombie_member(pid: u32, _deadline: Instant) -> bool {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     let Ok(pgid) = i32::try_from(pid) else {
         return false;
     };
-    if pgid <= 0 {
+    if pgid <= 1 {
         return false;
     }
-    // SAFETY: Signal `0` performs an existence check on `-pgid` without delivering a signal.
+    // SAFETY: Signal `0` checks whether process group `pgid` exists without
+    // delivering a signal; `pgid > 1` avoids targeting `-1` (all processes).
     let rc = unsafe { kill(-pgid, 0) };
     rc == 0 || io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
 }
@@ -634,10 +817,10 @@ fn signal_process_tree(pid: u32, sig: i32) {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     if let Ok(pgid) = i32::try_from(pid) {
-        if pgid > 0 {
+        if pgid > 1 {
             // SAFETY: The child was spawned in a dedicated session/process group via
-            // `setsid()`, so `-pgid` targets only that child's process group while
-            // `active_pids` is locked prior to reaping.
+            // `setsid()`, `pgid > 1` rules out `kill(-1, sig)`, and `active_pids` is
+            // held while `child` remains unreaped so `-pgid` cannot be reused.
             unsafe {
                 kill(-pgid, sig);
             }
@@ -966,6 +1149,62 @@ pub fn format_byte_size(bytes: u64) -> String {
         format!("{:.1} MiB", bytes as f64 / MIB)
     } else {
         format!("{:.2} GiB", bytes as f64 / GIB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn stat_entry_is_live_in_pgrp_handles_parens_and_zombies() {
+        assert!(stat_entry_is_live_in_pgrp(
+            "42 (git (hook) 1) S 10 42 42 0 -1",
+            42
+        ));
+        assert!(!stat_entry_is_live_in_pgrp(
+            "42 (git (hook) 1) Z 10 42 42 0 -1",
+            42
+        ));
+        assert!(!stat_entry_is_live_in_pgrp("42 (sleep) X 10 42 42", 42));
+        assert!(!stat_entry_is_live_in_pgrp("42 (sleep) S 10 99 99", 42));
+        assert!(!stat_entry_is_live_in_pgrp("malformed", 42));
+    }
+
+    #[test]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+    ))]
+    fn terminate_gracefully_returns_success_when_child_already_exited_zero() {
+        let mut cmd = Command::new("true");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_isolated_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+
+        let token = LfsCancelToken::new();
+        assert!(token.register_pid_graceful(pid));
+
+        let wait_start = Instant::now();
+        while !child_has_exited_without_reaping(pid) {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "child `true` did not exit in time"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        token.cancel_graceful();
+        let status = token.terminate_gracefully_and_clear(&mut child, Duration::from_secs(1));
+        assert!(status.is_some_and(|s| s.success()));
     }
 }
 

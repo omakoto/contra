@@ -369,8 +369,10 @@ impl Palette {
             gutter_border: Color32::from_rgb(210, 214, 222),
             link_map_bg: Color32::from_rgb(237, 239, 243),
             active_line_tint: translucent(0, 0, 0, 10),
-            selection_bg: translucent(64, 132, 244, 72),
-            search_match_bg: translucent(245, 196, 48, 128),
+            // Premultiply in gamma space on light surfaces so egui_glow's sRGB
+            // `ONE, ONE_MINUS_SRC_ALPHA` blend does not lift highlight channels toward white.
+            selection_bg: Color32::from_rgb(64, 132, 244).gamma_multiply_u8(72),
+            search_match_bg: Color32::from_rgb(245, 196, 48).gamma_multiply_u8(128),
             cursor: Color32::from_rgb(24, 28, 34),
             status_same: Color32::from_rgb(106, 114, 126),
             status_modified: Color32::from_rgb(26, 98, 196),
@@ -442,8 +444,8 @@ impl Palette {
             gutter_text: Color32::from_rgb(90, 106, 112),
             gutter_border: Color32::from_rgb(194, 185, 164),
             link_map_bg: Color32::from_rgb(230, 223, 202),
-            selection_bg: translucent(38, 139, 210, 68),
-            search_match_bg: translucent(181, 137, 0, 88),
+            selection_bg: Color32::from_rgb(38, 139, 210).gamma_multiply_u8(68),
+            search_match_bg: Color32::from_rgb(181, 137, 0).gamma_multiply_u8(88),
             cursor: Color32::from_rgb(40, 52, 56),
             status_same: Color32::from_rgb(86, 102, 108),
             status_modified: Color32::from_rgb(18, 96, 162),
@@ -594,7 +596,9 @@ impl Palette {
 ///
 /// `Color32::from_rgba_unmultiplied` applies alpha to the gamma-encoded channels, which
 /// makes low-alpha tints much fainter on dark surfaces. Contra's palettes and tint alphas
-/// are tuned for linear light, so all translucent palette colors go through here.
+/// are tuned for linear light, so translucent palette colors go through here—except
+/// `selection_bg` and `search_match_bg` on light themes, which use
+/// `Color32::gamma_multiply_u8` to match egui's gamma-space blending over white.
 pub fn translucent(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     use egui::ecolor::{gamma_u8_from_linear_f32, linear_f32_from_gamma_u8, linear_f32_from_linear_u8};
     let alpha = linear_f32_from_linear_u8(a);
@@ -685,6 +689,16 @@ mod tests {
     #[test]
     fn light_theme_tints_stay_within_premultiplied_alpha_bounds() {
         for id in [ThemeId::Light, ThemeId::OceanLight, ThemeId::SolarizedLight] {
+            let base = Palette::for_theme(id);
+            for (name, c) in [
+                ("selection_bg", base.selection_bg),
+                ("search_match_bg", base.search_match_bg),
+            ] {
+                assert!(
+                    c.r() <= c.a() && c.g() <= c.a() && c.b() <= c.a(),
+                    "{id:?} {name} exceeds alpha bound: {c:?}"
+                );
+            }
             for &strength in DiffColorStrength::ALL {
                 let p = Palette::for_theme(id).with_diff_color_strength(strength);
                 for kind in [

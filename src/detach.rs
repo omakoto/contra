@@ -73,12 +73,24 @@ impl ReadyNotifier {
     }
 }
 
+/// Outcome of checking whether the current process was started as a detached
+/// child of a launching `contra` process.
+pub(crate) enum DetachStatus {
+    /// No valid detached-handoff marker was present.
+    NotDetached,
+    /// The detached-handoff marker was present and removed. Contains a
+    /// `ReadyNotifier` when the parent readiness pipe belongs to the current
+    /// parent and is open, or `None` when the parent already exited or the
+    /// descriptor is unavailable.
+    Detached(Option<ReadyNotifier>),
+}
+
 /// Checks whether the current process is a detached child launched by a parent
 /// `contra` process and, if so, removes the internal handoff environment variable
-/// and returns its `ReadyNotifier`.
+/// and returns its [`DetachStatus`].
 ///
 /// Must be called near the start of `main()` before spawning any threads.
-pub(crate) fn take_ready_notifier() -> Option<ReadyNotifier> {
+pub(crate) fn take_ready_notifier() -> DetachStatus {
     #[cfg(unix)]
     {
         unix_impl::take_ready_notifier()
@@ -89,7 +101,7 @@ pub(crate) fn take_ready_notifier() -> Option<ReadyNotifier> {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        None
+        DetachStatus::NotDetached
     }
 }
 
@@ -140,8 +152,29 @@ mod unix_impl {
     const F_SETFD: c_int = 2;
     const FD_CLOEXEC: c_int = 1;
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const F_DUPFD_CLOEXEC: Option<c_int> = Some(1030);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const F_DUPFD_CLOEXEC: Option<c_int> = Some(67);
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    const F_DUPFD_CLOEXEC: Option<c_int> = Some(17);
+    #[cfg(target_os = "openbsd")]
+    const F_DUPFD_CLOEXEC: Option<c_int> = Some(10);
+    #[cfg(target_os = "netbsd")]
+    const F_DUPFD_CLOEXEC: Option<c_int> = Some(12);
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    )))]
+    const F_DUPFD_CLOEXEC: Option<c_int> = None;
+
     extern "C" {
-        fn pipe(fds: *mut c_int) -> c_int;
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         fn setsid() -> c_int;
         fn getppid() -> c_int;
@@ -173,13 +206,31 @@ mod unix_impl {
         Ok(())
     }
 
-    fn fd_is_open(fd: RawFd) -> bool {
+    pub(super) fn fd_is_open(fd: RawFd) -> bool {
         unsafe { fcntl(fd, F_GETFD) >= 0 }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fd_has_cloexec(fd: RawFd) -> bool {
+        let flags = unsafe { fcntl(fd, F_GETFD) };
+        flags >= 0 && (flags & FD_CLOEXEC) != 0
     }
 
     fn move_above_stdio(file: File) -> io::Result<File> {
         if file.as_raw_fd() > 2 {
             return Ok(file);
+        }
+        // Duplicate with close-on-exec atomically when supported; fall back to
+        // `F_DUPFD` + `FD_CLOEXEC` only when the kernel rejects the command with `EINVAL`.
+        if let Some(cmd) = F_DUPFD_CLOEXEC {
+            let duped = unsafe { fcntl(file.as_raw_fd(), cmd, 3 as c_int) };
+            if duped >= 0 {
+                return Ok(unsafe { File::from_raw_fd(duped) });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::InvalidInput {
+                return Err(err);
+            }
         }
         let duped = unsafe { fcntl(file.as_raw_fd(), F_DUPFD, 3 as c_int) };
         if duped < 0 {
@@ -190,7 +241,69 @@ mod unix_impl {
         Ok(duped_file)
     }
 
-    pub(super) fn create_ready_pipe() -> io::Result<(File, File)> {
+    /// Creates a pipe with `FD_CLOEXEC` set atomically via `pipe2` on platforms
+    /// with a fixed `O_CLOEXEC` value so concurrent spawns cannot inherit the
+    /// write end.
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "powerpc64",
+            ),
+        ),
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    ))]
+    fn create_cloexec_pipe() -> io::Result<(File, File)> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_CLOEXEC: c_int = 0x0008_0000;
+        #[cfg(target_os = "freebsd")]
+        const O_CLOEXEC: c_int = 0x0010_0000;
+        #[cfg(target_os = "dragonfly")]
+        const O_CLOEXEC: c_int = 0x0002_0000;
+        #[cfg(target_os = "openbsd")]
+        const O_CLOEXEC: c_int = 0x0001_0000;
+        #[cfg(target_os = "netbsd")]
+        const O_CLOEXEC: c_int = 0x0040_0000;
+
+        extern "C" {
+            fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+        }
+        let mut fds: [c_int; 2] = [-1, -1];
+        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
+    }
+
+    #[cfg(not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "powerpc64",
+            ),
+        ),
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    )))]
+    fn create_cloexec_pipe() -> io::Result<(File, File)> {
+        extern "C" {
+            fn pipe(fds: *mut c_int) -> c_int;
+        }
         let mut fds: [c_int; 2] = [-1, -1];
         if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
@@ -198,42 +311,59 @@ mod unix_impl {
         // Wrap immediately in `File` so any error path closes both descriptors.
         let read_file = unsafe { File::from_raw_fd(fds[0]) };
         let write_file = unsafe { File::from_raw_fd(fds[1]) };
+        set_cloexec(read_file.as_raw_fd())?;
+        set_cloexec(write_file.as_raw_fd())?;
+        Ok((read_file, write_file))
+    }
 
+    pub(super) fn create_ready_pipe() -> io::Result<(File, File)> {
         // Keep both pipe ends `FD_CLOEXEC` in the parent so concurrent spawns
         // cannot inherit the write end; `pre_exec` clears `FD_CLOEXEC` on
         // `write_fd` exclusively in the target detached child.
-        set_cloexec(read_file.as_raw_fd())?;
-        set_cloexec(write_file.as_raw_fd())?;
+        let (read_file, write_file) = create_cloexec_pipe()?;
 
-        // If stdin/stdout/stderr were closed by the caller, `pipe()` may assign fd 0..=2.
-        // Move both ends above fd 2 so the internal pipe never aliases stdio and
-        // `Command`'s `/dev/null` redirection cannot overwrite `write_fd` before `exec`.
+        // If stdin/stdout/stderr were closed by the caller, pipe creation may assign
+        // fd 0..=2. Move both ends above fd 2 so the internal pipe never aliases
+        // stdio and `Command`'s `/dev/null` redirection cannot overwrite `write_fd`.
         let read_file = move_above_stdio(read_file)?;
         let write_file = move_above_stdio(write_file)?;
         Ok((read_file, write_file))
     }
 
-    pub(super) fn take_ready_notifier() -> Option<ReadyNotifier> {
-        let raw = std::env::var_os(READY_FD_ENV)?;
-        // Remove immediately while single-threaded so child processes (git, editors)
-        // never inherit the internal handoff variable.
-        std::env::remove_var(READY_FD_ENV);
-
-        let (expected_ppid, fd) = parse_ready_env(&raw)?;
-        let actual_ppid = unsafe { getppid() };
+    pub(super) fn take_ready_notifier_from(raw: Option<&OsStr>, actual_ppid: c_int) -> DetachStatus {
+        let Some(raw) = raw else {
+            return DetachStatus::NotDetached;
+        };
+        let Some((expected_ppid, fd)) = parse_ready_env(raw) else {
+            return DetachStatus::NotDetached;
+        };
+        // Avoid closing `fd` when the parent PID mismatches because a stale env var
+        // could name an unrelated inherited descriptor. Still report `Detached(None)`
+        // so a child whose launching parent already exited never double-detaches.
         if actual_ppid <= 0 || actual_ppid as u32 != expected_ppid {
-            return None;
+            return DetachStatus::Detached(None);
         }
         if !fd_is_open(fd) {
-            return None;
+            return DetachStatus::Detached(None);
         }
         // Mark `FD_CLOEXEC` so background helper processes started during startup
         // prefetch never inherit the write end and keep the parent blocked on EOF.
+        // Failure here is harmless to readiness delivery, so keep the descriptor.
         let _ = set_cloexec(fd);
         let file = unsafe { File::from_raw_fd(fd) };
-        Some(ReadyNotifier {
+        DetachStatus::Detached(Some(ReadyNotifier {
             pipe: Arc::new(Mutex::new(Some(file))),
-        })
+        }))
+    }
+
+    pub(super) fn take_ready_notifier() -> DetachStatus {
+        let raw = std::env::var_os(READY_FD_ENV);
+        if raw.is_some() {
+            // Remove immediately while single-threaded so child processes (git, editors)
+            // never inherit the internal handoff variable.
+            std::env::remove_var(READY_FD_ENV);
+        }
+        take_ready_notifier_from(raw.as_deref(), unsafe { getppid() })
     }
 
     pub(super) fn read_ready_outcome(read_file: &mut File) -> io::Result<ReadyOutcome> {
@@ -380,10 +510,12 @@ mod windows_impl {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-    pub(super) fn take_ready_notifier() -> Option<ReadyNotifier> {
-        std::env::var_os(DETACHED_ENV)?;
+    pub(super) fn take_ready_notifier() -> DetachStatus {
+        if std::env::var_os(DETACHED_ENV).is_none() {
+            return DetachStatus::NotDetached;
+        }
         std::env::remove_var(DETACHED_ENV);
-        Some(ReadyNotifier {})
+        DetachStatus::Detached(Some(ReadyNotifier {}))
     }
 
     pub(super) fn spawn_detached_and_wait(raw_args: &[OsString]) -> ExitCode {
@@ -599,5 +731,63 @@ mod tests {
         let status = child.wait().unwrap();
         assert_eq!(outcome, ReadyOutcome::UnexpectedEof);
         assert_eq!(status.code(), Some(42));
+    }
+
+    #[test]
+    fn create_ready_pipe_sets_cloexec_above_stdio() {
+        use std::os::fd::AsRawFd as _;
+
+        let (read_file, write_file) = create_ready_pipe().unwrap();
+        assert!(read_file.as_raw_fd() > 2);
+        assert!(write_file.as_raw_fd() > 2);
+        assert!(fd_has_cloexec(read_file.as_raw_fd()));
+        assert!(fd_has_cloexec(write_file.as_raw_fd()));
+    }
+
+    #[test]
+    fn take_ready_notifier_distinguishes_not_detached_and_stale_detached() {
+        use std::os::fd::{AsRawFd as _, IntoRawFd as _};
+
+        assert!(matches!(
+            take_ready_notifier_from(None, 1234),
+            DetachStatus::NotDetached
+        ));
+        assert!(matches!(
+            take_ready_notifier_from(Some(OsStr::new("invalid")), 1234),
+            DetachStatus::NotDetached
+        ));
+
+        // Parent PID mismatch reports Detached(None) without closing `fd`.
+        let (_read_file, write_file) = create_ready_pipe().unwrap();
+        let fd = write_file.as_raw_fd();
+        let mismatch = format!("999999:{fd}");
+        assert!(matches!(
+            take_ready_notifier_from(Some(OsStr::new(&mismatch)), 1234),
+            DetachStatus::Detached(None)
+        ));
+        assert!(fd_is_open(fd));
+        drop(write_file);
+
+        // Unopen descriptor with matching parent PID also reports Detached(None).
+        let closed_fd = (100_000..100_100)
+            .find(|&candidate| !fd_is_open(candidate))
+            .expect("expected an unused high fd");
+        let closed = format!("1234:{closed_fd}");
+        assert!(matches!(
+            take_ready_notifier_from(Some(OsStr::new(&closed)), 1234),
+            DetachStatus::Detached(None)
+        ));
+
+        // Matching parent PID and open descriptor return a live ReadyNotifier.
+        let (mut read_file, write_file) = create_ready_pipe().unwrap();
+        let raw_fd = write_file.into_raw_fd();
+        let valid = format!("1234:{raw_fd}");
+        match take_ready_notifier_from(Some(OsStr::new(&valid)), 1234) {
+            DetachStatus::Detached(Some(notifier)) => {
+                notifier.notify_ok();
+                assert_eq!(read_ready_outcome(&mut read_file).unwrap(), ReadyOutcome::Ok);
+            }
+            _ => panic!("expected Detached(Some(_))"),
+        }
     }
 }

@@ -3,8 +3,8 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, text::LayoutJob, vec2, Align, Button, CentralPanel, Color32, FontId, Id, Key, Label,
-    Layout, Modifiers, RichText, ScrollArea, TextFormat, TopBottomPanel, Ui,
+    self, text::LayoutJob, vec2, Align, Button, CentralPanel, Color32, EventFilter, FontId, Id,
+    Key, Label, Layout, Modifiers, RichText, ScrollArea, TextFormat, TopBottomPanel, Ui,
 };
 
 use crate::fonts::{tree_font_metrics, TreeFontMetrics};
@@ -19,7 +19,7 @@ use crate::theme::Palette;
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(75);
 const MAX_INLINE_ERROR_CHARS: usize = 80;
 
-type PreviewKey = (PathBuf, usize, bool, usize, bool);
+type PreviewKey = (PathBuf, usize, bool, usize, bool, bool);
 
 /// Action emitted by [`RepoTopTab`] when the user activates a project row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +47,13 @@ enum RepoRowTrigger {
     OpenLocalDiff(usize),
     CopyRelPath(usize),
     CopyFullPath(usize),
+}
+
+#[derive(Clone, Copy)]
+struct RepoRowState {
+    scan_active: bool,
+    is_selected: bool,
+    open_context_menu: bool,
 }
 
 #[derive(Default)]
@@ -144,6 +151,10 @@ impl RepoTopTab {
 
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    fn list_focus_id(&self) -> Id {
+        self.id.with("repo_list_focus")
     }
 
     fn is_context_menu_open(&self) -> bool {
@@ -428,6 +439,10 @@ impl RepoTopTab {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.preview_handle = None;
+                    // Retain `preview_loaded_key` so subsequent frames do not respawn
+                    // the worker in a loop; switching rows or refreshing retries.
+                    self.preview_text = "Preview worker terminated unexpectedly.".into();
+                    self.preview_galley_cache = None;
                 }
             }
         }
@@ -459,6 +474,7 @@ impl RepoTopTab {
             project.dirty_files,
             project.head_not_remote,
             project.local_commits,
+            project.used_tags_fallback,
             project.scanned,
         );
         if self.preview_loaded_key.as_ref() == Some(&key) {
@@ -495,6 +511,7 @@ impl RepoTopTab {
             project.head_not_remote,
             project.local_commits,
             project.compare_ref,
+            project.used_tags_fallback,
         ));
         true
     }
@@ -593,11 +610,37 @@ impl RepoTopTab {
             }
         }
 
+        let list_focus_id = self.list_focus_id();
+        let focus_on_list = ui
+            .ctx()
+            .memory(|m| m.focused().is_none_or(|id| id == list_focus_id));
         let keys_active = ui.is_enabled()
             && shortcuts_enabled
             && !toolbar.filter_focused
             && !toolbar.control_focused
+            && focus_on_list
             && !popup_open;
+        if keys_active {
+            // Focus the project list when no other control holds focus, locking
+            // arrows and Escape while keeping Tab unlocked so keyboard focus can
+            // move across toolbar controls and other widgets.
+            ui.ctx().memory_mut(|m| {
+                if m.focused().is_none() {
+                    m.request_focus(list_focus_id);
+                }
+                if m.focused() == Some(list_focus_id) {
+                    m.set_focus_lock_filter(
+                        list_focus_id,
+                        EventFilter {
+                            tab: false,
+                            vertical_arrows: true,
+                            horizontal_arrows: true,
+                            escape: true,
+                        },
+                    );
+                }
+            });
+        }
         let trigger = self.show_project_list(ui, palette, &metrics, keys_active);
         let action = self.apply_row_trigger(ui.ctx(), trigger);
 
@@ -826,6 +869,7 @@ impl RepoTopTab {
         keys_active: bool,
     ) -> Option<RepoRowTrigger> {
         let mut trigger: Option<RepoRowTrigger> = None;
+        let list_focus_id = self.list_focus_id();
         CentralPanel::default()
             .frame(crate::list_above_splitter_frame(ui, palette.editor_bg))
             .show_inside(ui, |ui| {
@@ -862,6 +906,7 @@ impl RepoTopTab {
                         ui.add_space(8.0);
                         ui.label(RichText::new(empty_msg).color(palette.muted));
                     });
+                    register_list_focus(ui, ui.max_rect(), list_focus_id);
                     return;
                 }
 
@@ -901,9 +946,11 @@ impl RepoTopTab {
                                 ui,
                                 vis_idx,
                                 proj,
-                                scan_active,
-                                is_selected,
-                                open_menu,
+                                RepoRowState {
+                                    scan_active,
+                                    is_selected,
+                                    open_context_menu: open_menu,
+                                },
                                 palette,
                                 metrics,
                             );
@@ -913,6 +960,7 @@ impl RepoTopTab {
                             }
                         }
                     });
+                register_list_focus(ui, out.inner_rect, list_focus_id);
                 pending_kb_menu.finish_frame(ui.ctx());
                 self.pending_keyboard_menu = pending_kb_menu;
                 menu_tracker.finish(ui.ctx(), &mut self.open_context_menu_id);
@@ -963,8 +1011,19 @@ impl RepoTopTab {
         // toolbar input or checkbox previously held focus, without cancelling a
         // context menu's focus lock opened by secondary-click in the same frame.
         if !self.is_context_menu_open() {
-            if let Some(focused) = ctx.memory(|m| m.focused()) {
-                ctx.memory_mut(|m| m.surrender_focus(focused));
+            let list_focus_id = self.list_focus_id();
+            let requested = ctx.memory_mut(|m| {
+                if m.focused() != Some(list_focus_id) {
+                    m.request_focus(list_focus_id);
+                    true
+                } else {
+                    false
+                }
+            });
+            if requested {
+                // Schedule a follow-up pass so `register_list_focus` sees
+                // `had_focus_last_frame` and installs the arrow-key focus lock.
+                ctx.request_repaint();
             }
         }
         match trig {
@@ -1166,17 +1225,29 @@ fn build_project_row_layout_job(
     job
 }
 
+fn register_list_focus(ui: &mut Ui, rect: egui::Rect, list_focus_id: Id) {
+    // Register `list_focus_id` in egui's `used_ids` every frame so it acts as a
+    // Tab focus stop and preserves its arrow-key and Escape `EventFilter`.
+    let list_resp = ui.interact(rect, list_focus_id, egui::Sense::focusable_noninteractive());
+    // Repaint when focus enters, leaves, or receives Tab so `set_focus_lock_filter`
+    // and wrap-around Tab transitions settle immediately on the next pass.
+    if list_resp.gained_focus()
+        || list_resp.lost_focus()
+        || (list_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Tab)))
+    {
+        ui.ctx().request_repaint();
+    }
+}
+
 fn paint_repo_row(
     ui: &mut Ui,
     vis_idx: usize,
     project: &RepoProjectStatus,
-    scan_active: bool,
-    is_selected: bool,
-    open_context_menu: bool,
+    state: RepoRowState,
     palette: &Palette,
     metrics: &TreeFontMetrics,
 ) -> (Option<RepoRowTrigger>, crate::context_menu::ContextMenuOutcome) {
-    let job = build_project_row_layout_job(project, scan_active, palette, metrics);
+    let job = build_project_row_layout_job(project, state.scan_active, palette, metrics);
     let galley = ui.painter().layout_job(job);
     let desired_w = (galley.size().x + 16.0).max(ui.available_width());
     let row_id = ui.id().with(("repo_project", &project.rel_path));
@@ -1185,7 +1256,7 @@ fn paint_repo_row(
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        if is_selected {
+        if state.is_selected {
             painter.rect_filled(rect, 2.0, palette.selection_bg);
         } else if resp.hovered() {
             painter.rect_filled(rect, 2.0, palette.active_line_tint);
@@ -1213,8 +1284,9 @@ fn paint_repo_row(
         None
     };
 
-    let open_at =
-        open_context_menu.then(|| crate::context_menu::row_menu_anchor(ui, rect, 24.0));
+    let open_at = state
+        .open_context_menu
+        .then(|| crate::context_menu::row_menu_anchor(ui, rect, 24.0));
     let menu_outcome = crate::context_menu::show_context_menu(ui, &resp, open_at, |menu| {
         let can_open_local_diff = project.dirty_files > 0 && project.abs_path.is_dir();
         if menu.add_button(
@@ -1241,7 +1313,7 @@ fn paint_repo_row(
         }
         let local_diff_disabled_reason = if project.scanned {
             "No uncommitted local changes in this project"
-        } else if scan_active {
+        } else if state.scan_active {
             "Still checking working tree status..."
         } else {
             "Working tree status was not checked (refresh to scan)"
@@ -1289,6 +1361,7 @@ mod tests {
             head_not_remote,
             local_commits,
             compare_ref: None,
+            used_tags_fallback: false,
             error: None,
             scanned: true,
         }
@@ -1411,6 +1484,9 @@ mod tests {
         let ctx = test_ctx();
         let mut tab = RepoTopTab::new_with_scan(2, top.to_path_buf(), RepoScanHandle::from_rx(rx));
         let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
+        // Let the scheduled repaint settle `list_focus_id`'s focus lock filter before
+        // sending `ArrowDown`.
+        let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
         assert_eq!(tab.selected_row, Some(0));
 
         // ArrowDown moves selection to `frameworks/base`.
@@ -1489,6 +1565,9 @@ mod tests {
 
         let ctx = test_ctx();
         let mut tab = RepoTopTab::new_with_scan(3, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
+        // Let the scheduled repaint settle `list_focus_id`'s focus lock filter before
+        // sending `ArrowDown`.
         let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
         assert_eq!(tab.selected_row, Some(0));
         assert_eq!(tab.selected_path, Some(PathBuf::from("cts")));
@@ -1594,6 +1673,7 @@ mod tests {
                         head_not_remote: false,
                         local_commits: 0,
                         compare_ref: None,
+                        used_tags_fallback: false,
                         error: Some("Directory missing".into()),
                         scanned: true,
                     },
@@ -1929,5 +2009,144 @@ mod tests {
                 assert!(!text.contains("(scanning...)"), "{text}");
             });
         });
+    }
+
+    #[test]
+    fn disconnected_preview_worker_shows_error_without_respawn_loop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path();
+        std::fs::create_dir_all(top.join("art")).unwrap();
+        std::fs::create_dir_all(top.join("cts")).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(RepoScanEvent::ProjectsListed {
+            paths: vec![PathBuf::from("art"), PathBuf::from("cts")],
+        })
+        .unwrap();
+        tx.send(RepoScanEvent::Batch {
+            updates: vec![
+                (0, make_project(top, "art", None, 1, false, 0)),
+                (1, make_project(top, "cts", None, 1, false, 0)),
+            ],
+        })
+        .unwrap();
+        tx.send(RepoScanEvent::Finished { elapsed_ms: 2.0 }).unwrap();
+
+        let ctx = test_ctx();
+        let mut tab = RepoTopTab::new_with_scan(10, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
+        let loaded_key = tab.preview_loaded_key.clone();
+        assert!(loaded_key.is_some());
+
+        let (ptx, prx) = mpsc::channel();
+        tab.preview_handle = Some(RepoPreviewHandle::from_rx(prx));
+        drop(ptx);
+
+        tab.poll_background();
+        assert!(tab.preview_handle.is_none());
+        assert_eq!(tab.preview_text, "Preview worker terminated unexpectedly.");
+        assert!(tab.preview_galley_cache.is_none());
+        assert_eq!(tab.preview_loaded_key, loaded_key);
+
+        // Staying on the same row must not respawn a preview worker in a loop.
+        assert!(!tab.ensure_preview_for_selection(&ctx));
+        assert!(tab.preview_handle.is_none());
+
+        // Switching to another row and expiring its debounce schedules a fresh worker.
+        tab.set_selected_row(Some(1));
+        assert!(!tab.ensure_preview_for_selection(&ctx));
+        let (pending_key, _) = tab.preview_debounce.clone().expect("debounce armed");
+        let expired = Instant::now()
+            .checked_sub(PREVIEW_DEBOUNCE + Duration::from_millis(10))
+            .unwrap_or_else(Instant::now);
+        tab.preview_debounce = Some((pending_key, expired));
+        assert!(tab.ensure_preview_for_selection(&ctx));
+        assert!(tab.preview_handle.is_some());
+        assert_eq!(tab.preview_text, "Loading preview...");
+        tab.preview_handle = None;
+    }
+
+    #[test]
+    fn list_focus_locks_navigation_keys_allows_tab_and_ignores_keys_when_unfocused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path();
+        std::fs::create_dir_all(top.join("art")).unwrap();
+        std::fs::create_dir_all(top.join("cts")).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(RepoScanEvent::ProjectsListed {
+            paths: vec![PathBuf::from("art"), PathBuf::from("cts")],
+        })
+        .unwrap();
+        tx.send(RepoScanEvent::Batch {
+            updates: vec![
+                (0, make_project(top, "art", None, 1, false, 0)),
+                (1, make_project(top, "cts", None, 1, false, 0)),
+            ],
+        })
+        .unwrap();
+        tx.send(RepoScanEvent::Finished { elapsed_ms: 2.0 }).unwrap();
+
+        let key_evt = |key: Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let key_input = |key: Key| egui::RawInput {
+            events: vec![key_evt(key)],
+            ..Default::default()
+        };
+
+        let ctx = test_ctx();
+        let mut tab = RepoTopTab::new_with_scan(11, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
+        let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
+        let list_focus_id = tab.list_focus_id();
+        assert_eq!(ctx.memory(|m| m.focused()), Some(list_focus_id));
+
+        // Arrows and Escape keep focus locked on the project list.
+        let _ = run_frame(&ctx, &mut tab, key_input(Key::ArrowDown));
+        assert_eq!(tab.selected_row, Some(1));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(list_focus_id));
+        let _ = run_frame(&ctx, &mut tab, key_input(Key::ArrowRight));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(list_focus_id));
+        let _ = run_frame(&ctx, &mut tab, key_input(Key::Escape));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(list_focus_id));
+
+        // Tab stays unlocked and moves focus off the project list on the follow-up pass.
+        let _ = run_frame(&ctx, &mut tab, key_input(Key::Tab));
+        let _ = run_frame(&ctx, &mut tab, egui::RawInput::default());
+        let focused = ctx.memory(|m| m.focused());
+        assert!(
+            focused.is_some() && focused != Some(list_focus_id),
+            "expected Tab to leave list_focus_id, got {focused:?}"
+        );
+
+        // When an external widget holds focus, navigation and Enter do not target the list.
+        let mut run_with_external = |events: Vec<egui::Event>| -> Option<RepoTopOpenAction> {
+            let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+            let mut preview_h = 200.0;
+            let mut action = None;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                TopBottomPanel::top("ext_top").show(ctx, |ui| {
+                    let resp = ui.button("External");
+                    ctx.memory_mut(|m| m.request_focus(resp.id));
+                });
+                CentralPanel::default().show(ctx, |ui| {
+                    action = tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+                });
+            });
+            action
+        };
+        let _ = run_with_external(vec![]);
+        assert_eq!(run_with_external(vec![key_evt(Key::ArrowUp)]), None);
+        assert_eq!(run_with_external(vec![key_evt(Key::Enter)]), None);
+        assert_eq!(tab.selected_row, Some(1));
     }
 }

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, CentralPanel, Key, Modifiers, Window};
 
@@ -10,7 +11,9 @@ use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{
     active_file_filter_patterns, active_text_filter_patterns, FileFilterRule, TextFilterRule,
 };
-use crate::fonts::{apply_ui_font_size, FontCatalogState, FontSlot, FontState, StartupFontEvent};
+use crate::fonts::{
+    apply_ui_font_size, FontCatalogState, FontSlot, FontSlotLoadResult, FontState, StartupFontEvent,
+};
 use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
 use crate::git_vcs::{spawn_deferred_git_diff_scan, GitDiffRequest};
 use crate::repo_view::{RepoTopOpenAction, RepoTopTab};
@@ -358,6 +361,8 @@ struct PrefsSnapshot {
 
 pub(super) const BASE_WINDOW_TITLE: &str = "contra";
 const USER_ZOOM_STEP: f32 = 0.1;
+const STARTUP_FONT_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+const PERSIST_DEBOUNCE: Duration = Duration::from_millis(300);
 
 pub struct ContraApp {
     next_id: u64,
@@ -365,9 +370,10 @@ pub struct ContraApp {
     active: usize,
     detached: Vec<DetachedTab>,
     next_detached_viewport_seq: u64,
-    /// Active tab and orientation the tab bar last rendered, used to scroll the
-    /// active tab into view only when either of them changes.
-    last_tab_bar_state: Option<(u64, TabBarPosition)>,
+    /// Active tab id, index, and orientation the tab bar last rendered, used to
+    /// scroll the active tab into view when any of them changes (including
+    /// keyboard tab reordering).
+    last_tab_bar_state: Option<(u64, usize, TabBarPosition)>,
     tab_drag: Option<TabDrag>,
     open_tab_menu_id: Option<egui::Id>,
     settings: Settings,
@@ -383,11 +389,19 @@ pub struct ContraApp {
     font_state: FontState,
     startup_fonts_rx: Option<Receiver<StartupFontEvent>>,
     awaiting_startup_fonts: bool,
+    startup_font_wait_started: Instant,
     pending_font_apply: bool,
+    font_slot_tx: Sender<FontSlotLoadResult>,
+    font_slot_rx: Receiver<FontSlotLoadResult>,
+    font_slot_req_ids: [u64; 3],
+    /// Last committed family for each slot while an asynchronous load is in
+    /// flight, restored if the pending load fails.
+    font_slot_pending_prev: [Option<Option<String>>; 3],
     font_generation: u64,
     base_scale: f32,
     last_zoom_factor: f32,
     prefs_dirty: bool,
+    prefs_persist_at: Option<Instant>,
     window_size_dirty: bool,
     /// Set while the vertical tab bar has been resized but not yet saved.
     tab_bar_width_dirty: bool,
@@ -463,6 +477,7 @@ impl ContraApp {
             .into_iter()
             .any(|slot| loaded.settings.font_family(slot).is_some());
         let awaiting_startup_fonts = has_custom_startup_fonts && prefetch.fonts.is_some();
+        let (font_slot_tx, font_slot_rx) = mpsc::channel();
         let mut app = Self {
             next_id: 1,
             tabs: Vec::new(),
@@ -485,11 +500,17 @@ impl ContraApp {
             font_state,
             startup_fonts_rx: prefetch.fonts,
             awaiting_startup_fonts,
+            startup_font_wait_started: Instant::now(),
             pending_font_apply: false,
+            font_slot_tx,
+            font_slot_rx,
+            font_slot_req_ids: [0; 3],
+            font_slot_pending_prev: [None, None, None],
             font_generation: 0,
             base_scale,
             last_zoom_factor: initial_zoom,
             prefs_dirty: false,
+            prefs_persist_at: None,
             window_size_dirty: false,
             tab_bar_width_dirty: false,
             pending_close_id: None,
@@ -610,8 +631,9 @@ impl ContraApp {
                                 continue;
                             };
                             // Skip applying a startup face if the user already changed this slot.
-                            if self.settings.font_family(slot).as_deref()
-                                != Some(requested_family.as_str())
+                            if self.font_slot_req_ids[slot.index()] != 0
+                                || self.settings.font_family(slot).as_deref()
+                                    != Some(requested_family.as_str())
                             {
                                 continue;
                             }
@@ -651,16 +673,72 @@ impl ContraApp {
         if close_rx {
             self.startup_fonts_rx = None;
         }
+        // Bound the initial text-suppression hold so slow font discovery cannot
+        // leave the window blank indefinitely; late startup slot events still apply.
+        if self.awaiting_startup_fonts {
+            let elapsed = self.startup_font_wait_started.elapsed();
+            if elapsed >= STARTUP_FONT_WAIT_TIMEOUT {
+                self.awaiting_startup_fonts = false;
+            } else if !before_begin_pass {
+                ctx.request_repaint_after(STARTUP_FONT_WAIT_TIMEOUT - elapsed);
+            }
+        }
         if changed {
             self.font_state.install(ctx);
             self.font_generation = self.font_generation.wrapping_add(1);
-            if slots_changed && !before_begin_pass {
+            if was_awaiting && slots_changed && !before_begin_pass {
                 // `ctx.set_fonts` takes effect on the next `begin_pass`, so hold text
                 // rendering until the following pass uses the newly installed font atlas.
                 self.pending_font_apply = true;
             }
         }
         if changed || had_error || (was_awaiting && !self.awaiting_startup_fonts) {
+            ctx.request_repaint();
+        }
+    }
+
+    fn poll_font_slot_loads(&mut self, ctx: &egui::Context) {
+        let mut changed = false;
+        let mut had_error = false;
+        while let Ok(msg) = self.font_slot_rx.try_recv() {
+            let idx = msg.slot.index();
+            if msg.request_id != self.font_slot_req_ids[idx]
+                || self.settings.font_family(msg.slot) != &msg.family
+            {
+                continue;
+            }
+            match msg.result {
+                Ok(face) => {
+                    self.font_slot_pending_prev[idx] = None;
+                    self.font_state.set_slot_face(msg.slot, face);
+                    self.clear_font_slot_error(msg.slot);
+                    if self.saved_settings.font_family(msg.slot)
+                        != self.settings.font_family(msg.slot)
+                    {
+                        self.prefs_dirty = true;
+                    }
+                    changed = true;
+                }
+                Err(err) => {
+                    if let Some(prev) = self.font_slot_pending_prev[idx].take() {
+                        *self.settings.font_family_mut(msg.slot) = prev;
+                        if self.saved_settings.font_family(msg.slot)
+                            != self.settings.font_family(msg.slot)
+                        {
+                            self.prefs_dirty = true;
+                        }
+                    }
+                    self.report_font_slot_error(msg.slot, err);
+                    had_error = true;
+                }
+            }
+        }
+        if changed {
+            self.font_state.install(ctx);
+            // Re-installing font definitions rebuilds egui's font atlas for every family.
+            self.font_generation = self.font_generation.wrapping_add(1);
+        }
+        if changed || had_error {
             ctx.request_repaint();
         }
     }
@@ -688,62 +766,86 @@ impl ContraApp {
             })
     }
 
+    fn clear_font_slot_error(&mut self, slot: FontSlot) {
+        if slot == FontSlot::Editor {
+            if let Some(prev_err) = self.settings_dialog.font_error(slot).map(str::to_owned) {
+                for entry in self.all_tabs_mut() {
+                    if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                        file_tab.clear_status_message_if(&prev_err);
+                    }
+                }
+            }
+        }
+        self.settings_dialog.set_font_error(slot, None);
+    }
+
+    fn report_font_slot_error(&mut self, slot: FontSlot, err: String) {
+        if slot == FontSlot::Editor {
+            if let Some(entry) = self.tabs.get_mut(self.active) {
+                if let Tab::FileDiff(file_tab) = &mut entry.kind {
+                    file_tab.set_status_message(err.clone());
+                }
+            }
+            for detached in &mut self.detached {
+                if let Tab::FileDiff(file_tab) = &mut detached.entry.kind {
+                    if file_tab.is_ui_toolbar_open() {
+                        file_tab.set_status_message(err.clone());
+                    }
+                }
+            }
+        }
+        self.settings_dialog.set_font_error(slot, Some(err));
+    }
+
     fn sync_font_slot(&mut self, ctx: &egui::Context, slot: FontSlot, previous: &Option<String>) {
         let current = self.settings.font_family(slot).clone();
         if current == *previous {
             return;
         }
-        match self.font_state.set_slot(
-            ctx,
-            slot,
-            current.as_deref(),
-            self.font_catalog.fonts_for(slot),
-        ) {
-            Ok(()) => {
-                // Re-installing font definitions rebuilds egui's font atlas for every family.
-                self.font_generation = self.font_generation.wrapping_add(1);
-                if slot == FontSlot::Editor {
-                    if let Some(prev_err) = self.settings_dialog.font_error(slot).map(str::to_owned)
-                    {
-                        for entry in self.all_tabs_mut() {
-                            if let Tab::FileDiff(file_tab) = &mut entry.kind {
-                                file_tab.clear_status_message_if(&prev_err);
-                            }
-                        }
-                    }
-                }
-                self.settings_dialog.set_font_error(slot, None);
-            }
-            Err(err) => {
-                *self.settings.font_family_mut(slot) = previous.clone();
-                if slot == FontSlot::Editor {
-                    if let Some(entry) = self.tabs.get_mut(self.active) {
-                        if let Tab::FileDiff(file_tab) = &mut entry.kind {
-                            file_tab.set_status_message(err.clone());
-                        }
-                    }
-                    for detached in &mut self.detached {
-                        if let Tab::FileDiff(file_tab) = &mut detached.entry.kind {
-                            if file_tab.is_ui_toolbar_open() {
-                                file_tab.set_status_message(err.clone());
-                            }
-                        }
-                    }
-                }
-                self.settings_dialog.set_font_error(slot, Some(err));
-                ctx.request_repaint();
-            }
+        let idx = slot.index();
+        self.font_slot_req_ids[idx] = self.font_slot_req_ids[idx].wrapping_add(1);
+        let request_id = self.font_slot_req_ids[idx];
+        if current.is_none() {
+            self.font_slot_pending_prev[idx] = None;
+            self.font_state.set_slot_face(slot, None);
+            self.font_state.install(ctx);
+            // Re-installing font definitions rebuilds egui's font atlas for every family.
+            self.font_generation = self.font_generation.wrapping_add(1);
+            self.clear_font_slot_error(slot);
+            return;
         }
+        // Keep the last committed family until the active request completes so a
+        // failed load reverts cleanly even after back-to-back font changes.
+        self.font_slot_pending_prev[idx].get_or_insert_with(|| previous.clone());
+        let known_fonts = self.font_catalog.fonts_for(slot).map(ToOwned::to_owned);
+        crate::fonts::spawn_font_slot_load(
+            slot,
+            request_id,
+            current,
+            known_fonts,
+            crate::RepaintNotifier::from_ctx(ctx.clone()),
+            self.font_slot_tx.clone(),
+        );
     }
 
     fn persist_settings(&mut self) {
         self.prefs_dirty = false;
+        self.prefs_persist_at = None;
         if self.settings_read_only {
             return;
         }
-        match self.settings.save_merged(&self.saved_settings) {
+        // Keep unvalidated in-flight font selections out of `settings.json` until
+        // their background load succeeds; `poll_font_slot_loads` re-marks dirty once
+        // the slot commits.
+        let mut to_save = self.settings.clone();
+        for slot in FontSlot::ALL {
+            if let Some(prev) = &self.font_slot_pending_prev[slot.index()] {
+                *to_save.font_family_mut(slot) = prev.clone();
+            }
+        }
+        match to_save.save_merged(&self.saved_settings) {
             Ok(()) => {
-                self.saved_settings = self.settings.clone();
+                self.saved_settings = to_save;
                 self.window_size_dirty = false;
             }
             Err(err) => eprintln!("contra: warning: {err}"),
@@ -1419,9 +1521,12 @@ impl ContraApp {
             ToggleMaximize,
             ToggleSettings,
             OpenShortcuts,
+            SelectTab(usize),
+        }
+        #[derive(Clone, Copy)]
+        enum RepeatWinAction {
             StepTab(isize),
             MoveTab(isize),
-            SelectTab(usize),
         }
         const NONE: Modifiers = Modifiers::NONE;
         const CMD: Modifiers = Modifiers::COMMAND;
@@ -1447,14 +1552,6 @@ impl ContraApp {
             (CMD_SHIFT, Key::Slash, WinAction::OpenShortcuts),
             (CMD_SHIFT, Key::Questionmark, WinAction::OpenShortcuts),
             (CMD, Key::Questionmark, WinAction::OpenShortcuts),
-            (CMD_ALT, Key::PageUp, WinAction::StepTab(-1)),
-            (CMD_ALT, Key::PageDown, WinAction::StepTab(1)),
-            (CMD, Key::PageUp, WinAction::StepTab(-1)),
-            (CMD, Key::PageDown, WinAction::StepTab(1)),
-            (CMD_ALT_SHIFT, Key::PageUp, WinAction::MoveTab(-1)),
-            (CMD_ALT_SHIFT, Key::PageDown, WinAction::MoveTab(1)),
-            (CMD_SHIFT, Key::PageUp, WinAction::MoveTab(-1)),
-            (CMD_SHIFT, Key::PageDown, WinAction::MoveTab(1)),
             (ALT, Key::Num1, WinAction::SelectTab(0)),
             (ALT, Key::Num2, WinAction::SelectTab(1)),
             (ALT, Key::Num3, WinAction::SelectTab(2)),
@@ -1473,6 +1570,16 @@ impl ContraApp {
             (CMD_SHIFT, Key::Slash, WinAction::OpenShortcuts),
             (CMD_SHIFT, Key::Questionmark, WinAction::OpenShortcuts),
             (CMD, Key::Questionmark, WinAction::OpenShortcuts),
+        ];
+        const REPEAT_BINDINGS: &[(Modifiers, Key, RepeatWinAction)] = &[
+            (CMD_ALT, Key::PageUp, RepeatWinAction::StepTab(-1)),
+            (CMD_ALT, Key::PageDown, RepeatWinAction::StepTab(1)),
+            (CMD, Key::PageUp, RepeatWinAction::StepTab(-1)),
+            (CMD, Key::PageDown, RepeatWinAction::StepTab(1)),
+            (CMD_ALT_SHIFT, Key::PageUp, RepeatWinAction::MoveTab(-1)),
+            (CMD_ALT_SHIFT, Key::PageDown, RepeatWinAction::MoveTab(1)),
+            (CMD_SHIFT, Key::PageUp, RepeatWinAction::MoveTab(-1)),
+            (CMD_SHIFT, Key::PageDown, RepeatWinAction::MoveTab(1)),
         ];
         let active_bindings = if self.settings_dialog.open {
             SETTINGS_OPEN_BINDINGS
@@ -1504,32 +1611,48 @@ impl ContraApp {
                 self.font_catalog.retry_if_failed(ctx);
                 self.settings_dialog.open_shortcuts();
             }
-            Some(WinAction::StepTab(delta)) => self.step_active_tab(ctx, delta, false),
-            Some(WinAction::MoveTab(delta)) if self.tabs.len() > 1 => {
-                let max_idx = self.tabs.len().saturating_sub(1) as isize;
-                let target = (self.active as isize + delta).clamp(0, max_idx) as usize;
-                if target != self.active {
-                    self.tabs.swap(self.active, target);
-                    self.active = target;
-                    self.focus_active_file_tab();
-                }
-            }
             Some(WinAction::SelectTab(idx)) if idx < self.tabs.len() && idx != self.active => {
                 surrender_focus_and_popups(ctx);
                 self.active = idx;
                 self.activate_current_tab(ctx);
             }
-            None if ctrl_tab_delta != 0
-                && !self.is_system_menu_open(ctx)
-                && !self.is_tab_menu_open(ctx) =>
-            {
-                if self.settings_dialog.open {
-                    self.settings_dialog.step_tab(ctx, ctrl_tab_delta);
+            Some(WinAction::SelectTab(_)) => {}
+            None => {
+                let repeat_actions = if self.settings_dialog.open {
+                    Vec::new()
                 } else {
-                    self.step_active_tab(ctx, ctrl_tab_delta, true);
+                    ctx.input_mut(|i| crate::drain_exact_bindings(i, REPEAT_BINDINGS))
+                };
+                if !repeat_actions.is_empty() {
+                    for repeat_action in repeat_actions {
+                        match repeat_action {
+                            RepeatWinAction::StepTab(delta) => {
+                                self.step_active_tab(ctx, delta, false);
+                            }
+                            RepeatWinAction::MoveTab(delta) if self.tabs.len() > 1 => {
+                                let max_idx = self.tabs.len().saturating_sub(1) as isize;
+                                let target =
+                                    (self.active as isize + delta).clamp(0, max_idx) as usize;
+                                if target != self.active {
+                                    self.tabs.swap(self.active, target);
+                                    self.active = target;
+                                    self.focus_active_file_tab();
+                                }
+                            }
+                            RepeatWinAction::MoveTab(_) => {}
+                        }
+                    }
+                } else if ctrl_tab_delta != 0
+                    && !self.is_system_menu_open(ctx)
+                    && !self.is_tab_menu_open(ctx)
+                {
+                    if self.settings_dialog.open {
+                        self.settings_dialog.step_tab(ctx, ctrl_tab_delta);
+                    } else {
+                        self.step_active_tab(ctx, ctrl_tab_delta, true);
+                    }
                 }
             }
-            _ => {}
         }
         false
     }
@@ -1554,21 +1677,23 @@ impl ContraApp {
             (CMD, Key::Minus, ZoomAction::Out),
             (CMD_SHIFT, Key::Minus, ZoomAction::Out),
         ];
-        let current_zoom = sanitize_ui_zoom(self.settings.ui_zoom);
-        let next_user_zoom = ctx
-            .input_mut(|i| crate::consume_exact_binding(i, ZOOM_BINDINGS))
-            .map(|action| match action {
+        let actions = ctx.input_mut(|i| crate::drain_exact_bindings(i, ZOOM_BINDINGS));
+        if actions.is_empty() {
+            return;
+        }
+        let mut zoom = sanitize_ui_zoom(self.settings.ui_zoom);
+        for action in actions {
+            zoom = match action {
                 ZoomAction::Reset => DEFAULT_UI_ZOOM,
-                ZoomAction::In => step_user_zoom(self.base_scale, current_zoom, USER_ZOOM_STEP),
-                ZoomAction::Out => step_user_zoom(self.base_scale, current_zoom, -USER_ZOOM_STEP),
-            });
-        if let Some(zoom) = next_user_zoom {
-            let effective = effective_zoom(self.base_scale, zoom);
-            ctx.set_zoom_factor(effective);
-            if zoom.to_bits() != self.settings.ui_zoom.to_bits() {
-                self.settings.ui_zoom = zoom;
-                self.prefs_dirty = true;
-            }
+                ZoomAction::In => step_user_zoom(self.base_scale, zoom, USER_ZOOM_STEP),
+                ZoomAction::Out => step_user_zoom(self.base_scale, zoom, -USER_ZOOM_STEP),
+            };
+        }
+        let effective = effective_zoom(self.base_scale, zoom);
+        ctx.set_zoom_factor(effective);
+        if zoom.to_bits() != self.settings.ui_zoom.to_bits() {
+            self.settings.ui_zoom = zoom;
+            self.prefs_dirty = true;
         }
     }
 
@@ -1807,17 +1932,19 @@ impl ContraApp {
         &mut self,
         ctx: &egui::Context,
         controls_rects: TitlebarControlRects,
-    ) {
-        if render_window_resize_borders(
+    ) -> Option<egui::CursorIcon> {
+        let outcome = render_window_resize_borders(
             ctx,
             egui::Id::new(MAIN_TITLEBAR_SCOPE_ID),
             self.is_maximized(ctx),
             self.is_fullscreen(ctx),
             self.allow_close,
             controls_rects,
-        ) {
+        );
+        if outcome.started {
             self.alt_drag.on_compositor_drag_started();
         }
+        outcome.cursor
     }
 
     fn show_startup_loading_frame(&mut self, ctx: &egui::Context, palette: &Palette) {
@@ -1827,14 +1954,19 @@ impl ContraApp {
         } else {
             TitlebarControlRects::default()
         };
+        let resize_cursor = if self.custom_titlebar {
+            self.handle_window_resize_borders(ctx, titlebar_controls_rects)
+        } else {
+            None
+        };
         self.show_tab_bar_loading_chrome(ctx);
         CentralPanel::default().show(ctx, |ui| {
             self.show_active_tab_loading_chrome(ui, palette);
         });
         self.has_presented_first_frame = true;
         self.sync_window_title(ctx);
-        if self.custom_titlebar {
-            self.handle_window_resize_borders(ctx, titlebar_controls_rects);
+        if let Some(cursor) = resize_cursor {
+            ctx.set_cursor_icon(cursor);
         }
         self.dispatch_pending_alt_drag(ctx);
     }
@@ -2087,6 +2219,8 @@ impl ContraApp {
     ) {
         let allow_activate = replace_active_launcher || !self.has_modal_open();
         let active_before = self.active;
+        let tabs_before_len = self.tabs.len();
+        let active_id_before = self.tabs.get(self.active).map(|e| e.id);
         let mut focus_main = false;
         if let Some(target) = actions.launched {
             let replace_idx = self.active;
@@ -2141,6 +2275,14 @@ impl ContraApp {
         if !replace_active_launcher && focus_main {
             focus_main_window(ctx);
         }
+        // `show_tab_bar` and `CentralPanel` already ran this frame, so schedule a
+        // repaint whenever the tab strip or active tab identity changed (including
+        // replacing a sole launcher tab where length, index, and title stay equal).
+        if self.tabs.len() != tabs_before_len
+            || self.tabs.get(self.active).map(|e| e.id) != active_id_before
+        {
+            ctx.request_repaint();
+        }
     }
 
     fn update_ui(&mut self, ctx: &egui::Context) {
@@ -2148,6 +2290,7 @@ impl ContraApp {
         // `begin_pass`, so clear the single-frame hold before polling new events.
         self.pending_font_apply = false;
         self.poll_startup_fonts(ctx, false);
+        self.poll_font_slot_loads(ctx);
         self.update_manager.poll(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
@@ -2213,6 +2356,11 @@ impl ContraApp {
             self.show_custom_title_bar(ctx, false, open_system_menu)
         } else {
             TitlebarControlRects::default()
+        };
+        let resize_cursor = if self.custom_titlebar {
+            self.handle_window_resize_borders(ctx, titlebar_controls_rects)
+        } else {
+            None
         };
         self.show_tab_bar(ctx, &palette);
         // Materialize a deferred background tab if `self.active` landed on one.
@@ -2460,11 +2608,19 @@ impl ContraApp {
             self.handle_zoom_shortcuts(ctx);
         }
         if self.prefs_dirty && !dialog_status.defer_persist {
-            self.persist_settings();
+            let now = Instant::now();
+            let deadline = *self.prefs_persist_at.get_or_insert(now + PERSIST_DEBOUNCE);
+            if now >= deadline {
+                self.persist_settings();
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        } else {
+            self.prefs_persist_at = None;
         }
         self.sync_window_title(ctx);
-        if self.custom_titlebar {
-            self.handle_window_resize_borders(ctx, titlebar_controls_rects);
+        if let Some(cursor) = resize_cursor {
+            ctx.set_cursor_icon(cursor);
         }
         self.dispatch_pending_alt_drag(ctx);
     }
@@ -2474,6 +2630,7 @@ impl eframe::App for ContraApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.pending_font_apply = false;
         self.poll_startup_fonts(ctx, true);
+        self.poll_font_slot_loads(ctx);
         self.preprocess_raw_input(ctx, raw_input);
     }
 

@@ -195,11 +195,24 @@ fn key_can_emit_text(key: egui::Key) -> bool {
     )
 }
 
-/// Consumes the first matching key-press event whose modifiers match `pattern`
-/// exactly (unlike `InputState::consume_key`, which ignores extra Shift/Alt).
-/// For printable keys, also consumes the immediately following companion
-/// `Event::Text` (emitted by `egui-winit` on `Alt+<key>`) so consumed shortcuts
-/// cannot leak characters into focused text inputs or editor panes.
+/// Returns `true` when an immediately following short `Event::Text` should be
+/// dropped along with a consumed key press. `Ctrl`/`Cmd` shortcuts do not emit
+/// companion text in `egui-winit`, so a trailing keyless `Event::Text` is kept.
+fn should_drop_companion_text(pattern: egui::Modifiers, key: egui::Key) -> bool {
+    key_can_emit_text(key) && !(pattern.ctrl || pattern.command || pattern.mac_cmd)
+}
+
+fn is_companion_text(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Text(text) if text.chars().count() <= 2)
+}
+
+/// Consumes all matching key-press events for the first entry in `bindings`
+/// whose modifiers match `pattern` exactly (unlike `InputState::consume_key`,
+/// which ignores extra Shift/Alt), coalescing duplicate presses of that binding
+/// within a single frame so repeated presses (such as `Alt+<key>`) cannot leak.
+/// For printable keys without `Ctrl`/`Cmd`, also consumes the immediately
+/// following companion `Event::Text` (emitted by `egui-winit` on `Alt+<key>`)
+/// so consumed shortcuts cannot leak characters into focused inputs or editors.
 pub fn consume_exact_binding<T: Copy>(
     input: &mut egui::InputState,
     bindings: &[(egui::Modifiers, egui::Key, T)],
@@ -210,10 +223,8 @@ pub fn consume_exact_binding<T: Copy>(
         input.events.retain(|event| {
             if drop_companion_text {
                 drop_companion_text = false;
-                if let egui::Event::Text(text) = event {
-                    if text.chars().count() <= 2 {
-                        return false;
-                    }
+                if is_companion_text(event) {
+                    return false;
                 }
             }
             let hit = matches!(
@@ -227,7 +238,7 @@ pub fn consume_exact_binding<T: Copy>(
             );
             if hit {
                 matched = true;
-                drop_companion_text = key_can_emit_text(key);
+                drop_companion_text = should_drop_companion_text(pattern, key);
             }
             !hit
         });
@@ -236,6 +247,45 @@ pub fn consume_exact_binding<T: Copy>(
         }
     }
     None
+}
+
+/// Consumes every key-press event matching an entry in `bindings` with exact
+/// modifiers and returns the corresponding actions in event order. Intended for
+/// repeat-sensitive shortcuts (such as zooming or stepping tabs) that should not
+/// coalesce multiple presses in a single frame. Applies the same companion
+/// `Event::Text` drop guard as [`consume_exact_binding`] per match.
+pub fn drain_exact_bindings<T: Copy>(
+    input: &mut egui::InputState,
+    bindings: &[(egui::Modifiers, egui::Key, T)],
+) -> Vec<T> {
+    let mut actions = Vec::new();
+    let mut drop_companion_text = false;
+    input.events.retain(|event| {
+        if drop_companion_text {
+            drop_companion_text = false;
+            if is_companion_text(event) {
+                return false;
+            }
+        }
+        if let egui::Event::Key {
+            key: ev_key,
+            modifiers: ev_mods,
+            pressed: true,
+            ..
+        } = *event
+        {
+            if let Some(&(pattern, key, action)) = bindings
+                .iter()
+                .find(|&&(pattern, key, _)| ev_key == key && ev_mods.matches_exact(pattern))
+            {
+                actions.push(action);
+                drop_companion_text = should_drop_companion_text(pattern, key);
+                return false;
+            }
+        }
+        true
+    });
+    actions
 }
 
 /// Consumes a bare `Escape` key press (no modifiers) from `input`.
@@ -887,6 +937,23 @@ fn resolve_linux_backend(override_backend: Option<LinuxBackend>) -> LinuxBackend
     override_backend.unwrap_or(LinuxBackend::Auto)
 }
 
+/// Mirrors `winit` 0.30.13's Wayland availability check: accepts a non-empty,
+/// valid UTF-8 `WAYLAND_DISPLAY` or `WAYLAND_SOCKET`.
+#[cfg(any(test, target_os = "linux"))]
+fn has_wayland_env_from(wayland_display: Option<&OsStr>, wayland_socket: Option<&OsStr>) -> bool {
+    let is_non_empty_utf8 =
+        |raw: Option<&OsStr>| raw.and_then(OsStr::to_str).is_some_and(|v| !v.is_empty());
+    is_non_empty_utf8(wayland_display) || is_non_empty_utf8(wayland_socket)
+}
+
+#[cfg(target_os = "linux")]
+fn has_wayland_env() -> bool {
+    has_wayland_env_from(
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        std::env::var_os("WAYLAND_SOCKET").as_deref(),
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn has_non_empty_env(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
@@ -1076,8 +1143,12 @@ fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     // Must run before any background threads are spawned because it removes the
     // internal handoff env var on detached child startup.
-    let ready_notifier = detach::take_ready_notifier();
-    let is_detached_child = ready_notifier.is_some();
+    let detach_status = detach::take_ready_notifier();
+    let is_detached_child = !matches!(detach_status, detach::DetachStatus::NotDetached);
+    let ready_notifier = match detach_status {
+        detach::DetachStatus::NotDetached => None,
+        detach::DetachStatus::Detached(notifier) => notifier,
+    };
 
     let (target, wait) = match parse_cli(&raw_args, is_detached_child) {
         CliOutcome::Launch { target, wait } => (target, wait),
@@ -1124,7 +1195,7 @@ fn main() -> ExitCode {
         let is_wsl = is_running_in_wsl();
         let backend = select_linux_backend(!is_detached_child);
         let use_custom_titlebar =
-            should_use_custom_titlebar(is_wsl, backend, has_non_empty_env("WAYLAND_DISPLAY"));
+            should_use_custom_titlebar(is_wsl, backend, has_wayland_env());
         (
             build_event_loop_hook(backend),
             backend != LinuxBackend::X11,
@@ -1475,6 +1546,91 @@ mod tests {
             .events
             .iter()
             .any(|e| matches!(e, egui::Event::Text(s) if s == "z")));
+
+        // `Ctrl`/`Cmd` shortcuts preserve a trailing keyless `Event::Text`.
+        for mods in [
+            egui::Modifiers::CTRL,
+            egui::Modifiers::COMMAND,
+            egui::Modifiers::MAC_CMD,
+        ] {
+            let mut ctrl_input = egui::InputState::default();
+            ctrl_input.events = vec![
+                key_press(egui::Key::S, mods),
+                egui::Event::Text("é".into()),
+            ];
+            assert_eq!(
+                consume_exact_binding(&mut ctrl_input, &[(mods, egui::Key::S, "save")]),
+                Some("save")
+            );
+            assert!(ctrl_input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Text(s) if s == "é")));
+        }
+    }
+
+    #[test]
+    fn drain_exact_bindings_preserves_event_order_and_companion_text_guard() {
+        let key_press = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut input = egui::InputState::default();
+        input.events = vec![
+            key_press(egui::Key::Equals, egui::Modifiers::COMMAND),
+            egui::Event::Text("=".into()),
+            key_press(egui::Key::Equals, egui::Modifiers::COMMAND),
+            key_press(egui::Key::Minus, egui::Modifiers::COMMAND),
+            key_press(egui::Key::A, egui::Modifiers::ALT),
+            egui::Event::Text("a".into()),
+            key_press(egui::Key::Equals, egui::Modifiers::COMMAND),
+            egui::Event::Text("keep".into()),
+        ];
+        let actions = drain_exact_bindings(
+            &mut input,
+            &[
+                (egui::Modifiers::COMMAND, egui::Key::Equals, "in"),
+                (egui::Modifiers::COMMAND, egui::Key::Minus, "out"),
+                (egui::Modifiers::ALT, egui::Key::A, "alt_a"),
+            ],
+        );
+        assert_eq!(actions, vec!["in", "in", "out", "alt_a", "in"]);
+        let remaining_text: Vec<&str> = input
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Text(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(remaining_text, vec!["=", "keep"]);
+    }
+
+    #[test]
+    fn has_wayland_env_mirrors_winit_check() {
+        assert!(!has_wayland_env_from(None, None));
+        assert!(!has_wayland_env_from(
+            Some(OsStr::new("")),
+            Some(OsStr::new(""))
+        ));
+        assert!(has_wayland_env_from(Some(OsStr::new("wayland-0")), None));
+        assert!(has_wayland_env_from(None, Some(OsStr::new("3"))));
+        assert!(has_wayland_env_from(
+            Some(OsStr::new("")),
+            Some(OsStr::new("3"))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let invalid = OsStr::from_bytes(b"wayland-\xff");
+            assert!(!has_wayland_env_from(Some(invalid), None));
+            assert!(!has_wayland_env_from(None, Some(invalid)));
+            assert!(has_wayland_env_from(Some(invalid), Some(OsStr::new("3"))));
+        }
     }
 
     #[test]

@@ -338,14 +338,12 @@ impl ContraApp {
                 summary.state_changed = true;
             }
 
-            let disposition = actions.disposition.unwrap_or_else(|| {
-                // Launching from a detached Launcher opens the target in the main
-                // window and closes the temporary launcher window.
-                if launched_from_detached_launcher {
-                    DetachedDisposition::Close
-                } else {
-                    DetachedDisposition::Keep
-                }
+            // Launching from a detached Launcher opens the target in the main
+            // window and closes the temporary launcher window.
+            let disposition = actions.disposition.unwrap_or(if launched_from_detached_launcher {
+                DetachedDisposition::Close
+            } else {
+                DetachedDisposition::Keep
             });
 
             match disposition {
@@ -573,6 +571,23 @@ impl ContraApp {
             TitlebarControlRects::default()
         };
 
+        let resize_cursor = if self.custom_titlebar {
+            let outcome = handle_window_resize_borders(
+                ctx,
+                scope_id,
+                detached.display.is_maximized(ctx),
+                detached.display.is_fullscreen(ctx),
+                self.allow_close,
+                titlebar_controls_rects,
+            );
+            if outcome.started {
+                notify_detached_compositor_drag(ctx, detached.viewport_id);
+            }
+            outcome.cursor
+        } else {
+            None
+        };
+
         let modal_open = detached.has_modal_open(self.pending_quit);
         let tab_title = detached.entry.kind.title();
         let top_bar_id = egui::Id::new(("detached_top_bar", detached.entry.id));
@@ -626,17 +641,8 @@ impl ContraApp {
             self.handle_zoom_shortcuts(ctx);
         }
 
-        if self.custom_titlebar
-            && handle_window_resize_borders(
-                ctx,
-                scope_id,
-                detached.display.is_maximized(ctx),
-                detached.display.is_fullscreen(ctx),
-                self.allow_close,
-                titlebar_controls_rects,
-            )
-        {
-            notify_detached_compositor_drag(ctx, detached.viewport_id);
+        if let Some(cursor) = resize_cursor {
+            ctx.set_cursor_icon(cursor);
         }
 
         if let Some(request) = take_pending_detached_alt_drag(ctx, detached.viewport_id) {

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -11,6 +12,10 @@ use crate::text_buf::{floor_char_boundary, TextBuffer};
 use crate::theme::{Palette, ThemeId};
 
 use super::wrap_layout::{rope_line_has_tab, tab_advance};
+
+pub(super) const MAX_UNWRAPPED_LAYOUT_BYTES: usize = 128 * 1024;
+pub(super) const TRUNCATED_LINE_SUFFIX: &str =
+    " ... [line truncated; enable Wrap Lines to view]";
 
 pub(super) struct TabMap {
     raw_char_to_vis: Vec<usize>,
@@ -69,6 +74,17 @@ pub(super) fn seg_col_to_x(galley: &Galley, col_in_seg: usize) -> f32 {
     galley.pos_from_cursor(CCursor::new(col_in_seg)).min.x
 }
 
+/// Appends or coalesces a contiguous whitespace-marker byte span.
+fn push_ws_span(ws_spans: &mut Vec<Range<usize>>, start: usize, end: usize) {
+    if let Some(last) = ws_spans.last_mut() {
+        if last.end == start {
+            last.end = end;
+            return;
+        }
+    }
+    ws_spans.push(start..end);
+}
+
 pub(super) fn expand_tabs(
     raw: &str,
     tab_width: usize,
@@ -82,16 +98,6 @@ pub(super) fn expand_tabs(
     let mut vis_col = 0usize;
     let mut raw_col = 0usize;
 
-    let push_ws = |ws_spans: &mut Vec<Range<usize>>, start: usize, end: usize| {
-        if let Some(last) = ws_spans.last_mut() {
-            if last.end == start {
-                last.end = end;
-                return;
-            }
-        }
-        ws_spans.push(start..end);
-    };
-
     for (byte_idx, ch) in raw.char_indices() {
         raw_byte_to_vis[byte_idx] = vis.len();
         raw_char_to_vis.push(vis_col);
@@ -101,7 +107,7 @@ pub(super) fn expand_tabs(
                 if show_whitespace && i == 0 {
                     let b0 = vis.len();
                     vis.push('→');
-                    push_ws(&mut ws_spans, b0, vis.len());
+                    push_ws_span(&mut ws_spans, b0, vis.len());
                 } else {
                     vis.push(' ');
                 }
@@ -111,7 +117,7 @@ pub(super) fn expand_tabs(
         } else if show_whitespace && ch == ' ' {
             let b0 = vis.len();
             vis.push('·');
-            push_ws(&mut ws_spans, b0, vis.len());
+            push_ws_span(&mut ws_spans, b0, vis.len());
             vis_char_to_raw.push(raw_col);
             vis_col += 1;
         } else {
@@ -151,16 +157,7 @@ fn expand_spaces_only(raw: &str) -> (String, Vec<usize>, Vec<Range<usize>>) {
         if ch == ' ' {
             let b0 = vis.len();
             vis.push('·');
-            let b1 = vis.len();
-            if let Some(last) = ws_spans.last_mut() {
-                if last.end == b0 {
-                    last.end = b1;
-                } else {
-                    ws_spans.push(b0..b1);
-                }
-            } else {
-                ws_spans.push(b0..b1);
-            }
+            push_ws_span(&mut ws_spans, b0, vis.len());
         } else {
             vis.push(ch);
         }
@@ -172,9 +169,165 @@ fn expand_spaces_only(raw: &str) -> (String, Vec<usize>, Vec<Range<usize>>) {
     (vis, byte_map, ws_spans)
 }
 
+/// Expands tabs (and ASCII spaces when `show_whitespace` is `true`) in a line
+/// window beginning at visual column `start_vis_col` without allocating a full
+/// line `TabMap`.
+fn expand_tabs_window(
+    raw: &str,
+    start_vis_col: usize,
+    tab_width: usize,
+    show_whitespace: bool,
+) -> (String, Vec<usize>, Vec<Range<usize>>) {
+    let mut vis = String::with_capacity(raw.len() + 16);
+    let mut raw_byte_to_vis = vec![0usize; raw.len() + 1];
+    let mut ws_spans: Vec<Range<usize>> = Vec::new();
+    let mut vis_col = start_vis_col;
+
+    for (byte_idx, ch) in raw.char_indices() {
+        let start_vis_byte = vis.len();
+        raw_byte_to_vis[byte_idx] = start_vis_byte;
+        if ch == '\t' {
+            let spaces = tab_advance(vis_col, tab_width);
+            for i in 0..spaces {
+                if show_whitespace && i == 0 {
+                    let b0 = vis.len();
+                    vis.push('→');
+                    push_ws_span(&mut ws_spans, b0, vis.len());
+                } else {
+                    vis.push(' ');
+                }
+                vis_col += 1;
+            }
+        } else if show_whitespace && ch == ' ' {
+            let b0 = vis.len();
+            vis.push('·');
+            push_ws_span(&mut ws_spans, b0, vis.len());
+            vis_col += 1;
+        } else {
+            vis.push(ch);
+            vis_col += 1;
+        }
+        for b in 1..ch.len_utf8() {
+            raw_byte_to_vis[byte_idx + b] = start_vis_byte;
+        }
+    }
+    raw_byte_to_vis[raw.len()] = vis.len();
+    (vis, raw_byte_to_vis, ws_spans)
+}
+
+/// Slices `window_vis` (whose first character sits at `window_start_vis`) into
+/// `(seg_idx, byte_range)` pairs covering `seg_range` at `width`.
+fn slice_window_segments(
+    window_vis: &str,
+    window_start_vis: usize,
+    vis_len: usize,
+    width: usize,
+    seg_range: Range<usize>,
+) -> Vec<(usize, Range<usize>)> {
+    let mut out = Vec::with_capacity(seg_range.len());
+    if seg_range.is_empty() {
+        return out;
+    }
+    if vis_len == 0 {
+        out.push((seg_range.start, 0..0));
+        return out;
+    }
+    let first_rel = seg_range.start * width - window_start_vis;
+    let last_rel = (seg_range.end * width).min(vis_len) - window_start_vis;
+    let mut cur_seg = seg_range.start;
+    let mut cur_start_byte: Option<usize> = (first_rel == 0).then_some(0);
+    let mut next_cut = ((cur_seg + 1) * width).min(vis_len) - window_start_vis;
+    for (char_idx, (byte_idx, _)) in window_vis.char_indices().enumerate() {
+        if cur_start_byte.is_none() {
+            if char_idx == first_rel {
+                cur_start_byte = Some(byte_idx);
+            }
+            continue;
+        }
+        if char_idx == next_cut {
+            if let Some(sb) = cur_start_byte {
+                out.push((cur_seg, sb..byte_idx));
+                cur_seg += 1;
+            }
+            if char_idx >= last_rel || cur_seg >= seg_range.end {
+                cur_start_byte = None;
+                break;
+            }
+            cur_start_byte = Some(byte_idx);
+            next_cut = ((cur_seg + 1) * width).min(vis_len) - window_start_vis;
+        }
+    }
+    if let Some(sb) = cur_start_byte {
+        if cur_seg < seg_range.end {
+            out.push((cur_seg, sb..window_vis.len()));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_window_segment_jobs(
+    window_raw: &str,
+    window_text: &str,
+    base_byte: usize,
+    byte_map: Option<&[usize]>,
+    ws_spans: &[Range<usize>],
+    syntax_spans: &[(Range<usize>, Color32)],
+    inline_spans: &[(Range<usize>, Color32)],
+    search_span: Option<&Range<usize>>,
+    seg_byte_ranges: Vec<(usize, Range<usize>)>,
+    font_id: &FontId,
+    palette: &Palette,
+) -> Vec<(usize, LayoutJob)> {
+    let window_end_byte = base_byte + window_raw.len();
+    let map_range = |r: &Range<usize>| -> Option<Range<usize>> {
+        let s = r.start.max(base_byte);
+        let e = r.end.min(window_end_byte);
+        if s >= e {
+            return None;
+        }
+        let rel_s = floor_char_boundary(window_raw, s - base_byte);
+        let rel_e = floor_char_boundary(window_raw, e - base_byte).max(rel_s);
+        let mapped = match byte_map {
+            Some(bm) => bm[rel_s]..bm[rel_e],
+            None => rel_s..rel_e,
+        };
+        (!mapped.is_empty()).then_some(mapped)
+    };
+
+    let mapped_syntax: Vec<(Range<usize>, Color32)> = syntax_spans
+        .iter()
+        .filter_map(|(r, c)| map_range(r).map(|mr| (mr, *c)))
+        .collect();
+    let mapped_inline: Vec<(Range<usize>, Color32)> = inline_spans
+        .iter()
+        .filter_map(|(r, c)| map_range(r).map(|mr| (mr, *c)))
+        .collect();
+    let mapped_search = search_span.and_then(map_range);
+
+    seg_byte_ranges
+        .into_iter()
+        .map(|(seg_idx, byte_range)| {
+            let job = build_segment_layout_job(
+                &window_text[byte_range.clone()],
+                byte_range.start,
+                &mapped_syntax,
+                &mapped_inline,
+                mapped_search.as_ref(),
+                ws_spans,
+                font_id,
+                palette,
+            );
+            (seg_idx, job)
+        })
+        .collect()
+}
+
 /// Builds layout jobs for `seg_range` of logical line `row`. For wrapped lines
-/// without tabs, slices only the requested character window from the `Rope` so
-/// scrolling a huge single line avoids cloning or expanding the entire line.
+/// without tabs, or wrapped tabbed lines backed by a cached `existing_tab_map`,
+/// slices only the requested character window from the `Rope` so scrolling a
+/// huge single line avoids cloning or re-expanding the entire line. Unwrapped
+/// lines exceeding [`MAX_UNWRAPPED_LAYOUT_BYTES`] are truncated before shaping.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_line_layout_jobs_for_row(
     buf: &TextBuffer,
@@ -187,6 +340,8 @@ pub(super) fn build_line_layout_jobs_for_row(
     wrap_width: Option<usize>,
     tab_width: usize,
     show_whitespace: bool,
+    cached_has_tab: Option<bool>,
+    existing_tab_map: Option<&TabMap>,
     seg_range: Range<usize>,
 ) -> (Vec<(usize, LayoutJob)>, Option<TabMap>, usize) {
     let rope = buf.rope();
@@ -195,7 +350,67 @@ pub(super) fn build_line_layout_jobs_for_row(
     }
     let line_slice = rope.line(row);
     if let Some(width) = wrap_width {
-        if !rope_line_has_tab(line_slice) {
+        if let Some(tab_map) = existing_tab_map {
+            let vis_len = tab_map.vis_char_to_raw.len().saturating_sub(1);
+            let num_segs = vis_len.max(1).div_ceil(width);
+            let start_seg = seg_range.start.min(num_segs);
+            let end_seg = seg_range.end.min(num_segs);
+            if start_seg >= end_seg {
+                return (Vec::new(), None, vis_len);
+            }
+            let first_vis = (start_seg * width).min(vis_len);
+            let last_vis = (end_seg * width).min(vis_len);
+            let line_chars = buf.line_len_chars(row);
+            let first_raw = tab_map.vis_to_raw(first_vis).min(line_chars);
+            let last_raw = if last_vis >= vis_len {
+                line_chars
+            } else {
+                let r = tab_map.vis_to_raw(last_vis);
+                if tab_map.raw_to_vis(r) < last_vis {
+                    (r + 1).min(line_chars)
+                } else {
+                    r.min(line_chars)
+                }
+            };
+            let window_start_vis = tab_map.raw_to_vis(first_raw);
+            let base_byte = line_slice.char_to_byte(first_raw);
+            let window_raw = line_slice.slice(first_raw..last_raw).to_string();
+
+            let (window_text, byte_map, ws_spans) = if window_raw.as_bytes().contains(&b'\t') {
+                let (vis, bmap, ws) =
+                    expand_tabs_window(&window_raw, window_start_vis, tab_width, show_whitespace);
+                (Cow::Owned(vis), Some(bmap), ws)
+            } else if show_whitespace && window_raw.as_bytes().contains(&b' ') {
+                let (vis, bmap, ws) = expand_spaces_only(&window_raw);
+                (Cow::Owned(vis), Some(bmap), ws)
+            } else {
+                (Cow::Borrowed(window_raw.as_str()), None, Vec::new())
+            };
+            let seg_byte_ranges = slice_window_segments(
+                &window_text,
+                window_start_vis,
+                vis_len,
+                width,
+                start_seg..end_seg,
+            );
+            let jobs = build_window_segment_jobs(
+                &window_raw,
+                &window_text,
+                base_byte,
+                byte_map.as_deref(),
+                &ws_spans,
+                syntax_spans,
+                inline_spans,
+                search_span,
+                seg_byte_ranges,
+                font_id,
+                palette,
+            );
+            return (jobs, None, vis_len);
+        }
+
+        let has_tab = cached_has_tab.unwrap_or_else(|| rope_line_has_tab(line_slice));
+        if !has_tab {
             let vis_len = buf.line_len_chars(row);
             let num_segs = vis_len.max(1).div_ceil(width);
             let start_seg = seg_range.start.min(num_segs);
@@ -207,65 +422,96 @@ pub(super) fn build_line_layout_jobs_for_row(
             let last_char = (end_seg * width).min(vis_len);
             let base_byte = line_slice.char_to_byte(first_char);
             let window_raw = line_slice.slice(first_char..last_char).to_string();
-            let window_end_byte = base_byte + window_raw.len();
 
             let (window_text, byte_map, ws_spans) =
                 if show_whitespace && window_raw.as_bytes().contains(&b' ') {
                     let (vis, bmap, ws) = expand_spaces_only(&window_raw);
-                    (std::borrow::Cow::Owned(vis), Some(bmap), ws)
+                    (Cow::Owned(vis), Some(bmap), ws)
                 } else {
-                    (std::borrow::Cow::Borrowed(window_raw.as_str()), None, Vec::new())
+                    (Cow::Borrowed(window_raw.as_str()), None, Vec::new())
                 };
-
-            let map_range = |r: &Range<usize>| -> Option<Range<usize>> {
-                let s = r.start.max(base_byte);
-                let e = r.end.min(window_end_byte);
-                if s >= e {
-                    return None;
-                }
-                let rel_s = floor_char_boundary(&window_raw, s - base_byte);
-                let rel_e = floor_char_boundary(&window_raw, e - base_byte).max(rel_s);
-                let mapped = match &byte_map {
-                    Some(bm) => bm[rel_s]..bm[rel_e],
-                    None => rel_s..rel_e,
-                };
-                (!mapped.is_empty()).then_some(mapped)
-            };
-
-            let mapped_syntax: Vec<(Range<usize>, Color32)> = syntax_spans
-                .iter()
-                .filter_map(|(r, c)| map_range(r).map(|mr| (mr, *c)))
-                .collect();
-            let mapped_inline: Vec<(Range<usize>, Color32)> = inline_spans
-                .iter()
-                .filter_map(|(r, c)| map_range(r).map(|mr| (mr, *c)))
-                .collect();
-            let mapped_search = search_span.and_then(map_range);
 
             let seg_count = end_seg - start_seg;
             let seg_byte_ranges = if seg_count == 1 {
-                vec![(0usize, 0..window_text.len())]
+                vec![(start_seg, 0..window_text.len())]
             } else {
                 slice_char_segments(&window_text, width, 0..seg_count)
+                    .into_iter()
+                    .map(|(rel_seg, range)| (start_seg + rel_seg, range))
+                    .collect()
             };
-            let jobs = seg_byte_ranges
-                .into_iter()
-                .map(|(rel_seg, byte_range)| {
-                    let job = build_segment_layout_job(
-                        &window_text[byte_range.clone()],
-                        byte_range.start,
-                        &mapped_syntax,
-                        &mapped_inline,
-                        mapped_search.as_ref(),
-                        &ws_spans,
-                        font_id,
-                        palette,
-                    );
-                    (start_seg + rel_seg, job)
-                })
-                .collect();
+            let jobs = build_window_segment_jobs(
+                &window_raw,
+                &window_text,
+                base_byte,
+                byte_map.as_deref(),
+                &ws_spans,
+                syntax_spans,
+                inline_spans,
+                search_span,
+                seg_byte_ranges,
+                font_id,
+                palette,
+            );
             return (jobs, None, vis_len);
         }
+    } else if buf.stripped_line_len_bytes(row) > MAX_UNWRAPPED_LAYOUT_BYTES {
+        let mut prefix = String::with_capacity(MAX_UNWRAPPED_LAYOUT_BYTES);
+        for chunk in line_slice.chunks() {
+            let remaining = MAX_UNWRAPPED_LAYOUT_BYTES - prefix.len();
+            if remaining == 0 {
+                break;
+            }
+            if chunk.len() <= remaining {
+                prefix.push_str(chunk);
+            } else {
+                let take = floor_char_boundary(chunk, remaining);
+                prefix.push_str(&chunk[..take]);
+                break;
+            }
+        }
+        let prefix_bytes = prefix.len();
+        let clip_span = |r: &Range<usize>| -> Option<Range<usize>> {
+            let s = r.start.min(prefix_bytes);
+            let e = r.end.min(prefix_bytes);
+            (s < e).then_some(s..e)
+        };
+        let clipped_syntax: Vec<(Range<usize>, Color32)> = syntax_spans
+            .iter()
+            .filter_map(|(r, c)| clip_span(r).map(|mr| (mr, *c)))
+            .collect();
+        let clipped_inline: Vec<(Range<usize>, Color32)> = inline_spans
+            .iter()
+            .filter_map(|(r, c)| clip_span(r).map(|mr| (mr, *c)))
+            .collect();
+        let clipped_search = search_span.and_then(clip_span);
+        let (mut jobs, tab_map, vis_len) = build_line_layout_jobs(
+            &prefix,
+            &clipped_syntax,
+            &clipped_inline,
+            clipped_search.as_ref(),
+            font_id,
+            palette,
+            None,
+            tab_width,
+            show_whitespace,
+            seg_range,
+        );
+        if let Some((_, job)) = jobs.first_mut() {
+            let start = job.text.len();
+            job.text.push_str(TRUNCATED_LINE_SUFFIX);
+            job.sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: start..job.text.len(),
+                format: TextFormat {
+                    font_id: font_id.clone(),
+                    color: palette.muted,
+                    background: Color32::TRANSPARENT,
+                    ..Default::default()
+                },
+            });
+        }
+        return (jobs, tab_map, vis_len);
     }
 
     let raw = buf.line_text(row);
@@ -296,12 +542,14 @@ pub(super) fn build_line_layout_jobs(
     show_whitespace: bool,
     seg_range: Range<usize>,
 ) -> (Vec<(usize, LayoutJob)>, Option<TabMap>, usize) {
-    let needs_expand = raw.contains('\t') || (show_whitespace && raw.contains(' '));
-    let (text, tab_map, byte_map, ws_spans) = if needs_expand {
+    let (text, tab_map, byte_map, ws_spans) = if raw.as_bytes().contains(&b'\t') {
         let (vis, map, bmap, ws) = expand_tabs(raw, tab_width, show_whitespace);
-        (std::borrow::Cow::Owned(vis), Some(map), Some(bmap), ws)
+        (Cow::Owned(vis), Some(map), Some(bmap), ws)
+    } else if show_whitespace && raw.as_bytes().contains(&b' ') {
+        let (vis, bmap, ws) = expand_spaces_only(raw);
+        (Cow::Owned(vis), None, Some(bmap), ws)
     } else {
-        (std::borrow::Cow::Borrowed(raw), None, None, Vec::new())
+        (Cow::Borrowed(raw), None, None, Vec::new())
     };
     let vis_len = tab_map
         .as_ref()

@@ -4490,6 +4490,7 @@ fn repo_top_tab_opens_git_log_foreground_and_deferred_background_tabs() {
                 head_not_remote: false,
                 local_commits: 0,
                 compare_ref: None,
+                used_tags_fallback: false,
                 error: None,
                 scanned: true,
             },
@@ -7277,6 +7278,552 @@ fn detached_custom_titlebar_system_menu_opens_settings_and_reattaches() {
     );
     assert_eq!(h.app.tabs.len(), 2);
 }
+
+#[test]
+fn repeat_sensitive_shortcuts_drain_multiple_presses_per_frame() {
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    for _ in 0..3 {
+        app.push_launcher_tab();
+    }
+    app.active = 0;
+
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![
+                key_press_event(Key::Equals, Modifiers::COMMAND),
+                key_press_event(Key::Equals, Modifiers::COMMAND),
+            ],
+            ..Default::default()
+        },
+        |ctx| app.handle_zoom_shortcuts(ctx),
+    );
+    assert!((app.settings.ui_zoom - 1.2).abs() < 1e-6);
+
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![
+                key_press_event(Key::Minus, Modifiers::COMMAND),
+                key_press_event(Key::Equals, Modifiers::COMMAND),
+                key_press_event(Key::Minus, Modifiers::COMMAND),
+            ],
+            ..Default::default()
+        },
+        |ctx| app.handle_zoom_shortcuts(ctx),
+    );
+    assert!((app.settings.ui_zoom - 1.1).abs() < 1e-6);
+
+    let ids: Vec<u64> = app.tabs.iter().map(|t| t.id).collect();
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![
+                key_press_event(Key::PageDown, Modifiers::COMMAND),
+                key_press_event(Key::PageDown, Modifiers::COMMAND),
+            ],
+            ..Default::default()
+        },
+        |ctx| {
+            app.handle_window_shortcuts(ctx);
+        },
+    );
+    assert_eq!(app.active, 2);
+
+    let cmd_shift = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![
+                key_press_event(Key::PageUp, cmd_shift),
+                key_press_event(Key::PageUp, cmd_shift),
+            ],
+            ..Default::default()
+        },
+        |ctx| {
+            app.handle_window_shortcuts(ctx);
+        },
+    );
+    assert_eq!(app.active, 0);
+    assert_eq!(
+        app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![ids[2], ids[0], ids[1], ids[3]]
+    );
+}
+
+#[test]
+fn apply_tab_frame_actions_requests_repaint_when_window_title_is_unchanged() {
+    let ctx = egui::Context::default();
+    let repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&repaints);
+    ctx.set_request_repaint_callback(move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    let title_before = app.active_window_title().to_owned();
+    let first_id = app.tabs[0].id;
+
+    // Empty actions do not trigger an extra repaint.
+    let before = repaints.load(std::sync::atomic::Ordering::SeqCst);
+    app.apply_tab_frame_actions(&ctx, TabFrameActions::default(), true);
+    assert_eq!(repaints.load(std::sync::atomic::Ordering::SeqCst), before);
+
+    // Replacing a sole launcher tab keeps len == 1, active == 0, and window_title
+    // unchanged, yet still schedules a repaint because the active tab id changed.
+    let before = repaints.load(std::sync::atomic::Ordering::SeqCst);
+    app.apply_tab_frame_actions(
+        &ctx,
+        TabFrameActions {
+            launched: Some(LaunchTarget::Empty),
+            ..Default::default()
+        },
+        true,
+    );
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.active, 0);
+    assert_ne!(app.tabs[0].id, first_id);
+    assert_eq!(app.active_window_title(), title_before);
+    assert!(repaints.load(std::sync::atomic::Ordering::SeqCst) > before);
+
+    // Drain egui's pending immediate repaint so the next `request_repaint` fires the
+    // callback instead of being coalesced with the already-queued `Duration::ZERO` delay.
+    let mut settled = false;
+    for _ in 0..4 {
+        let out = ctx.run(egui::RawInput::default(), |_| {});
+        if !out.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero()
+        {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled);
+
+    // Appending a foreground tab with the same window title also schedules a repaint.
+    let before = repaints.load(std::sync::atomic::Ordering::SeqCst);
+    app.apply_tab_frame_actions(
+        &ctx,
+        TabFrameActions {
+            launched: Some(LaunchTarget::Empty),
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active, 1);
+    assert_eq!(app.active_window_title(), title_before);
+    assert!(repaints.load(std::sync::atomic::Ordering::SeqCst) > before);
+}
+
+#[test]
+fn launcher_enter_respects_focus_and_modifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let f1 = dir.path().join("a.txt");
+    let f2 = dir.path().join("b.txt");
+    std::fs::write(&f1, "a\n").unwrap();
+    std::fs::write(&f2, "b\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut state = LauncherState {
+        mode: LauncherMode::TwoWayFile,
+        path_a: f1.display().to_string(),
+        path_b: f2.display().to_string(),
+        ..LauncherState::default()
+    };
+    let mut other_id = None;
+    let run_with_chrome = |ctx: &egui::Context,
+                           state: &mut LauncherState,
+                           events: Vec<egui::Event>,
+                           other_id: &mut Option<egui::Id>| {
+        let mut other_clicked = false;
+        let mut submitted = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::top("launcher_test_chrome").show(ctx, |ui| {
+                    let resp = ui.button("Other");
+                    *other_id = Some(resp.id);
+                    other_clicked = resp.clicked();
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    submitted = show_launcher(ui, state, true);
+                });
+            },
+        );
+        (other_clicked, submitted)
+    };
+
+    let _ = run_with_chrome(&ctx, &mut state, vec![], &mut other_id);
+    let btn_id = other_id.expect("chrome button should render");
+
+    // Focused unrelated button + Enter activates the button without submitting.
+    ctx.memory_mut(|m| m.request_focus(btn_id));
+    let (other_clicked, submitted) = run_with_chrome(
+        &ctx,
+        &mut state,
+        vec![key_press_event(Key::Enter, Modifiers::NONE)],
+        &mut other_id,
+    );
+    assert!(other_clicked);
+    assert!(submitted.is_none());
+
+    // Ctrl+Enter does not submit even with no focused widget.
+    ctx.memory_mut(|m| m.surrender_focus(btn_id));
+    let (_, submitted) = run_with_chrome(
+        &ctx,
+        &mut state,
+        vec![key_press_event(Key::Enter, Modifiers::COMMAND)],
+        &mut other_id,
+    );
+    assert!(submitted.is_none());
+
+    // Bare Enter with no focus submits.
+    let (_, submitted) = run_with_chrome(
+        &ctx,
+        &mut state,
+        vec![key_press_event(Key::Enter, Modifiers::NONE)],
+        &mut other_id,
+    );
+    assert!(submitted.is_some());
+
+    // Focused launcher TextEdit rejects Ctrl+Enter and submits on bare Enter.
+    let input_ctx = egui::Context::default();
+    let run_plain = |state: &mut LauncherState, events: Vec<egui::Event>| {
+        let mut submitted = None;
+        let _ = input_ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    submitted = show_launcher(ui, state, true);
+                });
+            },
+        );
+        submitted
+    };
+    assert!(run_plain(&mut state, vec![]).is_none());
+    // Tab past the four mode buttons into the first path TextEdit.
+    for _ in 0..5 {
+        assert!(run_plain(&mut state, vec![key_press_event(Key::Tab, Modifiers::NONE)]).is_none());
+    }
+    let focused_input = input_ctx.memory(|m| m.focused());
+    assert!(focused_input.is_some());
+    assert!(run_plain(
+        &mut state,
+        vec![key_press_event(Key::Enter, Modifiers::COMMAND)]
+    )
+    .is_none());
+    assert_eq!(input_ctx.memory(|m| m.focused()), focused_input);
+    assert!(run_plain(
+        &mut state,
+        vec![key_press_event(Key::Enter, Modifiers::NONE)]
+    )
+    .is_some());
+}
+
+#[test]
+fn sync_font_slot_loads_async_discards_stale_and_clears_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_path = dir.path().join("missing.ttf");
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    app.font_catalog = FontCatalogState::from_catalog(crate::fonts::FontCatalog {
+        monospace: vec![crate::fonts::SystemFont {
+            family: "MissingMono".into(),
+            path: missing_path,
+            index: 0,
+        }],
+        all: Vec::new(),
+    });
+
+    *app.settings.font_family_mut(FontSlot::Editor) = Some("MissingMono".into());
+    app.sync_font_slot(&ctx, FontSlot::Editor, &None);
+    assert!(app.settings_dialog.font_error(FontSlot::Editor).is_none());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.settings_dialog.font_error(FontSlot::Editor).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for async font slot error"
+        );
+        app.poll_font_slot_loads(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*app.settings.font_family(FontSlot::Editor), None);
+
+    // Stale completion with an older request_id is ignored while the current
+    // request installs cleanly and clearing to None applies synchronously.
+    let idx = FontSlot::Editor.index();
+    let req_id = app.font_slot_req_ids[idx].wrapping_add(1);
+    app.font_slot_req_ids[idx] = req_id;
+    *app.settings.font_family_mut(FontSlot::Editor) = Some("GoodMono".into());
+    app.font_slot_pending_prev[idx] = Some(None);
+    let gen_before = app.font_generation;
+
+    app.font_slot_tx
+        .send(FontSlotLoadResult {
+            slot: FontSlot::Editor,
+            request_id: req_id - 1,
+            family: Some("GoodMono".into()),
+            result: Err("stale error".into()),
+        })
+        .unwrap();
+    app.poll_font_slot_loads(&ctx);
+    assert_ne!(
+        app.settings_dialog.font_error(FontSlot::Editor),
+        Some("stale error")
+    );
+    assert_eq!(
+        app.settings.font_family(FontSlot::Editor).as_deref(),
+        Some("GoodMono")
+    );
+    assert_eq!(app.font_generation, gen_before);
+
+    app.font_slot_tx
+        .send(FontSlotLoadResult {
+            slot: FontSlot::Editor,
+            request_id: req_id,
+            family: Some("GoodMono".into()),
+            result: Ok(Some(bundled_test_face())),
+        })
+        .unwrap();
+    app.poll_font_slot_loads(&ctx);
+    assert_eq!(app.font_generation, gen_before.wrapping_add(1));
+    assert!(app.settings_dialog.font_error(FontSlot::Editor).is_none());
+
+    *app.settings.font_family_mut(FontSlot::Editor) = None;
+    app.sync_font_slot(&ctx, FontSlot::Editor, &Some("GoodMono".into()));
+    assert_eq!(app.font_generation, gen_before.wrapping_add(2));
+}
+
+#[test]
+fn startup_font_wait_timeout_unblocks_rendering_and_applies_late_slots() {
+    let ctx = egui::Context::default();
+    let mut settings = test_loaded_settings();
+    *settings.settings.font_family_mut(FontSlot::Editor) = Some("CustomMono".into());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut prefetch = StartupPrefetch::empty();
+    prefetch.fonts = Some(rx);
+    let mut app = ContraApp::new_with_prefetch(&ctx, LaunchTarget::Empty, settings, 1.0, prefetch);
+    assert!(app.is_waiting_for_startup_fonts());
+
+    let out0 = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(!shapes_contain_text(&out0.shapes));
+    let delay = out0
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|vp| vp.repaint_delay)
+        .expect("root viewport output should be present");
+    assert!(delay <= STARTUP_FONT_WAIT_TIMEOUT);
+
+    app.startup_font_wait_started = Instant::now()
+        .checked_sub(STARTUP_FONT_WAIT_TIMEOUT)
+        .expect("monotonic clock should exceed startup font wait timeout");
+    let out1 = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(!app.awaiting_startup_fonts);
+    assert!(!app.is_waiting_for_startup_fonts());
+    assert!(shapes_contain_text(&out1.shapes));
+
+    // Slots arriving after the fallback deadline still install cleanly without
+    // re-entering the blank loading hold.
+    let gen_before = app.font_generation;
+    tx.send(crate::fonts::StartupFontEvent::Slots([
+        Some(("CustomMono".into(), Ok(bundled_test_face()))),
+        None,
+        None,
+    ]))
+    .unwrap();
+    let out2 = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert_eq!(app.font_generation, gen_before.wrapping_add(1));
+    assert!(!app.pending_font_apply);
+    assert!(shapes_contain_text(&out2.shapes));
+}
+
+#[test]
+fn prefs_persist_is_debounced_and_flushed_on_exit() {
+    use eframe::App as _;
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    // Let initial layout frames settle before marking prefs dirty.
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+
+    app.prefs_dirty = true;
+    let out = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(app.prefs_dirty);
+    assert!(app.prefs_persist_at.is_some());
+    let delay = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|vp| vp.repaint_delay)
+        .expect("root viewport output should be present");
+    assert!(delay <= PERSIST_DEBOUNCE);
+
+    app.prefs_persist_at = Some(
+        Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("monotonic clock should exceed 1ms"),
+    );
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(!app.prefs_dirty);
+    assert!(app.prefs_persist_at.is_none());
+
+    // `on_exit` flushes immediately without waiting for the debounce deadline.
+    app.prefs_dirty = true;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(app.prefs_dirty);
+    assert!(app.prefs_persist_at.is_some());
+    app.on_exit(None);
+    assert!(!app.prefs_dirty);
+    assert!(app.prefs_persist_at.is_none());
+}
+
+#[test]
+fn keyboard_move_tab_tracks_index_and_scrolls_active_tab_into_view() {
+    let mut h = TabBarHarness::new(25, TabBarPosition::Top);
+    let moved_id = h.ids()[0];
+    assert_eq!(
+        h.app.last_tab_bar_state,
+        Some((moved_id, 0, TabBarPosition::Top))
+    );
+
+    let cmd_shift = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    h.frame(vec![key_press_event(Key::PageDown, cmd_shift); 15]);
+    assert_eq!(h.app.active, 15);
+    assert_eq!(h.app.tabs[15].id, moved_id);
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert_eq!(
+        h.app.last_tab_bar_state,
+        Some((moved_id, 15, TabBarPosition::Top))
+    );
+    let rect = h.tab_rect(moved_id);
+    assert!(
+        rect.right() > 0.0 && rect.left() < h.size.x,
+        "moved active tab should be scrolled into view, got {rect:?}"
+    );
+}
+
+#[test]
+fn custom_titlebar_icon_keyboard_activation_toggles_system_menu() {
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0)
+        .with_custom_titlebar(true);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let run = |app: &mut ContraApp, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| app.update_ui(ctx),
+        )
+    };
+    let _ = run(&mut app, vec![]);
+    let icon_id = egui::Id::new(MAIN_TITLEBAR_SCOPE_ID).with("icon");
+
+    for key in [Key::Enter, Key::Space] {
+        ctx.memory_mut(|m| m.request_focus(icon_id));
+        let open_out = run(&mut app, vec![key_press_event(key, Modifiers::NONE)]);
+        assert!(app.is_system_menu_open(&ctx), "{key:?} should open menu");
+        assert!(!root_viewport_cmds(&open_out).contains(&egui::ViewportCommand::Minimized(true)));
+
+        ctx.memory_mut(|m| m.request_focus(icon_id));
+        let close_out = run(&mut app, vec![key_press_event(key, Modifiers::NONE)]);
+        assert!(!app.is_system_menu_open(&ctx), "{key:?} should close menu");
+        assert!(!root_viewport_cmds(&close_out).contains(&egui::ViewportCommand::Minimized(true)));
+    }
+}
+
+#[test]
+fn window_resize_border_suppresses_primary_press_for_downstream_widgets() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let scope_id = egui::Id::new("resize_border_suppress_test");
+    let edge_pos = egui::pos2(2.0, 200.0);
+
+    let run = |time: f64, events: Vec<egui::Event>| {
+        let mut started = false;
+        let mut primary_pressed_in_panel = false;
+        let mut clicked = false;
+        let mut dragged = false;
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                started = render_window_resize_borders(
+                    ctx,
+                    scope_id,
+                    false,
+                    false,
+                    false,
+                    TitlebarControlRects::default(),
+                )
+                .started;
+                CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        primary_pressed_in_panel = ui.input(|i| i.pointer.primary_pressed());
+                        let resp =
+                            ui.allocate_response(ui.available_size(), egui::Sense::click_and_drag());
+                        clicked = resp.clicked();
+                        dragged = resp.dragged();
+                    });
+            },
+        );
+        (out, started, primary_pressed_in_panel, clicked, dragged)
+    };
+
+    let _ = run(1.0, vec![egui::Event::PointerMoved(edge_pos)]);
+    let (press_out, started, primary_pressed_in_panel, clicked, dragged) = run(
+        1.05,
+        vec![
+            egui::Event::PointerMoved(edge_pos),
+            egui::Event::PointerButton {
+                pos: edge_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(started);
+    assert!(root_viewport_cmds(&press_out)
+        .contains(&egui::ViewportCommand::BeginResize(
+            egui::viewport::ResizeDirection::West
+        )));
+    assert!(!primary_pressed_in_panel);
+    assert!(!clicked);
+    assert!(!dragged);
+
+    let (_, release_started, _, release_clicked, release_dragged) = run(
+        1.10,
+        vec![egui::Event::PointerButton {
+            pos: edge_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(!release_started);
+    assert!(!release_clicked);
+    assert!(!release_dragged);
+}
+
 
 
 

@@ -1,12 +1,14 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use fancy_regex::Regex;
+use fancy_regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 const MAX_BRACE_EXPANSIONS: usize = 256;
 const MAX_BRACE_DEPTH: usize = 16;
 const MAX_BRACE_STEPS: usize = MAX_BRACE_EXPANSIONS * 4;
+const TEXT_FILTER_BACKTRACK_LIMIT: usize = 100_000;
+const TEXT_FILTER_DELEGATE_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileFilterRule {
@@ -62,7 +64,7 @@ pub fn default_text_filters() -> Vec<TextFilterRule> {
         TextFilterRule {
             active: false,
             name: "C++ comment".into(),
-            pattern: r"//.*".into(),
+            pattern: r"//[^\r\n]*".into(),
         },
         TextFilterRule {
             active: false,
@@ -72,22 +74,22 @@ pub fn default_text_filters() -> Vec<TextFilterRule> {
         TextFilterRule {
             active: false,
             name: "All whitespace".into(),
-            pattern: r"[ \t\r\f\v]*".into(),
+            pattern: r"[ \t\r\f\v]+".into(),
         },
         TextFilterRule {
             active: false,
             name: "Leading whitespace".into(),
-            pattern: r"^[ \t\r\f\v]*".into(),
+            pattern: r"^[ \t\r\f\v]+".into(),
         },
         TextFilterRule {
             active: false,
             name: "Trailing whitespace".into(),
-            pattern: r"[ \t\r\f\v]*$".into(),
+            pattern: r"[ \t\r\f\v]+$".into(),
         },
         TextFilterRule {
             active: false,
             name: "Script comment".into(),
-            pattern: r"#.*".into(),
+            pattern: r"#[^\r\n]*".into(),
         },
     ]
 }
@@ -397,7 +399,11 @@ pub fn validate_text_filter_pattern(pattern: &str) -> Result<(), String> {
 
 fn compile_single_text_regex(pattern: &str) -> Result<Regex, String> {
     let with_multiline = format!("(?m){pattern}");
-    Regex::new(&with_multiline).map_err(|err| err.to_string())
+    RegexBuilder::new(&with_multiline)
+        .backtrack_limit(TEXT_FILTER_BACKTRACK_LIMIT)
+        .delegate_size_limit(TEXT_FILTER_DELEGATE_SIZE_LIMIT)
+        .build()
+        .map_err(|err| err.to_string())
 }
 
 #[derive(Default)]
@@ -423,19 +429,35 @@ impl CompiledTextFilters {
     /// Applies all active regex text filters to `text`, replacing each match (or
     /// only its explicit capture groups when the regex defines groups) with the
     /// empty string while preserving line breaks so line indices stay aligned.
-    /// Returns `None` when no active filter matched so callers can reuse the
-    /// original buffer without allocating or rebuilding a `Rope`.
+    /// Returns `None` when no active filter removes any non-EOL character so
+    /// callers can reuse the original buffer without rebuilding a `Rope`.
+    #[cfg(test)]
     pub fn apply_if_matched(&self, text: &str) -> Option<String> {
+        self.apply_if_matched_checked(text).0
+    }
+
+    /// Same as [`Self::apply_if_matched`], also returning `true` when any filter
+    /// aborted at runtime (for example, exceeding its backtrack limit). An
+    /// aborting filter leaves its input untouched so partial matches never split
+    /// the output inconsistently across panes.
+    pub(crate) fn apply_if_matched_checked(&self, text: &str) -> (Option<String>, bool) {
         let mut owned: Option<String> = None;
+        let mut had_error = false;
         for re in &self.regexes {
             let current = owned.as_deref().unwrap_or(text);
-            let spans = matched_removal_spans(re, current);
-            if spans.is_empty() {
+            let spans = match matched_removal_spans(re, current) {
+                Ok(spans) => spans,
+                Err(_) => {
+                    had_error = true;
+                    continue;
+                }
+            };
+            if spans.is_empty() || spans_are_eol_only(current, &spans) {
                 continue;
             }
             owned = Some(strip_spans_preserving_line_breaks(current, &spans));
         }
-        owned
+        (owned, had_error)
     }
 
     #[cfg(test)]
@@ -464,27 +486,43 @@ impl CompiledTextFilters {
     /// after applying active text filters across the joined chunk text, so
     /// multi-line, EOL-dependent, and file-anchored filters behave consistently
     /// with full-buffer diffing.
+    #[cfg(test)]
     pub fn apply_chunk_with_origin<S: AsRef<str>>(
         &self,
         lines: &[(S, &str)],
         at_file_start: bool,
         at_file_end: bool,
     ) -> Vec<Vec<Range<usize>>> {
+        self.apply_chunk_with_origin_checked(lines, at_file_start, at_file_end)
+            .0
+    }
+
+    /// Same as [`Self::apply_chunk_with_origin`], also reporting whether any
+    /// active filter aborted at runtime (leaving its input untouched).
+    pub(crate) fn apply_chunk_with_origin_checked<S: AsRef<str>>(
+        &self,
+        lines: &[(S, &str)],
+        at_file_start: bool,
+        at_file_end: bool,
+    ) -> (Vec<Vec<Range<usize>>>, bool) {
         if lines.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         if self.regexes.is_empty() {
-            return lines
-                .iter()
-                .map(|(body, _)| {
-                    let body = body.as_ref();
-                    if body.is_empty() {
-                        Vec::new()
-                    } else {
-                        std::iter::once(0..body.len()).collect()
-                    }
-                })
-                .collect();
+            return (
+                lines
+                    .iter()
+                    .map(|(body, _)| {
+                        let body = body.as_ref();
+                        if body.is_empty() {
+                            Vec::new()
+                        } else {
+                            std::iter::once(0..body.len()).collect()
+                        }
+                    })
+                    .collect(),
+                false,
+            );
         }
 
         let approx_bytes: usize = lines
@@ -524,9 +562,16 @@ impl CompiledTextFilters {
             origins.push(None);
         }
 
+        let mut had_error = false;
         for re in &self.regexes {
-            let spans = matched_removal_spans(re, &text);
-            if spans.is_empty() {
+            let spans = match matched_removal_spans(re, &text) {
+                Ok(spans) => spans,
+                Err(_) => {
+                    had_error = true;
+                    continue;
+                }
+            };
+            if spans.is_empty() || spans_are_eol_only(&text, &spans) {
                 continue;
             }
             let mut next_text = String::with_capacity(text.len());
@@ -571,15 +616,26 @@ impl CompiledTextFilters {
             }
             line_spans.push(start..end);
         }
-        out
+        (out, had_error)
     }
 }
 
-fn matched_removal_spans(re: &Regex, text: &str) -> Vec<Range<usize>> {
+fn spans_are_eol_only(text: &str, spans: &[Range<usize>]) -> bool {
+    let bytes = text.as_bytes();
+    spans
+        .iter()
+        .all(|span| bytes[span.clone()].iter().all(|&b| b == b'\r' || b == b'\n'))
+}
+
+fn matched_removal_spans(
+    re: &Regex,
+    text: &str,
+) -> Result<Vec<Range<usize>>, Box<fancy_regex::Error>> {
     let has_groups = re.captures_len() > 1;
     let mut spans: Vec<Range<usize>> = Vec::new();
-    for caps in re.captures_iter(text).flatten() {
-        if has_groups {
+    if has_groups {
+        for caps in re.captures_iter(text) {
+            let caps = caps?;
             for idx in 1..caps.len() {
                 if let Some(m) = caps.get(idx) {
                     if m.start() < m.end() {
@@ -587,7 +643,10 @@ fn matched_removal_spans(re: &Regex, text: &str) -> Vec<Range<usize>> {
                     }
                 }
             }
-        } else if let Some(m) = caps.get(0) {
+        }
+    } else {
+        for mat in re.find_iter(text) {
+            let m = mat?;
             if m.start() < m.end() {
                 spans.push(m.start()..m.end());
             }
@@ -605,9 +664,9 @@ fn matched_removal_spans(re: &Regex, text: &str) -> Vec<Range<usize>> {
             }
             merged.push(span);
         }
-        merged
+        Ok(merged)
     } else {
-        spans
+        Ok(spans)
     }
 }
 
@@ -891,5 +950,70 @@ mod tests {
             cr_only_filter.apply_chunk_with_origin(&cr_chunk, false, false),
             vec![vec![0..5]]
         );
+    }
+
+    #[test]
+    fn default_comment_filters_stop_at_cr_lf_and_crlf() {
+        let mut cpp_rule = default_text_filters()
+            .into_iter()
+            .find(|r| r.name == "C++ comment")
+            .expect("C++ comment default filter should exist");
+        cpp_rule.active = true;
+        let cpp = CompiledTextFilters::compile(&[cpp_rule]);
+        assert_eq!(cpp.apply("a // note\rb\r"), "a \rb\r");
+        assert_eq!(cpp.apply("a // note\nb\n"), "a \nb\n");
+        assert_eq!(cpp.apply("a // note\r\nb\r\n"), "a \r\nb\r\n");
+
+        let mut script_rule = default_text_filters()
+            .into_iter()
+            .find(|r| r.name == "Script comment")
+            .expect("Script comment default filter should exist");
+        script_rule.active = true;
+        let script = CompiledTextFilters::compile(&[script_rule]);
+        assert_eq!(script.apply("x = 1 # note\ry = 2\r"), "x = 1 \ry = 2\r");
+        assert_eq!(script.apply("x = 1 # note\ny = 2\n"), "x = 1 \ny = 2\n");
+        assert_eq!(script.apply("x = 1 # note\r\ny = 2\r\n"), "x = 1 \r\ny = 2\r\n");
+    }
+
+    #[test]
+    fn whitespace_filters_skip_rewriting_eol_only_matches() {
+        for name in ["All whitespace", "Leading whitespace", "Trailing whitespace"] {
+            let mut rule = default_text_filters()
+                .into_iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("missing default filter {name}"));
+            rule.active = true;
+            let compiled = CompiledTextFilters::compile(&[rule]);
+            assert_eq!(
+                compiled.apply_if_matched("alpha\r\nbeta\r\n"),
+                None,
+                "{name} should not rewrite clean CRLF text"
+            );
+        }
+        let mut trailing = default_text_filters()
+            .into_iter()
+            .find(|r| r.name == "Trailing whitespace")
+            .unwrap();
+        trailing.active = true;
+        let compiled = CompiledTextFilters::compile(&[trailing]);
+        assert_eq!(
+            compiled.apply_if_matched("alpha  \r\nbeta\r\n").as_deref(),
+            Some("alpha\r\nbeta\r\n")
+        );
+    }
+
+    #[test]
+    fn backtrack_limit_error_discards_partial_matches_and_flags_error() {
+        let compiled = CompiledTextFilters::compile(&[TextFilterRule {
+            active: true,
+            name: "Runaway".into(),
+            pattern: r"^(?:ok|(?i)(?:a|b|ab)*(?>c))".into(),
+        }]);
+        let input = format!("ok\n{}\n", "ab".repeat(28));
+        assert_eq!(compiled.apply_if_matched_checked(&input), (None, true));
+        let lines = [("ok", "\n"), (&input[3..input.len() - 1], "\n")];
+        let (kept, had_error) = compiled.apply_chunk_with_origin_checked(&lines, true, true);
+        assert!(had_error);
+        assert_eq!(kept, vec![vec![0..2], vec![0..56]]);
     }
 }

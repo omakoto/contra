@@ -1,6 +1,8 @@
 use std::env;
 use std::ffi::OsString;
 use std::path::Path;
+#[cfg(any(test, target_os = "windows"))]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,7 +94,17 @@ fn spawn_detached_launcher(program: &OsString, args: &[OsString]) -> Result<(), 
 impl ExternalEditorConfig {
     pub fn open_file(&self, path: &Path, line_one_based: usize) -> Result<(), String> {
         match self.resolve_plan(path, line_one_based)? {
-            LaunchPlan::SystemDefault => open_with_system_default(path),
+            LaunchPlan::SystemDefault => {
+                #[cfg(target_os = "windows")]
+                {
+                    let prepared = prepare_windows_system_default_file(path)?;
+                    open_with_system_default(&prepared)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    open_with_system_default(path)
+                }
+            }
             LaunchPlan::Command(program, args) => spawn_detached_launcher(&program, &args),
         }
     }
@@ -212,15 +224,25 @@ fn is_terminal_only_command(program: &OsString, args: &[OsString]) -> bool {
 #[cfg(unix)]
 fn safe_unix_path_arg(path: &Path) -> OsString {
     use std::os::unix::ffi::OsStrExt;
-    // Prefix relative paths starting with '-' or containing ':' before the first '/'
-    // with "./" so launchers like `xdg-open` or editors cannot misinterpret the
-    // filename as a CLI flag or URI scheme.
+    // Prefix relative paths starting with '-' or '+', or containing ':' before the
+    // first '/', with "./" so launchers like `xdg-open` and editors cannot
+    // misinterpret the filename as a CLI flag, Ex command/line option, or URI scheme.
     if path.is_relative() {
         let bytes = path.as_os_str().as_bytes();
         let first_segment = bytes.split(|&b| b == b'/').next().unwrap_or(bytes);
-        if bytes.starts_with(b"-") || first_segment.contains(&b':') {
+        if matches!(bytes.first(), Some(b'-' | b'+')) || first_segment.contains(&b':') {
             return Path::new(".").join(path).into_os_string();
         }
+    }
+    path.as_os_str().to_os_string()
+}
+
+#[cfg(any(test, not(unix)))]
+fn safe_non_unix_path_arg(path: &Path) -> OsString {
+    // Prefix relative paths starting with '-' or '+' with a leading current-directory
+    // component so editors cannot treat them as CLI flags, Ex commands, or line options.
+    if path.is_relative() && path.as_os_str().to_string_lossy().starts_with(['-', '+']) {
+        return Path::new(".").join(path).into_os_string();
     }
     path.as_os_str().to_os_string()
 }
@@ -232,7 +254,95 @@ fn safe_path_arg(path: &Path) -> OsString {
     }
     #[cfg(not(unix))]
     {
-        path.as_os_str().to_os_string()
+        safe_non_unix_path_arg(path)
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+const WINDOWS_EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe",
+    "bat",
+    "cmd",
+    "com",
+    "ps1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "ws",
+    "wsc",
+    "wsf",
+    "wsh",
+    "msi",
+    "msp",
+    "msc",
+    "scr",
+    "pif",
+    "lnk",
+    "cpl",
+    "chm",
+    "hta",
+    "inf",
+    "jar",
+    "jnlp",
+    "reg",
+    "scf",
+    "url",
+    "application",
+    "appref-ms",
+];
+
+/// Returns `true` if `path` ends with a Windows executable or script extension
+/// (case-insensitive, ignoring trailing dots/spaces that Win32 strips).
+#[cfg(any(test, target_os = "windows"))]
+fn is_windows_executable_extension(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let lossy = name.to_string_lossy();
+    let trimmed = lossy.trim_end_matches(['.', ' ']);
+    let Some(ext) = Path::new(trimmed).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    WINDOWS_EXECUTABLE_EXTENSIONS
+        .iter()
+        .any(|blocked| ext.eq_ignore_ascii_case(blocked))
+}
+
+/// Validates and absolutizes a file path before handing it to Windows `ShellExecuteW`.
+#[cfg(any(test, target_os = "windows"))]
+fn prepare_windows_system_default_file(path: &Path) -> Result<PathBuf, String> {
+    // Reject `:` in the final component because `:` is illegal in normal Windows
+    // filenames and names an NTFS alternate data stream (e.g. `foo.exe::$DATA`),
+    // which would otherwise hide the base file's extension from `Path::extension`.
+    if path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains(':'))
+    {
+        return Err(format!(
+            "Refusing to open '{}' with the default system application because it references an alternate data stream; configure an explicit editor in Settings -> Editor.",
+            path.display()
+        ));
+    }
+    // Reject executable and script extensions because ShellExecuteW's "open" verb
+    // executes them rather than opening them in a text editor.
+    if is_windows_executable_extension(path) {
+        return Err(format!(
+            "Refusing to open '{}' with the default system application because its extension may be executed; configure an explicit editor in Settings -> Editor.",
+            path.display()
+        ));
+    }
+    // Absolutize relative and drive-relative paths (e.g. `C:foo`) so ShellExecuteW
+    // cannot resolve a bare filename against PATH or App Paths registry entries.
+    if path.is_relative() {
+        std::path::absolute(path).map_err(|err| {
+            format!(
+                "Failed to resolve path '{}': {err}",
+                path.display()
+            )
+        })
+    } else {
+        Ok(path.to_path_buf())
     }
 }
 
@@ -566,13 +676,94 @@ mod tests {
             ]
         );
 
-        // Non-UTF-8 relative paths starting with '-' also receive the "./" prefix.
+        // Non-UTF-8 relative paths starting with '-' or '+' also receive the "./" prefix.
         let non_utf8 = Path::new(OsStr::from_bytes(b"-dir-\xff"));
         let (_, non_utf8_args) = system_default_command(non_utf8);
         assert_eq!(
             non_utf8_args,
             vec![OsStr::from_bytes(b"./-dir-\xff").to_os_string()]
         );
+
+        let (_, plus_args) = system_default_command(Path::new("+q!notes.txt"));
+        assert_eq!(plus_args, vec![OsString::from("./+q!notes.txt")]);
+        let (_, abs_plus_args) = system_default_command(Path::new("/tmp/+q!notes.txt"));
+        assert_eq!(abs_plus_args, vec![OsString::from("/tmp/+q!notes.txt")]);
+        let (_, dot_plus_args) = system_default_command(Path::new("./+q!notes.txt"));
+        assert_eq!(dot_plus_args, vec![OsString::from("./+q!notes.txt")]);
+        let (_, vim_args) = build_custom_command("gvim -f", Path::new("+!id"), 1).unwrap();
+        assert_eq!(
+            vim_args,
+            vec![OsString::from("-f"), OsString::from("./+!id")]
+        );
+        let non_utf8_plus = Path::new(OsStr::from_bytes(b"+cmd-\xff"));
+        assert_eq!(
+            safe_unix_path_arg(non_utf8_plus),
+            OsStr::from_bytes(b"./+cmd-\xff").to_os_string()
+        );
+    }
+
+    #[test]
+    fn non_unix_path_arg_prefixes_leading_dash_and_plus_relative_paths() {
+        assert_eq!(
+            safe_non_unix_path_arg(Path::new("-flag.txt")),
+            Path::new(".").join("-flag.txt").into_os_string()
+        );
+        assert_eq!(
+            safe_non_unix_path_arg(Path::new("+cmd.txt")),
+            Path::new(".").join("+cmd.txt").into_os_string()
+        );
+        assert_eq!(
+            safe_non_unix_path_arg(Path::new("normal.txt")),
+            OsString::from("normal.txt")
+        );
+        let abs = env::current_dir().unwrap().join("+cmd.txt");
+        assert_eq!(safe_non_unix_path_arg(&abs), abs.as_os_str().to_os_string());
+    }
+
+    #[test]
+    fn windows_system_default_file_guard_rejects_executables_and_absolutizes_relatives() {
+        for ext in WINDOWS_EXECUTABLE_EXTENSIONS {
+            let lower = format!("payload.{ext}");
+            let upper = format!("PAYLOAD.{}", ext.to_ascii_uppercase());
+            let trailing = format!("payload.{ext}.");
+            assert!(is_windows_executable_extension(Path::new(&lower)), "{lower}");
+            assert!(is_windows_executable_extension(Path::new(&upper)), "{upper}");
+            assert!(
+                is_windows_executable_extension(Path::new(&trailing)),
+                "{trailing}"
+            );
+            let err = prepare_windows_system_default_file(Path::new(&lower)).unwrap_err();
+            assert!(
+                err.contains("explicit editor"),
+                "error should direct user to configure an explicit editor: {err}"
+            );
+        }
+
+        for ads in ["payload.exe::$DATA", "payload.exe. ::$DATA", "notes.txt:evil.exe"] {
+            let err = prepare_windows_system_default_file(Path::new(ads)).unwrap_err();
+            assert!(
+                err.contains("alternate data stream"),
+                "expected ADS rejection for {ads}: {err}"
+            );
+        }
+
+        for safe in ["notes.txt", "main.rs", "setup.exe.txt", ".exe", "Makefile"] {
+            assert!(!is_windows_executable_extension(Path::new(safe)), "{safe}");
+        }
+
+        let cwd = env::current_dir().unwrap();
+        assert_eq!(
+            prepare_windows_system_default_file(Path::new("notepad")).unwrap(),
+            cwd.join("notepad")
+        );
+        let abs = cwd.join("main.rs");
+        assert_eq!(prepare_windows_system_default_file(&abs).unwrap(), abs);
+
+        // Directory opening goes directly through `open_with_system_default` and must
+        // not be blocked by executable-extension checks even if named like `dir.exe`.
+        let dir_like = cwd.join("dir.exe");
+        let _guard = install_system_default_test_hook(|_| Ok(()));
+        open_with_system_default(&dir_like).unwrap();
     }
 
     #[test]

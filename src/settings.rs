@@ -706,10 +706,12 @@ impl Settings {
 
     pub fn save_merged(&self, baseline: &Self) -> Result<(), String> {
         let Some(path) = settings_path() else {
-            return Err(
-                "could not determine config directory (no absolute XDG_CONFIG_HOME or HOME set)"
-                    .into(),
-            );
+            #[cfg(windows)]
+            let msg = "could not determine config directory (no absolute XDG_CONFIG_HOME, APPDATA, or HOME set)";
+            #[cfg(not(windows))]
+            let msg =
+                "could not determine config directory (no absolute XDG_CONFIG_HOME or HOME set)";
+            return Err(msg.into());
         };
         self.save_merged_to_path(&path, baseline)
             .map_err(|err| format!("failed to save {}: {err}", path.display()))
@@ -781,13 +783,27 @@ fn sanitize_tab_width(value: usize) -> usize {
 }
 
 pub fn settings_path() -> Option<PathBuf> {
-    settings_path_from(env::var_os("XDG_CONFIG_HOME").as_deref(), env::var_os("HOME").as_deref())
+    let xdg = env::var_os("XDG_CONFIG_HOME");
+    #[cfg(windows)]
+    let appdata = env::var_os("APPDATA");
+    #[cfg(not(windows))]
+    let appdata: Option<std::ffi::OsString> = None;
+    let home = env::var_os("HOME");
+    settings_path_from(xdg.as_deref(), appdata.as_deref(), home.as_deref())
 }
 
-fn settings_path_from(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+/// Resolves the settings file path in priority order: `XDG_CONFIG_HOME`, `APPDATA`
+/// (supplied only on Windows, using `<APPDATA>/contra/settings.json`), then `HOME/.config`.
+/// Relative and empty paths are ignored.
+fn settings_path_from(
+    xdg: Option<&OsStr>,
+    appdata: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
     let base = xdg
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
+        .or_else(|| appdata.map(PathBuf::from).filter(|p| p.is_absolute()))
         .or_else(|| {
             home.map(PathBuf::from)
                 .filter(|p| p.is_absolute())
@@ -987,20 +1003,44 @@ mod tests {
     }
 
     #[test]
-    fn settings_path_respects_absolute_xdg_and_home() {
-        let xdg = OsStr::new("/xdg");
-        let home = OsStr::new("/home/alice");
+    fn settings_path_respects_absolute_xdg_appdata_and_home() {
+        let xdg_buf = PathBuf::from(if cfg!(windows) { r"C:\xdg" } else { "/xdg" });
+        let appdata_buf = PathBuf::from(if cfg!(windows) {
+            r"C:\Users\alice\AppData\Roaming"
+        } else {
+            "/appdata"
+        });
+        let home_buf = PathBuf::from(if cfg!(windows) {
+            r"C:\Users\alice"
+        } else {
+            "/home/alice"
+        });
+        let xdg = xdg_buf.as_os_str();
+        let appdata = appdata_buf.as_os_str();
+        let home = home_buf.as_os_str();
         let rel = OsStr::new("relative/dir");
         assert_eq!(
-            settings_path_from(Some(xdg), Some(home)),
-            Some(PathBuf::from("/xdg/contra/settings.json"))
+            settings_path_from(Some(xdg), Some(appdata), Some(home)),
+            Some(xdg_buf.join("contra").join("settings.json"))
         );
         assert_eq!(
-            settings_path_from(Some(rel), Some(home)),
-            Some(PathBuf::from("/home/alice/.config/contra/settings.json"))
+            settings_path_from(None, Some(appdata), Some(home)),
+            Some(appdata_buf.join("contra").join("settings.json"))
         );
-        assert_eq!(settings_path_from(None, Some(rel)), None);
-        assert_eq!(settings_path_from(None, None), None);
+        assert_eq!(
+            settings_path_from(Some(rel), Some(appdata), Some(home)),
+            Some(appdata_buf.join("contra").join("settings.json"))
+        );
+        assert_eq!(
+            settings_path_from(Some(rel), Some(rel), Some(home)),
+            Some(home_buf.join(".config").join("contra").join("settings.json"))
+        );
+        assert_eq!(
+            settings_path_from(None, None, Some(home)),
+            Some(home_buf.join(".config").join("contra").join("settings.json"))
+        );
+        assert_eq!(settings_path_from(None, Some(rel), Some(rel)), None);
+        assert_eq!(settings_path_from(None, None, None), None);
     }
 
     #[test]

@@ -643,16 +643,50 @@ pub fn non_cargo_install_path_mismatch() -> Option<&'static (PathBuf, PathBuf)> 
         .as_ref()
 }
 
+fn neutral_cargo_working_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let root = Path::new("/");
+        root.is_dir().then(|| root.to_path_buf())
+    }
+    #[cfg(windows)]
+    {
+        // Prefer a user- or system-owned directory rather than a shared temp
+        // directory so local users cannot plant `.cargo/config.toml` or
+        // `rust-toolchain.toml` files that `cargo`/`rustup` would discover.
+        ["USERPROFILE", "CARGO_HOME", "SystemRoot"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .filter_map(|v| absolutize_dir(PathBuf::from(v)))
+            .find(|dir| dir.is_dir())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
 pub(crate) fn build_cargo_command() -> Command {
     let (program, prepend_bin_dir) = resolve_cargo_program();
     let mut cmd = Command::new(&program);
     cmd.args(update_command_args());
-    // Run in a neutral existing directory so `rustup` does not inherit an
-    // unrelated project's `rust-toolchain.toml` and a deleted launch cwd cannot
-    // fail spawn.
-    let temp_dir = std::env::temp_dir();
-    if temp_dir.is_dir() {
-        cmd.current_dir(temp_dir);
+    // Resolve relative Cargo location overrides before switching working
+    // directory so `cargo` continues targeting the directories intended at launch.
+    for var in ["CARGO_HOME", "CARGO_INSTALL_ROOT", "RUSTUP_HOME"] {
+        if let Some(raw) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let path = PathBuf::from(raw);
+            if !path.is_absolute() {
+                if let Some(abs) = absolutize_dir(path) {
+                    cmd.env(var, abs);
+                }
+            }
+        }
+    }
+    // Run in a non-shared, non-project directory so `rustup` and `cargo` do not
+    // discover an unrelated project's or another local user's `.cargo/config.toml`
+    // or `rust-toolchain.toml`, and a deleted launch cwd cannot fail spawn.
+    if let Some(dir) = neutral_cargo_working_dir() {
+        cmd.current_dir(dir);
     }
     if let Some(bin_dir) = prepend_bin_dir {
         let mut dirs = vec![bin_dir];
@@ -855,6 +889,7 @@ mod win_ctrl {
     type Dword = u32;
     const TRUE: Bool = 1;
     const CTRL_C_EVENT: Dword = 0;
+    const CTRL_BREAK_EVENT: Dword = 1;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -865,16 +900,17 @@ mod win_ctrl {
     }
 
     unsafe extern "system" fn ignore_ctrl_c(ctrl_type: Dword) -> Bool {
-        if ctrl_type == CTRL_C_EVENT {
+        if matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
             TRUE
         } else {
             0
         }
     }
 
-    /// Ignores `CTRL_C_EVENT` in `contra.exe` while `cargo` runs so `cargo`
-    /// handles cancellation and `contra.exe` can still restore a renamed
-    /// executable before exiting.
+    /// Ignores `CTRL_C_EVENT` and `CTRL_BREAK_EVENT` in `contra.exe` while
+    /// `cargo` runs and any renamed executable is restored, so `contra.exe` is
+    /// not aborted mid-restore. (`CTRL_CLOSE_EVENT` is not handled here because
+    /// Windows terminates the process as soon as the handler returns.)
     pub(super) struct IgnoreCtrlCGuard(bool);
 
     impl IgnoreCtrlCGuard {
@@ -907,9 +943,8 @@ fn run_update_impl() -> ExitCode {
 
     let _ctrl_c_guard = win_ctrl::IgnoreCtrlCGuard::install();
     let status_result = build_cargo_command().status();
-    drop(_ctrl_c_guard);
-
     restore_windows_exe_if_missing(renamed);
+    drop(_ctrl_c_guard);
 
     match status_result {
         Ok(status) => {
@@ -956,6 +991,13 @@ mod tests {
                 "--locked",
             ]
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn build_cargo_command_uses_root_working_dir_on_unix() {
+        let cmd = build_cargo_command();
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
     }
 
     #[test]

@@ -9,9 +9,9 @@ use std::thread;
 use eframe::egui;
 
 use crate::git_vcs::{
-    fetch_local_lfs_object, find_local_lfs_object, find_repo_root, format_byte_size,
-    parse_lfs_pointer, read_git_blob_probed, GitBlobLoad, LfsCancelToken, LfsFetchError,
-    LfsPointer, MAX_LFS_POINTER_BYTES,
+    fetch_local_lfs_object, find_local_lfs_object, format_byte_size,
+    parse_lfs_pointer, read_git_blob_probed, try_find_repo_root, GitBlobLoad, LfsCancelToken,
+    LfsFetchError, LfsPointer, MAX_LFS_POINTER_BYTES,
 };
 use crate::text_buf::{DiskStamp, LoadOutcome, TextBuffer};
 
@@ -201,7 +201,7 @@ pub(super) fn detect_buffer_lfs_info(path: &Path, buf: &TextBuffer) -> Option<Pa
     }
     let text = buf.rope().to_string();
     let pointer = parse_lfs_pointer(text.as_bytes())?;
-    let repo_root = find_repo_root(path).ok()?;
+    let repo_root = try_find_repo_root(path)?;
     Some(PaneLfsInfo { repo_root, pointer })
 }
 

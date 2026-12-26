@@ -266,18 +266,23 @@ pub fn render_file_name_with_delta(
     ui.add(egui::Label::new(delta_galley));
 }
 
+/// Joins `root` and `rel_path` and lexically normalizes the result against `cwd`
+/// when relative, allowing callers formatting multiple paths to query the
+/// current working directory once instead of once per path.
+pub fn full_path_for_copy_with_cwd(root: &Path, rel_path: &Path, cwd: Option<&Path>) -> String {
+    let joined = root.join(rel_path);
+    crate::normalize_path(&joined, cwd).display().to_string()
+}
+
 /// Joins `root` and `rel_path` and lexically normalizes the result against the
 /// current working directory when relative, producing a clean full path string
 /// for clipboard copy actions even when the entry does not exist on disk.
 pub fn full_path_for_copy(root: &Path, rel_path: &Path) -> String {
-    let joined = root.join(rel_path);
-    let owned_cwd = joined
+    let owned_cwd = root
         .is_relative()
         .then(|| std::env::current_dir().ok())
         .flatten();
-    crate::normalize_path(&joined, owned_cwd.as_deref())
-        .display()
-        .to_string()
+    full_path_for_copy_with_cwd(root, rel_path, owned_cwd.as_deref())
 }
 
 /// Allocates a row rectangle of `size` and interacts with it under a stable
@@ -598,17 +603,72 @@ pub struct TreeListState {
     pub selected_row: Option<usize>,
     /// Stable key of `selected_row` across filter and rescan rebuilds.
     pub selected_key: Option<TreeRowKey>,
+    /// Caller-defined tag paired with `selected_key` to distinguish rows sharing a
+    /// path and `is_dir` flag (e.g. a staged deletion and an untracked file).
+    selected_key_tag: u8,
     anchor_row: Option<usize>,
     anchor_key: Option<TreeRowKey>,
+    /// Caller-defined tag paired with `anchor_key`.
+    anchor_key_tag: u8,
     /// Currently visible selected file row indices (strictly `!is_dir`, in display order).
     selected_rows: BTreeSet<usize>,
-    /// Stable paths of selected file rows across filter and rescan rebuilds.
-    selected_keys: HashSet<PathBuf>,
+    /// Stable `(path, tag)` keys of selected file rows across filter and rescan rebuilds.
+    selected_keys: HashSet<SelectedKey>,
+    /// Monotonic counter incremented whenever the visible selected file set is updated.
+    selection_gen: u64,
     pub scroll_y: f32,
     pub viewport_h: f32,
     pub last_row_stride: Option<f32>,
     pub open_context_menu_id: Option<egui::Id>,
     pub pending_keyboard_menu: crate::context_menu::PendingKeyboardMenu,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectedKey(PathBuf, u8);
+
+/// Borrowed lookup key allowing zero-allocation membership checks in `HashSet<SelectedKey>`.
+trait TaggedPathKey {
+    fn parts(&self) -> (&Path, u8);
+}
+
+impl TaggedPathKey for SelectedKey {
+    fn parts(&self) -> (&Path, u8) {
+        (&self.0, self.1)
+    }
+}
+
+struct SelectedKeyRef<'a>(&'a Path, u8);
+
+impl TaggedPathKey for SelectedKeyRef<'_> {
+    fn parts(&self) -> (&Path, u8) {
+        (self.0, self.1)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn TaggedPathKey + 'a> for SelectedKey {
+    fn borrow(&self) -> &(dyn TaggedPathKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn TaggedPathKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn TaggedPathKey + '_ {}
+
+impl std::hash::Hash for dyn TaggedPathKey + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl std::hash::Hash for SelectedKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
 }
 
 impl Default for TreeListState {
@@ -622,10 +682,13 @@ impl TreeListState {
         Self {
             selected_row: None,
             selected_key: None,
+            selected_key_tag: 0,
             anchor_row: None,
             anchor_key: None,
+            anchor_key_tag: 0,
             selected_rows: BTreeSet::new(),
             selected_keys: HashSet::new(),
+            selection_gen: 0,
             scroll_y: 0.0,
             viewport_h: 400.0,
             last_row_stride: None,
@@ -640,6 +703,14 @@ impl TreeListState {
 
     pub fn selected_files(&self) -> &BTreeSet<usize> {
         &self.selected_rows
+    }
+
+    pub fn selection_gen(&self) -> u64 {
+        self.selection_gen
+    }
+
+    fn bump_selection_gen(&mut self) {
+        self.selection_gen = self.selection_gen.wrapping_add(1);
     }
 
     #[cfg(test)]
@@ -668,10 +739,13 @@ impl TreeListState {
     pub fn clear_selection(&mut self) {
         self.selected_row = None;
         self.selected_key = None;
+        self.selected_key_tag = 0;
         self.anchor_row = None;
         self.anchor_key = None;
+        self.anchor_key_tag = 0;
         self.selected_rows.clear();
         self.selected_keys.clear();
+        self.bump_selection_gen();
         self.pending_keyboard_menu.clear();
     }
 
@@ -697,42 +771,58 @@ impl TreeListState {
         crate::scroll_row_into_view(idx, self.scroll_y, self.viewport_h, row_stride)
     }
 
+    #[cfg(test)]
     pub fn set_selected_row(
         &mut self,
         row: Option<usize>,
         len: usize,
         key_of: impl FnOnce(usize) -> TreeRowKey,
     ) {
+        self.set_selected_row_tagged(row, len, |i| {
+            let (path, is_dir) = key_of(i);
+            (path, is_dir, 0)
+        });
+    }
+
+    pub fn set_selected_row_tagged(
+        &mut self,
+        row: Option<usize>,
+        len: usize,
+        key_of: impl FnOnce(usize) -> (PathBuf, bool, u8),
+    ) {
         match row.filter(|&i| i < len) {
             Some(idx) => {
-                let key = key_of(idx);
-                self.set_single_selection_key(idx, key);
+                let (path, is_dir, tag) = key_of(idx);
+                self.set_single_selection_key(idx, (path, is_dir), tag);
             }
             None => self.clear_selection(),
         }
     }
 
-    fn set_single_selection_key(&mut self, idx: usize, key: TreeRowKey) {
+    fn set_single_selection_key(&mut self, idx: usize, key: TreeRowKey, tag: u8) {
         self.selected_rows.clear();
         self.selected_keys.clear();
         self.selected_row = Some(idx);
         self.selected_key = Some(key.clone());
+        self.selected_key_tag = tag;
         self.anchor_row = Some(idx);
         self.anchor_key = Some(key.clone());
+        self.anchor_key_tag = tag;
         if !key.1 {
             self.selected_rows.insert(idx);
-            self.selected_keys.insert(key.0);
+            self.selected_keys.insert(SelectedKey(key.0, tag));
         }
+        self.bump_selection_gen();
         self.pending_keyboard_menu.clear();
     }
 
     fn select_single_row<'a>(
         &mut self,
         idx: usize,
-        row_info: &impl Fn(usize) -> (&'a Path, bool),
+        row_info: &impl Fn(usize) -> (&'a Path, bool, u8),
     ) {
-        let (path, is_dir) = row_info(idx);
-        self.set_single_selection_key(idx, (path.to_path_buf(), is_dir));
+        let (path, is_dir, tag) = row_info(idx);
+        self.set_single_selection_key(idx, (path.to_path_buf(), is_dir), tag);
     }
 
     /// Returns `true` when files are selected in `selected_keys` but currently
@@ -746,18 +836,18 @@ impl TreeListState {
     fn prune_hidden_selected_keys<'a>(
         &mut self,
         len: usize,
-        row_info: &impl Fn(usize) -> (&'a Path, bool),
+        row_info: &impl Fn(usize) -> (&'a Path, bool, u8),
     ) {
         if self.selected_keys.len() == self.selected_rows.len() {
             return;
         }
-        let visible_keys: HashSet<PathBuf> = self
+        let visible_keys: HashSet<SelectedKey> = self
             .selected_rows
             .iter()
             .filter(|&&idx| idx < len)
             .filter_map(|&idx| {
-                let (p, is_dir) = row_info(idx);
-                (!is_dir).then(|| p.to_path_buf())
+                let (p, is_dir, tag) = row_info(idx);
+                (!is_dir).then(|| SelectedKey(p.to_path_buf(), tag))
             })
             .collect();
         self.selected_keys = visible_keys;
@@ -769,9 +859,9 @@ impl TreeListState {
         &mut self,
         idx: usize,
         len: usize,
-        row_info: &impl Fn(usize) -> (&'a Path, bool),
+        row_info: &impl Fn(usize) -> (&'a Path, bool, u8),
     ) {
-        let (path, is_dir) = row_info(idx);
+        let (path, is_dir, tag) = row_info(idx);
         if is_dir {
             return;
         }
@@ -779,15 +869,19 @@ impl TreeListState {
         self.prune_hidden_selected_keys(len, row_info);
         if !self.selected_rows.remove(&idx) {
             self.selected_rows.insert(idx);
-            self.selected_keys.insert(path_owned.clone());
+            self.selected_keys.insert(SelectedKey(path_owned.clone(), tag));
         } else {
-            self.selected_keys.remove(&path_owned);
+            self.selected_keys
+                .remove(&SelectedKeyRef(&path_owned, tag) as &dyn TaggedPathKey);
         }
         let key = (path_owned, false);
         self.selected_row = Some(idx);
         self.selected_key = Some(key.clone());
+        self.selected_key_tag = tag;
         self.anchor_row = Some(idx);
         self.anchor_key = Some(key);
+        self.anchor_key_tag = tag;
+        self.bump_selection_gen();
         self.pending_keyboard_menu.clear();
     }
 
@@ -796,7 +890,7 @@ impl TreeListState {
         target: usize,
         len: usize,
         preserve_existing: bool,
-        row_info: &impl Fn(usize) -> (&'a Path, bool),
+        row_info: &impl Fn(usize) -> (&'a Path, bool, u8),
     ) {
         let start = self
             .anchor_row
@@ -804,9 +898,10 @@ impl TreeListState {
             .unwrap_or(target)
             .min(len - 1);
         if self.anchor_row.is_none() {
-            let (apath, ais_dir) = row_info(start);
+            let (apath, ais_dir, atag) = row_info(start);
             self.anchor_row = Some(start);
             self.anchor_key = Some((apath.to_path_buf(), ais_dir));
+            self.anchor_key_tag = atag;
         }
         if !preserve_existing {
             self.selected_rows.clear();
@@ -815,15 +910,17 @@ impl TreeListState {
             self.prune_hidden_selected_keys(len, row_info);
         }
         for idx in start.min(target)..=start.max(target) {
-            let (path, is_dir) = row_info(idx);
+            let (path, is_dir, tag) = row_info(idx);
             if !is_dir {
                 self.selected_rows.insert(idx);
-                self.selected_keys.insert(path.to_path_buf());
+                self.selected_keys.insert(SelectedKey(path.to_path_buf(), tag));
             }
         }
-        let (tpath, tis_dir) = row_info(target);
+        let (tpath, tis_dir, ttag) = row_info(target);
         self.selected_row = Some(target);
         self.selected_key = Some((tpath.to_path_buf(), tis_dir));
+        self.selected_key_tag = ttag;
+        self.bump_selection_gen();
         self.pending_keyboard_menu.clear();
     }
 
@@ -835,15 +932,30 @@ impl TreeListState {
         len: usize,
         row_info: impl Fn(usize) -> (&'a Path, bool),
     ) {
+        self.handle_click_tagged(click, len, |i| {
+            let (p, is_dir) = row_info(i);
+            (p, is_dir, 0)
+        });
+    }
+
+    /// Like [`Self::handle_click`], with a per-row tag byte distinguishing rows
+    /// that share the same `(path, is_dir)` key.
+    pub fn handle_click_tagged<'a>(
+        &mut self,
+        click: TreeRowClick,
+        len: usize,
+        row_info: impl Fn(usize) -> (&'a Path, bool, u8),
+    ) {
         if click.row >= len {
             return;
         }
         self.pending_keyboard_menu.clear();
         if click.secondary {
             if self.selected_rows.contains(&click.row) {
-                let (path, is_dir) = row_info(click.row);
+                let (path, is_dir, tag) = row_info(click.row);
                 self.selected_row = Some(click.row);
                 self.selected_key = Some((path.to_path_buf(), is_dir));
+                self.selected_key_tag = tag;
             } else {
                 self.select_single_row(click.row, &row_info);
             }
@@ -861,24 +973,25 @@ impl TreeListState {
         }
     }
 
-    /// Selects every visible file row in `0..len`, excluding directories.
-    pub fn select_all_files<'a>(
+    /// Selects every visible file row in `0..len`, recording each row's tag byte.
+    pub fn select_all_files_tagged<'a>(
         &mut self,
         len: usize,
-        row_info: impl Fn(usize) -> (&'a Path, bool),
+        row_info: impl Fn(usize) -> (&'a Path, bool, u8),
     ) {
         self.selected_rows.clear();
         self.selected_keys.clear();
+        self.bump_selection_gen();
         self.pending_keyboard_menu.clear();
         let mut first_file = None;
         for idx in 0..len {
-            let (path, is_dir) = row_info(idx);
+            let (path, is_dir, tag) = row_info(idx);
             if !is_dir {
                 if first_file.is_none() {
                     first_file = Some(idx);
                 }
                 self.selected_rows.insert(idx);
-                self.selected_keys.insert(path.to_path_buf());
+                self.selected_keys.insert(SelectedKey(path.to_path_buf(), tag));
             }
         }
         if let Some(first) = first_file {
@@ -886,14 +999,16 @@ impl TreeListState {
                 .selected_row
                 .is_some_and(|i| i < len && self.selected_rows.contains(&i));
             if !keep_focus {
-                let (fpath, _) = row_info(first);
+                let (fpath, _, ftag) = row_info(first);
                 self.selected_row = Some(first);
                 self.selected_key = Some((fpath.to_path_buf(), false));
+                self.selected_key_tag = ftag;
             }
             if self.anchor_row.is_none_or(|i| i >= len) {
-                let (fpath, _) = row_info(first);
+                let (fpath, _, ftag) = row_info(first);
                 self.anchor_row = Some(first);
                 self.anchor_key = Some((fpath.to_path_buf(), false));
+                self.anchor_key_tag = ftag;
             }
         }
     }
@@ -905,27 +1020,47 @@ impl TreeListState {
         len: usize,
         row_info: impl Fn(usize) -> (&'a Path, bool),
     ) {
+        self.restore_selection_tagged(len, |i| {
+            let (p, is_dir) = row_info(i);
+            (p, is_dir, 0)
+        });
+    }
+
+    /// Like [`Self::restore_selection`], requiring each row's tag byte to match
+    /// the stored focus, anchor, and multi-selection tags.
+    pub fn restore_selection_tagged<'a>(
+        &mut self,
+        len: usize,
+        row_info: impl Fn(usize) -> (&'a Path, bool, u8),
+    ) {
+        let selected_tag = self.selected_key_tag;
         self.selected_row = self.selected_key.as_ref().and_then(|target| {
             (0..len).find(|&idx| {
-                let (p, is_dir) = row_info(idx);
-                p == target.0.as_path() && is_dir == target.1
+                let (p, is_dir, tag) = row_info(idx);
+                p == target.0.as_path() && is_dir == target.1 && tag == selected_tag
             })
         });
+        let anchor_tag = self.anchor_key_tag;
         self.anchor_row = self.anchor_key.as_ref().and_then(|target| {
             (0..len).find(|&idx| {
-                let (p, is_dir) = row_info(idx);
-                p == target.0.as_path() && is_dir == target.1
+                let (p, is_dir, tag) = row_info(idx);
+                p == target.0.as_path() && is_dir == target.1 && tag == anchor_tag
             })
         });
         self.selected_rows.clear();
         if !self.selected_keys.is_empty() {
             for idx in 0..len {
-                let (path, is_dir) = row_info(idx);
-                if !is_dir && self.selected_keys.contains(path) {
+                let (path, is_dir, tag) = row_info(idx);
+                if !is_dir
+                    && self
+                        .selected_keys
+                        .contains(&SelectedKeyRef(path, tag) as &dyn TaggedPathKey)
+                {
                     self.selected_rows.insert(idx);
                 }
             }
         }
+        self.bump_selection_gen();
         self.pending_keyboard_menu.clear();
     }
 
@@ -938,6 +1073,21 @@ impl TreeListState {
         row_stride: f32,
         is_match: impl Fn(usize) -> bool,
         key_of: impl FnOnce(usize) -> TreeRowKey,
+    ) -> Option<f32> {
+        self.step_matching_tagged(delta, len, row_stride, is_match, |i| {
+            let (path, is_dir) = key_of(i);
+            (path, is_dir, 0)
+        })
+    }
+
+    /// Like [`Self::step_matching`], recording a per-row tag byte for the chosen row.
+    pub fn step_matching_tagged(
+        &mut self,
+        delta: i32,
+        len: usize,
+        row_stride: f32,
+        is_match: impl Fn(usize) -> bool,
+        key_of: impl FnOnce(usize) -> (PathBuf, bool, u8),
     ) -> Option<f32> {
         let matching: Vec<usize> = (0..len).filter(|&i| is_match(i)).collect();
         if matching.is_empty() {
@@ -953,7 +1103,7 @@ impl TreeListState {
             (None, true) => matching[0],
             (None, false) => *matching.last().unwrap(),
         };
-        self.set_selected_row(Some(target), len, key_of);
+        self.set_selected_row_tagged(Some(target), len, key_of);
         crate::scroll_row_into_view(target, self.scroll_y, self.viewport_h, row_stride)
     }
 
@@ -983,13 +1133,29 @@ impl TreeListState {
         row_stride: f32,
         row_info: impl Fn(usize) -> (&'a Path, bool),
     ) -> Option<f32> {
+        self.handle_keyboard_nav_tagged(ui, filter_focused, len, row_stride, |i| {
+            let (p, is_dir) = row_info(i);
+            (p, is_dir, 0)
+        })
+    }
+
+    /// Like [`Self::handle_keyboard_nav`], with a per-row tag byte distinguishing
+    /// rows that share the same `(path, is_dir)` key.
+    pub fn handle_keyboard_nav_tagged<'a>(
+        &mut self,
+        ui: &Ui,
+        filter_focused: bool,
+        len: usize,
+        row_stride: f32,
+        row_info: impl Fn(usize) -> (&'a Path, bool, u8),
+    ) -> Option<f32> {
         if len == 0 || filter_focused || !ui.is_enabled() {
             return None;
         }
 
         const SELECT_ALL: &[(Modifiers, Key, ())] = &[(Modifiers::COMMAND, Key::A, ())];
         if ui.input_mut(|i| crate::consume_exact_binding(i, SELECT_ALL).is_some()) {
-            self.select_all_files(len, &row_info);
+            self.select_all_files_tagged(len, &row_info);
             return None;
         }
 
@@ -1000,7 +1166,7 @@ impl TreeListState {
         ];
         if let Some(toggle) = ui.input_mut(|i| crate::consume_exact_binding(i, SPACE_BINDINGS)) {
             if let Some(idx) = self.selected_row.filter(|&i| i < len) {
-                let (_, is_dir) = row_info(idx);
+                let (_, is_dir, _) = row_info(idx);
                 if toggle {
                     self.toggle_file_row(idx, len, &row_info);
                 } else if !is_dir && !self.selected_rows.contains(&idx) {
@@ -1060,9 +1226,10 @@ impl TreeListState {
             if shift {
                 self.select_file_range(next, len, ctrl, &row_info);
             } else if ctrl {
-                let (path, is_dir) = row_info(next);
+                let (path, is_dir, tag) = row_info(next);
                 self.selected_row = Some(next);
                 self.selected_key = Some((path.to_path_buf(), is_dir));
+                self.selected_key_tag = tag;
                 self.pending_keyboard_menu.clear();
             } else {
                 self.select_single_row(next, &row_info);
@@ -1351,6 +1518,20 @@ mod tests {
             .display()
             .to_string();
         assert_eq!(rel, expected_rel);
+
+        let custom_cwd = temp.path().join("workspace");
+        assert_eq!(
+            full_path_for_copy_with_cwd(Path::new("sub"), &rel_path, Some(&custom_cwd)),
+            crate::normalize_path(&custom_cwd.join("sub").join(&rel_path), None)
+                .display()
+                .to_string()
+        );
+        assert_eq!(
+            full_path_for_copy_with_cwd(Path::new("sub"), &rel_path, None),
+            crate::normalize_path(&Path::new("sub").join(&rel_path), None)
+                .display()
+                .to_string()
+        );
     }
 
     #[test]

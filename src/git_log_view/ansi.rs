@@ -208,16 +208,19 @@ pub(super) fn ansi_to_layout_job(input: &str, font: &FontId, palette: &Palette) 
             }
             let seq_start = pos + 2;
             let mut end = seq_start;
-            while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) {
+            // Advance only across ECMA-48 CSI parameter and intermediate bytes so a
+            // truncated sequence immediately before another escape (e.g. `\x1b[m`)
+            // stops cleanly instead of swallowing the following `[`.
+            while end < bytes.len() && (0x20..=0x3f).contains(&bytes[end]) {
                 end += 1;
             }
-            if end < bytes.len() {
+            if end < bytes.len() && (0x40..=0x7e).contains(&bytes[end]) {
                 if bytes[end] == b'm' {
                     apply_sgr_params(&input[seq_start..end], &mut fg, &mut dim, palette);
                 }
                 pos = end + 1;
             } else {
-                pos = bytes.len();
+                pos = end;
             }
             chunk_start = pos;
         } else {

@@ -73,29 +73,41 @@ pub(super) fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter:
                 });
                 ui.add_space(12.0);
 
+                let mut input_ids = Vec::with_capacity(4);
                 match state.mode {
                     LauncherMode::TwoWayFile => {
-                        path_row(ui, "Left file:", &mut state.path_a);
-                        path_row(ui, "Right file:", &mut state.path_b);
+                        input_ids.push(path_row(ui, "Left file:", &mut state.path_a));
+                        input_ids.push(path_row(ui, "Right file:", &mut state.path_b));
                     }
                     LauncherMode::ThreeWayFile => {
-                        path_row(ui, "Left file:", &mut state.path_a);
-                        path_row(ui, "Middle / Base:", &mut state.path_b);
-                        path_row(ui, "Right file:", &mut state.path_c);
-                        path_row(ui, "Output (optional):", &mut state.output);
+                        input_ids.push(path_row(ui, "Left file:", &mut state.path_a));
+                        input_ids.push(path_row(ui, "Middle / Base:", &mut state.path_b));
+                        input_ids.push(path_row(ui, "Right file:", &mut state.path_c));
+                        input_ids.push(path_row(ui, "Output (optional):", &mut state.output));
                     }
                     LauncherMode::TwoWayDir => {
-                        path_row(ui, "Left folder:", &mut state.path_a);
-                        path_row(ui, "Right folder:", &mut state.path_b);
+                        input_ids.push(path_row(ui, "Left folder:", &mut state.path_a));
+                        input_ids.push(path_row(ui, "Right folder:", &mut state.path_b));
                     }
                     LauncherMode::GitRepo => {
-                        path_row(ui, "Repo path:", &mut state.path_a);
+                        input_ids.push(path_row(ui, "Repo path:", &mut state.path_a));
                     }
                 }
 
                 ui.add_space(12.0);
+                // Only submit on bare `Enter` when nothing outside the launcher's
+                // path inputs holds focus so focused chrome buttons cannot also submit.
+                let focus_allows_enter = ui
+                    .ctx()
+                    .memory(|m| m.focused())
+                    .is_none_or(|id| input_ids.contains(&id));
+                const ENTER: &[(egui::Modifiers, Key, ())] =
+                    &[(egui::Modifiers::NONE, Key::Enter, ())];
                 let submit = ui.button("Compare").clicked()
-                    || (allow_enter && !mode_clicked && ui.input(|i| i.key_pressed(Key::Enter)));
+                    || (allow_enter
+                        && !mode_clicked
+                        && focus_allows_enter
+                        && ui.input_mut(|i| crate::consume_exact_binding(i, ENTER).is_some()));
                 if submit {
                     let trimmed = |s: &str| PathBuf::from(s.trim());
                     let result = match state.mode {
@@ -152,11 +164,14 @@ pub(super) fn show_launcher(ui: &mut Ui, state: &mut LauncherState, allow_enter:
     launch
 }
 
-fn path_row(ui: &mut Ui, label: &str, value: &mut String) {
-    ui.horizontal(|ui| {
-        ui.add_sized([120.0, 22.0], egui::Label::new(RichText::new(label)));
-        ui.add(TextEdit::singleline(value).desired_width(420.0));
-    });
+fn path_row(ui: &mut Ui, label: &str, value: &mut String) -> egui::Id {
+    let resp = ui
+        .horizontal(|ui| {
+            ui.add_sized([120.0, 22.0], egui::Label::new(RichText::new(label)));
+            ui.add(TextEdit::singleline(value).desired_width(420.0))
+        })
+        .inner;
     ui.add_space(4.0);
+    resp.id
 }
 

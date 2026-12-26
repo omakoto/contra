@@ -51,14 +51,16 @@ pub(super) struct TabDrag {
 }
 
 /// What the user asked for on this frame. Collected while rendering and applied
-/// afterwards, since rendering borrows the tab list.
+/// afterwards, since rendering borrows the tab list. Targets are stored by
+/// stable tab id so earlier mutations (such as reordering or detaching) cannot
+/// shift later actions onto the wrong tab.
 #[derive(Default)]
 struct TabBarActions {
-    select: Option<usize>,
-    close: Option<usize>,
-    detach: Option<usize>,
-    /// `(from, to)` tab indices.
-    reorder: Option<(usize, usize)>,
+    select: Option<u64>,
+    close: Option<u64>,
+    detach: Option<u64>,
+    /// `(tab_id, target_index)` where `target_index` is clamped to the live tab list.
+    reorder: Option<(u64, usize)>,
     set_position: Option<TabBarPosition>,
     new_tab: bool,
     open_settings: bool,
@@ -329,7 +331,10 @@ impl ContraApp {
     fn show_tab_strip(&mut self, ui: &mut Ui, actions: &mut TabBarActions) {
         let position = self.settings.tab_bar_position;
         let vertical = position.is_vertical();
-        let bar_state = self.tabs.get(self.active).map(|t| (t.id, position));
+        let bar_state = self
+            .tabs
+            .get(self.active)
+            .map(|t| (t.id, self.active, position));
         let scroll_to_active = self.last_tab_bar_state != bar_state;
         self.last_tab_bar_state = bar_state;
 
@@ -410,17 +415,17 @@ impl ContraApp {
             // The tab holds keyboard focus while its menu is open, so Enter/Space
             // meant for a menu item is also reported as a click on the tab.
             let clicked = tab.clicked_by(egui::PointerButton::Primary)
-                || (tab.clicked() && !menu_was_open);
+                || (!was_dragging && tab.clicked() && !menu_was_open);
             // egui reports a long press as a drag even if the pointer stayed put,
             // which the user still means as a click if they release it on the tab.
             let long_pressed = !was_dragging
                 && tab.drag_stopped_by(egui::PointerButton::Primary)
                 && tab.contains_pointer();
             if clicked || long_pressed {
-                actions.select = Some(i);
+                actions.select = Some(entry.id);
             }
-            if close.clicked() {
-                actions.close = Some(i);
+            if !was_dragging && close.clicked() {
+                actions.close = Some(entry.id);
             }
             if !was_dragging
                 && self.tabs.len() > 1
@@ -453,10 +458,10 @@ impl ContraApp {
                         None,
                         (!can_detach).then_some("Cannot detach the only tab in the main window"),
                     ) {
-                        actions.detach = Some(i);
+                        actions.detach = Some(entry.id);
                     }
                     if menu.button("Close tab") {
-                        actions.close = Some(i);
+                        actions.close = Some(entry.id);
                     }
                     menu.separator();
                     let (label, target) = if vertical {
@@ -548,7 +553,7 @@ impl ContraApp {
         let target = near_strip.then(|| reorder_target(from, gap)).flatten();
 
         if tab_drag_released(ui, &drag) {
-            actions.reorder = target.map(|to| (from, to));
+            actions.reorder = target.map(|to| (drag.tab_id, to));
             return;
         }
 
@@ -565,12 +570,14 @@ impl ContraApp {
             return;
         }
         let mut switched_tab = false;
-        if let Some(idx) = actions.select {
-            if idx != self.active {
-                surrender_focus_and_popups(ctx);
+        if let Some(tab_id) = actions.select {
+            if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                if idx != self.active {
+                    surrender_focus_and_popups(ctx);
+                }
+                self.active = idx;
+                switched_tab = true;
             }
-            self.active = idx;
-            switched_tab = true;
         }
         if !self.has_modal_open() {
             if actions.open_settings {
@@ -588,26 +595,35 @@ impl ContraApp {
             self.activate_current_tab(ctx);
         }
         let mut restore_focus = actions.menu_dismissed_by_keyboard;
-        if let Some((from, to)) = actions.reorder {
-            self.move_tab(from, to);
-            // The tabs were already painted in their old order this frame.
-            ctx.request_repaint();
-            restore_focus = true;
+        if let Some((tab_id, target_idx)) = actions.reorder {
+            if let Some(from) = self.tabs.iter().position(|t| t.id == tab_id) {
+                let to = target_idx.min(self.tabs.len().saturating_sub(1));
+                if from != to {
+                    self.move_tab(from, to);
+                    // The tabs were already painted in their old order this frame.
+                    ctx.request_repaint();
+                    restore_focus = true;
+                }
+            }
         }
         if let Some(position) = actions.set_position {
             self.settings.tab_bar_position = position;
             restore_focus = true;
         }
-        if let Some(idx) = actions.detach {
-            self.detach_tab(ctx, idx);
-            restore_focus = false;
+        if let Some(tab_id) = actions.detach {
+            if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                self.detach_tab(ctx, idx);
+                restore_focus = false;
+            }
         }
         if restore_focus && !self.settings_dialog.open {
             self.focus_active_file_tab();
         }
-        if let Some(idx) = actions.close {
-            surrender_focus_and_popups(ctx);
-            self.request_close_tab(ctx, idx);
+        if let Some(tab_id) = actions.close {
+            if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                surrender_focus_and_popups(ctx);
+                self.request_close_tab(ctx, idx);
+            }
         }
         if actions.new_tab && !self.allow_close {
             surrender_focus_and_popups(ctx);
@@ -885,5 +901,55 @@ mod tests {
         assert_eq!(vertical_width_range(2000.0).max, MAX_VERTICAL_TAB_BAR_WIDTH);
         assert_eq!(vertical_width_range(640.0).max, 256.0);
         assert_eq!(vertical_width_range(100.0).max, MIN_VERTICAL_TAB_BAR_WIDTH);
+    }
+
+    #[test]
+    fn apply_tab_bar_actions_resolves_ids_across_reorder_and_close() {
+        use super::super::LaunchTarget;
+        use crate::settings::{LoadedSettings, Settings};
+
+        let ctx = egui::Context::default();
+        let make_app = || {
+            let loaded = LoadedSettings {
+                settings: Settings::default(),
+                load_failed: true,
+            };
+            let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+            app.push_launcher_tab();
+            app.push_launcher_tab();
+            app.active = 0;
+            app
+        };
+
+        // Reordering `a` to the end and closing `a` in the same batch closes `a`
+        // at its new index rather than the tab that shifted into index 0.
+        let mut app = make_app();
+        let [a, b, c] = [app.tabs[0].id, app.tabs[1].id, app.tabs[2].id];
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.apply_tab_bar_actions(
+                ctx,
+                TabBarActions {
+                    reorder: Some((a, 2)),
+                    close: Some(a),
+                    ..Default::default()
+                },
+            );
+        });
+        assert_eq!(app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![b, c]);
+
+        // Reordering `a` past `b` and closing `b` closes `b` rather than `c`.
+        let mut app = make_app();
+        let [a, b, c] = [app.tabs[0].id, app.tabs[1].id, app.tabs[2].id];
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.apply_tab_bar_actions(
+                ctx,
+                TabBarActions {
+                    reorder: Some((a, 2)),
+                    close: Some(b),
+                    ..Default::default()
+                },
+            );
+        });
+        assert_eq!(app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![c, a]);
     }
 }

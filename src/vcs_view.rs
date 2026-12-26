@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
@@ -13,17 +13,17 @@ use crate::fonts::{tree_arrow_width, tree_font_metrics, TreeFontMetrics};
 use crate::git_vcs::{
     any_matching_dir_entry, collect_all_git_dir_paths, collect_initial_expanded_dirs,
     collect_matching_dir_entries, delete_worktree_entries, flatten_git_tree, revert_entries,
-    spawn_deferred_git_diff_scan, spawn_git_line_deltas, spawn_git_scan, FlatGitRow,
-    GitDiffCliSpec, GitDiffMode, GitDiffRequest, GitEntry, GitLineDeltaHandle, GitScanHandle,
-    GitSide, GitStatusKind, GitTreeFilter, GitTreeNode,
+    row_is_untracked, spawn_deferred_git_diff_scan, spawn_git_line_deltas, spawn_git_scan,
+    FlatGitRow, GitDeltaPoll, GitDiffCliSpec, GitDiffMode, GitDiffRequest, GitEntry,
+    GitLineDeltaHandle, GitScanHandle, GitSide, GitStatusKind, GitTreeFilter, GitTreeNode,
 };
 use crate::settings::GitVcsSettings;
 use crate::theme::Palette;
 use crate::tree_list::{
     existing_dir_for_row, format_dir_count_label, format_file_count_label,
     open_directories_with_system_default, pointer_click_modifiers, render_file_name_with_delta,
-    show_modal_path_preview, unique_existing_dirs_for_rows, FileLineDelta, LineDeltaMsg,
-    TreeListState, TreeOpenBatch, TreeRowClick,
+    show_modal_path_preview, unique_existing_dirs_for_rows, FileLineDelta, TreeListState,
+    TreeOpenBatch, TreeRowClick,
 };
 
 pub struct GitOpenAction {
@@ -79,6 +79,24 @@ enum RowAction {
     DeleteRows(Vec<usize>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelectionCacheKey {
+    flat_gen: u64,
+    selection_gen: u64,
+    selected_row: Option<usize>,
+    selected_len: usize,
+    has_hidden_selected: bool,
+}
+
+struct MultiMenuSnapshot {
+    selected_count: usize,
+    entry_count: usize,
+    openable_files: usize,
+    unique_existing_dirs: Vec<PathBuf>,
+    revertible_count: usize,
+    deletable_count: usize,
+}
+
 pub struct GitVcsTab {
     id: Id,
     title: String,
@@ -90,6 +108,11 @@ pub struct GitVcsTab {
     expanded: HashSet<PathBuf>,
     has_completed_initial_scan: bool,
     flat_rows: Vec<FlatGitRow>,
+    visible_file_count: usize,
+    flat_gen: u64,
+    action_gen: u64,
+    cached_action_flags: Option<(SelectionCacheKey, u64, bool, bool)>,
+    cached_multi_menu: Option<(Id, SelectionCacheKey, MultiMenuSnapshot)>,
     list: TreeListState,
     error: Option<String>,
     status_message: Option<String>,
@@ -97,7 +120,8 @@ pub struct GitVcsTab {
     scan: Option<GitScanHandle>,
     delta_scan: Option<GitLineDeltaHandle>,
     line_deltas_complete: bool,
-    line_deltas: HashMap<PathBuf, FileLineDelta>,
+    /// Keyed by `(tree_path, is_untracked)` so `?? foo` never overwrites `D  foo`.
+    line_deltas: HashMap<(PathBuf, bool), FileLineDelta>,
     action_rx: Option<(GitConfirmKind, Receiver<GitActionOutcome>)>,
     show_modified: bool,
     show_added: bool,
@@ -141,6 +165,11 @@ impl GitVcsTab {
             expanded: HashSet::new(),
             has_completed_initial_scan: false,
             flat_rows: Vec::new(),
+            visible_file_count: 0,
+            flat_gen: 0,
+            action_gen: 0,
+            cached_action_flags: None,
+            cached_multi_menu: None,
             list: TreeListState::new(),
             error: None,
             status_message: None,
@@ -217,34 +246,32 @@ impl GitVcsTab {
         self.cancel_delta_scan();
     }
 
-    fn poll_line_deltas(&mut self) {
-        let mut finished = false;
-        let mut completed = false;
-        if let Some(handle) = &self.delta_scan {
-            loop {
-                match handle.rx.try_recv() {
-                    Ok(LineDeltaMsg::Batch(items)) => {
-                        for (path, delta) in items {
-                            self.line_deltas.insert(path, delta);
-                        }
-                    }
-                    Ok(LineDeltaMsg::Finished) => {
-                        finished = true;
-                        completed = true;
-                        break;
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        finished = true;
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                }
-            }
+    fn maybe_restart_delta_scan(&mut self, ctx: &egui::Context) {
+        if !self.entries.is_empty() && !self.line_deltas_complete && self.delta_scan.is_none() {
+            self.delta_scan = Some(spawn_git_line_deltas(
+                ctx.clone(),
+                self.request.clone(),
+                self.entries.clone(),
+            ));
         }
-        if finished {
-            self.delta_scan = None;
-            if completed {
+    }
+
+    fn poll_line_deltas(&mut self) {
+        let mut status = GitDeltaPoll::Pending;
+        if let Some(handle) = &mut self.delta_scan {
+            let line_deltas = &mut self.line_deltas;
+            status = handle.poll(|path, is_untracked, delta| {
+                line_deltas.insert((path, is_untracked), delta);
+            });
+        }
+        match status {
+            GitDeltaPoll::Pending => {}
+            GitDeltaPoll::Completed => {
+                self.delta_scan = None;
                 self.line_deltas_complete = true;
+            }
+            GitDeltaPoll::Disconnected => {
+                self.delta_scan = None;
             }
         }
     }
@@ -267,7 +294,7 @@ impl GitVcsTab {
     fn set_selected_row(&mut self, row: Option<usize>) {
         let rows = &self.flat_rows;
         self.list
-            .set_selected_row(row, rows.len(), |i| (rows[i].tree_path.clone(), rows[i].is_dir));
+            .set_selected_row_tagged(row, rows.len(), |i| row_selection_key(&rows[i]));
     }
 
     fn selected_file_row_indices(&self) -> Vec<usize> {
@@ -337,6 +364,7 @@ impl GitVcsTab {
             return;
         }
 
+        let limit = crate::tree_list::MAX_BATCH_EXTERNAL_LAUNCHES;
         let mut targets = Vec::new();
         let mut missing = 0usize;
         for &entry_idx in entry_indices {
@@ -346,15 +374,16 @@ impl GitVcsTab {
             let path = entry.abs_worktree_path();
             if is_openable_regular_file(&path) {
                 targets.push(path);
+                if targets.len() > limit {
+                    break;
+                }
             } else {
                 missing += 1;
             }
         }
-        if targets.len() > crate::tree_list::MAX_BATCH_EXTERNAL_LAUNCHES {
+        if targets.len() > limit {
             self.status_message = Some(format!(
-                "Refusing to open {} files in external editor at once (limit: {}); narrow your selection.",
-                targets.len(),
-                crate::tree_list::MAX_BATCH_EXTERNAL_LAUNCHES
+                "Refusing to open more than {limit} files in external editor at once; narrow your selection."
             ));
             return;
         }
@@ -417,21 +446,27 @@ impl GitVcsTab {
 
     fn step_change(&mut self, delta: i32, row_stride: f32) -> Option<f32> {
         let rows = &self.flat_rows;
-        self.list.step_matching(
+        self.list.step_matching_tagged(
             delta,
             rows.len(),
             row_stride,
             |i| !rows[i].is_dir,
-            |i| (rows[i].tree_path.clone(), rows[i].is_dir),
+            |i| row_selection_key(&rows[i]),
         )
     }
 
     fn rebuild_flat(&mut self) {
         let filter = self.filter();
         self.flat_rows = flatten_git_tree(&self.tree, &self.entries, &self.expanded, &filter);
+        self.visible_file_count = self.flat_rows.iter().filter(|r| !r.is_dir).count();
         let rows = &self.flat_rows;
+        // Tag untracked rows so a staged deletion (`D  foo`) and an untracked file
+        // (`?? foo`) sharing `tree_path` retain independent focus and selection.
         self.list
-            .restore_selection(rows.len(), |i| (rows[i].tree_path.as_path(), rows[i].is_dir));
+            .restore_selection_tagged(rows.len(), |i| row_selection_info(&rows[i]));
+        self.flat_gen = self.flat_gen.wrapping_add(1);
+        self.cached_action_flags = None;
+        self.cached_multi_menu = None;
     }
 
     fn entry_indices_for_row(&self, row_idx: usize) -> Vec<usize> {
@@ -472,16 +507,67 @@ impl GitVcsTab {
         self.action_rx.is_none() && self.row_has_entry(row_idx, GitEntry::can_delete)
     }
 
-    fn rows_can_revert(&self, rows: &[usize]) -> bool {
-        self.action_rx.is_none()
-            && self.is_worktree_right()
-            && rows.iter().any(|&idx| self.row_can_revert(idx))
+    fn selection_cache_key(&self) -> SelectionCacheKey {
+        SelectionCacheKey {
+            flat_gen: self.flat_gen,
+            selection_gen: self.list.selection_gen(),
+            selected_row: self.list.selected_row,
+            selected_len: self.list.selected_files().len(),
+            has_hidden_selected: self.list.has_hidden_selected_files(),
+        }
     }
 
-    fn rows_can_delete(&self, rows: &[usize]) -> bool {
-        self.action_rx.is_none()
-            && self.is_worktree_right()
-            && rows.iter().any(|&idx| self.row_can_delete(idx))
+    fn selected_action_flags_uncached(&self) -> (bool, bool) {
+        if self.action_rx.is_some() || !self.is_worktree_right() {
+            return (false, false);
+        }
+        let mut can_revert = false;
+        let mut can_delete = false;
+        let mut any_selected_file = false;
+        for &idx in self.list.selected_files() {
+            if idx >= self.flat_rows.len() {
+                continue;
+            }
+            any_selected_file = true;
+            if !can_revert && self.row_can_revert(idx) {
+                can_revert = true;
+            }
+            if !can_delete && self.row_can_delete(idx) {
+                can_delete = true;
+            }
+            if can_revert && can_delete {
+                return (true, true);
+            }
+        }
+        if any_selected_file || self.list.has_hidden_selected_files() {
+            return (can_revert, can_delete);
+        }
+        if let Some(idx) = self
+            .list
+            .selected_row
+            .filter(|&idx| self.flat_rows.get(idx).is_some_and(|r| r.is_dir))
+        {
+            return (self.row_can_revert(idx), self.row_can_delete(idx));
+        }
+        (false, false)
+    }
+
+    fn selected_action_flags(&mut self) -> (bool, bool) {
+        if self.action_rx.is_some() || !self.is_worktree_right() {
+            return (false, false);
+        }
+        let key = self.selection_cache_key();
+        let action_gen = self.action_gen;
+        if let Some((cached_key, cached_action_gen, can_revert, can_delete)) =
+            self.cached_action_flags
+        {
+            if cached_key == key && cached_action_gen == action_gen {
+                return (can_revert, can_delete);
+            }
+        }
+        let (can_revert, can_delete) = self.selected_action_flags_uncached();
+        self.cached_action_flags = Some((key, action_gen, can_revert, can_delete));
+        (can_revert, can_delete)
     }
 
     fn request_revert_rows(&mut self, rows: &[usize]) {
@@ -603,6 +689,7 @@ impl GitVcsTab {
                 // Cancel any stale scan in flight; a fresh rescan starts as soon as the action finishes.
                 self.cancel_in_flight_scan();
                 self.action_rx = Some((kind, rx));
+                self.action_gen = self.action_gen.wrapping_add(1);
             }
             Err(err) => {
                 self.status_message = Some(format!("Failed to start Git action thread: {err}"));
@@ -661,6 +748,7 @@ impl GitVcsTab {
             match rx.try_recv() {
                 Ok(outcome) => {
                     self.action_rx = None;
+                    self.action_gen = self.action_gen.wrapping_add(1);
                     self.status_message = Some(outcome.status_message);
                     // Always rescan so partial batch mutations stay in sync with disk.
                     self.cancel_in_flight_scan();
@@ -669,6 +757,7 @@ impl GitVcsTab {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.action_rx = None;
+                    self.action_gen = self.action_gen.wrapping_add(1);
                     self.status_message =
                         Some("Git action thread terminated unexpectedly.".into());
                     self.cancel_in_flight_scan();
@@ -689,16 +778,7 @@ impl GitVcsTab {
             Ok(result) => {
                 self.scan = None;
                 if result.cancelled {
-                    if !self.entries.is_empty()
-                        && !self.line_deltas_complete
-                        && self.delta_scan.is_none()
-                    {
-                        self.delta_scan = Some(spawn_git_line_deltas(
-                            ctx.clone(),
-                            self.request.clone(),
-                            self.entries.clone(),
-                        ));
-                    }
+                    self.maybe_restart_delta_scan(ctx);
                     return;
                 }
                 if let Some(resolved) = result.resolved_request {
@@ -739,6 +819,10 @@ impl GitVcsTab {
                         self.entries.clear();
                         self.tree.clear();
                         self.flat_rows.clear();
+                        self.visible_file_count = 0;
+                        self.flat_gen = self.flat_gen.wrapping_add(1);
+                        self.cached_action_flags = None;
+                        self.cached_multi_menu = None;
                         self.cancel_delta_scan();
                         self.line_deltas.clear();
                     }
@@ -761,9 +845,7 @@ impl GitVcsTab {
         focus_filter: bool,
     ) -> ToolbarOutcome {
         let mut out = ToolbarOutcome::default();
-        let target_rows = self.selected_action_rows();
-        let can_revert = self.rows_can_revert(&target_rows);
-        let can_delete = self.rows_can_delete(&target_rows);
+        let (can_revert, can_delete) = self.selected_action_flags();
         let left_label = self.request.left.label().to_owned();
         let right_is_worktree = self.is_worktree_right();
 
@@ -861,7 +943,7 @@ impl GitVcsTab {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut drew_right = false;
                 if self.action_rx.is_none() && self.scan.is_none() && self.error.is_none() {
-                    let visible_files = self.flat_rows.iter().filter(|r| !r.is_dir).count();
+                    let visible_files = self.visible_file_count;
                     ui.label(
                         RichText::new(format!(
                             "{visible_files} / {} changed ({:.1} ms)",
@@ -999,7 +1081,7 @@ impl GitVcsTab {
 
     #[allow(clippy::too_many_arguments)]
     fn render_tree_row(
-        &self,
+        &mut self,
         ui: &mut Ui,
         row_pos: usize,
         palette: &Palette,
@@ -1012,8 +1094,9 @@ impl GitVcsTab {
     ) -> crate::context_menu::ContextMenuOutcome {
         let row = &self.flat_rows[row_pos];
         let entry = row.entry_idx.and_then(|idx| self.entries.get(idx));
+        let is_untracked = row_is_untracked(row);
         let width = ui.available_width();
-        let row_key = (&row.tree_path, row.is_dir);
+        let row_key = (&row.tree_path, row.is_dir, is_untracked);
         let (rect, resp) =
             crate::tree_list::allocate_row_with_id(ui, vec2(width, row_h), ui.id().with(row_key));
         crate::tree_list::paint_row_background(
@@ -1075,7 +1158,10 @@ impl GitVcsTab {
                         .color(color),
                 );
                 ui.add_space(8.0);
-                let delta = self.line_deltas.get(&row.tree_path).copied();
+                let delta = self
+                    .line_deltas
+                    .get(&(row.tree_path.clone(), is_untracked))
+                    .copied();
                 render_file_name_with_delta(
                     ui,
                     &e.tree_leaf_label(&row.name),
@@ -1116,53 +1202,105 @@ impl GitVcsTab {
         let open_at =
             open_context_menu.then(|| crate::context_menu::row_menu_anchor(ui, rect, indent + 24.0));
         crate::context_menu::show_context_menu(ui, &resp, open_at, |menu| {
-            self.show_row_context_menu(menu, row_pos, row_action);
+            self.show_row_context_menu(menu, resp.id, row_pos, row_action);
         })
     }
 
     fn show_row_context_menu(
-        &self,
+        &mut self,
         menu: &mut crate::context_menu::ContextMenuUi<'_>,
+        owner_id: Id,
         row_pos: usize,
         row_action: &mut Option<RowAction>,
     ) {
         if self.list.is_multi_context_menu(row_pos) {
-            self.show_multi_context_menu(menu, row_action);
+            self.show_multi_context_menu(menu, owner_id, row_action);
         } else {
             self.show_single_context_menu(menu, row_pos, row_action);
         }
     }
 
-    fn show_multi_context_menu(
-        &self,
-        menu: &mut crate::context_menu::ContextMenuUi<'_>,
-        row_action: &mut Option<RowAction>,
-    ) {
-        let left_label = self.request.left.label();
+    fn build_multi_menu_snapshot(&self) -> MultiMenuSnapshot {
         let right_is_worktree = self.is_worktree_right();
         let selected_rows = self.selected_file_row_indices();
-        let count = selected_rows.len();
         let entry_indices = self.entry_indices_for_rows(&selected_rows);
+        let mut openable_files = 0usize;
+        let mut revertible_count = 0usize;
+        let mut deletable_count = 0usize;
+        for &idx in &entry_indices {
+            let Some(entry) = self.entries.get(idx) else {
+                continue;
+            };
+            if is_openable_regular_file(&entry.abs_worktree_path()) {
+                openable_files += 1;
+            }
+            if right_is_worktree {
+                if entry.can_revert(&self.request.left) {
+                    revertible_count += 1;
+                }
+                if entry.can_delete() {
+                    deletable_count += 1;
+                }
+            }
+        }
+        let unique_existing_dirs = unique_existing_dirs_for_rows(
+            &self.request.repo_root,
+            selected_rows
+                .iter()
+                .map(|&i| (self.flat_rows[i].tree_path.as_path(), self.flat_rows[i].is_dir)),
+        );
+        MultiMenuSnapshot {
+            selected_count: selected_rows.len(),
+            entry_count: entry_indices.len(),
+            openable_files,
+            unique_existing_dirs,
+            revertible_count,
+            deletable_count,
+        }
+    }
+
+    fn show_multi_context_menu(
+        &mut self,
+        menu: &mut crate::context_menu::ContextMenuUi<'_>,
+        owner_id: Id,
+        row_action: &mut Option<RowAction>,
+    ) {
+        let cache_key = self.selection_cache_key();
+        let cache_valid = self
+            .cached_multi_menu
+            .as_ref()
+            .is_some_and(|(id, key, _)| *id == owner_id && *key == cache_key);
+        if !cache_valid {
+            let snapshot = self.build_multi_menu_snapshot();
+            self.cached_multi_menu = Some((owner_id, cache_key, snapshot));
+        }
+        let (count, entry_count, external_count, dir_count, revertible_count, deletable_count) = {
+            let (_, _, snap) = self.cached_multi_menu.as_ref().expect("just populated");
+            (
+                snap.selected_count,
+                snap.entry_count,
+                snap.openable_files,
+                snap.unique_existing_dirs.len(),
+                snap.revertible_count,
+                snap.deletable_count,
+            )
+        };
+        let left_label = self.request.left.label();
+        let right_is_worktree = self.is_worktree_right();
+        let action_idle = self.action_rx.is_none();
+
         if menu.add_button(
-            !entry_indices.is_empty(),
-            Button::new(format_file_count_label(
-                "Open in Background",
-                entry_indices.len(),
-            ))
-            .shortcut_text("Enter"),
+            entry_count > 0,
+            Button::new(format_file_count_label("Open in Background", entry_count))
+                .shortcut_text("Enter"),
             None,
             None,
         ) {
-            *row_action = Some(RowAction::OpenBackground(entry_indices.clone()));
+            let selected_rows = self.selected_file_row_indices();
+            *row_action = Some(RowAction::OpenBackground(
+                self.entry_indices_for_rows(&selected_rows),
+            ));
         }
-        let external_count = entry_indices
-            .iter()
-            .filter(|&&idx| {
-                self.entries
-                    .get(idx)
-                    .is_some_and(|e| is_openable_regular_file(&e.abs_worktree_path()))
-            })
-            .count();
         if menu.add_button(
             external_count > 0,
             Button::new(format_file_count_label(
@@ -1173,28 +1311,28 @@ impl GitVcsTab {
             None,
             Some("None of the selected files exist in the working tree"),
         ) {
-            *row_action = Some(RowAction::OpenExternal(entry_indices.clone()));
+            let selected_rows = self.selected_file_row_indices();
+            *row_action = Some(RowAction::OpenExternal(
+                self.entry_indices_for_rows(&selected_rows),
+            ));
         }
-        let dirs = unique_existing_dirs_for_rows(
-            &self.request.repo_root,
-            selected_rows
-                .iter()
-                .map(|&i| (self.flat_rows[i].tree_path.as_path(), self.flat_rows[i].is_dir)),
-        );
         if menu.add_button(
-            !dirs.is_empty(),
+            dir_count > 0,
             Button::new(format_dir_count_label(
                 "Open Directory",
                 "Open Directories",
-                dirs.len(),
+                dir_count,
             )),
             None,
             Some("None of the selected directories exist on disk"),
         ) {
-            *row_action = Some(RowAction::OpenDirectories(dirs));
+            if let Some((_, _, snap)) = self.cached_multi_menu.as_ref() {
+                *row_action = Some(RowAction::OpenDirectories(snap.unique_existing_dirs.clone()));
+            }
         }
         menu.separator();
         if menu.button(format!("Copy Filenames ({count})")) {
+            let selected_rows = self.selected_file_row_indices();
             let text = selected_rows
                 .iter()
                 .map(|&i| self.flat_rows[i].name.as_str())
@@ -1206,6 +1344,7 @@ impl GitVcsTab {
             });
         }
         if menu.button(format!("Copy Relative Paths ({count})")) {
+            let selected_rows = self.selected_file_row_indices();
             let text = selected_rows
                 .iter()
                 .map(|&i| self.flat_rows[i].tree_path.display().to_string())
@@ -1217,12 +1356,15 @@ impl GitVcsTab {
             });
         }
         if menu.button(format!("Copy Full Paths ({count})")) {
+            let selected_rows = self.selected_file_row_indices();
+            let cwd = std::env::current_dir().ok();
             let text = selected_rows
                 .iter()
                 .map(|&i| {
-                    crate::tree_list::full_path_for_copy(
+                    crate::tree_list::full_path_for_copy_with_cwd(
                         &self.request.repo_root,
                         &self.flat_rows[i].tree_path,
+                        cwd.as_deref(),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1233,18 +1375,6 @@ impl GitVcsTab {
             });
         }
         menu.separator();
-        let revertible_count = if right_is_worktree {
-            entry_indices
-                .iter()
-                .filter(|&&idx| {
-                    self.entries
-                        .get(idx)
-                        .is_some_and(|e| e.can_revert(&self.request.left))
-                })
-                .count()
-        } else {
-            0
-        };
         let revert_label = match revertible_count {
             0 => format!("Revert to {left_label}..."),
             1 => format!("Revert 1 File to {left_label}..."),
@@ -1252,21 +1382,13 @@ impl GitVcsTab {
         };
         if worktree_context_button(
             menu,
-            self.rows_can_revert(&selected_rows),
+            action_idle && right_is_worktree && revertible_count > 0,
             right_is_worktree,
             &revert_label,
             Some("Alt+Right"),
         ) {
-            *row_action = Some(RowAction::RevertRows(selected_rows.clone()));
+            *row_action = Some(RowAction::RevertRows(self.selected_file_row_indices()));
         }
-        let deletable_count = if right_is_worktree {
-            entry_indices
-                .iter()
-                .filter(|&&idx| self.entries.get(idx).is_some_and(GitEntry::can_delete))
-                .count()
-        } else {
-            0
-        };
         let delete_label = match deletable_count {
             0 => "Delete from Working Tree...".to_owned(),
             1 => "Delete 1 File from Working Tree...".to_owned(),
@@ -1274,12 +1396,12 @@ impl GitVcsTab {
         };
         if worktree_context_button(
             menu,
-            self.rows_can_delete(&selected_rows),
+            action_idle && right_is_worktree && deletable_count > 0,
             right_is_worktree,
             &delete_label,
             Some("Delete"),
         ) {
-            *row_action = Some(RowAction::DeleteRows(selected_rows));
+            *row_action = Some(RowAction::DeleteRows(self.selected_file_row_indices()));
         }
     }
 
@@ -1469,6 +1591,7 @@ impl GitVcsTab {
                 ui.ctx(),
                 &mut self.list.open_context_menu_id,
             );
+            self.cached_multi_menu = None;
         }
         let prefs_before = self.prefs();
         let popup_open =
@@ -1515,6 +1638,7 @@ impl GitVcsTab {
             if let Some(handle) = self.scan.take() {
                 handle.cancel();
                 self.status_message = Some("Cancelled git scan.".into());
+                self.maybe_restart_delta_scan(ui.ctx());
             } else {
                 self.status_message = None;
             }
@@ -1541,16 +1665,22 @@ impl GitVcsTab {
         if let Some(err) = &self.error {
             self.list.pending_keyboard_menu.clear();
             crate::context_menu::clear_open_context_menu(ui.ctx(), &mut self.list.open_context_menu_id);
+            self.cached_multi_menu = None;
             ui.colored_label(palette.status_error, err);
             return None;
         }
         if self.action_rx.is_none() && self.scan.is_none() && self.entries.is_empty() {
             self.list.pending_keyboard_menu.clear();
             crate::context_menu::clear_open_context_menu(ui.ctx(), &mut self.list.open_context_menu_id);
-            let empty_msg = match self.request.mode {
-                GitDiffMode::Status => "Working tree is clean.",
-                GitDiffMode::Diff { .. } | GitDiffMode::AllSubmodules { .. } => {
-                    "No differences found."
+            self.cached_multi_menu = None;
+            let empty_msg = if !self.has_completed_initial_scan {
+                "Git scan was cancelled before completing. Press Refresh (Ctrl+R / F5) to scan."
+            } else {
+                match self.request.mode {
+                    GitDiffMode::Status => "Working tree is clean.",
+                    GitDiffMode::Diff { .. } | GitDiffMode::AllSubmodules { .. } => {
+                        "No differences found."
+                    }
                 }
             };
             ui.label(RichText::new(empty_msg).color(palette.muted));
@@ -1568,12 +1698,12 @@ impl GitVcsTab {
 
         let nav_scroll_y = {
             let rows = &self.flat_rows;
-            self.list.handle_keyboard_nav(
+            self.list.handle_keyboard_nav_tagged(
                 ui,
                 !keys_active,
                 rows.len(),
                 row_stride,
-                |i| (rows[i].tree_path.as_path(), rows[i].is_dir),
+                |i| row_selection_info(&rows[i]),
             )
         };
         let change_scroll_y = if keys_active {
@@ -1647,15 +1777,25 @@ impl GitVcsTab {
         pending_kb_menu.finish_frame(ui.ctx());
         self.list.pending_keyboard_menu = pending_kb_menu;
         menu_tracker.finish(ui.ctx(), &mut self.list.open_context_menu_id);
+        if !self.list.is_context_menu_open()
+            || self
+                .cached_multi_menu
+                .as_ref()
+                .is_some_and(|(owner_id, _, _)| Some(*owner_id) != self.list.open_context_menu_id)
+        {
+            self.cached_multi_menu = None;
+        }
         self.list
             .sync_viewport(scroll_out.state.offset.y, scroll_out.inner_rect.height(), row_stride);
 
         if let Some(click) = clicked_row {
             let rows = &self.flat_rows;
             self.list
-                .handle_click(click, rows.len(), |i| (rows[i].tree_path.as_path(), rows[i].is_dir));
-            let tree_focus_id = self.id.with("tree_focus");
-            ui.ctx().memory_mut(|m| m.request_focus(tree_focus_id));
+                .handle_click_tagged(click, rows.len(), |i| row_selection_info(&rows[i]));
+            if !self.list.is_context_menu_open() {
+                let tree_focus_id = self.id.with("tree_focus");
+                ui.ctx().memory_mut(|m| m.request_focus(tree_focus_id));
+            }
             // Repaint immediately so selection highlights and toolbar buttons reflect the click.
             ui.ctx().request_repaint();
         }
@@ -1831,6 +1971,22 @@ fn show_yes_no_confirm_modal(
             });
         });
     (confirmed, closed || !open)
+}
+
+fn row_selection_info(row: &FlatGitRow) -> (&Path, bool, u8) {
+    (
+        row.tree_path.as_path(),
+        row.is_dir,
+        u8::from(row_is_untracked(row)),
+    )
+}
+
+fn row_selection_key(row: &FlatGitRow) -> (PathBuf, bool, u8) {
+    (
+        row.tree_path.clone(),
+        row.is_dir,
+        u8::from(row_is_untracked(row)),
+    )
 }
 
 fn kind_color(kind: &GitStatusKind, palette: &Palette) -> Color32 {
@@ -2933,5 +3089,276 @@ mod tests {
             }
         }
         assert!(saw_colored);
+    }
+
+    #[test]
+    fn right_click_keeps_tree_unfocused_and_cancelled_initial_scan_reports_message() {
+        use crate::tree_list::test_support::{find_text_center, key_input, pointer_button_input};
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let req = GitDiffRequest::status(dir.path().to_path_buf());
+        let mut tab = GitVcsTab::new(&ctx, 16, req, &GitVcsSettings::default());
+        tab.cancel_in_flight_scan();
+
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: false,
+            command: "nonexistent-editor-cmd".into(),
+        };
+        let mut prefs = GitVcsSettings::default();
+        let pump = |tab: &mut GitVcsTab, prefs: &mut GitVcsSettings, input: egui::RawInput| {
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tab.show(ui, prefs, &palette, 13.0, &ext, true);
+                });
+            })
+        };
+
+        // Before an initial scan finishes, empty entries with no active scan must not claim clean.
+        let cancelled_frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        assert!(
+            find_text_center(&cancelled_frame.shapes, &|t| t == "Working tree is clean.").is_none()
+        );
+        assert!(
+            find_text_center(&cancelled_frame.shapes, &|t| t.contains("cancelled")).is_some()
+        );
+
+        // Once the initial scan has completed with no entries, show the clean-tree message.
+        tab.has_completed_initial_scan = true;
+        let clean_frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        assert!(
+            find_text_center(&clean_frame.shapes, &|t| t == "Working tree is clean.").is_some()
+        );
+
+        // Right-clicking a row while filter input holds focus opens the menu without focusing tree_focus_id.
+        tab.entries = vec![
+            make_entry(dir.path(), "a.rs", GitStatusKind::Modified),
+            make_entry(dir.path(), "b.rs", GitStatusKind::Untracked),
+        ];
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
+        tab.rebuild_flat();
+        assert_eq!(tab.visible_file_count, 2);
+
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::F, Modifiers::COMMAND));
+        let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let a_pos = find_text_center(&frame.shapes, &|t| t == "a.rs").unwrap();
+        let _ = pump(
+            &mut tab,
+            &mut prefs,
+            pointer_button_input(a_pos, egui::PointerButton::Secondary, true),
+        );
+        let _ = pump(
+            &mut tab,
+            &mut prefs,
+            pointer_button_input(a_pos, egui::PointerButton::Secondary, false),
+        );
+        assert!(tab.list.is_context_menu_open());
+        assert!(!ctx.memory(|m| m.has_focus(tab.id.with("tree_focus"))));
+
+        // Close menu, then primary-clicking focuses tree_focus_id.
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::Escape, Modifiers::NONE));
+        let _ = pump(
+            &mut tab,
+            &mut prefs,
+            pointer_button_input(a_pos, egui::PointerButton::Primary, true),
+        );
+        let _ = pump(
+            &mut tab,
+            &mut prefs,
+            pointer_button_input(a_pos, egui::PointerButton::Primary, false),
+        );
+        assert!(ctx.memory(|m| m.has_focus(tab.id.with("tree_focus"))));
+
+        // Batch external open caps launching cleanly without opening over the limit.
+        let many_count = crate::tree_list::MAX_BATCH_EXTERNAL_LAUNCHES + 2;
+        tab.entries = (0..many_count)
+            .map(|i| {
+                let name = format!("f{i}.txt");
+                std::fs::write(dir.path().join(&name), "x").unwrap();
+                make_entry(dir.path(), &name, GitStatusKind::Modified)
+            })
+            .collect();
+        let indices: Vec<usize> = (0..many_count).collect();
+        tab.open_entries_external(&indices, &ext);
+        assert!(tab
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Refusing to open more than")));
+    }
+
+    #[test]
+    fn caches_action_flags_and_multi_menu_snapshot_and_clears_on_close_or_error() {
+        use crate::tree_list::test_support::{find_text_center, key_input, pointer_button_input};
+
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "a").unwrap();
+        std::fs::write(dir.path().join("b.rs"), "b").unwrap();
+        let req = GitDiffRequest::status(dir.path().to_path_buf());
+        let mut tab = GitVcsTab::new(&ctx, 17, req, &GitVcsSettings::default());
+        tab.cancel_in_flight_scan();
+        tab.entries = vec![
+            make_entry(dir.path(), "a.rs", GitStatusKind::Modified),
+            make_entry(dir.path(), "b.rs", GitStatusKind::Untracked),
+        ];
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
+        tab.rebuild_flat();
+        assert_eq!(tab.visible_file_count, 2);
+
+        // Single untracked file -> deletable, not revertible.
+        tab.set_selected_row(Some(1));
+        assert_eq!(tab.selected_action_flags(), (false, true));
+        assert!(tab.cached_action_flags.is_some());
+
+        // Switching to modified file invalidates cache -> both revertible and deletable.
+        tab.set_selected_row(Some(0));
+        assert_eq!(tab.selected_action_flags(), (true, true));
+
+        let palette = Palette::for_theme(crate::theme::ThemeId::Dark);
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let mut prefs = GitVcsSettings::default();
+        let pump = |tab: &mut GitVcsTab, prefs: &mut GitVcsSettings, input: egui::RawInput| {
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tab.show(ui, prefs, &palette, 13.0, &ext, true);
+                });
+            })
+        };
+
+        let _ = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::A, Modifiers::COMMAND));
+        let frame = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let a_pos = find_text_center(&frame.shapes, &|t| t == "a.rs").unwrap();
+        let _ = pump(
+            &mut tab,
+            &mut prefs,
+            pointer_button_input(a_pos, egui::PointerButton::Secondary, true),
+        );
+        let _ = pump(
+            &mut tab,
+            &mut prefs,
+            pointer_button_input(a_pos, egui::PointerButton::Secondary, false),
+        );
+        assert!(tab.list.is_context_menu_open());
+        let _ = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        let cached_key = tab.cached_multi_menu.as_ref().expect("snapshot cached").1;
+        let _ = pump(&mut tab, &mut prefs, egui::RawInput::default());
+        assert_eq!(
+            tab.cached_multi_menu.as_ref().map(|(_, k, _)| *k),
+            Some(cached_key)
+        );
+
+        let _ = pump(&mut tab, &mut prefs, key_input(Key::Escape, Modifiers::NONE));
+        assert!(!tab.list.is_context_menu_open());
+        assert!(tab.cached_multi_menu.is_none());
+
+        // Scan error clears cached counts and flat rows.
+        let (tx, rx) = mpsc::channel();
+        tx.send(crate::git_vcs::GitScanResult {
+            resolved_request: None,
+            entries: Err("boom".into()),
+            tree: Vec::new(),
+            header_summary: None,
+            elapsed_ms: 0.0,
+            cancelled: false,
+        })
+        .unwrap();
+        tab.scan = Some(GitScanHandle {
+            rx,
+            cancel: std::sync::Arc::new(crate::git_vcs::LfsCancelToken::new()),
+        });
+        tab.poll_scan(&ctx);
+        assert_eq!(tab.visible_file_count, 0);
+        assert!(tab.cached_action_flags.is_none());
+        assert!(tab.cached_multi_menu.is_none());
+    }
+
+    #[test]
+    fn selection_distinguishes_deleted_and_untracked_rows_with_same_path() {
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let req = GitDiffRequest::status(dir.path().to_path_buf());
+        let mut tab = GitVcsTab::new(&ctx, 18, req, &GitVcsSettings::default());
+        tab.cancel_in_flight_scan();
+
+        let deleted = make_entry(dir.path(), "foo.txt", GitStatusKind::Deleted);
+        let untracked = make_entry(dir.path(), "foo.txt", GitStatusKind::Untracked);
+        tab.entries = vec![deleted.clone(), untracked.clone()];
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
+        tab.rebuild_flat();
+        assert_eq!(tab.flat_rows.len(), 2);
+        assert_eq!(tab.flat_rows[0].kind, GitStatusKind::Deleted);
+        assert_eq!(tab.flat_rows[1].kind, GitStatusKind::Untracked);
+
+        // Selecting only `D  foo.txt` and rebuilding restores strictly that row.
+        tab.set_selected_row(Some(0));
+        tab.rebuild_flat();
+        assert_eq!(tab.list.selected_row, Some(0));
+        assert_eq!(
+            tab.list.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![0]
+        );
+
+        // Selection follows the deleted entry when the pair reorders.
+        tab.entries = vec![untracked.clone(), deleted.clone()];
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
+        tab.rebuild_flat();
+        assert_eq!(tab.flat_rows[0].kind, GitStatusKind::Untracked);
+        assert_eq!(tab.flat_rows[1].kind, GitStatusKind::Deleted);
+        assert_eq!(tab.list.selected_row, Some(1));
+        assert_eq!(
+            tab.list.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1]
+        );
+
+        // Ctrl+Click adds and removes `?? foo.txt` and `D  foo.txt` independently.
+        let rows = &tab.flat_rows;
+        tab.list.handle_click_tagged(
+            TreeRowClick {
+                row: 0,
+                secondary: false,
+                modifiers: Modifiers::COMMAND,
+            },
+            rows.len(),
+            |i| row_selection_info(&rows[i]),
+        );
+        assert_eq!(
+            tab.list.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        tab.list.handle_click_tagged(
+            TreeRowClick {
+                row: 1,
+                secondary: false,
+                modifiers: Modifiers::COMMAND,
+            },
+            rows.len(),
+            |i| row_selection_info(&rows[i]),
+        );
+        tab.rebuild_flat();
+        assert_eq!(tab.list.selected_row, Some(1));
+        assert_eq!(
+            tab.list.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![0]
+        );
+
+        // Stepping to `?? foo.txt` tracks strictly the untracked row across rebuilds.
+        tab.step_change(1, 20.0);
+        assert_eq!(tab.list.selected_row, Some(0));
+        tab.entries = vec![deleted, untracked];
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
+        tab.rebuild_flat();
+        assert_eq!(tab.list.selected_row, Some(1));
+        assert_eq!(
+            tab.list.selected_files().iter().copied().collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 }

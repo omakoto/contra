@@ -1,14 +1,31 @@
-use std::collections::{BTreeMap, HashMap};
+#[cfg(any(unix, test))]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
+use std::fs::File;
+#[cfg(unix)]
+use std::io::{self, Read};
+#[cfg(not(unix))]
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+#[cfg(unix)]
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use ab_glyph::{Font as _, FontRef};
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, Ui};
 
+#[cfg(unix)]
+use crate::git_vcs::{
+    configure_isolated_process_group, finish_stderr, spawn_stderr_collector, LfsCancelToken,
+    SUBPROCESS_STDERR_CAP, SUBPROCESS_STDERR_DRAIN_WAIT,
+};
 use crate::settings::{DEFAULT_UI_FONT_SIZE, MIN_FONT_SIZE};
 
 const CUSTOM_MONO_FONT_KEY: &str = "contra_user_mono";
@@ -16,14 +33,34 @@ const CUSTOM_TREE_FONT_KEY: &str = "contra_user_tree";
 const CUSTOM_UI_FONT_KEY: &str = "contra_user_ui";
 const SYSTEM_FALLBACK_FONT_KEY: &str = "contra_system_fallback";
 const TREE_FONT_FAMILY: &str = "contra_tree";
+const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(unix)]
+const MAX_FONTCONFIG_STDOUT_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(unix)]
+const FONTCONFIG_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(unix)]
+const FONTCONFIG_POLL_INTERVAL: Duration = Duration::from_millis(10);
+#[cfg(not(unix))]
+const FONTCONFIG_UNAVAILABLE_ERROR: &str =
+    "Custom system font discovery requires fontconfig (not available on this platform).";
+#[cfg(any(unix, test))]
 const FC_FIELD_SEP: u8 = 0x1f;
+#[cfg(any(unix, test))]
 const FC_RECORD_SEP: u8 = 0x1e;
 /// Fontconfig's `FcPatternFormat` does not interpret `\0` as a NUL byte, so use
 /// ASCII Unit/Record Separators (`\x1f` / `\x1e`) that pass through verbatim.
+#[cfg(unix)]
 const FC_LIST_FORMAT: &str = "%{index}\x1f%{family}\x1f%{style}\x1f%{spacing}\x1f%{file}\x1e";
+#[cfg(unix)]
 const FC_MATCH_FORMAT: &str = "%{index}\x1f%{file}\x1e";
 /// Fontconfig `FC_MONO` spacing value (`100`; `FC_CHARCELL` is `110`).
+#[cfg(any(unix, test))]
 const FC_SPACING_MONO: u32 = 100;
+
+fn next_catalog_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemFont {
@@ -54,6 +91,7 @@ pub struct FontCatalogState {
     catalog: Option<FontCatalog>,
     scan_rx: Option<Receiver<Result<FontCatalog, String>>>,
     scan_error: Option<String>,
+    generation: u64,
 }
 
 impl FontCatalogState {
@@ -63,6 +101,7 @@ impl FontCatalogState {
             catalog: Some(catalog),
             scan_rx: None,
             scan_error: None,
+            generation: next_catalog_generation(),
         }
     }
 
@@ -88,6 +127,7 @@ impl FontCatalogState {
                 self.scan_rx = None;
                 self.scan_error = None;
                 self.catalog = Some(catalog);
+                self.generation = next_catalog_generation();
             }
             Ok(Err(err)) => {
                 self.scan_rx = None;
@@ -111,6 +151,12 @@ impl FontCatalogState {
 
     pub fn scan_error(&self) -> Option<&str> {
         self.scan_error.as_deref()
+    }
+
+    /// Monotonically unique identifier for the currently stored catalog snapshot
+    /// (`0` before any catalog has been loaded).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -150,6 +196,14 @@ pub enum StartupFontEvent {
     Fallback(Option<LoadedFontFace>),
 }
 
+/// Completion message produced by [`spawn_font_slot_load`].
+pub struct FontSlotLoadResult {
+    pub slot: FontSlot,
+    pub request_id: u64,
+    pub family: Option<String>,
+    pub result: Result<Option<LoadedFontFace>, String>,
+}
+
 /// Holds the currently validated user font faces for the editor, tree views, and
 /// UI chrome plus an optional system CJK/Unicode fallback so changing (or failing
 /// to load) one slot leaves the others untouched without re-reading font files.
@@ -162,14 +216,6 @@ pub struct FontState {
 }
 
 impl FontState {
-    fn find_loaded_face(&self, path: &Path, index: u32) -> Option<LoadedFontFace> {
-        [&self.editor, &self.tree, &self.ui, &self.fallback]
-            .into_iter()
-            .flatten()
-            .find(|face| face.path == path && face.index == index)
-            .cloned()
-    }
-
     pub fn set_slot_face(&mut self, slot: FontSlot, face: Option<LoadedFontFace>) {
         match slot {
             FontSlot::Editor => self.editor = face,
@@ -180,42 +226,6 @@ impl FontState {
 
     pub fn set_fallback(&mut self, fallback: Option<LoadedFontFace>) {
         self.fallback = fallback;
-    }
-
-    /// Resolves, reads, and validates `family` for `slot` without publishing to
-    /// `egui` yet; on failure, the slot retains its previous face.
-    pub fn load_slot(
-        &mut self,
-        slot: FontSlot,
-        family: Option<&str>,
-        known_fonts: Option<&[SystemFont]>,
-    ) -> Result<(), String> {
-        let loaded = match family {
-            None => None,
-            Some(name) => {
-                let entry = resolve_font_entry(name, known_fonts)?;
-                if let Some(existing) = self.find_loaded_face(&entry.path, entry.index) {
-                    Some(existing)
-                } else {
-                    Some(read_and_validate_face(&entry.path, entry.index)?)
-                }
-            }
-        };
-        self.set_slot_face(slot, loaded);
-        Ok(())
-    }
-
-    /// Loads `family` into `slot` and installs the updated font definitions into `ctx`.
-    pub fn set_slot(
-        &mut self,
-        ctx: &egui::Context,
-        slot: FontSlot,
-        family: Option<&str>,
-        known_fonts: Option<&[SystemFont]>,
-    ) -> Result<(), String> {
-        self.load_slot(slot, family, known_fonts)?;
-        self.install(ctx);
-        Ok(())
     }
 
     /// Installs the configured editor (`Monospace`), UI (`Proportional`), and
@@ -358,6 +368,57 @@ pub fn spawn_font_scan(ctx: egui::Context) -> Receiver<Result<FontCatalog, Strin
     rx
 }
 
+/// Resolves, reads, and validates `family` for `slot` on a background thread so
+/// interactive font selection never blocks the UI thread on fontconfig or disk I/O.
+pub fn spawn_font_slot_load(
+    slot: FontSlot,
+    request_id: u64,
+    family: Option<String>,
+    known_fonts: Option<Vec<SystemFont>>,
+    notifier: crate::RepaintNotifier,
+    tx: mpsc::Sender<FontSlotLoadResult>,
+) {
+    if family.is_none() {
+        let _ = tx.send(FontSlotLoadResult {
+            slot,
+            request_id,
+            family: None,
+            result: Ok(None),
+        });
+        notifier.request_repaint();
+        return;
+    }
+    let family_for_err = family.clone();
+    let tx_for_err = tx.clone();
+    let notifier_for_err = notifier.clone();
+    let spawn_res = thread::Builder::new()
+        .name("contra-font-slot".into())
+        .spawn(move || {
+            let result = match family.as_deref() {
+                None => Ok(None),
+                Some(name) => resolve_font_entry(name, known_fonts.as_deref())
+                    .and_then(|entry| read_and_validate_face(&entry.path, entry.index))
+                    .map(Some),
+            };
+            let _ = tx.send(FontSlotLoadResult {
+                slot,
+                request_id,
+                family,
+                result,
+            });
+            notifier.request_repaint();
+        });
+    if let Err(err) = spawn_res {
+        let _ = tx_for_err.send(FontSlotLoadResult {
+            slot,
+            request_id,
+            family: family_for_err,
+            result: Err(format!("Failed to start font loader thread: {err}")),
+        });
+        notifier_for_err.request_repaint();
+    }
+}
+
 /// Resolves configured startup custom slot fonts and probes a system CJK/Unicode
 /// fallback font asynchronously so window startup never blocks on `fc-list` or
 /// font file reads. Custom slot fonts are emitted first so UI text can appear
@@ -475,8 +536,36 @@ fn resolve_font_entry(
 }
 
 fn read_and_validate_face(path: &Path, index: u32) -> Result<LoadedFontFace, String> {
-    let bytes = fs::read(path)
+    read_and_validate_face_with_limit(path, index, MAX_FONT_FILE_BYTES)
+}
+
+fn read_and_validate_face_with_limit(
+    path: &Path,
+    index: u32,
+    max_bytes: u64,
+) -> Result<LoadedFontFace, String> {
+    let file = File::open(path)
         .map_err(|err| format!("Failed to read font '{}': {err}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("Failed to read font '{}': {err}", path.display()))?;
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "Font '{}' is too large ({} bytes; maximum supported is {max_bytes} bytes); keeping current font.",
+            path.display(),
+            meta.len(),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Failed to read font '{}': {err}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "Font '{}' exceeds maximum supported size ({max_bytes} bytes); keeping current font.",
+            path.display(),
+        ));
+    }
     validate_font_bytes(&bytes, index, path)?;
     let mut data = FontData::from_owned(bytes);
     data.index = index;
@@ -487,8 +576,24 @@ fn read_and_validate_face(path: &Path, index: u32) -> Result<LoadedFontFace, Str
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FcMatchOutcome {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Found(PathBuf, u32),
+    #[cfg_attr(not(unix), allow(dead_code))]
+    NoMatch,
+    Abort,
+}
+
 fn probe_system_fallback_font(
     cache: &mut HashMap<(PathBuf, u32), LoadedFontFace>,
+) -> Option<LoadedFontFace> {
+    probe_system_fallback_font_with(cache, query_fc_match)
+}
+
+fn probe_system_fallback_font_with(
+    cache: &mut HashMap<(PathBuf, u32), LoadedFontFace>,
+    mut query: impl FnMut(&str) -> FcMatchOutcome,
 ) -> Option<LoadedFontFace> {
     const PROBES: &[&str] = &[
         "sans-serif:charset=4e2d:scalable=true:color=false",
@@ -498,8 +603,10 @@ fn probe_system_fallback_font(
     ];
     let mut tried = Vec::new();
     for pattern in PROBES {
-        let Some((path, index)) = query_fc_match(pattern) else {
-            continue;
+        let (path, index) = match query(pattern) {
+            FcMatchOutcome::Found(path, index) => (path, index),
+            FcMatchOutcome::NoMatch => continue,
+            FcMatchOutcome::Abort => return None,
         };
         if !is_supported_font_path(&path) {
             continue;
@@ -508,7 +615,7 @@ fn probe_system_fallback_font(
         if tried.contains(&id) {
             continue;
         }
-        tried.push(id.clone());
+        tried.push(id);
         let Ok(face) = load_or_reuse_face(&path, index, cache) else {
             continue;
         };
@@ -519,16 +626,139 @@ fn probe_system_fallback_font(
     None
 }
 
-fn query_fc_match(pattern: &str) -> Option<(PathBuf, u32)> {
-    let mut cmd = Command::new("fc-match");
-    crate::clear_inherited_gl_fallback(&mut cmd);
-    let output = cmd.args(["-f", FC_MATCH_FORMAT, "--", pattern]).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_fc_match_output(&output.stdout)
+#[cfg(unix)]
+#[derive(Debug)]
+enum SubprocessError {
+    NotFound,
+    Spawn(io::Error),
+    TimedOut,
+    Wait(io::Error),
+    Stdout(io::Error),
+    OutputTooLarge,
 }
 
+/// Runs `cmd` inside an isolated process group, killing and reaping the whole
+/// group if `timeout` elapses while the child is still running, and draining
+/// stdout and stderr concurrently to prevent pipe-buffer deadlocks. After the
+/// direct child exits, stdout drain is still bounded by the remaining timeout
+/// (or at least `SUBPROCESS_STDERR_DRAIN_WAIT`).
+#[cfg(unix)]
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<Output, SubprocessError> {
+    crate::clear_inherited_gl_fallback(&mut cmd);
+    configure_isolated_process_group(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            SubprocessError::NotFound
+        } else {
+            SubprocessError::Spawn(err)
+        }
+    })?;
+
+    let cancel = LfsCancelToken::new();
+    if !cancel.register_pid(child.id()) {
+        cancel.terminate_and_clear(&mut child);
+        return Err(SubprocessError::TimedOut);
+    }
+
+    let stdout_rx = if let Some(pipe) = child.stdout.take() {
+        let (tx, rx) = mpsc::channel();
+        let spawn_res = thread::Builder::new()
+            .name("contra-fc-stdout".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let res = pipe
+                    .take(MAX_FONTCONFIG_STDOUT_BYTES.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map(|_| buf);
+                let _ = tx.send(res);
+            });
+        if spawn_res.is_err() {
+            cancel.terminate_and_clear(&mut child);
+            return Err(SubprocessError::Spawn(io::Error::other(
+                "failed to spawn stdout reader thread",
+            )));
+        }
+        Some(rx)
+    } else {
+        None
+    };
+    let stderr_collector = child
+        .stderr
+        .take()
+        .and_then(|stderr| spawn_stderr_collector(stderr, SUBPROCESS_STDERR_CAP));
+
+    let started = Instant::now();
+    let status = loop {
+        match cancel.try_wait_and_clear(&mut child) {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    cancel.terminate_and_clear(&mut child);
+                    return Err(SubprocessError::TimedOut);
+                }
+                let remaining = timeout.saturating_sub(elapsed);
+                thread::sleep(FONTCONFIG_POLL_INTERVAL.min(remaining));
+            }
+            Err(err) => {
+                cancel.terminate_and_clear(&mut child);
+                return Err(SubprocessError::Wait(err));
+            }
+        }
+    };
+
+    let drain_wait = timeout
+        .saturating_sub(started.elapsed())
+        .max(SUBPROCESS_STDERR_DRAIN_WAIT);
+    let stdout = match stdout_rx {
+        Some(rx) => match rx.recv_timeout(drain_wait) {
+            Ok(Ok(buf)) => buf,
+            Ok(Err(err)) => return Err(SubprocessError::Stdout(err)),
+            Err(_) => return Err(SubprocessError::TimedOut),
+        },
+        None => Vec::new(),
+    };
+    if stdout.len() as u64 > MAX_FONTCONFIG_STDOUT_BYTES {
+        return Err(SubprocessError::OutputTooLarge);
+    }
+    let stderr = finish_stderr(
+        stderr_collector,
+        SUBPROCESS_STDERR_CAP,
+        SUBPROCESS_STDERR_DRAIN_WAIT,
+    );
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(unix)]
+fn query_fc_match(pattern: &str) -> FcMatchOutcome {
+    let mut cmd = Command::new("fc-match");
+    cmd.args(["-f", FC_MATCH_FORMAT, "--", pattern]);
+    match run_command_with_timeout(cmd, FONTCONFIG_TIMEOUT) {
+        Ok(output) if output.status.success() => match parse_fc_match_output(&output.stdout) {
+            Some((path, index)) => FcMatchOutcome::Found(path, index),
+            None => FcMatchOutcome::NoMatch,
+        },
+        Err(SubprocessError::NotFound | SubprocessError::TimedOut) => FcMatchOutcome::Abort,
+        Ok(_) | Err(_) => FcMatchOutcome::NoMatch,
+    }
+}
+
+#[cfg(not(unix))]
+fn query_fc_match(_pattern: &str) -> FcMatchOutcome {
+    FcMatchOutcome::Abort
+}
+
+#[cfg(any(unix, test))]
 fn parse_fc_match_output(stdout: &[u8]) -> Option<(PathBuf, u32)> {
     let record = stdout
         .split(|&b| b == FC_RECORD_SEP)
@@ -586,13 +816,23 @@ fn resolve_single_font(family: &str) -> Result<SystemFont, String> {
         })
 }
 
+#[cfg(unix)]
 fn query_fc_list_catalog(pattern: &str) -> Result<FontCatalog, String> {
     let mut cmd = Command::new("fc-list");
-    crate::clear_inherited_gl_fallback(&mut cmd);
-    let output = cmd
-        .args(["-f", FC_LIST_FORMAT, "--", pattern])
-        .output()
-        .map_err(|err| format!("Failed to run fc-list to discover fonts: {err}"))?;
+    cmd.args(["-f", FC_LIST_FORMAT, "--", pattern]);
+    let output = run_command_with_timeout(cmd, FONTCONFIG_TIMEOUT).map_err(|err| match err {
+        SubprocessError::NotFound => {
+            "Failed to run fc-list to discover fonts: executable not found".into()
+        }
+        SubprocessError::Spawn(e) => format!("Failed to run fc-list to discover fonts: {e}"),
+        SubprocessError::TimedOut => format!(
+            "fc-list timed out after {}s while discovering fonts",
+            FONTCONFIG_TIMEOUT.as_secs()
+        ),
+        SubprocessError::Wait(e) => format!("Failed while waiting for fc-list: {e}"),
+        SubprocessError::Stdout(e) => format!("Failed to read fc-list output: {e}"),
+        SubprocessError::OutputTooLarge => "fc-list output exceeded size limit".into(),
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("fc-list failed: {}", stderr.trim()));
@@ -600,6 +840,12 @@ fn query_fc_list_catalog(pattern: &str) -> Result<FontCatalog, String> {
     Ok(parse_fc_list_catalog(&output.stdout))
 }
 
+#[cfg(not(unix))]
+fn query_fc_list_catalog(_pattern: &str) -> Result<FontCatalog, String> {
+    Err(FONTCONFIG_UNAVAILABLE_ERROR.into())
+}
+
+#[cfg(any(unix, test))]
 fn parse_fc_list_catalog(stdout: &[u8]) -> FontCatalog {
     let mut best_all: BTreeMap<String, (u16, SystemFont)> = BTreeMap::new();
     let mut best_mono: BTreeMap<String, (u16, SystemFont)> = BTreeMap::new();
@@ -671,7 +917,7 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(bytes))
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), test))]
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
@@ -688,6 +934,7 @@ fn is_supported_font_path(path: &Path) -> bool {
 /// Lower ranks prefer upright regular base faces (checking every localized style
 /// alias and filename cues for variable fonts whose `%{style}` is empty) and
 /// single-face TTF/OTF files over collections and named variable instances.
+#[cfg(any(unix, test))]
 fn face_rank(styles: &str, path: &Path, raw_index: u32) -> u16 {
     let stem_lower = path
         .file_stem()
@@ -708,6 +955,7 @@ fn face_rank(styles: &str, path: &Path, raw_index: u32) -> u16 {
     var_instance_penalty + u16::from(style_score) * 2 + ext_penalty
 }
 
+#[cfg(any(unix, test))]
 fn single_style_score(style: &str, stem_lower: &str) -> u8 {
     let stem_italic = stem_lower.contains("italic") || stem_lower.contains("oblique");
     if style.is_empty() {
@@ -891,6 +1139,7 @@ mod tests {
             catalog: None,
             scan_rx: Some(rx),
             scan_error: None,
+            generation: 0,
         };
         assert!(state.is_scanning());
 
@@ -923,6 +1172,7 @@ mod tests {
         assert_eq!(parse_fc_match_output(b""), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn live_fontconfig_format_parses_real_fc_match_and_fc_list() {
         // Probe plain `fc-list` independently so a format/parser regression cannot silently pass.
@@ -954,12 +1204,122 @@ mod tests {
             "parsed fc-list font path must point to a real file: {:?}",
             catalog.all[0].path
         );
-        let (matched_path, _) = query_fc_match("sans-serif:scalable=true:color=false")
-            .expect("fc-match with FC_MATCH_FORMAT must parse a real system font path");
+        let FcMatchOutcome::Found(matched_path, _) =
+            query_fc_match("sans-serif:scalable=true:color=false")
+        else {
+            panic!("fc-match with FC_MATCH_FORMAT must parse a real system font path");
+        };
         assert!(
             matched_path.is_file(),
             "parsed fc-match font path must point to a real file: {:?}",
             matched_path
         );
+    }
+
+    #[test]
+    fn read_and_validate_face_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.ttf");
+        fs::write(&path, vec![0u8; 64]).unwrap();
+        let err = match read_and_validate_face_with_limit(&path, 0, 32) {
+            Ok(_) => panic!("oversized font file must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("too large"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn probe_system_fallback_font_stops_immediately_on_abort() {
+        let mut cache = HashMap::new();
+        let mut calls = 0usize;
+        let found = probe_system_fallback_font_with(&mut cache, |_| {
+            calls += 1;
+            FcMatchOutcome::Abort
+        });
+        assert!(found.is_none());
+        assert_eq!(calls, 1);
+
+        let mut no_match_calls = 0usize;
+        let none = probe_system_fallback_font_with(&mut cache, |_| {
+            no_match_calls += 1;
+            FcMatchOutcome::NoMatch
+        });
+        assert!(none.is_none());
+        assert_eq!(no_match_calls, 4);
+    }
+
+    #[test]
+    fn font_catalog_state_updates_generation_on_load() {
+        let (tx, rx) = mpsc::channel();
+        let mut state = FontCatalogState {
+            scan_rx: Some(rx),
+            ..FontCatalogState::default()
+        };
+        assert_eq!(state.generation(), 0);
+        tx.send(Ok(FontCatalog::default())).unwrap();
+        state.poll();
+        let gen1 = state.generation();
+        assert_ne!(gen1, 0);
+
+        let other = FontCatalogState::from_catalog(FontCatalog::default());
+        assert_ne!(other.generation(), 0);
+        assert_ne!(other.generation(), gen1);
+    }
+
+    #[test]
+    fn spawn_font_slot_load_delivers_clear_and_error_results() {
+        let (tx, rx) = mpsc::channel();
+        let notifier = crate::RepaintNotifier::new();
+
+        spawn_font_slot_load(FontSlot::Editor, 7, None, None, notifier.clone(), tx.clone());
+        let cleared = rx.recv().unwrap();
+        assert!(cleared.slot == FontSlot::Editor);
+        assert_eq!(cleared.request_id, 7);
+        assert_eq!(cleared.family, None);
+        assert!(matches!(cleared.result, Ok(None)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let known = vec![SystemFont {
+            family: "MissingFont".into(),
+            path: dir.path().join("missing.ttf"),
+            index: 0,
+        }];
+        spawn_font_slot_load(
+            FontSlot::Ui,
+            8,
+            Some("MissingFont".into()),
+            Some(known),
+            notifier,
+            tx,
+        );
+        let failed = rx.recv().unwrap();
+        assert!(failed.slot == FontSlot::Ui);
+        assert_eq!(failed.request_id, 8);
+        assert_eq!(failed.family.as_deref(), Some("MissingFont"));
+        assert!(failed.result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_handles_missing_timeout_and_large_stdout() {
+        let missing = run_command_with_timeout(
+            Command::new("contra-nonexistent-fontconfig-binary"),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(missing, Err(SubprocessError::NotFound)));
+
+        let mut slow = Command::new("sleep");
+        slow.arg("10");
+        let started = Instant::now();
+        let timed_out = run_command_with_timeout(slow, Duration::from_millis(100));
+        assert!(matches!(timed_out, Err(SubprocessError::TimedOut)));
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let mut large = Command::new("dd");
+        large.args(["if=/dev/zero", "bs=1024", "count=256"]);
+        let output = run_command_with_timeout(large, Duration::from_secs(5))
+            .expect("large stdout should drain without deadlocking");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 256 * 1024);
     }
 }

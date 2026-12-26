@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 
 use crate::diff_engine::{
-    compute_inline_diff, map_line_across_chunks, visible_chunk_indices, ChunkKind,
+    compute_inline_diff_checked, map_line_across_chunks, visible_chunk_indices, ChunkKind,
     DiffAlgorithmChoice, DiffChunk, DiffOptions, DiffWorker, DiffWorkerEvent, MoveDetectionMode,
     WhitespaceMode,
 };
@@ -59,6 +59,8 @@ use presentation::{
 };
 
 const EDIT_DIFF_DEBOUNCE: Duration = Duration::from_millis(120);
+const TEXT_FILTER_WARNING_MSG: &str =
+    "A text filter exceeded the regex backtrack limit and was skipped.";
 
 struct SaveConflictEntry {
     pane_idx: usize,
@@ -145,6 +147,7 @@ pub struct FileDiffTab {
     title: String,
     panes: Vec<EditorPane>,
     sources: Vec<Option<PaneSource>>,
+    has_loaded: Vec<bool>,
     lfs_states: Vec<PaneLfsState>,
     loader_rx: Option<Receiver<Vec<LoadedPane>>>,
     loader_cancel: Option<Arc<LfsCancelToken>>,
@@ -191,6 +194,7 @@ pub struct FileDiffTab {
     goto_input: String,
     goto_invalid: bool,
     status_message: Option<String>,
+    text_filter_warning_shown: bool,
     pending_modal: Option<FileDiffModal>,
     pending_jump_first: bool,
     paths_rebound: bool,
@@ -264,6 +268,7 @@ impl FileDiffTab {
         let compiled_filetype_mappings = CompiledFiletypeMappings::compile(filetype_mappings);
         let mut panes = Vec::with_capacity(pane_count);
         let mut sources = Vec::with_capacity(pane_count);
+        let mut has_loaded = Vec::with_capacity(pane_count);
         let mut file_jobs = Vec::new();
 
         let has_prefetched = prefetched_load.is_some();
@@ -294,6 +299,7 @@ impl FileDiffTab {
                         });
                     }
                     sources.push(Some(src));
+                    has_loaded.push(false);
                 }
                 PaneSource::Empty { notice, read_only } => {
                     pane.read_only = read_only;
@@ -304,6 +310,7 @@ impl FileDiffTab {
                         }
                     }
                     sources.push(spec.reload_source);
+                    has_loaded.push(true);
                 }
             }
             panes.push(pane);
@@ -332,6 +339,7 @@ impl FileDiffTab {
             title,
             panes,
             sources,
+            has_loaded,
             lfs_states: vec![PaneLfsState::default(); pane_count],
             loader_rx,
             loader_cancel,
@@ -387,6 +395,7 @@ impl FileDiffTab {
             goto_input: String::new(),
             goto_invalid: false,
             status_message: None,
+            text_filter_warning_shown: false,
             pending_modal: None,
             pending_jump_first: false,
             paths_rebound: false,
@@ -427,6 +436,7 @@ impl FileDiffTab {
             self.options.trim_blank_lines = trim_blank_lines;
             self.compiled_text_filters = CompiledTextFilters::compile(&text_filters);
             self.options.text_filters = text_filters;
+            self.text_filter_warning_shown = false;
             if !self.is_loading() {
                 self.schedule_diff(EDIT_DIFF_DEBOUNCE);
             }
@@ -984,6 +994,7 @@ impl FileDiffTab {
                     for item in loaded {
                         let pane = &mut self.panes[item.index];
                         pane.loading = false;
+                        self.has_loaded[item.index] = true;
                         self.undo_history.retain(|&idx| idx != item.index);
                         self.redo_history.retain(|&idx| idx != item.index);
                         if item.prompt_fetch_lfs {
@@ -1098,10 +1109,17 @@ impl FileDiffTab {
                     self.loader_rx = None;
                     self.loader_cancel = None;
                     self.loader_fetching_lfs = false;
-                    for (pane, lfs) in self.panes.iter_mut().zip(&mut self.lfs_states) {
+                    for (i, (pane, lfs)) in self.panes.iter_mut().zip(&mut self.lfs_states).enumerate() {
                         pane.loading = false;
                         lfs.requested_content = lfs.showing_content;
                         lfs.in_flight_mode = None;
+                        if !self.has_loaded[i] {
+                            pane.read_only = true;
+                            pane.notice = Some(
+                                "Background file loader terminated unexpectedly; press Reload (Ctrl+R) to load."
+                                    .into(),
+                            );
+                        }
                     }
                     self.status_message = Some("Background file loader terminated unexpectedly.".into());
                 }
@@ -1141,7 +1159,11 @@ impl FileDiffTab {
                 self.view.rebuild_nav_items(self.panes.len() == 3);
                 self.diff_pending =
                     self.diff_revisions != expected_revs || self.diff_options_applied != self.options;
-                if self.pending_jump_first && !self.diff_pending {
+                if result.text_filter_warning && !self.text_filter_warning_shown {
+                    self.text_filter_warning_shown = true;
+                    self.status_message = Some(TEXT_FILTER_WARNING_MSG.into());
+                }
+                if self.pending_jump_first && !self.diff_pending && self.layout_initialized {
                     self.pending_jump_first = false;
                     if !self.view.nav_items.is_empty() {
                         self.jump_to_nav(0);
@@ -1316,14 +1338,22 @@ impl FileDiffTab {
         if let Some(cancel) = self.loader_cancel.take() {
             cancel.cancel();
         }
-        for (pane, lfs) in self.panes.iter_mut().zip(&mut self.lfs_states) {
+        let mut any_unloaded = false;
+        for (i, (pane, lfs)) in self.panes.iter_mut().zip(&mut self.lfs_states).enumerate() {
             pane.loading = false;
             lfs.requested_content = lfs.showing_content;
             lfs.in_flight_mode = None;
+            if !self.has_loaded[i] {
+                any_unloaded = true;
+                pane.read_only = true;
+                pane.notice = Some("File load cancelled; press Reload (Ctrl+R) to load.".into());
+            }
         }
         self.status_message = Some(
             if was_fetching {
                 "Cancelled Git LFS fetch."
+            } else if any_unloaded {
+                "Cancelled file load."
             } else {
                 "Cancelled file reload."
             }
@@ -1406,9 +1436,13 @@ impl FileDiffTab {
             pane.set_scroll_y(sy);
         }
         self.sources.swap(0, right);
+        self.has_loaded.swap(0, right);
         self.lfs_states.swap(0, right);
         self.last_scroll_y.swap(0, right);
         self.last_scroll_x.swap(0, right);
+        if self.last_wrap_width.len() > right {
+            self.last_wrap_width.swap(0, right);
+        }
         for idx in &mut self.undo_history {
             *idx = remap(*idx);
         }
@@ -1516,7 +1550,7 @@ impl FileDiffTab {
         {
             return;
         }
-        if !self.bar_input_focused() {
+        if !self.bar_input_focused() && !self.is_loading() {
             let mut changed = false;
             for is_redo in drain_undo_redo_shortcuts(ui.ctx()) {
                 changed |= if is_redo {
@@ -1638,6 +1672,11 @@ impl FileDiffTab {
             self.status_message = Some("Pane is still loading.".into());
             return;
         }
+        if !self.has_loaded[idx] {
+            self.status_message =
+                Some("Pane has not finished loading; press Reload (Ctrl+R) first.".into());
+            return;
+        }
         if !self.panes[idx].can_save() {
             self.status_message = Some("Focused pane is read-only or has no file path.".into());
             return;
@@ -1665,6 +1704,11 @@ impl FileDiffTab {
         let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
         if self.panes[idx].loading {
             self.status_message = Some("Pane is still loading.".into());
+            return;
+        }
+        if !self.has_loaded[idx] {
+            self.status_message =
+                Some("Pane has not finished loading; press Reload (Ctrl+R) first.".into());
             return;
         }
         let title = format!("Save {} As", self.panes[idx].label);
@@ -1718,6 +1762,11 @@ impl FileDiffTab {
         };
         if pane.loading {
             self.status_message = Some("Skipped Save As because the pane is reloading.".into());
+            return;
+        }
+        if !self.has_loaded[pane_idx] {
+            self.status_message =
+                Some("Skipped Save As because the pane has not loaded.".into());
             return;
         }
         match pane.save_as(target.clone(), &self.filetype_mappings) {
@@ -1796,6 +1845,9 @@ impl FileDiffTab {
     }
 
     fn can_undo(&self) -> bool {
+        if self.is_loading() {
+            return false;
+        }
         self.undo_history
             .iter()
             .rev()
@@ -1803,6 +1855,9 @@ impl FileDiffTab {
     }
 
     fn can_redo(&self) -> bool {
+        if self.is_loading() {
+            return false;
+        }
         self.redo_history
             .iter()
             .rev()
@@ -1840,6 +1895,9 @@ impl FileDiffTab {
     }
 
     fn undo_last(&mut self) -> bool {
+        if self.is_loading() {
+            return false;
+        }
         while let Some(pane_idx) = self.undo_history.pop() {
             if self.panes[pane_idx].undo() {
                 self.redo_history.push(pane_idx);
@@ -1853,6 +1911,9 @@ impl FileDiffTab {
     }
 
     fn redo_last(&mut self) -> bool {
+        if self.is_loading() {
+            return false;
+        }
         while let Some(pane_idx) = self.redo_history.pop() {
             if self.panes[pane_idx].redo() {
                 self.undo_history.push(pane_idx);
@@ -1927,6 +1988,7 @@ impl FileDiffTab {
         if !self.view.show_inline || self.diff_stale() {
             return;
         }
+        let mut any_filter_error = false;
         for (pair_idx, chunks) in self.view.pairs.iter().enumerate() {
             let left_vis = visible_chunk_indices(chunks, visible_ranges[pair_idx].clone(), true);
             let right_vis = visible_chunk_indices(chunks, visible_ranges[pair_idx + 1].clone(), false);
@@ -1954,7 +2016,7 @@ impl FileDiffTab {
                 if self.view.inline_cache.len() >= MAX_INLINE_CACHE {
                     self.view.inline_cache.clear();
                 }
-                let inline = compute_inline_diff(
+                let (inline, had_filter_error) = compute_inline_diff_checked(
                     self.panes[pair_idx].buf.rope(),
                     left_range,
                     self.panes[pair_idx + 1].buf.rope(),
@@ -1962,8 +2024,13 @@ impl FileDiffTab {
                     ws_mode,
                     &self.compiled_text_filters,
                 );
+                any_filter_error |= had_filter_error;
                 self.view.inline_cache.insert(key, inline);
             });
+        }
+        if any_filter_error && !self.text_filter_warning_shown {
+            self.text_filter_warning_shown = true;
+            self.status_message = Some(TEXT_FILTER_WARNING_MSG.into());
         }
     }
 
@@ -2209,7 +2276,9 @@ impl FileDiffTab {
         if self.layout_initialized && (row_h_changed || wrap_changed) {
             let old_h = self.last_row_height;
             let bias = self.last_viewport_h * 0.35;
-            if self.lock_scroll {
+            // Re-anchor panes independently when diff pairs have not yet caught up
+            // to `min_generation` (e.g. immediately after swapping panes).
+            if self.lock_scroll && self.view.applied_generation >= self.min_generation {
                 let src = self.focused_pane.min(pane_count.saturating_sub(1));
                 let at_top = self.panes[src].scroll_y <= 0.5;
                 let src_anchor = if at_top {
@@ -2273,9 +2342,19 @@ impl FileDiffTab {
                 pane.sync_wrap_layout(*opts);
             }
         }
+        if !self.layout_initialized {
+            self.last_viewport_h = (full.height() - pane_header_height(ui)).max(est_row_h);
+        }
         self.layout_initialized = true;
         self.last_row_height = est_row_h;
         self.last_wrap_width = active_wrap;
+        if self.pending_jump_first && !self.diff_pending && !self.is_loading() {
+            self.pending_jump_first = false;
+            if !self.view.nav_items.is_empty() {
+                self.jump_to_nav(0);
+                ui.ctx().request_repaint();
+            }
+        }
 
         let visible_ranges: Vec<Range<usize>> = self
             .panes
@@ -2313,6 +2392,8 @@ impl FileDiffTab {
         let fetching_lfs = self.loader_fetching_lfs;
         let mut editor_rects: Vec<Rect> = Vec::with_capacity(pane_count);
         for (pane_idx, &area) in pane_rects.iter().enumerate() {
+            let defer_syntax =
+                *appearance.syntax_highlight && !pane_view_opts[pane_idx].syntax_highlight;
             let header = show_pane_header(
                 ui,
                 self.id,
@@ -2323,6 +2404,7 @@ impl FileDiffTab {
                 fetching_lfs,
                 pane_idx == header_focused,
                 *appearance.syntax_highlight,
+                defer_syntax,
                 area,
                 palette,
             );
@@ -2434,7 +2516,8 @@ impl FileDiffTab {
                 Pos2::new(left_map_rect.left(), outputs[0].viewport_rect.top()),
                 Pos2::new(left_map_rect.right(), outputs[0].viewport_rect.bottom()),
             );
-            self.paint_diffmap(ui, 0, 0, 0, true, left_strip, &outputs[0], palette);
+            let left_tab_w = pane_view_opts[0].effective_tab_width();
+            self.paint_diffmap(ui, 0, 0, 0, true, left_tab_w, left_strip, &outputs[0], palette);
 
             let last_pane = pane_count - 1;
             let last_pair = self.view.pairs.len() - 1;
@@ -2442,7 +2525,18 @@ impl FileDiffTab {
                 Pos2::new(right_map_rect.left(), outputs[last_pane].viewport_rect.top()),
                 Pos2::new(right_map_rect.right(), outputs[last_pane].viewport_rect.bottom()),
             );
-            self.paint_diffmap(ui, 1, last_pane, last_pair, false, right_strip, &outputs[last_pane], palette);
+            let right_tab_w = pane_view_opts[last_pane].effective_tab_width();
+            self.paint_diffmap(
+                ui,
+                1,
+                last_pane,
+                last_pair,
+                false,
+                right_tab_w,
+                right_strip,
+                &outputs[last_pane],
+                palette,
+            );
         }
 
         self.sync_scrolls(ui.ctx(), &outputs);
@@ -2706,11 +2800,13 @@ impl FileDiffTab {
             }
             if ui
                 .add_enabled(
-                    !self.panes[focused].loading && self.save_as_rx.is_none(),
+                    !self.panes[focused].loading
+                        && self.has_loaded[focused]
+                        && self.save_as_rx.is_none(),
                     Button::new("Save As..."),
                 )
                 .on_hover_text("Save focused file to a new path (Ctrl+Shift+S)")
-                .on_disabled_hover_text("Unavailable while loading or Save As dialog is open")
+                .on_disabled_hover_text("Unavailable until loaded or while Save As dialog is open")
                 .clicked()
             {
                 save_as = true;
@@ -2994,7 +3090,11 @@ impl FileDiffTab {
                 any_input_focused = true;
             }
             any_input_focused |= resp.has_focus();
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            if ui.is_enabled()
+                && shortcuts_enabled
+                && resp.lost_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter))
+            {
                 run_search = Some(ui.input(|i| i.modifiers.shift));
                 resp.request_focus();
                 any_input_focused = true;
@@ -3056,7 +3156,11 @@ impl FileDiffTab {
                     any_input_focused = true;
                 }
                 any_input_focused |= resp.has_focus();
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if ui.is_enabled()
+                    && shortcuts_enabled
+                    && resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(Key::Enter))
+                {
                     do_replace_one = true;
                     resp.request_focus();
                     any_input_focused = true;
@@ -3640,6 +3744,7 @@ impl FileDiffTab {
         pane_idx: usize,
         pair_idx: usize,
         left_side: bool,
+        tab_width: usize,
         rect: Rect,
         out: &PaneRenderOutput,
         palette: &Palette,
@@ -3657,12 +3762,14 @@ impl FileDiffTab {
         if cache.generation != self.view.applied_generation
             || cache.pane_revision != pane_rev
             || cache.wrap_width != pane_wrap
+            || cache.tab_width != tab_width
             || cache.total_vis_rows != total_vis_usize
             || cache.buckets_len != buckets_len
         {
             cache.generation = self.view.applied_generation;
             cache.pane_revision = pane_rev;
             cache.wrap_width = pane_wrap;
+            cache.tab_width = tab_width;
             cache.total_vis_rows = total_vis_usize;
             cache.buckets_len = buckets_len;
             cache.runs = rasterize_diffmap(
