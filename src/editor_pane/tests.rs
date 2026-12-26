@@ -2351,3 +2351,66 @@ fn noop_paste_text_and_ime_commit_do_not_mark_edited() {
     assert!(!out_ime.edited);
     assert!(!pane.buf.is_dirty());
 }
+
+#[test]
+fn unwrapped_tab_line_caps_expanded_columns_and_clamps_cursor_scroll() {
+    use super::line_layout::{
+        build_line_layout_jobs_for_row, MAX_UNWRAPPED_LAYOUT_COLS, TRUNCATED_LINE_SUFFIX,
+    };
+
+    let tabs = "\t".repeat(16_384);
+    let buf = TextBuffer::from_str_content(&tabs);
+    let palette = Palette::for_theme(ThemeId::Dark);
+    let font_id = FontId::monospace(13.0);
+    let (jobs, _, vis_len) = build_line_layout_jobs_for_row(
+        &buf,
+        0,
+        &[],
+        &[],
+        None,
+        &font_id,
+        &palette,
+        None,
+        32,
+        false,
+        None,
+        None,
+        0..1,
+    );
+    assert!(vis_len <= MAX_UNWRAPPED_LAYOUT_COLS, "vis_len={vis_len}");
+    assert!(jobs[0].1.text.ends_with(TRUNCATED_LINE_SUFFIX));
+
+    let huge = "a".repeat(MAX_UNWRAPPED_LAYOUT_COLS * 4);
+    let mappings = CompiledFiletypeMappings::default();
+    let mut pane = EditorPane::new("test".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane.set_buffer(TextBuffer::from_str_content(&huge), None, &mappings);
+    pane.cursor = Pos {
+        line: 0,
+        col: MAX_UNWRAPPED_LAYOUT_COLS * 4,
+    };
+    pane.ensure_cursor_visible(16.0, 200.0, 400.0, 8.0, None);
+    let max_expected_x = MAX_UNWRAPPED_LAYOUT_COLS as f32 * 8.0;
+    assert!(pane.scroll_x <= max_expected_x, "scroll_x={}", pane.scroll_x);
+
+    // Multi-byte UTF-8 lines truncate by byte cap (`128 KiB / 3 = 43_690` chars),
+    // so both `estimated_max_cols` and uncached cursor scrolling stay bounded there.
+    let multibyte = "─".repeat(MAX_UNWRAPPED_LAYOUT_COLS);
+    let expected_chars = super::line_layout::MAX_UNWRAPPED_LAYOUT_BYTES / 3;
+    pane.set_buffer(TextBuffer::from_str_content(&multibyte), None, &mappings);
+    assert!(
+        pane.estimated_max_cols <= expected_chars + TRUNCATED_LINE_SUFFIX.chars().count(),
+        "estimated_max_cols={}",
+        pane.estimated_max_cols
+    );
+    pane.cursor = Pos {
+        line: 0,
+        col: MAX_UNWRAPPED_LAYOUT_COLS,
+    };
+    pane.scroll_x = 0.0;
+    pane.ensure_cursor_visible(16.0, 200.0, 400.0, 8.0, None);
+    assert!(
+        pane.scroll_x <= expected_chars as f32 * 8.0,
+        "multibyte scroll_x={} exceeded byte-truncated width",
+        pane.scroll_x
+    );
+}

@@ -99,6 +99,71 @@ pub fn path_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Encodes a Windows path as a NUL-terminated UTF-16 buffer for raw Win32 APIs,
+/// rejecting embedded NULs and adding a `\\?\` (or `\\?\UNC\`) verbatim prefix
+/// when the path reaches `MAX_PATH` (260 UTF-16 code units).
+#[cfg(windows)]
+pub(crate) fn encode_win32_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Prefix;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "NUL in Windows path",
+        ));
+    }
+    const WIN32_MAX_PATH: usize = 260;
+    if wide.len() + 1 >= WIN32_MAX_PATH {
+        let abs = if path.is_relative() {
+            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        let norm = normalize_path(&abs, None);
+        let is_extended = |p: Prefix<'_>| {
+            matches!(
+                p,
+                Prefix::Verbatim(_)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::VerbatimDisk(_)
+                    | Prefix::DeviceNS(_)
+            )
+        };
+        let prefix = match norm.components().next() {
+            Some(Component::Prefix(p)) if !is_extended(p.kind()) => Some(p.kind()),
+            _ => None,
+        };
+        let to_backslash = |u: u16| if u == b'/' as u16 { b'\\' as u16 } else { u };
+        let extended: Option<Vec<u16>> = match prefix {
+            Some(Prefix::UNC(_, _)) => {
+                let raw: Vec<u16> = norm.as_os_str().encode_wide().map(to_backslash).collect();
+                raw.strip_prefix(&[b'\\' as u16, b'\\' as u16]).map(|rest| {
+                    "\\\\?\\UNC\\"
+                        .encode_utf16()
+                        .chain(rest.iter().copied())
+                        .collect()
+                })
+            }
+            Some(Prefix::Disk(_)) => Some(
+                "\\\\?\\"
+                    .encode_utf16()
+                    .chain(norm.as_os_str().encode_wide().map(to_backslash))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        if let Some(ext) = extended {
+            if !ext.contains(&0) {
+                wide = ext;
+            }
+        }
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
 /// Lexically resolves `path` against `cwd` (when relative) and collapses `.` / `..`
 /// components without requiring the path to exist on disk or dereferencing symlinks.
 pub fn normalize_path(path: &Path, cwd: Option<&Path>) -> PathBuf {

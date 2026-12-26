@@ -527,10 +527,23 @@ impl LfsCancelToken {
     /// `-pgid` probing and `SIGKILL` escalation finish so the kernel cannot reuse
     /// its PID/PGID while signals target the group. Returns the reaped `ExitStatus`
     /// when `child.wait()` succeeds.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn terminate_gracefully_and_clear(
         &self,
         child: &mut Child,
         grace: Duration,
+    ) -> Option<ExitStatus> {
+        self.terminate_gracefully_and_clear_with_tick(child, grace, || {})
+    }
+
+    /// Variant of [`Self::terminate_gracefully_and_clear`] that invokes `on_tick`
+    /// on each wait iteration so callers can drain bounded child-output pipes and
+    /// prevent a shutting-down process from stalling in `write()` during `grace`.
+    pub(crate) fn terminate_gracefully_and_clear_with_tick(
+        &self,
+        child: &mut Child,
+        grace: Duration,
+        mut on_tick: impl FnMut(),
     ) -> Option<ExitStatus> {
         #[cfg(unix)]
         {
@@ -574,7 +587,8 @@ impl LfsCancelToken {
                         }
                     }
                     if child_exited
-                        && !process_group_has_non_zombie_member(pid, started + grace)
+                        && (!CAN_EXCLUDE_ZOMBIE_LEADER
+                            || !process_group_has_non_zombie_member(pid, started + grace))
                     {
                         let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
                         let already_hard = remove_tracked_process(&mut guard, pid)
@@ -588,26 +602,48 @@ impl LfsCancelToken {
                         drop(guard);
                         return child.wait().ok();
                     }
-                    thread::sleep(Duration::from_millis(if child_exited { 40 } else { 10 }));
+                    let Some(remaining) = grace.checked_sub(started.elapsed()) else {
+                        continue;
+                    };
+                    on_tick();
+                    let step = Duration::from_millis(if child_exited { 40 } else { 10 });
+                    thread::sleep(step.min(remaining));
                 }
                 if !child_exited {
                     let _ = child.kill();
                 }
-                // Wait briefly while `child` remains unreaped so killed grandchildren
-                // have exited (and the PGID stays pinned) before returning.
-                let reap_deadline = Instant::now() + Duration::from_millis(250);
-                while Instant::now() < reap_deadline
-                    && process_group_has_non_zombie_member(pid, reap_deadline)
-                {
-                    thread::sleep(Duration::from_millis(20));
+                if CAN_EXCLUDE_ZOMBIE_LEADER {
+                    // Wait briefly while `child` remains unreaped so killed grandchildren
+                    // have exited (and the PGID stays pinned) before returning.
+                    let reap_deadline = Instant::now() + Duration::from_millis(250);
+                    while Instant::now() < reap_deadline
+                        && process_group_has_non_zombie_member(pid, reap_deadline)
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
                 }
                 return child.wait().ok();
             }
         }
         #[cfg(not(unix))]
-        let _ = grace;
+        let _ = (grace, &mut on_tick);
 
         self.terminate_and_clear_with_status(child)
+    }
+}
+
+/// Places a non-interactive child into its own process group (`pgid == pid`)
+/// via `CommandExt::process_group(0)` so `std` can stay on `posix_spawn`
+/// without `fork()` page-table duplication while still supporting `-pgid` kills.
+pub(crate) fn configure_fast_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
     }
 }
 
@@ -794,10 +830,19 @@ fn process_group_has_non_zombie_member(pid: u32, deadline: Instant) -> bool {
     false
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+const CAN_EXCLUDE_ZOMBIE_LEADER: bool = true;
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+const CAN_EXCLUDE_ZOMBIE_LEADER: bool = false;
+
+#[cfg(target_os = "macos")]
 fn process_group_has_non_zombie_member(pid: u32, _deadline: Instant) -> bool {
     extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
+        fn proc_listpgrppids(pgrpid: i32, buffer: *mut std::ffi::c_void, buffersize: i32) -> i32;
     }
     let Ok(pgid) = i32::try_from(pid) else {
         return false;
@@ -805,10 +850,28 @@ fn process_group_has_non_zombie_member(pid: u32, _deadline: Instant) -> bool {
     if pgid <= 1 {
         return false;
     }
-    // SAFETY: Signal `0` checks whether process group `pgid` exists without
-    // delivering a signal; `pgid > 1` avoids targeting `-1` (all processes).
-    let rc = unsafe { kill(-pgid, 0) };
-    rc == 0 || io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
+    let mut pids = [0i32; 8];
+    let buf_bytes = (pids.len() * std::mem::size_of::<i32>()) as i32;
+    // SAFETY: `pids` is valid writable memory of `buf_bytes` bytes; XNU's
+    // `proc_listpgrppids` accepts a byte-sized buffer and returns the PID count
+    // (already divided by `sizeof(int)`), or `-1` on error.
+    let rc = unsafe { proc_listpgrppids(pgid, pids.as_mut_ptr().cast(), buf_bytes) };
+    if rc <= 0 {
+        return false;
+    }
+    let count = rc as usize;
+    count > pids.len() || pids[..count].iter().any(|&member| member != pgid)
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+fn process_group_has_non_zombie_member(_pid: u32, _deadline: Instant) -> bool {
+    // On targets without a portable way to inspect process-group members while
+    // skipping the unreaped zombie leader, `kill(-pgid, 0)` would always report
+    // the leader itself; callers skip waiting and sweep `-pgid` with SIGKILL.
+    false
 }
 
 #[cfg(unix)]
@@ -818,9 +881,10 @@ fn signal_process_tree(pid: u32, sig: i32) {
     }
     if let Ok(pgid) = i32::try_from(pid) {
         if pgid > 1 {
-            // SAFETY: The child was spawned in a dedicated session/process group via
-            // `setsid()`, `pgid > 1` rules out `kill(-1, sig)`, and `active_pids` is
-            // held while `child` remains unreaped so `-pgid` cannot be reused.
+            // SAFETY: The child was spawned in a dedicated process group via
+            // `setsid()` or `setpgid(0, 0)` (`CommandExt::process_group(0)`),
+            // `pgid > 1` rules out `kill(-1, sig)`, and `active_pids` is held while
+            // `child` remains unreaped so `-pgid` cannot be reused.
             unsafe {
                 kill(-pgid, sig);
             }

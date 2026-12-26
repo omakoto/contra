@@ -19,9 +19,9 @@ use crate::settings::MIN_WINDOW_SIZE;
 use crate::theme::Palette;
 
 use super::titlebar::{
-    handle_system_menu_shortcut, handle_window_resize_borders, is_system_menu_open,
-    show_custom_title_bar, CustomTitlebarConfig, TitlebarAction, TitlebarControlRects,
-    WindowDisplayState,
+    handle_system_menu_shortcut, handle_window_resize_borders, intercept_border_resize_raw_input,
+    is_system_menu_open, non_primary_buttons_mask, resize_cursor_icon, show_custom_title_bar,
+    titlebar_control_rects, CustomTitlebarConfig, TitlebarAction, WindowDisplayState,
 };
 use super::{
     dispatch_alt_drag_request, focus_main_window, patterns_eq, poll_tab_entry_mutation,
@@ -34,14 +34,21 @@ use super::{
 struct DetachedAltDragEntry {
     alt_drag: AltDragState,
     display: WindowDisplayState,
+    last_screen_rect: Option<egui::Rect>,
+    has_modal: bool,
+    popup_rects: Vec<egui::Rect>,
+    pending_border_resize: Option<egui::viewport::ResizeDirection>,
 }
 
-/// Intercepts `Alt + Primary` (window move) and `Alt + Secondary` (3x3-grid
-/// resize) on immediate child viewports before `PointerState::begin_pass` runs,
-/// since `eframe` only invokes `App::raw_input_hook` for the root viewport.
+/// Intercepts `Alt + Primary` (window move), `Alt + Secondary` (3x3-grid
+/// resize), and outer-border primary resize presses on immediate child
+/// viewports before `PointerState::begin_pass` runs, since `eframe` only
+/// invokes `App::raw_input_hook` for the root viewport.
 #[derive(Default)]
 struct DetachedAltDragPlugin {
+    ctx: Option<egui::Context>,
     enabled: bool,
+    custom_titlebar: bool,
     entries: HashMap<egui::ViewportId, DetachedAltDragEntry>,
 }
 
@@ -50,14 +57,45 @@ impl egui::Plugin for DetachedAltDragPlugin {
         "contra::detached_alt_drag"
     }
 
-    fn input_hook(&mut self, input: &mut egui::RawInput) {
-        let vp_id = input.viewport_id;
-        if vp_id == egui::ViewportId::ROOT || !self.enabled {
+    fn setup(&mut self, ctx: &egui::Context) {
+        self.ctx = Some(ctx.clone());
+    }
+
+    fn on_end_pass(&mut self, ctx: &egui::Context) {
+        let vp_id = ctx.viewport_id();
+        if vp_id == egui::ViewportId::ROOT {
             return;
         }
         let Some(entry) = self.entries.get_mut(&vp_id) else {
             return;
         };
+        // Snapshot geometry and popup/modal layers while this viewport is active,
+        // because `input_hook` runs before `Context::begin_pass` switches viewports.
+        entry.last_screen_rect = Some(ctx.content_rect());
+        let (has_modal, popup_rects) = ctx.memory(|m| {
+            let has_modal = m.top_modal_layer().is_some();
+            let rects = m
+                .areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|id| id.order > egui::Order::Background)
+                .filter_map(|id| m.area_rect(id.id))
+                .collect();
+            (has_modal, rects)
+        });
+        entry.has_modal = has_modal;
+        entry.popup_rects = popup_rects;
+    }
+
+    fn input_hook(&mut self, input: &mut egui::RawInput) {
+        let vp_id = input.viewport_id;
+        if vp_id == egui::ViewportId::ROOT || (!self.enabled && !self.custom_titlebar) {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(&vp_id) else {
+            return;
+        };
+        entry.pending_border_resize = None;
         let is_fullscreen = input
             .viewport()
             .fullscreen
@@ -66,17 +104,42 @@ impl egui::Plugin for DetachedAltDragPlugin {
             .viewport()
             .maximized
             .unwrap_or(entry.display.is_maximized);
-        let backend_focused = input.viewport().focused.unwrap_or(input.focused);
-        let _ = entry.alt_drag.filter_events(
-            &mut input.events,
-            AltDragFrameInput {
-                modifiers: input.modifiers,
-                backend_focused,
-                time: input.time,
-                is_fullscreen,
-                is_maximized,
-            },
-        );
+        let mut alt_drag_consumed = false;
+        if self.enabled {
+            let backend_focused = input.viewport().focused.unwrap_or(input.focused);
+            alt_drag_consumed = entry.alt_drag.filter_events(
+                &mut input.events,
+                AltDragFrameInput {
+                    modifiers: input.modifiers,
+                    backend_focused,
+                    time: input.time,
+                    is_fullscreen,
+                    is_maximized,
+                },
+            );
+        }
+        if self.custom_titlebar && !alt_drag_consumed && entry.alt_drag.pending.is_none() {
+            if let Some(ctx) = self.ctx.clone() {
+                let fallback_rect = entry.last_screen_rect.unwrap_or(egui::Rect::NOTHING);
+                let initial_mask = ctx.input_for(vp_id, |i| non_primary_buttons_mask(&i.pointer));
+                let has_modal = entry.has_modal;
+                let popup_rects = &entry.popup_rects;
+                if let Some(dir) = intercept_border_resize_raw_input(
+                    &ctx,
+                    input,
+                    fallback_rect,
+                    initial_mask,
+                    is_maximized,
+                    is_fullscreen,
+                    self.enabled,
+                    |pos| has_modal || popup_rects.iter().any(|r| r.contains(pos)),
+                ) {
+                    ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::BeginResize(dir));
+                    entry.alt_drag.on_compositor_drag_started();
+                    entry.pending_border_resize = Some(dir);
+                }
+            }
+        }
     }
 }
 
@@ -303,6 +366,7 @@ impl ContraApp {
             {
                 let mut plugin = alt_drag_plugin.lock();
                 plugin.enabled = self.alt_drag.enabled;
+                plugin.custom_titlebar = self.custom_titlebar;
                 let entry = plugin.entries.entry(viewport_id).or_default();
                 entry.display = detached.display;
             }
@@ -452,15 +516,17 @@ impl ContraApp {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_detached_custom_titlebar(
         &mut self,
         ctx: &egui::Context,
         scope_id: egui::Id,
         detached: &mut DetachedTab,
         open_system_menu: bool,
+        resize_started: bool,
         allow_settings: bool,
         actions: &mut DetachedWindowActions,
-    ) -> TitlebarControlRects {
+    ) {
         let outcome = show_custom_title_bar(
             ctx,
             CustomTitlebarConfig {
@@ -470,6 +536,7 @@ impl ContraApp {
                 is_maximized: detached.display.is_maximized(ctx),
                 hide_text: false,
                 open_system_menu,
+                resize_started,
                 allow_settings,
                 close_tooltip: "Move back to main window",
                 close_menu_label: "Move back to main window",
@@ -498,7 +565,7 @@ impl ContraApp {
                 _ => {}
             }
         }
-        outcome.controls_rects
+        let _ = outcome.controls_rects;
     }
 
     fn render_detached_modals(
@@ -558,35 +625,45 @@ impl ContraApp {
             false
         };
 
-        let titlebar_controls_rects = if self.custom_titlebar {
+        let (resize_cursor, resize_started) = if self.custom_titlebar {
+            let intercepted = take_pending_detached_border_resize(ctx, detached.viewport_id);
+            let is_maximized = detached.display.is_maximized(ctx);
+            let is_fullscreen = detached.display.is_fullscreen(ctx);
+            let controls_rects =
+                titlebar_control_rects(ctx, ctx.content_rect(), is_maximized, is_fullscreen);
+            let mut outcome = handle_window_resize_borders(
+                ctx,
+                scope_id,
+                is_maximized,
+                is_fullscreen,
+                self.allow_close,
+                controls_rects,
+            );
+            if let Some(dir) = intercepted {
+                ctx.stop_dragging();
+                let cursor = resize_cursor_icon(dir);
+                ctx.set_cursor_icon(cursor);
+                outcome.cursor = Some(cursor);
+                outcome.started = true;
+            } else if outcome.started {
+                notify_detached_compositor_drag(ctx, detached.viewport_id);
+            }
+            (outcome.cursor, outcome.started)
+        } else {
+            (None, false)
+        };
+
+        if self.custom_titlebar {
             self.show_detached_custom_titlebar(
                 ctx,
                 scope_id,
                 detached,
                 open_system_menu,
+                resize_started,
                 !modal_open_before && !self.has_modal_open(),
                 &mut actions,
-            )
-        } else {
-            TitlebarControlRects::default()
-        };
-
-        let resize_cursor = if self.custom_titlebar {
-            let outcome = handle_window_resize_borders(
-                ctx,
-                scope_id,
-                detached.display.is_maximized(ctx),
-                detached.display.is_fullscreen(ctx),
-                self.allow_close,
-                titlebar_controls_rects,
             );
-            if outcome.started {
-                notify_detached_compositor_drag(ctx, detached.viewport_id);
-            }
-            outcome.cursor
-        } else {
-            None
-        };
+        }
 
         let modal_open = detached.has_modal_open(self.pending_quit);
         let tab_title = detached.entry.kind.title();
@@ -777,6 +854,18 @@ fn notify_detached_compositor_drag(ctx: &egui::Context, vp_id: egui::ViewportId)
             entry.alt_drag.on_compositor_drag_started();
         }
     }
+}
+
+fn take_pending_detached_border_resize(
+    ctx: &egui::Context,
+    vp_id: egui::ViewportId,
+) -> Option<egui::viewport::ResizeDirection> {
+    ctx.plugin_opt::<DetachedAltDragPlugin>()?
+        .lock()
+        .entries
+        .get_mut(&vp_id)?
+        .pending_border_resize
+        .take()
 }
 
 fn take_pending_detached_alt_drag(

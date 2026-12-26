@@ -301,7 +301,9 @@ fn is_windows_executable_extension(path: &Path) -> bool {
     };
     let lossy = name.to_string_lossy();
     let trimmed = lossy.trim_end_matches(['.', ' ']);
-    let Some(ext) = Path::new(trimmed).extension().and_then(|e| e.to_str()) else {
+    // Split on the last `.` so stemless dotfiles such as `.exe` or `.bat` match
+    // Windows' `PathFindExtensionW` / `ShellExecuteW` semantics.
+    let Some((_, ext)) = trimmed.rsplit_once('.') else {
         return false;
     };
     WINDOWS_EXECUTABLE_EXTENSIONS
@@ -312,13 +314,62 @@ fn is_windows_executable_extension(path: &Path) -> bool {
 /// Validates and absolutizes a file path before handing it to Windows `ShellExecuteW`.
 #[cfg(any(test, target_os = "windows"))]
 fn prepare_windows_system_default_file(path: &Path) -> Result<PathBuf, String> {
+    // Absolutize and lexically normalize before inspecting the final component so
+    // `ShellExecuteW` cannot resolve bare names against PATH/App Paths or hide an
+    // extension or ADS behind trailing `..` segments (e.g. `payload.exe\x\..`).
+    let resolved = if path.is_relative() {
+        std::path::absolute(path)
+            .map_err(|err| format!("Failed to resolve path '{}': {err}", path.display()))?
+    } else {
+        path.to_path_buf()
+    };
+    let normalized = crate::normalize_path(&resolved, None);
+    let mut has_parent_dir = false;
+    let mut has_embedded_sep = false;
+    for component in normalized.components() {
+        match component {
+            std::path::Component::ParentDir => has_parent_dir = true,
+            std::path::Component::Normal(seg) => {
+                // Reject embedded slashes/backslashes (for instance `/` inside
+                // Windows verbatim `\\?\` paths where `Path::components` only splits
+                // on `\`) so traversal or trailing separators cannot slip past checks.
+                let text = seg.to_string_lossy();
+                if text.contains('/') || text.contains('\\') {
+                    has_embedded_sep = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_embedded_sep {
+        return Err(format!(
+            "Refusing to open '{}' with the default system application because a path component contains a separator.",
+            path.display()
+        ));
+    }
+    let Some(file_name) = normalized.file_name() else {
+        return Err(format!(
+            "Refusing to open '{}' with the default system application because it does not name a file.",
+            path.display()
+        ));
+    };
+    let file_name_lossy = file_name.to_string_lossy();
+    if file_name_lossy.trim_end_matches(['.', ' ']).is_empty() {
+        return Err(format!(
+            "Refusing to open '{}' with the default system application because it does not name a file.",
+            path.display()
+        ));
+    }
+    if has_parent_dir {
+        return Err(format!(
+            "Refusing to open '{}' with the default system application because its path contains unresolved parent traversal.",
+            path.display()
+        ));
+    }
     // Reject `:` in the final component because `:` is illegal in normal Windows
     // filenames and names an NTFS alternate data stream (e.g. `foo.exe::$DATA`),
-    // which would otherwise hide the base file's extension from `Path::extension`.
-    if path
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().contains(':'))
-    {
+    // which would otherwise hide the base file's extension from extension checks.
+    if file_name_lossy.contains(':') {
         return Err(format!(
             "Refusing to open '{}' with the default system application because it references an alternate data stream; configure an explicit editor in Settings -> Editor.",
             path.display()
@@ -326,24 +377,13 @@ fn prepare_windows_system_default_file(path: &Path) -> Result<PathBuf, String> {
     }
     // Reject executable and script extensions because ShellExecuteW's "open" verb
     // executes them rather than opening them in a text editor.
-    if is_windows_executable_extension(path) {
+    if is_windows_executable_extension(&normalized) {
         return Err(format!(
             "Refusing to open '{}' with the default system application because its extension may be executed; configure an explicit editor in Settings -> Editor.",
             path.display()
         ));
     }
-    // Absolutize relative and drive-relative paths (e.g. `C:foo`) so ShellExecuteW
-    // cannot resolve a bare filename against PATH or App Paths registry entries.
-    if path.is_relative() {
-        std::path::absolute(path).map_err(|err| {
-            format!(
-                "Failed to resolve path '{}': {err}",
-                path.display()
-            )
-        })
-    } else {
-        Ok(path.to_path_buf())
-    }
+    Ok(normalized)
 }
 
 #[cfg(all(not(test), target_os = "windows"))]
@@ -747,11 +787,32 @@ mod tests {
             );
         }
 
-        for safe in ["notes.txt", "main.rs", "setup.exe.txt", ".exe", "Makefile"] {
-            assert!(!is_windows_executable_extension(Path::new(safe)), "{safe}");
+        for dotfile in [".exe", ".bat", ".CMD", ".vbs."] {
+            assert!(is_windows_executable_extension(Path::new(dotfile)), "{dotfile}");
+            assert!(prepare_windows_system_default_file(Path::new(dotfile)).is_err(), "{dotfile}");
         }
 
         let cwd = env::current_dir().unwrap();
+        for traversal in [
+            PathBuf::from("payload.exe/x/.."),
+            PathBuf::from("payload.exe::$DATA/x/.."),
+            cwd.join("payload.bat/x/.."),
+            cwd.join(".exe/x/.."),
+            PathBuf::from(r"payload.exe\x\.."),
+            cwd.join("payload.exe").join("   "),
+            cwd.join("payload.exe").join("..."),
+            cwd.join("payload.exe").join(" ."),
+        ] {
+            assert!(
+                prepare_windows_system_default_file(&traversal).is_err(),
+                "expected traversal rejection for {}",
+                traversal.display()
+            );
+        }
+
+        for safe in ["notes.txt", "main.rs", "setup.exe.txt", ".gitignore", "Makefile"] {
+            assert!(!is_windows_executable_extension(Path::new(safe)), "{safe}");
+        }
         assert_eq!(
             prepare_windows_system_default_file(Path::new("notepad")).unwrap(),
             cwd.join("notepad")

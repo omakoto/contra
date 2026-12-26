@@ -234,13 +234,27 @@ fn spawn_dir_scan_inner(
                         cancelled = true;
                         break;
                     }
-                    populate_one_side_children(
-                        &mut nodes,
+                    let Some(is_left) = lazy_one_side_side(&nodes, rel) else {
+                        continue;
+                    };
+                    match read_one_side_children_cancellable(
                         rel,
+                        is_left,
                         &left_root,
                         &right_root,
                         &options.file_filters,
-                    );
+                        &cancel_bg,
+                        Some(&scanned_bg),
+                    ) {
+                        Some(result) => {
+                            apply_one_side_children(&mut nodes, rel, result);
+                        }
+                        None => {
+                            nodes.clear();
+                            cancelled = true;
+                            break;
+                        }
+                    }
                 }
             }
             let mut counts = DirCounts::default();
@@ -297,7 +311,60 @@ pub(crate) fn lazy_one_side_side(nodes: &[DirNode], target_rel: &Path) -> Option
 
 /// Reads one directory level for an unmatched subtree so callers can perform the
 /// directory traversal off the UI thread and merge the result with
-/// [`apply_one_side_children`].
+/// [`apply_one_side_children`]. Returns `None` when `cancel` is triggered.
+pub(crate) fn read_one_side_children_cancellable(
+    rel_path: &Path,
+    is_left: bool,
+    left_root: &Path,
+    right_root: &Path,
+    file_filters: &CompiledFileFilters,
+    cancel: &AtomicBool,
+    scanned: Option<&AtomicUsize>,
+) -> Option<Result<Vec<DirNode>, String>> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let dir_path = if is_left {
+        left_root.join(rel_path)
+    } else {
+        right_root.join(rel_path)
+    };
+    match read_dir_names_cancellable(&dir_path, file_filters, cancel) {
+        Ok(Some((names, item_errors))) => {
+            let mut children = Vec::with_capacity(names.len() + item_errors.len());
+            for os_name in names {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if let Some(counter) = scanned {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                let name = os_name.to_string_lossy().into_owned();
+                let child_rel = rel_path.join(&os_name);
+                children.push(single_side_node(
+                    name,
+                    child_rel,
+                    &dir_path.join(&os_name),
+                    is_left,
+                ));
+            }
+            for (i, err) in item_errors.into_iter().enumerate() {
+                children.push(item_error_node(
+                    if is_left { "left" } else { "right" },
+                    rel_path,
+                    i,
+                    err,
+                ));
+            }
+            sort_nodes(&mut children);
+            Some(Ok(children))
+        }
+        Ok(None) => None,
+        Err(err) => Some(Err(err.to_string())),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn read_one_side_children(
     rel_path: &Path,
     is_left: bool,
@@ -305,34 +372,17 @@ pub(crate) fn read_one_side_children(
     right_root: &Path,
     file_filters: &CompiledFileFilters,
 ) -> Result<Vec<DirNode>, String> {
-    let dir_path = if is_left {
-        left_root.join(rel_path)
-    } else {
-        right_root.join(rel_path)
-    };
-    match read_dir_names(&dir_path, file_filters) {
-        Ok((names, item_errors)) => {
-            let mut children: Vec<DirNode> = names
-                .into_iter()
-                .map(|os_name| {
-                    let name = os_name.to_string_lossy().into_owned();
-                    let child_rel = rel_path.join(&os_name);
-                    single_side_node(name, child_rel, &dir_path.join(&os_name), is_left)
-                })
-                .chain(item_errors.into_iter().enumerate().map(|(i, err)| {
-                    item_error_node(
-                        if is_left { "left" } else { "right" },
-                        rel_path,
-                        i,
-                        err,
-                    )
-                }))
-                .collect();
-            sort_nodes(&mut children);
-            Ok(children)
-        }
-        Err(err) => Err(err.to_string()),
-    }
+    let cancel = AtomicBool::new(false);
+    read_one_side_children_cancellable(
+        rel_path,
+        is_left,
+        left_root,
+        right_root,
+        file_filters,
+        &cancel,
+        None,
+    )
+    .expect("uncancelled read returns a result")
 }
 
 /// Applies the loaded entries for a lazy one-sided directory and recomputes
@@ -388,6 +438,7 @@ fn apply_one_side_children_inner(
 
 /// Populates one directory level for an unmatched subtree on demand so scanning
 /// does not traverse massive single-sided directories (such as build outputs).
+#[cfg(test)]
 pub fn populate_one_side_children(
     nodes: &mut [DirNode],
     target_rel: &Path,
@@ -414,11 +465,21 @@ pub fn collect_changed_dir_paths(nodes: &[DirNode], out: &mut HashSet<PathBuf>) 
     }
 }
 
-pub fn collect_all_dir_paths(nodes: &[DirNode], out: &mut HashSet<PathBuf>) {
+/// Collects every directory path in `nodes` together with the subset that is
+/// still `lazy_one_side` (children not yet loaded) so rescan/expand pruning can
+/// retain expanded descendants nested under not-yet-loaded lazy folders.
+pub(crate) fn collect_dir_and_lazy_paths(
+    nodes: &[DirNode],
+    dirs: &mut HashSet<PathBuf>,
+    lazy: &mut HashSet<PathBuf>,
+) {
     for node in nodes {
         if node.is_dir {
-            out.insert(node.rel_path.clone());
-            collect_all_dir_paths(&node.children, out);
+            dirs.insert(node.rel_path.clone());
+            if node.lazy_one_side {
+                lazy.insert(node.rel_path.clone());
+            }
+            collect_dir_and_lazy_paths(&node.children, dirs, lazy);
         }
     }
 }
@@ -899,9 +960,22 @@ fn read_dir_names(
     dir: &Path,
     file_filters: &CompiledFileFilters,
 ) -> io::Result<(Vec<OsString>, Vec<io::Error>)> {
+    let cancel = AtomicBool::new(false);
+    read_dir_names_cancellable(dir, file_filters, &cancel)
+        .map(|opt| opt.expect("uncancelled read_dir_names returns a result"))
+}
+
+fn read_dir_names_cancellable(
+    dir: &Path,
+    file_filters: &CompiledFileFilters,
+    cancel: &AtomicBool,
+) -> io::Result<Option<(Vec<OsString>, Vec<io::Error>)>> {
     let mut names = Vec::new();
     let mut errors = Vec::new();
     for item in fs::read_dir(dir)? {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         match item {
             Ok(entry) => {
                 let name = entry.file_name();
@@ -913,7 +987,7 @@ fn read_dir_names(
             Err(err) => errors.push(err),
         }
     }
-    Ok((names, errors))
+    Ok(Some((names, errors)))
 }
 
 fn sort_nodes(nodes: &mut [DirNode]) {
@@ -1088,14 +1162,34 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<Option<String>, String> {
 
 /// Same as [`copy_entry`], additionally verifying `dst` against `expected_dst`
 /// both before staging (to fail fast) and right before swapping `dst` in place.
+#[cfg(test)]
 pub fn copy_entry_checked(
     src: &Path,
     dst: &Path,
     expected_dst: Option<ExpectedDestState>,
 ) -> Result<Option<String>, String> {
+    copy_entry_checked_with_source(src, dst, None, expected_dst)
+}
+
+/// Same as `copy_entry_checked`, additionally verifying that `src`'s directory
+/// status matches `expected_src_is_dir` captured when the copy was requested.
+pub fn copy_entry_checked_with_source(
+    src: &Path,
+    dst: &Path,
+    expected_src_is_dir: Option<bool>,
+    expected_dst: Option<ExpectedDestState>,
+) -> Result<Option<String>, String> {
     let src_meta = fs::symlink_metadata(src)
         .map_err(|err| format!("Failed to inspect source {}: {err}", src.display()))?;
     let ft = src_meta.file_type();
+    if let Some(expected_dir) = expected_src_is_dir {
+        if ft.is_dir() != expected_dir {
+            return Err(
+                "Source changed type on disk since the copy was requested; refresh and try again."
+                    .into(),
+            );
+        }
+    }
     if !(ft.is_file() || ft.is_dir() || ft.is_symlink()) {
         return Err(format!(
             "Cannot copy special file type at {}",
@@ -1176,8 +1270,17 @@ pub fn copy_entry_checked(
     let can_atomic_replace = dst_meta.is_none();
 
     if can_atomic_replace {
-        if let Err(err) = fs::rename(&staged, dst) {
+        let expect_absent = expected_dst.is_some_and(|e| !e.exists);
+        let rename_res = if expect_absent {
+            rename_no_replace(&staged, dst, ft.is_dir())
+        } else {
+            fs::rename(&staged, dst)
+        };
+        if let Err(err) = rename_res {
             cleanup_staged_temp(&staged);
+            if expect_absent && err.kind() == io::ErrorKind::AlreadyExists {
+                return Err(DEST_CHANGED_ERR.into());
+            }
             return Err(format!(
                 "Failed to replace {} with copied entry: {err}",
                 dst.display()
@@ -1188,7 +1291,7 @@ pub fn copy_entry_checked(
 
     // Replacing a directory (or replacing on Windows) cannot be done with a single
     // rename; move `dst` aside to a sibling backup first and roll back if installing
-    // the staged entry fails.
+    // the staged entry fails or if the displaced entry unexpectedly became a directory.
     let backup = match allocate_unused_sibling_path(dst_parent, "backup") {
         Ok(path) => path,
         Err(err) => {
@@ -1202,6 +1305,17 @@ pub fn copy_entry_checked(
             "Failed to stage replacement for {}: {err}",
             dst.display()
         ));
+    }
+    let backup_is_dir = fs::symlink_metadata(&backup).is_ok_and(|m| m.file_type().is_dir());
+    if expected_dst.is_some_and(|e| backup_is_dir != e.is_dir) {
+        cleanup_staged_temp(&staged);
+        if let Err(err) = rename_no_replace(&backup, dst, backup_is_dir) {
+            return Err(format!(
+                "{DEST_CHANGED_ERR} Failed to restore previous destination from {}: {err}",
+                backup.display()
+            ));
+        }
+        return Err(DEST_CHANGED_ERR.into());
     }
     if let Err(err) = fs::rename(&staged, dst) {
         let _ = fs::rename(&backup, dst);
@@ -1217,6 +1331,104 @@ pub fn copy_entry_checked(
             "backup {} could not be removed: {err}",
             backup.display()
         ))),
+    }
+}
+
+/// Renames `src` to `dst` without overwriting an entry created concurrently,
+/// returning `ErrorKind::AlreadyExists` when `dst` already exists. Falls back to
+/// `hard_link` + `remove_file` (or `fs::rename` for directories) only when the
+/// underlying platform/filesystem lacks non-replacing rename support.
+fn rename_no_replace(src: &Path, dst: &Path, is_dir: bool) -> io::Result<()> {
+    #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+    {
+        use std::ffi::{c_char, c_int, c_uint, CString};
+        use std::os::unix::ffi::OsStrExt;
+        const AT_FDCWD: c_int = -100;
+        const RENAME_NOREPLACE: c_uint = 1;
+        extern "C" {
+            fn renameat2(
+                olddirfd: c_int,
+                oldpath: *const c_char,
+                newdirfd: c_int,
+                newpath: *const c_char,
+                flags: c_uint,
+            ) -> c_int;
+        }
+        let c_src = CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in source path"))?;
+        let c_dst = CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in destination path"))?;
+        // SAFETY: Both path pointers are valid NUL-terminated C strings for the call.
+        if unsafe { renameat2(AT_FDCWD, c_src.as_ptr(), AT_FDCWD, c_dst.as_ptr(), RENAME_NOREPLACE) }
+            == 0
+        {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+        ) {
+            return Err(err);
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::ffi::{c_char, c_int, c_uint, CString};
+        use std::os::unix::ffi::OsStrExt;
+        const RENAME_EXCL: c_uint = 0x0000_0004;
+        extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+        }
+        let c_src = CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in source path"))?;
+        let c_dst = CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in destination path"))?;
+        // SAFETY: Both path pointers are valid NUL-terminated C strings for the call.
+        if unsafe { renamex_np(c_src.as_ptr(), c_dst.as_ptr(), RENAME_EXCL) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+        ) {
+            return Err(err);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = is_dir;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let w_src = crate::encode_win32_path(src)?;
+        let w_dst = crate::encode_win32_path(dst)?;
+        // SAFETY: Both slices are valid NUL-terminated UTF-16 strings; `dw_flags == 0`
+        // omits `MOVEFILE_REPLACE_EXISTING` so existing destinations fail atomically.
+        if unsafe { MoveFileExW(w_src.as_ptr(), w_dst.as_ptr(), 0) } != 0 {
+            return Ok(());
+        }
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(not(windows))]
+    {
+        if !is_dir {
+            match fs::hard_link(src, dst) {
+                Ok(()) => {
+                    let _ = fs::remove_file(src);
+                    return Ok(());
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
+                Err(_) => {}
+            }
+        }
+        fs::rename(src, dst)
     }
 }
 
@@ -2371,5 +2583,46 @@ mod tests {
         let deep = only_left.children.iter().find(|n| n.name == "deep").unwrap();
         assert!(!deep.lazy_one_side);
         assert_eq!(deep.children.len(), 2);
+    }
+
+    #[test]
+    fn copy_entry_checks_source_type_and_rename_no_replace_refuses_overwrite() {
+        let dir = tempdir().unwrap();
+        let src_dir = dir.path().join("src_dir");
+        fs::create_dir(&src_dir).unwrap();
+        fs::write(src_dir.join("inner.txt"), "data").unwrap();
+        let dst = dir.path().join("dst.txt");
+        let err = copy_entry_checked_with_source(
+            &src_dir,
+            &dst,
+            Some(false),
+            Some(ExpectedDestState {
+                exists: false,
+                is_dir: false,
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("Source changed type"), "{err}");
+        assert!(!dst.exists());
+
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, "new").unwrap();
+        fs::write(&b, "keep").unwrap();
+        let rerr = rename_no_replace(&a, &b, false).unwrap_err();
+        assert_eq!(rerr.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&b).unwrap(), "keep");
+
+        let cancel = AtomicBool::new(true);
+        assert!(read_one_side_children_cancellable(
+            Path::new("src_dir"),
+            true,
+            dir.path(),
+            dir.path(),
+            &CompiledFileFilters::default(),
+            &cancel,
+            None,
+        )
+        .is_none());
     }
 }

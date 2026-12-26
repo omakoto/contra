@@ -14,6 +14,7 @@ use crate::theme::{Palette, ThemeId};
 use super::wrap_layout::{rope_line_has_tab, tab_advance};
 
 pub(super) const MAX_UNWRAPPED_LAYOUT_BYTES: usize = 128 * 1024;
+pub(super) const MAX_UNWRAPPED_LAYOUT_COLS: usize = 128 * 1024;
 pub(super) const TRUNCATED_LINE_SUFFIX: &str =
     " ... [line truncated; enable Wrap Lines to view]";
 
@@ -68,6 +69,84 @@ impl CachedLine {
             .as_ref()
             .map_or(raw_col, |map| map.raw_to_vis(raw_col))
     }
+}
+
+/// Counts visual columns along unwrapped logical line `row` up to `target_raw_col`,
+/// stopping at [`MAX_UNWRAPPED_LAYOUT_BYTES`] or [`MAX_UNWRAPPED_LAYOUT_COLS`] so
+/// huge multi-byte or tabbed lines never clone or scan past the shaped prefix.
+/// Returns `(vis_col, truncated)`.
+pub(super) fn unwrapped_raw_to_vis_bounded(
+    buf: &TextBuffer,
+    row: usize,
+    target_raw_col: usize,
+    tab_width: usize,
+) -> (usize, bool) {
+    let rope = buf.rope();
+    if row >= rope.len_lines() {
+        return (0, false);
+    }
+    let tw = tab_width.max(1);
+    let line_slice = rope.line(row);
+    let stripped_bytes = buf.stripped_line_len_bytes(row);
+    let over_bytes = stripped_bytes > MAX_UNWRAPPED_LAYOUT_BYTES;
+    if !over_bytes && !line_slice.chunks().any(|c| c.as_bytes().contains(&b'\t')) {
+        return (target_raw_col.min(buf.line_len_chars(row)), false);
+    }
+    let mut bytes = 0usize;
+    let mut raw_col = 0usize;
+    let mut vis_col = 0usize;
+    for chunk in line_slice.chunks() {
+        for ch in chunk.chars() {
+            if matches!(ch, '\r' | '\n') {
+                return (vis_col, false);
+            }
+            let ch_len = ch.len_utf8();
+            let adv = if ch == '\t' {
+                tab_advance(vis_col, tw)
+            } else {
+                1
+            };
+            if bytes + ch_len > MAX_UNWRAPPED_LAYOUT_BYTES
+                || vis_col + adv > MAX_UNWRAPPED_LAYOUT_COLS
+            {
+                return (vis_col, true);
+            }
+            if raw_col == target_raw_col {
+                return (vis_col, false);
+            }
+            bytes += ch_len;
+            raw_col += 1;
+            vis_col += adv;
+        }
+    }
+    (vis_col, false)
+}
+
+/// Estimates the maximum shaped unwrapped column count across the first
+/// `sample_lines`, applying the same dual byte/visual-column prefix cap (plus
+/// truncation suffix) used when shaping so multi-byte lines do not inflate the
+/// horizontal scroll range past the truncated banner.
+pub(super) fn estimate_unwrapped_max_cols(
+    buf: &TextBuffer,
+    sample_lines: usize,
+    tab_width: usize,
+) -> usize {
+    let limit = buf.editor_line_count().min(sample_lines);
+    let tw = tab_width.max(1);
+    let suffix_cols = TRUNCATED_LINE_SUFFIX.chars().count();
+    let mut max_cols = 0usize;
+    for row in 0..limit {
+        let stripped_bytes = buf.stripped_line_len_bytes(row);
+        if stripped_bytes > MAX_UNWRAPPED_LAYOUT_BYTES
+            || stripped_bytes.saturating_mul(tw) > MAX_UNWRAPPED_LAYOUT_COLS
+        {
+            let (vis_len, truncated) = unwrapped_raw_to_vis_bounded(buf, row, usize::MAX, tw);
+            max_cols = max_cols.max(vis_len + usize::from(truncated) * suffix_cols);
+        } else {
+            max_cols = max_cols.max(buf.line_len_chars(row));
+        }
+    }
+    max_cols
 }
 
 pub(super) fn seg_col_to_x(galley: &Galley, col_in_seg: usize) -> f32 {
@@ -327,7 +406,8 @@ fn build_window_segment_jobs(
 /// without tabs, or wrapped tabbed lines backed by a cached `existing_tab_map`,
 /// slices only the requested character window from the `Rope` so scrolling a
 /// huge single line avoids cloning or re-expanding the entire line. Unwrapped
-/// lines exceeding [`MAX_UNWRAPPED_LAYOUT_BYTES`] are truncated before shaping.
+/// lines exceeding [`MAX_UNWRAPPED_LAYOUT_BYTES`] or [`MAX_UNWRAPPED_LAYOUT_COLS`]
+/// are truncated before shaping.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_line_layout_jobs_for_row(
     buf: &TextBuffer,
@@ -455,63 +535,71 @@ pub(super) fn build_line_layout_jobs_for_row(
             );
             return (jobs, None, vis_len);
         }
-    } else if buf.stripped_line_len_bytes(row) > MAX_UNWRAPPED_LAYOUT_BYTES {
-        let mut prefix = String::with_capacity(MAX_UNWRAPPED_LAYOUT_BYTES);
-        for chunk in line_slice.chunks() {
-            let remaining = MAX_UNWRAPPED_LAYOUT_BYTES - prefix.len();
-            if remaining == 0 {
-                break;
+    } else {
+        let stripped_bytes = buf.stripped_line_len_bytes(row);
+        if stripped_bytes > MAX_UNWRAPPED_LAYOUT_BYTES
+            || (stripped_bytes.saturating_mul(tab_width.max(1)) > MAX_UNWRAPPED_LAYOUT_COLS
+                && line_slice.chunks().any(|c| c.as_bytes().contains(&b'\t')))
+        {
+            // Cap unwrapped shaping by both raw UTF-8 bytes and tab-expanded visual
+            // columns so long runs of wide tabs cannot inflate a single `LayoutJob`.
+            let mut prefix =
+                String::with_capacity(stripped_bytes.min(MAX_UNWRAPPED_LAYOUT_BYTES));
+            let mut vis_col = 0usize;
+            let mut truncated = false;
+            'scan: for chunk in line_slice.chunks() {
+                for ch in chunk.chars() {
+                    if matches!(ch, '\r' | '\n') {
+                        break 'scan;
+                    }
+                    let ch_len = ch.len_utf8();
+                    let adv = if ch == '\t' {
+                        tab_advance(vis_col, tab_width)
+                    } else {
+                        1
+                    };
+                    if prefix.len() + ch_len > MAX_UNWRAPPED_LAYOUT_BYTES
+                        || vis_col + adv > MAX_UNWRAPPED_LAYOUT_COLS
+                    {
+                        truncated = true;
+                        break 'scan;
+                    }
+                    prefix.push(ch);
+                    vis_col += adv;
+                }
             }
-            if chunk.len() <= remaining {
-                prefix.push_str(chunk);
-            } else {
-                let take = floor_char_boundary(chunk, remaining);
-                prefix.push_str(&chunk[..take]);
-                break;
+            // `build_line_layout_jobs` clamps every span to `prefix.len()` at UTF-8
+            // boundaries and drops empty ranges, so spans pass straight through.
+            let (mut jobs, tab_map, vis_len) = build_line_layout_jobs(
+                &prefix,
+                syntax_spans,
+                inline_spans,
+                search_span,
+                font_id,
+                palette,
+                None,
+                tab_width,
+                show_whitespace,
+                seg_range,
+            );
+            if truncated {
+                if let Some((_, job)) = jobs.first_mut() {
+                    let start = job.text.len();
+                    job.text.push_str(TRUNCATED_LINE_SUFFIX);
+                    job.sections.push(egui::text::LayoutSection {
+                        leading_space: 0.0,
+                        byte_range: start..job.text.len(),
+                        format: TextFormat {
+                            font_id: font_id.clone(),
+                            color: palette.muted,
+                            background: Color32::TRANSPARENT,
+                            ..Default::default()
+                        },
+                    });
+                }
             }
+            return (jobs, tab_map, vis_len);
         }
-        let prefix_bytes = prefix.len();
-        let clip_span = |r: &Range<usize>| -> Option<Range<usize>> {
-            let s = r.start.min(prefix_bytes);
-            let e = r.end.min(prefix_bytes);
-            (s < e).then_some(s..e)
-        };
-        let clipped_syntax: Vec<(Range<usize>, Color32)> = syntax_spans
-            .iter()
-            .filter_map(|(r, c)| clip_span(r).map(|mr| (mr, *c)))
-            .collect();
-        let clipped_inline: Vec<(Range<usize>, Color32)> = inline_spans
-            .iter()
-            .filter_map(|(r, c)| clip_span(r).map(|mr| (mr, *c)))
-            .collect();
-        let clipped_search = search_span.and_then(clip_span);
-        let (mut jobs, tab_map, vis_len) = build_line_layout_jobs(
-            &prefix,
-            &clipped_syntax,
-            &clipped_inline,
-            clipped_search.as_ref(),
-            font_id,
-            palette,
-            None,
-            tab_width,
-            show_whitespace,
-            seg_range,
-        );
-        if let Some((_, job)) = jobs.first_mut() {
-            let start = job.text.len();
-            job.text.push_str(TRUNCATED_LINE_SUFFIX);
-            job.sections.push(egui::text::LayoutSection {
-                leading_space: 0.0,
-                byte_range: start..job.text.len(),
-                format: TextFormat {
-                    font_id: font_id.clone(),
-                    color: palette.muted,
-                    background: Color32::TRANSPARENT,
-                    ..Default::default()
-                },
-            });
-        }
-        return (jobs, tab_map, vis_len);
     }
 
     let raw = buf.line_text(row);

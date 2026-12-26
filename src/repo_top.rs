@@ -13,9 +13,10 @@ use std::time::{Duration, Instant, SystemTime};
 use rayon::prelude::*;
 
 use crate::git_vcs::{
-    bytes_to_path_buf, configure_isolated_process_group, finish_stderr, git_command,
-    git_literal_command, normalize_canonical_path, sanitize_git_env, spawn_stderr_collector,
-    SHORT_HASH_ABBREV_ARG, SUBPROCESS_STDERR_CAP, SUBPROCESS_STDERR_DRAIN_WAIT,
+    bytes_to_path_buf, configure_fast_process_group, configure_isolated_process_group,
+    finish_stderr, git_command, git_literal_command, normalize_canonical_path, sanitize_git_env,
+    spawn_stderr_collector, SHORT_HASH_ABBREV_ARG, SUBPROCESS_STDERR_CAP,
+    SUBPROCESS_STDERR_DRAIN_WAIT,
 };
 
 const INITIAL_BATCH_CAPACITY: usize = 32;
@@ -885,64 +886,258 @@ pub fn parse_porcelain_z_status(stdout: &[u8]) -> (Option<String>, usize) {
 /// Checks whether an untracked intermediate directory `rel_dir` (which strictly
 /// encloses at least one entry in `nested_projects`) contains only nested `repo`
 /// projects or direct nested Git repositories, respecting `.gitignore`.
-/// Returns `None` if cancelled, and fails safe (`Some(false)`) when `git` fails
-/// or exceeds `MAX_SCAN_STDOUT_BYTES`.
+/// Inspects only the ancestor directory levels along `nested_projects` prefixes
+/// and stops on the first unignored candidate so huge unrelated sibling trees
+/// (such as build output folders) are neither walked nor drained.
+/// Returns `None` if cancelled, and fails safe (`Some(false)`) when I/O or `git`
+/// fails.
 fn dir_contains_only_nested_untracked(
     project_root: &Path,
     rel_dir: &Path,
     nested_projects: &[PathBuf],
     cancel: &RepoCancelToken,
 ) -> Option<bool> {
-    let mut cmd = git_literal_command(project_root);
-    cmd.args([
-        "-c",
-        "core.checkStat=minimal",
-        "-c",
-        "core.trustctime=false",
-        "-c",
-        "index.threads=2",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--ignore-submodules",
-        "--",
-    ])
-    .arg(rel_dir);
-    let out = match run_fast_cancellable_output_capped(&mut cmd, Some(MAX_SCAN_STDOUT_BYTES), cancel)
-    {
-        Ok(Some(out)) => out,
-        Ok(None) => return None,
-        Err(_) => return Some(false),
-    };
-    if !out.status.success() || out.stdout_truncated {
+    let mut nested_set: HashSet<&Path> = HashSet::new();
+    for child in nested_projects {
+        if child.starts_with(rel_dir) {
+            nested_set.insert(child.as_path());
+        }
+    }
+    let mut ancestor_set: HashSet<PathBuf> = HashSet::new();
+    ancestor_set.insert(rel_dir.to_path_buf());
+    for &child in &nested_set {
+        // Skip nested projects that live inside an already-nested project so we
+        // do not enumerate inside an enclosed repository.
+        if child
+            .ancestors()
+            .skip(1)
+            .take_while(|anc| anc.starts_with(rel_dir))
+            .any(|anc| nested_set.contains(anc))
+        {
+            continue;
+        }
+        let mut cur = child.parent();
+        while let Some(anc) = cur {
+            if !anc.starts_with(rel_dir) || !ancestor_set.insert(anc.to_path_buf()) {
+                break;
+            }
+            cur = anc.parent();
+        }
+    }
+    let mut ancestors: Vec<PathBuf> = ancestor_set.iter().cloned().collect();
+    ancestors.sort_by_key(|p| p.components().count());
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for anc in &ancestors {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let entries = match fs::read_dir(project_root.join(anc)) {
+            Ok(entries) => entries,
+            // An unsynced manifest entry can list a parent directory that does
+            // not exist on disk; ignore missing directories and fail safe on errors.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Some(false),
+        };
+        for item in entries {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let Ok(entry) = item else {
+                return Some(false);
+            };
+            let child_rel = anc.join(entry.file_name());
+            if nested_set.contains(child_rel.as_path()) || ancestor_set.contains(&child_rel) {
+                continue;
+            }
+            let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+            if is_dir && project_root.join(&child_rel).join(".git").exists() {
+                continue;
+            }
+            candidates.push(child_rel);
+        }
+    }
+
+    const NESTED_PROBE_BATCH: usize = 256;
+    const NESTED_PROBE_MAX_ENTRIES: usize = 16_384;
+    let mut pending_dirs: Vec<PathBuf> = Vec::new();
+    let mut budget = NESTED_PROBE_MAX_ENTRIES;
+    if !candidates.is_empty() && !probe_untracked_candidates(project_root, &candidates, cancel, &mut pending_dirs)? {
         return Some(false);
     }
-    let mut parts = out.stdout.split(|&b| b == 0);
-    while let Some(rec) = parts.next() {
-        if rec.len() < 4 || rec[2] != b' ' {
-            continue;
+    // Descend lazily into directories reported by `git ls-files --directory` in
+    // small batches so unlisted nested Git repositories (e.g. `a/sub/manual/.git`)
+    // remain clean while huge untracked sibling trees short-circuit on the first batch.
+    while let Some(dir) = pending_dirs.pop() {
+        if cancel.is_cancelled() {
+            return None;
         }
-        let is_rename_or_copy = matches!(rec[0], b'R' | b'C') || matches!(rec[1], b'R' | b'C');
-        if is_rename_or_copy {
-            let _ = parts.next();
-            continue;
+        if budget == 0 {
+            return Some(false);
         }
-        let Some(raw_path) = rec.strip_prefix(b"?? ") else {
-            continue;
+        budget -= 1;
+        let entries = match fs::read_dir(project_root.join(&dir)) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Some(false),
         };
-        let is_dir = raw_path.ends_with(b"/");
-        let trimmed = raw_path.strip_suffix(b"/").unwrap_or(raw_path);
-        let entry_path = bytes_to_path_buf(trimmed);
-        let covered_by_nested = nested_projects
-            .iter()
-            .any(|child| entry_path.starts_with(child));
-        let is_direct_nested_git = is_dir && project_root.join(&entry_path).join(".git").exists();
-        if !covered_by_nested && !is_direct_nested_git {
+        let mut batch: Vec<PathBuf> = Vec::new();
+        for item in entries {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            if budget == 0 {
+                return Some(false);
+            }
+            budget -= 1;
+            let Ok(entry) = item else {
+                return Some(false);
+            };
+            let child_rel = dir.join(entry.file_name());
+            if nested_set.contains(child_rel.as_path()) || ancestor_set.contains(&child_rel) {
+                continue;
+            }
+            let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+            if is_dir && project_root.join(&child_rel).join(".git").exists() {
+                continue;
+            }
+            batch.push(child_rel);
+            if batch.len() >= NESTED_PROBE_BATCH {
+                if !probe_untracked_candidates(project_root, &batch, cancel, &mut pending_dirs)? {
+                    return Some(false);
+                }
+                batch.clear();
+            }
+        }
+        if !batch.is_empty()
+            && !probe_untracked_candidates(project_root, &batch, cancel, &mut pending_dirs)?
+        {
             return Some(false);
         }
     }
     Some(true)
+}
+
+/// Checks `candidates` with `git ls-files --others --exclude-standard --directory`.
+/// Returns `None` on cancellation, `Some(false)` if any untracked non-directory
+/// entry is found (or an error/truncation occurs), and `Some(true)` after queueing
+/// any reported subdirectories into `pending_dirs`.
+fn probe_untracked_candidates(
+    project_root: &Path,
+    candidates: &[PathBuf],
+    cancel: &RepoCancelToken,
+    pending_dirs: &mut Vec<PathBuf>,
+) -> Option<bool> {
+    const MAX_PROBE_STDOUT_BYTES: usize = 256 * 1024;
+    let candidate_refs: Vec<&Path> = candidates.iter().map(PathBuf::as_path).collect();
+    for chunk in crate::git_vcs::chunk_paths_for_argv(&candidate_refs) {
+        let mut cmd = git_literal_command(project_root);
+        cmd.args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+            "-z",
+            "--",
+        ]);
+        for path in chunk {
+            cmd.arg(path);
+        }
+        let (stdout, truncated) =
+            match run_fast_cancellable_stdout(&mut cmd, cancel, MAX_PROBE_STDOUT_BYTES) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => return None,
+                Err(_) => return Some(false),
+            };
+        if truncated {
+            return Some(false);
+        }
+        for rec in stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            if let Some(dir_bytes) = rec.strip_suffix(b"/") {
+                pending_dirs.push(bytes_to_path_buf(dir_bytes));
+            } else {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
+fn run_fast_cancellable_stdout(
+    cmd: &mut Command,
+    cancel: &RepoCancelToken,
+    max_bytes: usize,
+) -> io::Result<Option<(Vec<u8>, bool)>> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    configure_fast_process_group(cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Some(mut child) = spawn_with_etxtbsy_retry(cmd, cancel)? else {
+        return Ok(None);
+    };
+    if !cancel.register_pid_with_mode(child.id(), true) {
+        kill_process_group(child.id());
+        cancel.terminate_and_clear(&mut child);
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let read_res = match drain_pipes_poll(
+        child.stdout.take(),
+        None,
+        StdoutLimit::StopOnOverflow(max_bytes),
+        cancel,
+    ) {
+        Ok(Some(d)) => Ok(Some((d.stdout, d.stdout_truncated))),
+        Ok(None) => Ok(None),
+        Err(err) => Err(err),
+    };
+    #[cfg(not(unix))]
+    let read_res = if let Some(mut pipe) = child.stdout.take() {
+        let res = read_stdout_with_limit(&mut pipe, StdoutLimit::StopOnOverflow(max_bytes), cancel);
+        drop(pipe);
+        res.map(Some)
+    } else {
+        Ok(Some((Vec::new(), false)))
+    };
+
+    let (stdout, truncated) = match read_res {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            cancel.terminate_and_clear(&mut child);
+            return Ok(None);
+        }
+        Err(err) => {
+            cancel.terminate_and_clear(&mut child);
+            return if cancel.is_cancelled() {
+                Ok(None)
+            } else {
+                Err(err)
+            };
+        }
+    };
+    if truncated {
+        cancel.terminate_and_clear(&mut child);
+        return if cancel.is_cancelled() {
+            Ok(None)
+        } else {
+            Ok(Some((stdout, true)))
+        };
+    }
+    let Some(status) = cancel.wait_and_clear(&mut child)? else {
+        return Ok(None);
+    };
+    if status.success() {
+        Ok(Some((stdout, false)))
+    } else {
+        Err(io::Error::other("git ls-files failed"))
+    }
 }
 
 fn parse_porcelain_z_status_in(
@@ -969,8 +1164,9 @@ fn parse_porcelain_z_status_in(
         }
         let is_rename_or_copy = matches!(rec[0], b'R' | b'C') || matches!(rec[1], b'R' | b'C');
         // Skip untracked nested Git repositories so parent projects are not falsely
-        // flagged dirty. When a directory merely wraps a deeper nested `repo` project,
-        // expand it via `git status` so stray sibling files are still counted.
+        // flagged dirty. When a directory wraps a deeper nested `repo` project,
+        // probe its sibling entries via `read_dir` and `git ls-files` so stray files
+        // are still counted without enumerating huge untracked trees.
         if let Some(dir_bytes) = rec.strip_prefix(b"?? ").and_then(|p| p.strip_suffix(b"/")) {
             let rel_path = bytes_to_path_buf(dir_bytes);
             let is_exact_nested = nested_projects.iter().any(|child| child == &rel_path);
@@ -4267,5 +4463,53 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
         )
         .unwrap();
         assert_eq!(still_clean.dirty_files, 0);
+
+        // An empty sibling directory under the shared ancestor stays clean.
+        fs::create_dir_all(proj.join("outer/empty_dir")).unwrap();
+        let with_empty = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            None,
+            &nested_list,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(with_empty.dirty_files, 0);
+
+        // A deeper unlisted nested Git repo and an unsynced manifest ancestor stay clean.
+        let deep_git = proj.join("outer/wrapper/deep_git");
+        fs::create_dir_all(&deep_git).unwrap();
+        run_git(&deep_git, &["init", "-q"]);
+        fs::write(deep_git.join("inside.txt"), "nested\n").unwrap();
+        let nested_with_unsynced = [
+            PathBuf::from("outer/mid/sub"),
+            PathBuf::from("outer/unsynced/missing_proj"),
+            PathBuf::from("outer/mid/sub/inner_proj"),
+        ];
+        let with_deep = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            None,
+            &nested_with_unsynced,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(with_deep.dirty_files, 0);
+
+        // Adding a stray file next to the deeper nested Git repo flags the parent dirty.
+        let deep_stray = proj.join("outer/wrapper/stray.txt");
+        fs::write(&deep_stray, "dirty\n").unwrap();
+        let dirty_deep = inspect_repo_project_with_manifest_ref(
+            tmp.path(),
+            Path::new("proj"),
+            None,
+            &nested_with_unsynced,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(dirty_deep.dirty_files, 1);
     }
 }

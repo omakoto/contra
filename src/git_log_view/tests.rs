@@ -732,7 +732,7 @@ fn mutation_modal_buttons_disconnect_scroll_and_tail_truncation() {
         "Injecting 1 file(s) into abcdef1...".into(),
         GitLogMutationHandle::from_parts(rx, cancel),
     );
-    for i in 0..80 {
+    for i in 0..500 {
         tx.send(GitLogMutationEvent::Output(format!("stream line {i}\n")))
             .unwrap();
     }
@@ -756,12 +756,23 @@ fn mutation_modal_buttons_disconnect_scroll_and_tail_truncation() {
         "disabled Close button must not dismiss dialog while running"
     );
 
-    // Verify ScrollArea actually scrolled down to the bottom of the 80 streamed lines.
+    // Verify ScrollArea scrolled all the way to the bottom of the 500 streamed lines
+    // (catches outer/inner `item_spacing.y` stride mismatch on multi-hundred-line logs).
+    let font_id = egui::TextStyle::Monospace.resolve(&ctx.style());
+    let expected_row_h = ctx.fonts_mut(|f| f.row_height(&font_id));
+    let scroll_y = tab.mutation_modal.as_ref().unwrap().scroll_y;
     assert!(
-        tab.mutation_modal.as_ref().unwrap().scroll_y > 200.0,
-        "expected scroll offset near bottom, got {}",
-        tab.mutation_modal.as_ref().unwrap().scroll_y
+        scroll_y > 500.0 * expected_row_h - 450.0,
+        "expected scroll offset near bottom of 500 lines (row_h={expected_row_h}), got {scroll_y}"
     );
+    // Streaming another chunk must not override `stick_to_bottom` with a forced snap.
+    assert!(!tab.mutation_modal.as_ref().unwrap().scroll_to_bottom);
+    tx.send(GitLogMutationEvent::Output("stream line 500\n".into()))
+        .unwrap();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        tab.show_modal(ctx, &palette, 13.0, editor_cfg, &ext_cfg);
+    });
+    assert!(!tab.mutation_modal.as_ref().unwrap().scroll_to_bottom);
     // Dropping sender simulates unexpected worker termination -> transitions to Failed.
     drop(tx);
     let failed_out = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2277,7 +2288,7 @@ fn poll_mutation_deduplicates_per_pass_and_drains_finished_past_frame_cap() {
     });
     assert_eq!(tab.mutation_modal.as_ref().unwrap().log, "first\nsecond\n");
 
-    for _ in 0..(MAX_MUTATION_EVENTS_PER_FRAME + 100) {
+    for _ in 0..612 {
         tx.send(GitLogMutationEvent::Output("x\n".into())).unwrap();
     }
     tx.send(GitLogMutationEvent::Finished(

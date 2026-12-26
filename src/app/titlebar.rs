@@ -98,6 +98,144 @@ impl TitlebarControlRects {
     }
 }
 
+pub(super) fn titlebar_height(ctx: &egui::Context) -> f32 {
+    (ctx.style().spacing.interact_size.y + 6.0).max(TITLEBAR_MIN_HEIGHT)
+}
+
+fn compute_titlebar_control_rects_in(full_rect: egui::Rect, edge_inset: f32) -> (egui::Rect, egui::Rect) {
+    let controls_w = TITLEBAR_BUTTON_WIDTH * 3.0;
+    let btn_rect = egui::Rect::from_min_max(
+        egui::pos2(
+            (full_rect.right() - edge_inset - controls_w).max(full_rect.left()),
+            full_rect.top() + edge_inset,
+        ),
+        egui::pos2(full_rect.right() - edge_inset, full_rect.bottom() - 1.0),
+    );
+    let icon_left = full_rect.left() + edge_inset;
+    let icon_right = (icon_left + TITLEBAR_ICON_BUTTON_WIDTH).min(btn_rect.left());
+    let icon_rect = egui::Rect::from_min_max(
+        egui::pos2(icon_left, full_rect.top() + edge_inset),
+        egui::pos2(icon_right.max(icon_left), full_rect.bottom() - 1.0),
+    );
+    (icon_rect, btn_rect)
+}
+
+/// Computes the custom titlebar's icon and window-control rectangles directly
+/// from `screen_rect` so resize-border hit testing can run before panels render.
+pub(super) fn titlebar_control_rects(
+    ctx: &egui::Context,
+    screen_rect: egui::Rect,
+    is_maximized: bool,
+    is_fullscreen: bool,
+) -> TitlebarControlRects {
+    if is_fullscreen || !screen_rect.is_positive() {
+        return TitlebarControlRects::default();
+    }
+    let bar_height = titlebar_height(ctx);
+    let edge_inset = if is_maximized {
+        0.0
+    } else {
+        TITLEBAR_RESIZE_INSET
+    };
+    let full_rect = egui::Rect::from_min_size(
+        screen_rect.min,
+        egui::vec2(screen_rect.width(), bar_height.min(screen_rect.height())),
+    );
+    let (icon_rect, btn_rect) = compute_titlebar_control_rects_in(full_rect, edge_inset);
+    TitlebarControlRects {
+        left: Some(icon_rect),
+        right: Some(btn_rect),
+    }
+}
+
+/// Returns a bitmask of currently pressed non-primary pointer buttons so
+/// pre-pass border-resize interception ignores stale primary-down state left
+/// behind when a compositor drops the release event of a prior window drag.
+pub(super) fn non_primary_buttons_mask(pointer: &egui::PointerState) -> u8 {
+    let mut mask = 0u8;
+    for button in [
+        egui::PointerButton::Secondary,
+        egui::PointerButton::Middle,
+        egui::PointerButton::Extra1,
+        egui::PointerButton::Extra2,
+    ] {
+        if pointer.button_down(button) {
+            mask |= 1u8 << (button as u8);
+        }
+    }
+    mask
+}
+
+/// Intercepts a primary press on the outer resize border before `egui`'s
+/// `begin_pass` runs so titlebar controls within `interact_radius` never record
+/// `potential_click_id`, `click_id`, or `drag_started`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn intercept_border_resize_raw_input(
+    ctx: &egui::Context,
+    raw_input: &mut egui::RawInput,
+    fallback_screen_rect: egui::Rect,
+    initial_non_primary_mask: u8,
+    is_maximized: bool,
+    is_fullscreen: bool,
+    alt_drag_enabled: bool,
+    mut over_popup: impl FnMut(egui::Pos2) -> bool,
+) -> Option<egui::viewport::ResizeDirection> {
+    if is_maximized || is_fullscreen {
+        return None;
+    }
+    let screen_rect = raw_input.screen_rect.unwrap_or(fallback_screen_rect);
+    if !screen_rect.is_positive() {
+        return None;
+    }
+    let controls_rects = titlebar_control_rects(ctx, screen_rect, is_maximized, is_fullscreen);
+    let mut non_primary_mask = initial_non_primary_mask;
+    let mut matched_dir = None;
+    for ev in &raw_input.events {
+        if let egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers,
+        } = ev
+        {
+            if *button != egui::PointerButton::Primary {
+                let bit = 1u8 << (*button as u8);
+                if *pressed {
+                    non_primary_mask |= bit;
+                } else {
+                    non_primary_mask &= !bit;
+                }
+                continue;
+            }
+            if alt_drag_enabled && (modifiers.alt || raw_input.modifiers.alt) {
+                continue;
+            }
+            if *pressed
+                && non_primary_mask == 0
+                && !controls_rects.contains(*pos)
+                && !over_popup(*pos)
+            {
+                if let Some(dir) = window_resize_direction(screen_rect, *pos) {
+                    matched_dir = Some(dir);
+                    break;
+                }
+            }
+        }
+    }
+    if matched_dir.is_some() {
+        raw_input.events.retain(|ev| {
+            !matches!(
+                ev,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    ..
+                }
+            )
+        });
+    }
+    matched_dir
+}
+
 pub(super) fn system_menu_owner_id(scope_id: egui::Id) -> egui::Id {
     scope_id.with("drag")
 }
@@ -132,6 +270,7 @@ pub(super) struct CustomTitlebarConfig<'a> {
     pub is_maximized: bool,
     pub hide_text: bool,
     pub open_system_menu: bool,
+    pub resize_started: bool,
     pub allow_settings: bool,
     pub close_tooltip: &'a str,
     pub close_menu_label: &'a str,
@@ -476,7 +615,7 @@ pub(super) fn show_custom_title_bar(
     }
 
     let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-    let bar_height = (ctx.style().spacing.interact_size.y + 6.0).max(TITLEBAR_MIN_HEIGHT);
+    let bar_height = titlebar_height(ctx);
     let edge_inset = if cfg.is_maximized {
         0.0
     } else {
@@ -511,22 +650,8 @@ pub(super) fn show_custom_title_bar(
                 egui::Stroke::new(1.0_f32, sep_color),
             );
 
-            let controls_w = TITLEBAR_BUTTON_WIDTH * 3.0;
-            let btn_rect = egui::Rect::from_min_max(
-                egui::pos2(
-                    (full_rect.right() - edge_inset - controls_w).max(full_rect.left()),
-                    full_rect.top() + edge_inset,
-                ),
-                egui::pos2(full_rect.right() - edge_inset, full_rect.bottom() - 1.0),
-            );
+            let (icon_rect, btn_rect) = compute_titlebar_control_rects_in(full_rect, edge_inset);
             controls_rects.right = Some(btn_rect);
-
-            let icon_left = full_rect.left() + edge_inset;
-            let icon_right = (icon_left + TITLEBAR_ICON_BUTTON_WIDTH).min(btn_rect.left());
-            let icon_rect = egui::Rect::from_min_max(
-                egui::pos2(icon_left, full_rect.top() + edge_inset),
-                egui::pos2(icon_right.max(icon_left), full_rect.bottom() - 1.0),
-            );
             controls_rects.left = Some(icon_rect);
 
             let icon_resp = ui.interact(icon_rect, icon_id, egui::Sense::click());
@@ -600,7 +725,8 @@ pub(super) fn show_custom_title_bar(
 
             if !cfg.hide_text {
                 let icon_anchor = egui::pos2(icon_rect.left(), full_rect.bottom());
-                let icon_primary_pressed = icon_resp.is_pointer_button_down_on()
+                let icon_primary_pressed = !cfg.resize_started
+                    && icon_resp.is_pointer_button_down_on()
                     && ui.input(|i| i.pointer.primary_pressed());
                 let icon_kb_click = icon_resp.clicked()
                     && !icon_resp.clicked_by(egui::PointerButton::Primary)
@@ -652,7 +778,11 @@ pub(super) fn show_custom_title_bar(
                 egui::pos2(max_rect.right(), btn_rect.top()),
                 egui::vec2(TITLEBAR_BUTTON_WIDTH, btn_h),
             );
-            if paint_titlebar_control_button(
+            let clicked_outside_resize = |resp: &egui::Response| -> bool {
+                resp.clicked()
+                    && !(cfg.resize_started && resp.clicked_by(egui::PointerButton::Primary))
+            };
+            if clicked_outside_resize(&paint_titlebar_control_button(
                 ui,
                 cfg.scope_id,
                 min_rect,
@@ -660,12 +790,10 @@ pub(super) fn show_custom_title_bar(
                 is_focused,
                 !cfg.hide_text,
                 cfg.close_tooltip,
-            )
-            .clicked()
-            {
+            )) {
                 action = Some(TitlebarAction::Minimize);
             }
-            if paint_titlebar_control_button(
+            if clicked_outside_resize(&paint_titlebar_control_button(
                 ui,
                 cfg.scope_id,
                 max_rect,
@@ -675,12 +803,10 @@ pub(super) fn show_custom_title_bar(
                 is_focused,
                 !cfg.hide_text,
                 cfg.close_tooltip,
-            )
-            .clicked()
-            {
+            )) {
                 action = Some(TitlebarAction::ToggleMaximize);
             }
-            if paint_titlebar_control_button(
+            if clicked_outside_resize(&paint_titlebar_control_button(
                 ui,
                 cfg.scope_id,
                 close_rect,
@@ -688,9 +814,7 @@ pub(super) fn show_custom_title_bar(
                 is_focused,
                 !cfg.hide_text,
                 cfg.close_tooltip,
-            )
-            .clicked()
-            {
+            )) {
                 action = Some(TitlebarAction::Close);
             }
         });
@@ -736,16 +860,21 @@ pub(super) fn handle_window_resize_borders(
         egui::StrokeKind::Inside,
     );
 
-    let (hover_pos, any_down, primary_pressed) = ctx.input(|i| {
+    let (hover_pos, any_down, other_down, primary_pressed) = ctx.input(|i| {
+        let other = i.pointer.button_down(egui::PointerButton::Secondary)
+            || i.pointer.button_down(egui::PointerButton::Middle)
+            || i.pointer.button_down(egui::PointerButton::Extra1)
+            || i.pointer.button_down(egui::PointerButton::Extra2);
         (
             i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()),
             i.pointer.any_down(),
+            other,
             i.pointer.primary_pressed(),
         )
     });
     // Do not hijack an in-progress drag (e.g., text selection or scrollbar drag)
-    // that started inside the window and crossed near an edge.
-    if any_down && !primary_pressed {
+    // or a press while another mouse button is already held.
+    if other_down || (any_down && !primary_pressed) {
         return ResizeBorderOutcome::default();
     }
     let Some(pos) = hover_pos else {
@@ -776,7 +905,6 @@ pub(super) fn handle_window_resize_borders(
                         e,
                         egui::Event::PointerButton {
                             button: egui::PointerButton::Primary,
-                            pressed: true,
                             ..
                         }
                     )

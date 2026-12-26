@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use eframe::egui::{
@@ -12,11 +12,12 @@ use eframe::egui::{
 };
 
 use crate::dir_diff::{
-    apply_one_side_children, checked_child_path, collect_all_dir_paths, collect_changed_dir_paths,
-    collect_dir_delta_tasks, copy_entry_checked, delete_entry, flatten_tree, lazy_one_side_side,
-    read_one_side_children, spawn_dir_line_deltas, spawn_dir_scan, spawn_dir_scan_with_expanded,
-    tally_counts, DirCompareOptions, DirCounts, DirFilter, DirLineDeltaHandle, DirNode,
-    DirScanHandle, EntryStatus, ExpectedDestState, FlatDirRow,
+    apply_one_side_children, checked_child_path, collect_changed_dir_paths,
+    collect_dir_and_lazy_paths, collect_dir_delta_tasks, copy_entry_checked_with_source,
+    delete_entry, flatten_tree, lazy_one_side_side, read_one_side_children_cancellable,
+    spawn_dir_line_deltas, spawn_dir_scan, spawn_dir_scan_with_expanded, tally_counts,
+    DirCompareOptions, DirCounts, DirFilter, DirLineDeltaHandle, DirNode, DirScanHandle,
+    EntryStatus, ExpectedDestState, FlatDirRow,
 };
 use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledFileFilters, FileFilterRule};
@@ -36,6 +37,39 @@ pub struct DirOpenAction {
     pub left_root: Option<PathBuf>,
     pub right_root: Option<PathBuf>,
     pub rel_path: PathBuf,
+}
+
+struct PendingDirExpand {
+    rel_path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<DirExpandResult>,
+}
+
+const DIR_EXPAND_POOL_THREADS: usize = 4;
+
+fn shared_dir_expand_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(DIR_EXPAND_POOL_THREADS)
+            .thread_name(|idx| format!("contra-dir-expand-{idx}"))
+            .panic_handler(|_| {})
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+fn retain_valid_expanded(nodes: &[DirNode], expanded: &mut HashSet<PathBuf>) {
+    let mut existing_dirs = HashSet::new();
+    let mut lazy_dirs = HashSet::new();
+    collect_dir_and_lazy_paths(nodes, &mut existing_dirs, &mut lazy_dirs);
+    // Keep paths nested under still-unloaded lazy directories so expansions
+    // performed while a rescan is in flight survive and re-queue once their
+    // parent finishes loading.
+    expanded.retain(|p| {
+        existing_dirs.contains(p) || p.ancestors().skip(1).any(|anc| lazy_dirs.contains(anc))
+    });
 }
 
 struct DirCopyItem {
@@ -157,7 +191,7 @@ pub struct DirDiffTab {
     list: TreeListState,
     scan: Option<DirScanHandle>,
     pending_expands: HashSet<PathBuf>,
-    expand_rxs: Vec<(PathBuf, Receiver<DirExpandResult>)>,
+    expand_rxs: Vec<PendingDirExpand>,
     multi_menu_cache: Option<MultiMenuSnapshot>,
     delta_scans: Vec<DirLineDeltaHandle>,
     line_deltas: HashMap<PathBuf, FileLineDelta>,
@@ -286,6 +320,9 @@ impl DirDiffTab {
                     if outcome.rescan || std::mem::take(&mut self.pending_rescan) {
                         self.restart_scan(ctx);
                     } else {
+                        if self.restart_pending_lazy_expands(ctx) {
+                            self.rebuild_flat();
+                        }
                         self.schedule_missing_line_deltas(ctx);
                     }
                     ctx.request_repaint();
@@ -496,7 +533,7 @@ impl DirDiffTab {
                 let side = if to_right { "right" } else { "left" };
                 let outcome = if items.len() == 1 {
                     let item = &items[0];
-                    match copy_entry_checked(&item.src, &item.dst, Some(item.expected_dest())) {
+                    match copy_entry_checked_with_source(&item.src, &item.dst, Some(item.src_is_dir), Some(item.expected_dest())) {
                         Ok(warning) => {
                             let status_message = match warning {
                                 None => format!("Copied {} to {side}.", item.rel_path.display()),
@@ -520,7 +557,7 @@ impl DirDiffTab {
                     let mut warnings = Vec::new();
                     let mut errors = Vec::new();
                     for item in &items {
-                        match copy_entry_checked(&item.src, &item.dst, Some(item.expected_dest())) {
+                        match copy_entry_checked_with_source(&item.src, &item.dst, Some(item.src_is_dir), Some(item.expected_dest())) {
                             Ok(warning) => {
                                 copied += 1;
                                 if let Some(warn) = warning {
@@ -562,6 +599,7 @@ impl DirDiffTab {
                     // the copy fails and reports `rescan: false`.
                     self.pending_rescan = true;
                 }
+                self.clear_pending_expands();
                 self.cancel_delta_scans();
                 self.action_rx = Some(("Copying...", rx));
             }
@@ -1114,6 +1152,7 @@ impl DirDiffTab {
                 if let Some(prev) = self.scan.take() {
                     prev.cancel.store(true, Ordering::Relaxed);
                 }
+                self.clear_pending_expands();
                 self.cancel_delta_scans();
                 self.action_rx = Some(("Deleting...", rx));
             }
@@ -1215,42 +1254,67 @@ impl DirDiffTab {
 
     fn clear_pending_expands(&mut self) {
         self.pending_expands.clear();
-        self.expand_rxs.clear();
+        for task in self.expand_rxs.drain(..) {
+            task.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn cancel_pending_expand(&mut self, rel: &Path) {
+        if self.pending_expands.remove(rel) {
+            self.expand_rxs.retain(|task| {
+                if task.rel_path == rel {
+                    task.cancel.store(true, Ordering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
 
     fn start_lazy_expand(&mut self, ctx: &egui::Context, rel: PathBuf, is_left: bool) {
         if !self.pending_expands.insert(rel.clone()) {
             return;
         }
+        let Some(pool) = shared_dir_expand_pool() else {
+            self.pending_expands.remove(&rel);
+            self.status_message = Some("Failed to initialize directory expand thread pool.".into());
+            return;
+        };
         let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
         let notifier = crate::RepaintNotifier::from_ctx(ctx.clone());
         let left_root = self.left_root.clone();
         let right_root = self.right_root.clone();
         let filters = Arc::clone(&self.options.file_filters);
         let worker_rel = rel.clone();
-        match thread::Builder::new()
-            .name("contra-dir-expand".into())
-            .spawn(move || {
-                let result = read_one_side_children(
-                    &worker_rel,
-                    is_left,
-                    &left_root,
-                    &right_root,
-                    &filters,
-                );
-                let _ = tx.send(DirExpandResult {
-                    rel_path: worker_rel,
-                    result,
-                });
-                notifier.request_repaint();
-            }) {
-            Ok(_) => self.expand_rxs.push((rel, rx)),
-            Err(err) => {
-                self.pending_expands.remove(&rel);
-                self.expanded.remove(&rel);
-                self.status_message = Some(format!("Failed to expand {}: {err}", rel.display()));
+        pool.spawn(move || {
+            let Some(result) = read_one_side_children_cancellable(
+                &worker_rel,
+                is_left,
+                &left_root,
+                &right_root,
+                &filters,
+                &worker_cancel,
+                None,
+            ) else {
+                return;
+            };
+            if worker_cancel.load(Ordering::Relaxed) {
+                return;
             }
-        }
+            let _ = tx.send(DirExpandResult {
+                rel_path: worker_rel,
+                result,
+            });
+            notifier.request_repaint();
+        });
+        self.expand_rxs.push(PendingDirExpand {
+            rel_path: rel,
+            cancel,
+            rx,
+        });
     }
 
     fn poll_expands(&mut self, ctx: &egui::Context) {
@@ -1262,16 +1326,18 @@ impl DirDiffTab {
         let mut completed = Vec::new();
         let mut disconnected = Vec::new();
         let pending = &mut self.pending_expands;
-        self.expand_rxs.retain(|(rel, rx)| match rx.try_recv() {
+        self.expand_rxs.retain(|task| match task.rx.try_recv() {
             Ok(item) => {
-                pending.remove(rel);
+                pending.remove(&task.rel_path);
                 completed.push(item);
                 false
             }
             Err(TryRecvError::Empty) => true,
             Err(TryRecvError::Disconnected) => {
-                pending.remove(rel);
-                disconnected.push(rel.clone());
+                pending.remove(&task.rel_path);
+                if !task.cancel.load(Ordering::Relaxed) {
+                    disconnected.push(task.rel_path.clone());
+                }
                 false
             }
         });
@@ -1291,6 +1357,8 @@ impl DirDiffTab {
             }
         }
         if any_applied {
+            retain_valid_expanded(&self.nodes, &mut self.expanded);
+            self.restart_pending_lazy_expands(ctx);
             self.recompute_counts();
             self.rebuild_flat();
             if self.scan.is_none() {
@@ -1394,11 +1462,10 @@ impl DirDiffTab {
                     collect_changed_dir_paths(&self.nodes, &mut self.expanded);
                 } else {
                     // The background scan already populated directories that were
-                    // expanded when it started; prune removed directories and
-                    // asynchronously load any lazy folder expanded mid-scan.
-                    let mut existing_dirs = HashSet::new();
-                    collect_all_dir_paths(&self.nodes, &mut existing_dirs);
-                    self.expanded.retain(|p| existing_dirs.contains(p));
+                    // expanded when it started; prune removed directories (retaining
+                    // descendants under still-lazy folders expanded mid-scan) and
+                    // asynchronously load the remaining lazy folders.
+                    retain_valid_expanded(&self.nodes, &mut self.expanded);
                     self.restart_pending_lazy_expands(ctx);
                 }
                 self.rebuild_flat();
@@ -2298,9 +2365,7 @@ impl DirDiffTab {
                     return None;
                 }
                 if self.expanded.remove(&rel) {
-                    if self.pending_expands.remove(&rel) {
-                        self.expand_rxs.retain(|(p, _)| p != &rel);
-                    }
+                    self.cancel_pending_expand(&rel);
                 } else {
                     self.expanded.insert(rel.clone());
                     if let Some(is_left) = lazy_side {
@@ -2630,6 +2695,7 @@ impl Drop for DirDiffTab {
         if let Some(handle) = &self.scan {
             handle.cancel.store(true, Ordering::Relaxed);
         }
+        self.clear_pending_expands();
         self.cancel_delta_scans();
     }
 }
@@ -5395,7 +5461,11 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         tab.pending_expands.insert(PathBuf::from("only_left"));
-        tab.expand_rxs.push((PathBuf::from("only_left"), rx));
+        tab.expand_rxs.push(PendingDirExpand {
+            rel_path: PathBuf::from("only_left"),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+        });
         tab.swap_roots(&ctx);
         assert_eq!(tab.counts.same, 0);
         assert_eq!(tab.counts.modified, 0);
@@ -5566,5 +5636,66 @@ mod tests {
         assert!(tab.expanded.contains(Path::new("lazy_needle")));
         wait_for_scan(&ctx, &mut tab);
         assert!(lazy_one_side_side(&tab.nodes, Path::new("lazy_needle")).is_none());
+    }
+
+    #[test]
+    fn retain_valid_expanded_keeps_nested_paths_under_unloaded_lazy_ancestors() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::create_dir_all(left.path().join("a/b/c")).unwrap();
+        fs::create_dir_all(left.path().join("loaded")).unwrap();
+        let mut nodes = crate::dir_diff::compare_dirs_sync(
+            left.path(),
+            right.path(),
+            DirCompareOptions::default(),
+        );
+        crate::dir_diff::populate_one_side_children(
+            &mut nodes,
+            Path::new("loaded"),
+            left.path(),
+            right.path(),
+            &CompiledFileFilters::default(),
+        );
+        let mut expanded: HashSet<PathBuf> = [
+            PathBuf::from("a"),
+            PathBuf::from("a/b"),
+            PathBuf::from("a/b/c"),
+            PathBuf::from("loaded"),
+            PathBuf::from("loaded/gone"),
+            PathBuf::from("missing"),
+        ]
+        .into_iter()
+        .collect();
+        retain_valid_expanded(&nodes, &mut expanded);
+        assert!(expanded.contains(Path::new("a")));
+        assert!(expanded.contains(Path::new("a/b")));
+        assert!(expanded.contains(Path::new("a/b/c")));
+        assert!(expanded.contains(Path::new("loaded")));
+        assert!(!expanded.contains(Path::new("loaded/gone")));
+        assert!(!expanded.contains(Path::new("missing")));
+
+        // Verify `reset_line_deltas` called after `restart_pending_lazy_expands` in
+        // `poll_scan` does not cancel or drop the freshly queued lazy expand.
+        let ctx = egui::Context::default();
+        crate::fonts::FontState::default().install(&ctx);
+        let prefs = DirDiffSettings::default();
+        let filters = Vec::new();
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            111,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &prefs,
+            &filters,
+        );
+        wait_for_scan(&ctx, &mut tab);
+        tab.expanded.insert(PathBuf::from("a"));
+        tab.restart_pending_lazy_expands(&ctx);
+        tab.reset_line_deltas();
+        assert!(tab.pending_expands.contains(Path::new("a")));
+        assert!(tab
+            .expand_rxs
+            .iter()
+            .any(|p| p.rel_path == Path::new("a") && !p.cancel.load(Ordering::Relaxed)));
     }
 }

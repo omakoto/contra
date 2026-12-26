@@ -26,8 +26,8 @@ pub(crate) use cli::git_diff_arg_consumes_next;
 use cli::validate_git_diff_args;
 pub use cli::{GitDiffCliSpec, GitDiffMode, GitDiffRequest, GitSide};
 pub(crate) use lfs::{
-    configure_isolated_process_group, finish_stderr, spawn_stderr_collector,
-    SUBPROCESS_STDERR_CAP, SUBPROCESS_STDERR_DRAIN_WAIT,
+    configure_fast_process_group, configure_isolated_process_group, finish_stderr,
+    spawn_stderr_collector, SUBPROCESS_STDERR_CAP, SUBPROCESS_STDERR_DRAIN_WAIT,
 };
 use lfs::{trim_trailing_newlines, wait_cancellable_child};
 pub use lfs::{
@@ -128,7 +128,7 @@ pub(crate) fn git_literal_command(dir: &Path) -> Command {
 /// Splits `paths` into batches bounded by both item count and total path bytes
 /// so git invocations stay well below OS argv limits (including Windows' 32 KiB
 /// `CreateProcessW` cap).
-pub(super) fn chunk_paths_for_argv<'a>(paths: &'a [&'a Path]) -> Vec<&'a [&'a Path]> {
+pub(crate) fn chunk_paths_for_argv<'a>(paths: &'a [&'a Path]) -> Vec<&'a [&'a Path]> {
     const MAX_PATHS_PER_CALL: usize = 256;
     const MAX_BYTES_PER_CALL: usize = 16 * 1024;
     let mut chunks = Vec::new();
@@ -487,17 +487,18 @@ pub fn spawn_deferred_git_diff_scan(
     GitScanHandle { rx, cancel }
 }
 
-fn run_cancellable_output(
+pub(super) fn run_cancellable_output(
     cmd: &mut Command,
     cancel: &LfsCancelToken,
 ) -> io::Result<Option<std::process::Output>> {
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    configure_isolated_process_group(cmd);
+    configure_fast_process_group(cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0");
     let mut child = cmd.spawn()?;
     if !cancel.register_pid(child.id()) {
         cancel.terminate_and_clear(&mut child);
@@ -801,7 +802,10 @@ fn run_all_submodules_scan(
 ) -> Result<Option<Vec<GitEntry>>, String> {
     let mut all_entries = Vec::new();
     let mut repos: Vec<PathBuf> = vec![PathBuf::new()];
-    repos.extend(get_submodule_paths(toplevel));
+    repos.extend(get_submodule_paths_with_cancel(toplevel, Some(cancel)));
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
 
     for sub in repos {
         if cancel.is_cancelled() {
@@ -812,7 +816,11 @@ fn run_all_submodules_scan(
         } else {
             toplevel.join(&sub)
         };
-        let base = if has_head_commit(&sub_abs) {
+        let has_head = has_head_commit_with_cancel(&sub_abs, Some(cancel));
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let base = if has_head {
             "HEAD"
         } else {
             EMPTY_TREE_SHA
@@ -831,20 +839,37 @@ fn run_all_submodules_scan(
     Ok(Some(all_entries))
 }
 
+#[cfg(test)]
 pub(crate) fn get_submodule_paths(toplevel: &Path) -> Vec<PathBuf> {
+    get_submodule_paths_with_cancel(toplevel, None)
+}
+
+pub(crate) fn get_submodule_paths_with_cancel(
+    toplevel: &Path,
+    cancel: Option<&LfsCancelToken>,
+) -> Vec<PathBuf> {
+    if cancel.is_some_and(LfsCancelToken::is_cancelled) {
+        return Vec::new();
+    }
     let gitmodules = toplevel.join(".gitmodules");
     if !gitmodules.exists() {
         return Vec::new();
     }
     // Use `-z` so submodule keys containing whitespace and non-UTF-8 paths parse unambiguously.
-    let Ok(output) = git_command(toplevel)
-        .arg("config")
+    let mut cmd = git_command(toplevel);
+    cmd.arg("config")
         .arg("--file")
         .arg(&gitmodules)
-        .args(["-z", "--get-regexp", r"^submodule\..*\.path$"])
-        .output()
-    else {
-        return Vec::new();
+        .args(["-z", "--get-regexp", r"^submodule\..*\.path$"]);
+    let output = match cancel {
+        Some(token) => match run_cancellable_output(&mut cmd, token) {
+            Ok(Some(o)) => o,
+            Ok(None) | Err(_) => return Vec::new(),
+        },
+        None => match cmd.stdin(Stdio::null()).output() {
+            Ok(o) => o,
+            Err(_) => return Vec::new(),
+        },
     };
     if !output.status.success() {
         return Vec::new();
@@ -879,14 +904,33 @@ pub(crate) fn get_submodule_paths(toplevel: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) fn has_head_commit(repo_dir: &Path) -> bool {
-    git_command(repo_dir)
-        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-        .output()
-        .is_ok_and(|o| o.status.success())
+    has_head_commit_with_cancel(repo_dir, None)
+}
+
+pub(crate) fn has_head_commit_with_cancel(
+    repo_dir: &Path,
+    cancel: Option<&LfsCancelToken>,
+) -> bool {
+    if cancel.is_some_and(LfsCancelToken::is_cancelled) {
+        return false;
+    }
+    let mut cmd = git_command(repo_dir);
+    cmd.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
+    match cancel {
+        Some(token) => run_cancellable_output(&mut cmd, token)
+            .ok()
+            .flatten()
+            .is_some_and(|o| o.status.success()),
+        None => cmd
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success()),
+    }
 }
 
 const GIT_BLOB_BINARY_PROBE_BYTES: usize = 8 * 1024;
 
+#[cfg(test)]
 pub enum GitBlobLoad {
     /// Complete blob bytes (no NUL byte found in the initial 8 KiB probe).
     Bytes(Vec<u8>),
@@ -908,6 +952,7 @@ fn blob_too_large_error(max_bytes: usize) -> String {
 /// Streams a Git blob via `git cat-file blob`, probing the first 8 KiB for NUL
 /// bytes and terminating early on binary blobs or blobs exceeding
 /// `MAX_TEXT_LOAD_BYTES` instead of buffering them unboundedly in RAM.
+#[cfg(test)]
 pub fn read_git_blob_probed(
     repo_root: &Path,
     spec: &OsStr,
@@ -921,12 +966,37 @@ pub fn read_git_blob_probed(
     )
 }
 
-fn read_git_blob_probed_with_limit(
+pub struct GitBlobText {
+    pub outcome: crate::text_buf::LoadOutcome,
+    pub lfs_pointer: Option<LfsPointer>,
+}
+
+pub enum GitBlobTextLoad {
+    Text(Box<GitBlobText>),
+    Binary,
+    Missing,
+}
+
+struct ProbedGitBlob {
+    child: std::process::Child,
+    stdout_pipe: std::process::ChildStdout,
+    stderr_collector: Option<lfs::SharedStderr>,
+    probe: [u8; GIT_BLOB_BINARY_PROBE_BYTES],
+    probe_len: usize,
+    hit_eof: bool,
+}
+
+enum ProbeOutcome {
+    Stream(Box<ProbedGitBlob>),
+    Binary,
+}
+
+fn spawn_and_probe_git_blob(
     repo_root: &Path,
     spec: &OsStr,
     cancel: &LfsCancelToken,
     max_bytes: usize,
-) -> Result<GitBlobLoad, String> {
+) -> Result<ProbeOutcome, String> {
     if cancel.is_cancelled() {
         return Err("Cancelled reading Git blob.".into());
     }
@@ -970,7 +1040,7 @@ fn read_git_blob_probed_with_limit(
                 if probe[..probe_len].contains(&0) {
                     drop(stdout_pipe);
                     cancel.terminate_and_clear(&mut child);
-                    return Ok(GitBlobLoad::Binary);
+                    return Ok(ProbeOutcome::Binary);
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -989,33 +1059,21 @@ fn read_git_blob_probed_with_limit(
         cancel.terminate_and_clear(&mut child);
         return Err(blob_too_large_error(max_bytes));
     }
+    Ok(ProbeOutcome::Stream(Box::new(ProbedGitBlob {
+        child,
+        stdout_pipe,
+        stderr_collector,
+        probe,
+        probe_len,
+        hit_eof,
+    })))
+}
 
-    let mut bytes = Vec::with_capacity(probe_len);
-    bytes.extend_from_slice(&probe[..probe_len]);
-    if !hit_eof {
-        let remaining_plus_one = (max_bytes - probe_len).saturating_add(1) as u64;
-        if let Err(err) = stdout_pipe.take(remaining_plus_one).read_to_end(&mut bytes) {
-            cancel.terminate_and_clear(&mut child);
-            if cancel.is_cancelled() {
-                return Err("Cancelled reading Git blob.".into());
-            }
-            return Err(format!("Failed to read git cat-file output: {err}"));
-        }
-        if bytes.len() > max_bytes {
-            cancel.terminate_and_clear(&mut child);
-            return Err(blob_too_large_error(max_bytes));
-        }
-    } else {
-        drop(stdout_pipe);
-    }
-    let status = match wait_cancellable_child(cancel, &mut child) {
-        Ok(Some(status)) => status,
-        Ok(None) => return Err("Cancelled reading Git blob.".into()),
-        Err(err) => return Err(format!("Failed to wait for git cat-file: {err}")),
-    };
-    if status.success() {
-        return Ok(GitBlobLoad::Bytes(bytes));
-    }
+fn finish_git_blob_error(
+    repo_root: &Path,
+    spec: &OsStr,
+    stderr_collector: Option<lfs::SharedStderr>,
+) -> Option<String> {
     let stderr_bytes = finish_stderr(
         stderr_collector,
         SUBPROCESS_STDERR_CAP,
@@ -1024,12 +1082,139 @@ fn read_git_blob_probed_with_limit(
     let stderr = String::from_utf8_lossy(&stderr_bytes);
     let trimmed = stderr.trim();
     if is_missing_git_object(trimmed) || spec_targets_unborn_head(repo_root, spec) {
-        return Ok(GitBlobLoad::Missing);
+        None
+    } else {
+        Some(format!(
+            "git cat-file blob {} failed: {trimmed}",
+            spec.to_string_lossy()
+        ))
     }
-    Err(format!(
-        "git cat-file blob {} failed: {trimmed}",
-        spec.to_string_lossy()
-    ))
+}
+
+/// Streams a Git blob directly into a [`crate::text_buf::LoadOutcome`] `Rope`
+/// (capped at `MAX_TEXT_LOAD_BYTES`) so large blobs never allocate a second
+/// contiguous buffer or trigger lossy-UTF-8 string copies.
+pub fn read_git_blob_text_probed(
+    repo_root: &Path,
+    spec: &OsStr,
+    check_lfs_pointer: bool,
+    cancel: &LfsCancelToken,
+) -> Result<GitBlobTextLoad, String> {
+    let max_bytes = crate::text_buf::MAX_TEXT_LOAD_BYTES;
+    let mut probed = match spawn_and_probe_git_blob(repo_root, spec, cancel, max_bytes)? {
+        ProbeOutcome::Binary => return Ok(GitBlobTextLoad::Binary),
+        ProbeOutcome::Stream(s) => s,
+    };
+    let lfs_pointer = (check_lfs_pointer
+        && probed.hit_eof
+        && probed.probe_len <= MAX_LFS_POINTER_BYTES)
+        .then(|| parse_lfs_pointer(&probed.probe[..probed.probe_len]))
+        .flatten();
+    let stream_res = crate::text_buf::TextBuffer::load_from_probed_reader(
+        &mut probed.probe,
+        probed.probe_len,
+        probed.hit_eof,
+        &mut probed.stdout_pipe,
+        true,
+        crate::text_buf::DiskStamp::Untracked,
+        max_bytes,
+    );
+    drop(probed.stdout_pipe);
+    let outcome = match stream_res {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            cancel.terminate_and_clear(&mut probed.child);
+            if cancel.is_cancelled() {
+                return Err("Cancelled reading Git blob.".into());
+            }
+            return Err(format!("Failed to read git cat-file output: {err}"));
+        }
+    };
+    if outcome.read_only && outcome.buffer.rope().len_bytes() == 0 && outcome.notice.is_some() {
+        // Oversized blob rejected mid-stream before reaching EOF.
+        cancel.terminate_and_clear(&mut probed.child);
+        return Err(outcome
+            .notice
+            .unwrap_or_else(|| blob_too_large_error(max_bytes)));
+    }
+    let status = match wait_cancellable_child(cancel, &mut probed.child) {
+        Ok(Some(status)) => status,
+        Ok(None) => return Err("Cancelled reading Git blob.".into()),
+        Err(err) => return Err(format!("Failed to wait for git cat-file: {err}")),
+    };
+    if status.success() {
+        return Ok(GitBlobTextLoad::Text(Box::new(GitBlobText {
+            outcome,
+            lfs_pointer,
+        })));
+    }
+    match finish_git_blob_error(repo_root, spec, probed.stderr_collector) {
+        None => Ok(GitBlobTextLoad::Missing),
+        Some(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+fn read_git_blob_probed_with_limit(
+    repo_root: &Path,
+    spec: &OsStr,
+    cancel: &LfsCancelToken,
+    max_bytes: usize,
+) -> Result<GitBlobLoad, String> {
+    let mut probed = match spawn_and_probe_git_blob(repo_root, spec, cancel, max_bytes)? {
+        ProbeOutcome::Binary => return Ok(GitBlobLoad::Binary),
+        ProbeOutcome::Stream(s) => s,
+    };
+    let mut bytes = Vec::with_capacity(probed.probe_len);
+    bytes.extend_from_slice(&probed.probe[..probed.probe_len]);
+    if !probed.hit_eof {
+        // Read in fixed chunks and check overflow before extending so reading the
+        // 1-byte overflow sentinel never triggers `Vec` doubling past `max_bytes`.
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            match probed.stdout_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if bytes.len().saturating_add(n) > max_bytes {
+                        drop(probed.stdout_pipe);
+                        cancel.terminate_and_clear(&mut probed.child);
+                        return Err(blob_too_large_error(max_bytes));
+                    }
+                    let needed = bytes.len() + n;
+                    if bytes.capacity() < needed {
+                        let target = needed
+                            .checked_next_power_of_two()
+                            .unwrap_or(max_bytes)
+                            .min(max_bytes);
+                        bytes.reserve_exact(target - bytes.len());
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    drop(probed.stdout_pipe);
+                    cancel.terminate_and_clear(&mut probed.child);
+                    if cancel.is_cancelled() {
+                        return Err("Cancelled reading Git blob.".into());
+                    }
+                    return Err(format!("Failed to read git cat-file output: {err}"));
+                }
+            }
+        }
+    }
+    drop(probed.stdout_pipe);
+    let status = match wait_cancellable_child(cancel, &mut probed.child) {
+        Ok(Some(status)) => status,
+        Ok(None) => return Err("Cancelled reading Git blob.".into()),
+        Err(err) => return Err(format!("Failed to wait for git cat-file: {err}")),
+    };
+    if status.success() {
+        return Ok(GitBlobLoad::Bytes(bytes));
+    }
+    match finish_git_blob_error(repo_root, spec, probed.stderr_collector) {
+        None => Ok(GitBlobLoad::Missing),
+        Some(err) => Err(err),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1135,7 +1320,11 @@ fn run_status_numstat(
     no_rename_detection: bool,
     cancel: &LfsCancelToken,
 ) -> Option<HashMap<PathBuf, FileLineDelta>> {
-    let base = if has_head_commit(repo_root) {
+    let has_head = has_head_commit_with_cancel(repo_root, Some(cancel));
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let base = if has_head {
         "HEAD"
     } else {
         EMPTY_TREE_SHA

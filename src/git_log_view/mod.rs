@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -9,11 +9,13 @@ use eframe::egui::{
 };
 
 use crate::fonts::{tree_font_metrics, TreeFontMetrics};
+#[cfg(test)]
+use crate::git_log::GitLogMutationEvent;
 use crate::git_log::{
     build_all_submodules_diff_request, build_header_rows, spawn_build_diff_request,
     spawn_git_log_preview, spawn_git_log_stream, spawn_prepare_amend, spawn_prepare_inject,
     CommitEditBlockReason, CommitEditability, DiffTarget, GitLogCommit, GitLogEvent,
-    GitLogMutationEvent, GitLogMutationHandle, GitLogMutationOutcome, GitLogPreviewResult,
+    GitLogMutationHandle, GitLogMutationOutcome, GitLogPreviewResult,
     GitLogRow, GitLogStreamHandle, GitLogTaskHandle, PreparedAmendData, PreparedInjectData,
     SubmoduleInfo,
 };
@@ -35,10 +37,6 @@ use modals::{
 };
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(75);
-const MAX_MUTATION_EVENTS_PER_FRAME: usize = 512;
-const MAX_MUTATION_BYTES_PER_FRAME: usize = 256 * 1024;
-const MAX_MUTATION_EVENTS_ON_DRAIN: usize = 8192;
-const MAX_MUTATION_BYTES_ON_DRAIN: usize = 16 * 1024 * 1024;
 
 pub struct GitLogOpenDiff {
     pub request: GitDiffRequest,
@@ -66,6 +64,7 @@ pub(super) struct CommitEditActionState {
 
 struct PendingAmendPrepare {
     generation: u64,
+    commit_hash: String,
     theme_id: ThemeId,
     handle: GitLogTaskHandle<Result<PreparedAmendData, String>>,
 }
@@ -104,7 +103,7 @@ pub struct GitLogTab {
     preview_text: String,
     preview_galley_cache: PreviewGalleyCache,
     preview_handle: Option<GitLogTaskHandle<GitLogPreviewResult>>,
-    inject_prep_rx: Option<Receiver<Result<PreparedInjectData, String>>>,
+    inject_prep_rx: Option<GitLogTaskHandle<Result<PreparedInjectData, String>>>,
     amend_prep_generation: u64,
     pending_amend_prepare: Option<PendingAmendPrepare>,
     diff_open_generation: u64,
@@ -430,27 +429,21 @@ impl GitLogTab {
         self.pending_keyboard_menu.clear();
     }
 
-    /// Drains queued mutation events aggressively so close checks observe a
-    /// `Finished` event even when many `Output` chunks are queued ahead of it.
+    /// Drains the bounded mutation output buffer and outcome immediately (without
+    /// per-pass deduplication) so close checks observe completed outcomes promptly.
     pub(crate) fn poll_mutation(&mut self, ctx: &egui::Context) {
-        self.poll_mutation_inner(ctx, true, false);
+        self.poll_mutation_inner(ctx, false);
     }
 
     /// Polls at most once per egui pass during rendering so showing both the tab
-    /// body and its modal does not drain the mutation channel twice in one pass.
+    /// body and its modal does not drain the mutation buffer twice in one pass.
     pub(super) fn poll_mutation_for_frame(&mut self, ctx: &egui::Context) {
-        self.poll_mutation_inner(ctx, false, true);
+        self.poll_mutation_inner(ctx, true);
     }
 
-    fn poll_mutation_inner(
-        &mut self,
-        ctx: &egui::Context,
-        drain_all: bool,
-        skip_if_polled_this_pass: bool,
-    ) {
+    fn poll_mutation_inner(&mut self, ctx: &egui::Context, skip_if_polled_this_pass: bool) {
         enum PollOutcome {
             None,
-            MorePending,
             Succeeded(String),
             SucceededWithWarnings(String),
             FinishedOpen,
@@ -465,81 +458,56 @@ impl GitLogTab {
         }
         self.last_mutation_poll_pass = Some(pass_key);
 
-        let max_events = if drain_all {
-            MAX_MUTATION_EVENTS_ON_DRAIN
-        } else {
-            MAX_MUTATION_EVENTS_PER_FRAME
-        };
-        let max_bytes = if drain_all {
-            MAX_MUTATION_BYTES_ON_DRAIN
-        } else {
-            MAX_MUTATION_BYTES_PER_FRAME
-        };
-
         let mut outcome = PollOutcome::None;
         if let Some(modal) = &mut self.mutation_modal {
             if let Some(handle) = modal.handle.take() {
                 handle.clear_repaint_pending();
-                let mut keep_handle = false;
-                let mut drained_events = 0usize;
-                let mut drained_bytes = 0usize;
-                let mut pending_chunks: Vec<String> = Vec::new();
-                loop {
-                    if drained_events >= max_events || drained_bytes >= max_bytes {
-                        keep_handle = true;
-                        outcome = PollOutcome::MorePending;
-                        break;
+                let mut drain = handle.drain_pending();
+                let keep_handle = match drain.outcome {
+                    Some(GitLogMutationOutcome::Succeeded {
+                        summary,
+                        has_warnings: false,
+                    }) => {
+                        outcome = PollOutcome::Succeeded(summary);
+                        false
                     }
-                    match handle.rx.try_recv() {
-                        Ok(GitLogMutationEvent::Output(chunk)) => {
-                            drained_events += 1;
-                            drained_bytes += chunk.len();
-                            pending_chunks.push(chunk);
-                        }
-                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Succeeded {
-                            summary,
-                            has_warnings: false,
-                        })) => {
-                            outcome = PollOutcome::Succeeded(summary);
-                            break;
-                        }
-                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Succeeded {
-                            summary,
-                            has_warnings: true,
-                        })) => {
-                            modal.status = MutationStatus::SucceededWithWarnings(summary.clone());
-                            modal.scroll_to_bottom = true;
-                            outcome = PollOutcome::SucceededWithWarnings(summary);
-                            break;
-                        }
-                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Cancelled(msg))) => {
-                            modal.status = MutationStatus::Cancelled(msg);
-                            modal.scroll_to_bottom = true;
-                            outcome = PollOutcome::FinishedOpen;
-                            break;
-                        }
-                        Ok(GitLogMutationEvent::Finished(GitLogMutationOutcome::Failed(err))) => {
-                            modal.status = MutationStatus::Failed(err);
-                            modal.scroll_to_bottom = true;
-                            outcome = PollOutcome::FinishedOpen;
-                            break;
-                        }
-                        Err(TryRecvError::Empty) => {
-                            keep_handle = true;
-                            break;
-                        }
-                        Err(TryRecvError::Disconnected) => {
-                            let err = "Git operation worker terminated unexpectedly.".to_owned();
-                            pending_chunks.push(format!("{err}\n"));
-                            modal.status = MutationStatus::Failed(err);
-                            modal.scroll_to_bottom = true;
-                            outcome = PollOutcome::FinishedOpen;
-                            break;
-                        }
+                    Some(GitLogMutationOutcome::Succeeded {
+                        summary,
+                        has_warnings: true,
+                    }) => {
+                        modal.status = MutationStatus::SucceededWithWarnings(summary.clone());
+                        modal.scroll_to_bottom = true;
+                        outcome = PollOutcome::SucceededWithWarnings(summary);
+                        false
                     }
-                }
-                if !pending_chunks.is_empty() && !matches!(outcome, PollOutcome::Succeeded(_)) {
-                    modal.append_batch(&pending_chunks);
+                    Some(GitLogMutationOutcome::Cancelled(msg)) => {
+                        modal.status = MutationStatus::Cancelled(msg);
+                        modal.scroll_to_bottom = true;
+                        outcome = PollOutcome::FinishedOpen;
+                        false
+                    }
+                    Some(GitLogMutationOutcome::Failed(err)) => {
+                        modal.status = MutationStatus::Failed(err);
+                        modal.scroll_to_bottom = true;
+                        outcome = PollOutcome::FinishedOpen;
+                        false
+                    }
+                    None if drain.disconnected => {
+                        let err = "Git operation worker terminated unexpectedly.".to_owned();
+                        drain.chunks.push(format!("{err}\n"));
+                        modal.status = MutationStatus::Failed(err);
+                        modal.scroll_to_bottom = true;
+                        outcome = PollOutcome::FinishedOpen;
+                        false
+                    }
+                    None => true,
+                };
+                if !matches!(outcome, PollOutcome::Succeeded(_)) {
+                    if drain.dropped_earlier {
+                        modal.replace_with_truncated_batch(&drain.chunks);
+                    } else if !drain.chunks.is_empty() {
+                        modal.append_batch(&drain.chunks);
+                    }
                 }
                 if keep_handle {
                     modal.handle = Some(handle);
@@ -549,9 +517,6 @@ impl GitLogTab {
 
         match outcome {
             PollOutcome::None => {}
-            PollOutcome::MorePending => {
-                ctx.request_repaint();
-            }
             PollOutcome::Succeeded(msg) => {
                 self.stashed_amend_modal = None;
                 self.mutation_modal = None;
@@ -736,8 +701,8 @@ impl GitLogTab {
             }
         }
 
-        if let Some(rx) = &self.inject_prep_rx {
-            match rx.try_recv() {
+        if let Some(handle) = &self.inject_prep_rx {
+            match handle.rx.try_recv() {
                 Ok(Ok(prepared)) => {
                     self.inject_prep_rx = None;
                     if !self.has_modal_open() {
@@ -993,7 +958,10 @@ impl GitLogTab {
         match self.commit_editability.block_reason(&commit.full_hash) {
             None => {
                 let is_preparing_inject = self.inject_prep_rx.is_some();
-                let is_preparing_amend = self.pending_amend_prepare.is_some();
+                let is_preparing_amend = self
+                    .pending_amend_prepare
+                    .as_ref()
+                    .is_some_and(|pending| pending.commit_hash == commit.full_hash);
                 CommitEditActionState {
                     can_inject: !is_preparing_inject,
                     inject_disabled_tip: is_preparing_inject
@@ -1077,18 +1045,28 @@ impl GitLogTab {
     }
 
     fn start_amend_for_row(&mut self, ctx: &egui::Context, idx: usize, theme_id: ThemeId) {
-        if self.mutation_modal.is_some() || self.pending_amend_prepare.is_some() {
+        if self.mutation_modal.is_some() {
             return;
         }
         let Some(GitLogRow::Commit(commit)) = self.rows.get(idx).cloned() else {
+            self.pending_amend_prepare = None;
             self.status_message = Some("Select a commit to amend its message.".into());
             return;
         };
+        if let Some(pending) = &self.pending_amend_prepare {
+            if pending.commit_hash == commit.full_hash {
+                return;
+            }
+            // Cancel and replace an in-flight prep for a different commit so the
+            // user's latest selection wins instead of opening the earlier row.
+            self.pending_amend_prepare = None;
+        }
         self.inject_prep_rx = None;
         self.amend_prep_generation = self.amend_prep_generation.wrapping_add(1);
         self.status_message = Some("Checking commit for amend...".into());
         self.pending_amend_prepare = Some(PendingAmendPrepare {
             generation: self.amend_prep_generation,
+            commit_hash: commit.full_hash.clone(),
             theme_id,
             handle: spawn_prepare_amend(
                 crate::RepaintNotifier::from_ctx(ctx.clone()),
@@ -1501,6 +1479,7 @@ impl GitLogTab {
                             LogKey::AmendMessage => {
                                 if let Some(idx) = self.selected_row {
                                     if let Some(tip) = self.known_edit_block_message(idx, false) {
+                                        self.pending_amend_prepare = None;
                                         self.status_message = Some(tip.to_owned());
                                     } else {
                                         trigger = Some(RowTrigger::AmendMessage(idx));

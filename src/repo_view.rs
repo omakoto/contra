@@ -96,6 +96,7 @@ pub struct RepoTopTab {
     preview_galley_cache: PreviewGalleyCache,
     preview_handle: Option<RepoPreviewHandle>,
     open_context_menu_id: Option<Id>,
+    non_list_had_focus: bool,
     pending_keyboard_menu: crate::context_menu::PendingKeyboardMenu,
 }
 
@@ -145,6 +146,7 @@ impl RepoTopTab {
             preview_galley_cache: None,
             preview_handle: None,
             open_context_menu_id: None,
+            non_list_had_focus: false,
             pending_keyboard_menu: crate::context_menu::PendingKeyboardMenu::default(),
         }
     }
@@ -579,6 +581,7 @@ impl RepoTopTab {
         self.ensure_preview_for_selection(ui.ctx());
 
         if let Some(err) = &self.error {
+            self.non_list_had_focus = false;
             self.pending_keyboard_menu.clear();
             crate::context_menu::clear_open_context_menu(ui.ctx(), &mut self.open_context_menu_id);
             ui.colored_label(palette.status_error, err);
@@ -611,9 +614,9 @@ impl RepoTopTab {
         }
 
         let list_focus_id = self.list_focus_id();
-        let focus_on_list = ui
-            .ctx()
-            .memory(|m| m.focused().is_none_or(|id| id == list_focus_id));
+        let focused_now = ui.ctx().memory(|m| m.focused());
+        let blurred_other_widget = self.non_list_had_focus && focused_now.is_none();
+        let focus_on_list = focused_now.is_none_or(|id| id == list_focus_id);
         let keys_active = ui.is_enabled()
             && shortcuts_enabled
             && !toolbar.filter_focused
@@ -641,8 +644,20 @@ impl RepoTopTab {
                 }
             });
         }
-        let trigger = self.show_project_list(ui, palette, &metrics, keys_active);
+        let has_label_selection = ui
+            .ctx()
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection();
+        // Suppress Escape on the frame an external widget blurs on Escape or while
+        // preview label text is selected so `LabelSelectionState` clears it first.
+        let allow_escape = !blurred_other_widget && !has_label_selection;
+        let trigger = self.show_project_list(ui, palette, &metrics, keys_active, allow_escape);
         let action = self.apply_row_trigger(ui.ctx(), trigger);
+        self.non_list_had_focus = ui
+            .ctx()
+            .memory(|m| m.focused())
+            .is_some_and(|id| id != list_focus_id);
 
         // If list interaction changed selection (or cleared it) after the preview
         // pane already painted this frame, schedule a repaint so the updated text
@@ -790,6 +805,7 @@ impl RepoTopTab {
         &mut self,
         ui: &Ui,
         row_stride: f32,
+        allow_escape: bool,
     ) -> (Option<f32>, Option<RepoRowTrigger>) {
         let prev_sel = self.selected_row;
         let scroll_to = crate::handle_list_keyboard_nav(
@@ -814,14 +830,24 @@ impl RepoTopTab {
             Escape,
             OpenContextMenu,
         }
-        const BINDINGS: &[(Modifiers, Key, RepoKey)] = &[
+        const BINDINGS_WITH_ESC: &[(Modifiers, Key, RepoKey)] = &[
             (Modifiers::NONE, Key::Enter, RepoKey::Enter),
             (Modifiers::SHIFT, Key::Enter, RepoKey::ShiftEnter),
             (Modifiers::NONE, Key::Escape, RepoKey::Escape),
             (Modifiers::NONE, Key::F10, RepoKey::OpenContextMenu),
         ];
+        const BINDINGS_NO_ESC: &[(Modifiers, Key, RepoKey)] = &[
+            (Modifiers::NONE, Key::Enter, RepoKey::Enter),
+            (Modifiers::SHIFT, Key::Enter, RepoKey::ShiftEnter),
+            (Modifiers::NONE, Key::F10, RepoKey::OpenContextMenu),
+        ];
+        let bindings = if allow_escape {
+            BINDINGS_WITH_ESC
+        } else {
+            BINDINGS_NO_ESC
+        };
         let mut trigger = None;
-        if let Some(action) = ui.input_mut(|i| crate::consume_exact_binding(i, BINDINGS)) {
+        if let Some(action) = ui.input_mut(|i| crate::consume_exact_binding(i, bindings)) {
             match action {
                 RepoKey::Enter => {
                     if let Some(idx) = self.selected_row {
@@ -867,6 +893,7 @@ impl RepoTopTab {
         palette: &Palette,
         metrics: &TreeFontMetrics,
         keys_active: bool,
+        allow_escape: bool,
     ) -> Option<RepoRowTrigger> {
         let mut trigger: Option<RepoRowTrigger> = None;
         let list_focus_id = self.list_focus_id();
@@ -887,7 +914,8 @@ impl RepoTopTab {
 
                 let mut nav_scroll = None;
                 if keys_active {
-                    let (scroll_from_nav, key_trigger) = self.handle_list_shortcuts(ui, row_stride);
+                    let (scroll_from_nav, key_trigger) =
+                        self.handle_list_shortcuts(ui, row_stride, allow_escape);
                     nav_scroll = scroll_from_nav;
                     if let Some(t) = key_trigger {
                         trigger = Some(t);

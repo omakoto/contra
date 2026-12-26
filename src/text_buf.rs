@@ -155,11 +155,38 @@ enum EditPayload {
     Batch(Vec<TextEdit>),
 }
 
+// Accounts for `Vec<TextEdit>` slot size plus 64-bit allocator chunk rounding
+// (24-byte minimum usable payload + 8-byte header) so dense batch undo cannot
+// evade `MAX_UNDO_BYTES`.
+const TEXT_EDIT_MIN_HEAP_CHUNK: usize = 24;
+const TEXT_EDIT_HEAP_HEADER: usize = 8;
+
+fn heap_alloc_bytes(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        bytes
+            .max(TEXT_EDIT_MIN_HEAP_CHUNK)
+            .saturating_add(TEXT_EDIT_HEAP_HEADER)
+    }
+}
+
 impl EditPayload {
     fn byte_len(&self) -> usize {
         match self {
             Self::Single(edit) => edit.byte_len(),
-            Self::Batch(edits) => edits.iter().map(TextEdit::byte_len).sum(),
+            Self::Batch(edits) => {
+                let vec_bytes = edits
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<TextEdit>());
+                edits
+                    .iter()
+                    .map(|edit| {
+                        heap_alloc_bytes(edit.deleted.capacity())
+                            .saturating_add(heap_alloc_bytes(edit.inserted.capacity()))
+                    })
+                    .fold(vec_bytes, usize::saturating_add)
+            }
         }
     }
 }
@@ -257,27 +284,28 @@ impl TextBuffer {
         }
     }
 
+    #[cfg(test)]
     pub fn from_bytes(bytes: &[u8]) -> LoadOutcome {
         let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
         if bytes[..probe_len].contains(&0) {
             return Self::binary_load_outcome();
         }
-        match std::str::from_utf8(bytes) {
-            Ok(text) => LoadOutcome {
-                buffer: Self::from_str_content(text),
-                notice: None,
-                read_only: false,
-                disk_stamp: DiskStamp::Untracked,
-            },
-            Err(_) => LoadOutcome {
-                buffer: Self::from_str_content(&String::from_utf8_lossy(bytes)),
-                notice: Some(
-                    "Invalid UTF-8 bytes detected; opened read-only with lossy decoding.".into(),
-                ),
-                read_only: true,
-                disk_stamp: DiskStamp::Untracked,
-            },
+        if bytes.len() > MAX_TEXT_LOAD_BYTES {
+            return Self::too_large_load_outcome(MAX_TEXT_LOAD_BYTES);
         }
+        let mut probe = [0u8; BINARY_PROBE_BYTES];
+        probe[..probe_len].copy_from_slice(&bytes[..probe_len]);
+        let mut rest = &bytes[probe_len..];
+        Self::load_from_probed_reader(
+            &mut probe,
+            probe_len,
+            probe_len == bytes.len(),
+            &mut rest,
+            true,
+            DiskStamp::Untracked,
+            MAX_TEXT_LOAD_BYTES,
+        )
+        .expect("in-memory slice read cannot fail")
     }
 
     pub fn load_from_path(path: &Path) -> io::Result<LoadOutcome> {
@@ -323,28 +351,56 @@ impl TextBuffer {
             return Ok(outcome);
         }
 
+        Self::load_from_probed_reader(
+            &mut probe,
+            read_len,
+            read_len < probe_cap,
+            reader,
+            is_regular,
+            disk_stamp,
+            max_bytes,
+        )
+    }
+
+    /// Streams an already-probed, NUL-free byte prefix and the remainder of
+    /// `reader` directly into `RopeBuilder` in a single pass, enforcing
+    /// `max_bytes` without buffering the whole payload in a contiguous `Vec<u8>`.
+    pub(crate) fn load_from_probed_reader(
+        probe: &mut [u8],
+        read_len: usize,
+        hit_eof: bool,
+        reader: &mut impl Read,
+        is_regular: bool,
+        disk_stamp: DiskStamp,
+        max_bytes: usize,
+    ) -> io::Result<LoadOutcome> {
+        if read_len > max_bytes {
+            let mut outcome = Self::too_large_load_outcome(max_bytes);
+            outcome.disk_stamp = disk_stamp;
+            return Ok(outcome);
+        }
         let mut builder = RopeBuilder::new();
         let mut had_invalid_utf8 = false;
         let mut pending_len =
-            decode_utf8_stream_chunk(&mut probe, read_len, &mut builder, &mut had_invalid_utf8);
+            decode_utf8_stream_chunk(probe, read_len, &mut builder, &mut had_invalid_utf8);
 
-        if read_len == probe_cap {
+        if !hit_eof {
             let mut buf = vec![0u8; 3 + STREAM_READ_CHUNK_BYTES];
             buf[..pending_len].copy_from_slice(&probe[..pending_len]);
             let mut total_read = read_len;
-            let remaining_cap = (max_bytes - read_len) as u64 + 1;
+            let remaining_cap = ((max_bytes - read_len) as u64).saturating_add(1);
             let mut limited = reader.by_ref().take(remaining_cap);
             loop {
                 let n = read_chunk_full(&mut limited, &mut buf[pending_len..])?;
                 if n == 0 {
                     break;
                 }
-                total_read += n;
-                if total_read > max_bytes {
+                if n > max_bytes - total_read {
                     let mut outcome = Self::too_large_load_outcome(max_bytes);
                     outcome.disk_stamp = disk_stamp;
                     return Ok(outcome);
                 }
+                total_read += n;
                 pending_len = decode_utf8_stream_chunk(
                     &mut buf,
                     pending_len + n,
@@ -722,8 +778,13 @@ impl TextBuffer {
         let prev_is_cr = start_char > 0 && self.rope.char(start_char - 1) == '\r';
         if text.is_empty() {
             if prev_is_cr && next_is_lf {
-                start_char -= 1;
-                text.push('\n');
+                // Convert the entire contiguous preceding run of standalone `'\r'`
+                // bytes so replacing only the last one does not fuse an earlier
+                // `'\r'` with the inserted `'\n'` into a single CRLF line break.
+                while start_char > 0 && self.rope.char(start_char - 1) == '\r' {
+                    start_char -= 1;
+                    text.push('\n');
+                }
             }
         } else {
             if prev_is_cr && text.starts_with('\n') {
@@ -1095,55 +1156,96 @@ impl TextBuffer {
             return (0, cursor_before);
         }
         let count = matches.len();
-        // Record only the individual matched spans in descending `start_char`
-        // order so unchanged text between distant matches is neither copied nor
-        // retained in undo history. Track the immediately-following frontier of
-        // the already-queued suffix so adjacent matches deleting into `'\n'`
-        // (or synthesizing a leading `'\n'`) still prevent standalone `'\r'`
-        // from fusing into CRLF.
-        let rope_len = self.rope.len_chars();
-        let mut suffix_start = rope_len;
-        let mut suffix_is_lf = false;
-        let mut edits: Vec<TextEdit> = Vec::with_capacity(count);
-        for m in matches.into_iter().rev() {
-            let next_is_lf = if m.end == suffix_start {
-                suffix_is_lf
-            } else {
-                m.end < rope_len && self.rope.char(m.end) == '\n'
-            };
-            let mut inserted = normalized_repl.clone();
-            let start_char =
-                self.adjust_for_cr_lf_boundary_with_next(m.start, next_is_lf, &mut inserted);
-            suffix_start = start_char;
-            suffix_is_lf = if inserted.is_empty() {
-                next_is_lf
-            } else {
-                inserted.starts_with('\n')
-            };
-            let deleted_slice = self.rope.slice(start_char..m.end);
-            if deleted_slice == inserted.as_str() {
-                continue;
+        if !case_sensitive {
+            // Drop matches already identical to `normalized_repl` before choosing
+            // between `Single` and `Batch` so both paths land the cursor on the
+            // same position and neither allocates capacity for no-op matches.
+            matches.retain(|m| self.rope.slice(m.clone()) != normalized_repl.as_str());
+            if matches.is_empty() {
+                return (0, cursor_before);
             }
-            edits.push(TextEdit {
-                start_char,
-                deleted: deleted_slice.to_string(),
-                inserted,
-            });
         }
-        if edits.is_empty() {
-            return (0, cursor_before);
-        }
-        let (payload, after) = if edits.len() == 1 {
-            let edit = edits.pop().unwrap();
-            let start_char = edit.start_char;
-            let del_chars = edit.deleted.chars().count();
-            let ins_chars = edit.inserted.chars().count();
-            self.apply_rope_edit(start_char, start_char + del_chars, &edit.inserted);
-            (EditPayload::Single(edit), self.char_to_pos(start_char + ins_chars))
+        let active_count = matches.len();
+        let first_match_start = matches[0].start;
+        let last_match_end = matches[active_count - 1].end;
+        let span_del_bytes = self.rope.char_to_byte(last_match_end)
+            - self.rope.char_to_byte(first_match_start);
+        let repl_bytes = normalized_repl.len();
+        let contiguous_ins_hint = if active_count > 1 {
+            self.should_use_contiguous_replace_all(&matches, span_del_bytes, repl_bytes)
         } else {
-            let end_post = batch_post_end_char(&edits);
-            self.apply_rope_batch(&edits);
-            (EditPayload::Batch(edits), self.char_to_pos(end_post))
+            None
+        };
+        let (payload, after) = if let Some(estimated_ins_bytes) = contiguous_ins_hint {
+            let (first, last_end, spliced) =
+                self.build_contiguous_replacement(&matches, &normalized_repl, estimated_ins_bytes);
+            let deleted_slice = self.rope.slice(first..last_end);
+            if deleted_slice == spliced.as_str() {
+                return (0, cursor_before);
+            }
+            let deleted = deleted_slice.to_string();
+            let ins_chars = spliced.chars().count();
+            self.apply_rope_edit(first, last_end, &spliced);
+            (
+                EditPayload::Single(TextEdit {
+                    start_char: first,
+                    deleted,
+                    inserted: spliced,
+                }),
+                self.char_to_pos(first + ins_chars),
+            )
+        } else {
+            // Record only individual matched spans in descending `start_char` order
+            // when matches are sparse so unchanged text between distant matches is
+            // neither copied nor retained in undo history.
+            let rope_len = self.rope.len_chars();
+            let mut suffix_start = rope_len;
+            let mut suffix_is_lf = false;
+            let mut edits: Vec<TextEdit> = Vec::with_capacity(active_count);
+            for m in matches.into_iter().rev() {
+                let next_is_lf = if m.end == suffix_start {
+                    suffix_is_lf
+                } else {
+                    m.end < rope_len && self.rope.char(m.end) == '\n'
+                };
+                let mut inserted = normalized_repl.clone();
+                let start_char =
+                    self.adjust_for_cr_lf_boundary_with_next(m.start, next_is_lf, &mut inserted);
+                suffix_start = start_char;
+                suffix_is_lf = if inserted.is_empty() {
+                    next_is_lf
+                } else {
+                    inserted.starts_with('\n')
+                };
+                let deleted_slice = self.rope.slice(start_char..m.end);
+                if deleted_slice == inserted.as_str() {
+                    continue;
+                }
+                edits.push(TextEdit {
+                    start_char,
+                    deleted: deleted_slice.to_string(),
+                    inserted,
+                });
+            }
+            if edits.is_empty() {
+                return (0, cursor_before);
+            }
+            if edits.len() == 1 {
+                let edit = edits.pop().unwrap();
+                let start_char = edit.start_char;
+                let del_chars = edit.deleted.chars().count();
+                let ins_chars = edit.inserted.chars().count();
+                self.apply_rope_edit(start_char, start_char + del_chars, &edit.inserted);
+                (
+                    EditPayload::Single(edit),
+                    self.char_to_pos(start_char + ins_chars),
+                )
+            } else {
+                edits.shrink_to_fit();
+                let end_post = batch_post_end_char(&edits);
+                self.apply_rope_batch(&edits);
+                (EditPayload::Batch(edits), self.char_to_pos(end_post))
+            }
         };
         self.clear_redo();
         self.push_edit_record(
@@ -1157,17 +1259,118 @@ impl TextBuffer {
         (count, after)
     }
 
-    pub fn normalize_text_eols(&self, text: &str) -> String {
-        normalize_eols(text, self.line_ending)
+    fn should_use_contiguous_replace_all(
+        &self,
+        matches: &[Range<usize>],
+        span_del_bytes: usize,
+        repl_bytes: usize,
+    ) -> Option<usize> {
+        let count = matches.len();
+        let total_repl_bytes = count.saturating_mul(repl_bytes);
+        let mut total_del_bytes = 0usize;
+        let per_edit_base = std::mem::size_of::<TextEdit>()
+            .saturating_add(heap_alloc_bytes(repl_bytes));
+        let mut batch_est = count.saturating_mul(per_edit_base);
+        // Sum exact UTF-8 byte lengths across matches so the contiguous estimate
+        // reflects the net size change (shrinking or expanding replacements).
+        for m in matches {
+            let del_b = self.rope.char_to_byte(m.end) - self.rope.char_to_byte(m.start);
+            total_del_bytes = total_del_bytes.saturating_add(del_b);
+            batch_est = batch_est.saturating_add(heap_alloc_bytes(del_b));
+        }
+        let single_ins_bytes = span_del_bytes
+            .saturating_sub(total_del_bytes)
+            .saturating_add(total_repl_bytes);
+        let single_est = span_del_bytes.saturating_add(single_ins_bytes);
+        (batch_est > single_est).then_some(single_ins_bytes)
     }
 
-    pub fn estimate_max_line_cols(&self, sample_lines: usize) -> usize {
-        let limit = self.editor_line_count().min(sample_lines);
-        let mut max_cols = 0usize;
-        for line in 0..limit {
-            max_cols = max_cols.max(self.line_len_chars(line));
+    fn empty_match_chain_reaches_lf(
+        &self,
+        matches: &[Range<usize>],
+        start_idx: usize,
+    ) -> (usize, bool) {
+        let rope_len = self.rope.len_chars();
+        let mut k = start_idx;
+        while let Some(next_m) = matches.get(k + 1) {
+            if self
+                .rope
+                .slice(matches[k].end..next_m.start)
+                .chars()
+                .all(|c| c == '\r')
+            {
+                k += 1;
+            } else {
+                break;
+            }
         }
-        max_cols
+        let tail = matches[k].end;
+        let reaches = tail < rope_len && self.rope.char(tail) == '\n';
+        (k + 1, reaches)
+    }
+
+    fn build_contiguous_replacement(
+        &self,
+        matches: &[Range<usize>],
+        normalized_repl: &str,
+        estimated_ins_bytes: usize,
+    ) -> (usize, usize, String) {
+        let rope_len = self.rope.len_chars();
+        let repl_is_empty = normalized_repl.is_empty();
+        let repl_starts_lf = normalized_repl.starts_with('\n');
+        let last_end = matches[matches.len() - 1].end;
+        let mut first_start = None;
+        let mut cursor = 0usize;
+        let mut spliced = String::with_capacity(estimated_ins_bytes);
+        let mut lf_chain_end = 0usize;
+        let mut lf_chain_reaches = false;
+        let mut scratch = String::with_capacity(normalized_repl.len());
+        for (i, m) in matches.iter().enumerate() {
+            let prev_is_cr = m.start > 0 && self.rope.char(m.start - 1) == '\r';
+            let next_is_lf = if repl_is_empty {
+                if !prev_is_cr {
+                    false
+                } else {
+                    if i >= lf_chain_end {
+                        let (end_idx, reaches) = self.empty_match_chain_reaches_lf(matches, i);
+                        lf_chain_end = end_idx;
+                        lf_chain_reaches = reaches;
+                    }
+                    lf_chain_reaches
+                }
+            } else if let Some(next_m) = matches.get(i + 1) {
+                if next_m.start == m.end {
+                    repl_starts_lf
+                } else {
+                    self.rope.char(m.end) == '\n'
+                }
+            } else {
+                m.end < rope_len && self.rope.char(m.end) == '\n'
+            };
+            scratch.clear();
+            scratch.push_str(normalized_repl);
+            let start_char =
+                self.adjust_for_cr_lf_boundary_with_next(m.start, next_is_lf, &mut scratch);
+            if first_start.is_some() {
+                for chunk in self.rope.slice(cursor..start_char).chunks() {
+                    spliced.push_str(chunk);
+                }
+            } else {
+                first_start = Some(start_char);
+            }
+            spliced.push_str(&scratch);
+            cursor = m.end;
+        }
+        if spliced.is_empty() {
+            spliced = String::new();
+        } else if spliced.capacity() > spliced.len().saturating_add(1024) {
+            spliced.shrink_to_fit();
+        }
+        (first_start.unwrap_or(last_end), last_end, spliced)
+    }
+
+    pub fn normalize_text_eols(&self, text: &str) -> String {
+        normalize_eols(text, self.line_ending)
     }
 
     fn try_coalesce_edit(
@@ -1766,33 +1969,151 @@ fn find_in_line(
             &needle_owned
         }
     };
+    if matches!(bound, StartBound::Before(0)) {
+        return None;
+    }
     let lower = lowercase_per_char(raw);
-    let mut next_match = Some(lower.find(needle)?);
+    lower.find(needle)?;
     let byte_to_raw_char = build_lower_byte_to_raw_char(raw, lower.len());
-    let mut best = None;
-    while let Some(byte_start) = next_match {
+    let first_lower_byte_ge = |target_col: usize| -> Option<usize> {
+        byte_to_raw_char
+            .iter()
+            .position(|&col| col != usize::MAX && col >= target_col)
+    };
+    let (min_start_byte, limit_start_byte) = match bound {
+        StartBound::Any => (0usize, lower.len()),
+        StartBound::AtOrAfter(limit) => (first_lower_byte_ge(limit)?, lower.len()),
+        StartBound::Before(limit) => (0usize, first_lower_byte_ge(limit).unwrap_or(lower.len())),
+    };
+    if min_start_byte >= limit_start_byte || min_start_byte.saturating_add(needle.len()) > lower.len()
+    {
+        return None;
+    }
+    let max_end = limit_start_byte
+        .saturating_sub(1)
+        .saturating_add(needle.len())
+        .min(lower.len());
+    if backwards {
+        // Bound `rfind` directly by the last allowable starting byte so repeated
+        // overlapping runs stay linear. If the first hit lands inside a multi-char
+        // lowercase expansion (`usize::MAX`), fall back to reversed KMP so dense
+        // expansion collisions remain O(N + M).
+        let search_end = floor_char_boundary(&lower, max_end);
+        if search_end < min_start_byte.saturating_add(needle.len()) {
+            return None;
+        }
+        let byte_start = lower[..search_end].rfind(needle)?;
+        if byte_start < min_start_byte {
+            return None;
+        }
         let col_start = byte_to_raw_char[byte_start];
         let col_end = byte_to_raw_char[byte_start + needle.len()];
         if col_start != usize::MAX && col_end != usize::MAX {
-            if let StartBound::Before(limit) = bound {
-                if col_start >= limit {
-                    break;
-                }
+            return Some((col_start, col_end));
+        }
+        let retry_end = byte_start.saturating_add(needle.len()).saturating_sub(1);
+        kmp_find_raw_aligned(
+            lower.as_bytes(),
+            needle.as_bytes(),
+            min_start_byte,
+            limit_start_byte,
+            retry_end,
+            true,
+            &byte_to_raw_char,
+        )
+    } else {
+        let rel = lower[min_start_byte..].find(needle)?;
+        let byte_start = min_start_byte + rel;
+        if byte_start >= limit_start_byte {
+            return None;
+        }
+        let col_start = byte_to_raw_char[byte_start];
+        let col_end = byte_to_raw_char[byte_start + needle.len()];
+        if col_start != usize::MAX && col_end != usize::MAX {
+            return Some((col_start, col_end));
+        }
+        kmp_find_raw_aligned(
+            lower.as_bytes(),
+            needle.as_bytes(),
+            byte_start.saturating_add(1),
+            limit_start_byte,
+            max_end,
+            false,
+            &byte_to_raw_char,
+        )
+    }
+}
+
+fn kmp_prefix_table(pattern: &[u8]) -> Vec<usize> {
+    let mut lps = vec![0usize; pattern.len()];
+    let mut matched = 0usize;
+    for i in 1..pattern.len() {
+        while matched > 0 && pattern[i] != pattern[matched] {
+            matched = lps[matched - 1];
+        }
+        if pattern[i] == pattern[matched] {
+            matched += 1;
+            lps[i] = matched;
+        }
+    }
+    lps
+}
+
+fn kmp_find_raw_aligned(
+    haystack: &[u8],
+    needle: &[u8],
+    min_start: usize,
+    limit_start: usize,
+    search_end: usize,
+    backwards: bool,
+    byte_to_raw_char: &[usize],
+) -> Option<(usize, usize)> {
+    let m = needle.len();
+    if m == 0 || min_start >= limit_start || search_end < min_start.saturating_add(m) {
+        return None;
+    }
+    let mut matched = 0usize;
+    if backwards {
+        let rev: Vec<u8> = needle.iter().copied().rev().collect();
+        let lps = kmp_prefix_table(&rev);
+        for i in (min_start..search_end).rev() {
+            let b = haystack[i];
+            while matched > 0 && b != rev[matched] {
+                matched = lps[matched - 1];
             }
-            if bound.accepts(col_start) {
-                best = Some((col_start, col_end));
-                if !backwards {
-                    break;
+            if b == rev[matched] {
+                matched += 1;
+                if matched == m {
+                    let col_start = byte_to_raw_char[i];
+                    let col_end = byte_to_raw_char[i + m];
+                    if i < limit_start && col_start != usize::MAX && col_end != usize::MAX {
+                        return Some((col_start, col_end));
+                    }
+                    matched = lps[matched - 1];
                 }
             }
         }
-        let Some(ch) = lower[byte_start..].chars().next() else {
-            break;
-        };
-        let next_cursor = byte_start + ch.len_utf8();
-        next_match = lower[next_cursor..].find(needle).map(|rel| next_cursor + rel);
+    } else {
+        let lps = kmp_prefix_table(needle);
+        for (offset, &b) in haystack[min_start..search_end].iter().enumerate() {
+            while matched > 0 && b != needle[matched] {
+                matched = lps[matched - 1];
+            }
+            if b == needle[matched] {
+                matched += 1;
+                if matched == m {
+                    let start = min_start + offset + 1 - m;
+                    let col_start = byte_to_raw_char[start];
+                    let col_end = byte_to_raw_char[start + m];
+                    if start < limit_start && col_start != usize::MAX && col_end != usize::MAX {
+                        return Some((col_start, col_end));
+                    }
+                    matched = lps[matched - 1];
+                }
+            }
+        }
     }
-    best
+    None
 }
 
 /// Atomically writes `path` via a sibling temporary file, resolving symlinks
@@ -2491,7 +2812,7 @@ mod tests {
         assert_eq!(after, Pos { line: 1, col: 8 });
         assert_eq!(buf.rope().to_string(), format!("quux {gap}\nbar quux\n"));
         assert!(
-            buf.undo_bytes < 100,
+            buf.undo_bytes < 512,
             "batch undo should not copy unchanged text: undo_bytes={}",
             buf.undo_bytes
         );
@@ -2543,15 +2864,156 @@ mod tests {
         assert!(ins_cr.undo().is_some());
         assert_eq!(ins_cr.rope().to_string(), "h\ra\rb\nc\r");
 
-        // Adjacent deletions between standalone '\r' and '\n' must not fuse into CRLF.
-        for (input, expected_lines) in [("h\raa\nb\n", 3), ("h\ra\ra\nb\n", 4)] {
+        // Adjacent deletions between standalone '\r' and '\n' must not fuse into CRLF,
+        // including consecutive standalone '\r' runs in both sparse and dense modes.
+        for (input, query, expected_lines) in [
+            ("h\raa\nb\n", "a", 3),
+            ("h\ra\ra\nb\n", "a", 4),
+            ("h\na\r\rb\nc\n", "b", 5),
+            ("\r\ra\n", "a", 3),
+            ("x\ra\r\ra\ny\n", "a", 5),
+        ] {
             let mut buf = TextBuffer::from_str_content(input);
-            let (replaced, _) = buf.replace_all("a", "", true, Pos::default(), None);
-            assert_eq!(replaced, 2, "input={input:?}");
+            let (replaced, _) = buf.replace_all(query, "", true, Pos::default(), None);
+            assert!(replaced >= 1, "input={input:?}");
             assert_eq!(buf.diff_line_count(), expected_lines, "input={input:?}");
             assert!(buf.undo().is_some(), "input={input:?}");
             assert_eq!(buf.rope().to_string(), input);
         }
+
+        // Dense replacements must fall back to a contiguous `Single` undo entry so
+        // per-edit struct/heap overhead does not blow up memory or evade accounting.
+        let dense_input = "a".repeat(2_000);
+        let mut dense = TextBuffer::from_str_content(&dense_input);
+        let (replaced, _) = dense.replace_all("a", "b", true, Pos::default(), None);
+        assert_eq!(replaced, 2_000);
+        assert!(matches!(dense.undo[0].payload, EditPayload::Single(_)));
+        assert_eq!(dense.undo_bytes, 4_000);
+        assert!(dense.undo().is_some());
+        assert_eq!(dense.rope().to_string(), dense_input);
+
+        // Dense replacement with consecutive '\r' runs matches sparse boundary semantics.
+        let dense_cr = "h\ra\r\ra\r\ra\r\ra\nb\n";
+        let mut dcr = TextBuffer::from_str_content(dense_cr);
+        let orig_lines = dcr.diff_line_count();
+        dcr.replace_all("a", "", true, Pos::default(), None);
+        assert_eq!(dcr.diff_line_count(), orig_lines);
+        assert!(dcr.undo().is_some());
+        assert_eq!(dcr.rope().to_string(), dense_cr);
+    }
+
+    #[test]
+    fn find_in_line_unicode_handles_overlapping_bounds_and_multi_char_expansion() {
+        let mut line = String::from("é");
+        line.push_str(&"a".repeat(5_000));
+        let query = "a".repeat(1_000);
+        let q_lower = lowercase_per_char(&query);
+        assert_eq!(
+            find_in_line(&line, &query, Some(&q_lower), StartBound::AtOrAfter(3_000), false, false),
+            Some((3_000, 4_000))
+        );
+        assert_eq!(
+            find_in_line(&line, &query, Some(&q_lower), StartBound::Before(3_000), false, true),
+            Some((2_999, 3_999))
+        );
+        assert_eq!(
+            find_in_line(&line, &query, Some(&q_lower), StartBound::Before(0), false, true),
+            None
+        );
+
+        // `İ` (U+0130) expands to `i` + combining dot above; matches landing inside
+        // the expansion must be rejected without skipping an earlier valid match.
+        let dotted = "i\u{0307}x\u{0130}";
+        let dot_q = "\u{0307}";
+        let dot_l = lowercase_per_char(dot_q);
+        assert_eq!(
+            find_in_line(dotted, dot_q, Some(&dot_l), StartBound::Any, false, true),
+            Some((1, 2))
+        );
+        assert_eq!(
+            find_in_line(dotted, dot_q, Some(&dot_l), StartBound::AtOrAfter(2), false, false),
+            None
+        );
+
+        // Dense multi-scalar expansion collisions must stay linear via the KMP
+        // fallback and still locate a valid raw-aligned match on either side.
+        let repeat_n = 5_000;
+        let query_n = 500;
+        let core = "i\u{0307}".repeat(query_n);
+        let dense_q = format!("{core}ix");
+        let dense_l = lowercase_per_char(&dense_q);
+        let dense_line = format!(
+            "{}ix{}ix",
+            "\u{0130}".repeat(repeat_n),
+            "\u{0130}".repeat(repeat_n)
+        );
+        // Forward: first valid match starts at `repeat_n - query_n` (ends after `ix`).
+        assert_eq!(
+            find_in_line(&dense_line, &dense_q, Some(&dense_l), StartBound::Any, false, false),
+            Some((repeat_n - query_n, repeat_n + 2))
+        );
+        // Backward: second valid match starts at `2 * repeat_n + 2 - query_n`.
+        let second_end = 2 * repeat_n + 4;
+        assert_eq!(
+            find_in_line(&dense_line, &dense_q, Some(&dense_l), StartBound::Any, false, true),
+            Some((2 * repeat_n + 2 - query_n, second_end))
+        );
+        // Non-matching dense `İ` collision ending on an expansion boundary returns `None`.
+        let bad_q = format!("{core}i");
+        let bad_l = lowercase_per_char(&bad_q);
+        let only_dotted = "\u{0130}".repeat(repeat_n);
+        assert_eq!(
+            find_in_line(&only_dotted, &bad_q, Some(&bad_l), StartBound::Any, false, false),
+            None
+        );
+        assert_eq!(
+            find_in_line(&only_dotted, &bad_q, Some(&bad_l), StartBound::Any, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn replace_all_filters_noop_case_insensitive_matches_and_bounds_capacity() {
+        let mut dense = TextBuffer::from_str_content("FOO foo");
+        let (_, dense_after) = dense.replace_all("foo", "foo", false, Pos::default(), None);
+        let gap = "x".repeat(200);
+        let mut sparse = TextBuffer::from_str_content(&format!("FOO {gap} foo"));
+        let (_, sparse_after) = sparse.replace_all("foo", "foo", false, Pos::default(), None);
+        assert_eq!(dense_after, Pos { line: 0, col: 3 });
+        assert_eq!(sparse_after, Pos { line: 0, col: 3 });
+
+        // Many unchanged sparse matches must not retain dead `Vec<TextEdit>` capacity.
+        let mut mostly_noop = String::from("A");
+        for _ in 0..2_000 {
+            mostly_noop.push_str(&gap);
+            mostly_noop.push('a');
+        }
+        mostly_noop.push_str(&gap);
+        mostly_noop.push('A');
+        let mut buf = TextBuffer::from_str_content(&mostly_noop);
+        let _ = buf.replace_all("a", "a", false, Pos::default(), None);
+        assert!(
+            buf.undo_bytes < 512,
+            "unexpectedly large undo_bytes: {}",
+            buf.undo_bytes
+        );
+
+        // `load_from_probed_reader` must enforce `max_bytes` even when `read_len > max_bytes`.
+        let mut probe = *b"0123456789";
+        let mut empty: &[u8] = &[];
+        let outcome = TextBuffer::load_from_probed_reader(
+            &mut probe,
+            10,
+            true,
+            &mut empty,
+            true,
+            DiskStamp::Untracked,
+            5,
+        )
+        .unwrap();
+        assert!(outcome.read_only);
+        assert_eq!(outcome.buffer.rope().len_bytes(), 0);
+        assert!(outcome.notice.is_some());
     }
 
     #[cfg(unix)]

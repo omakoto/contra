@@ -45,12 +45,15 @@ use launch::{
 };
 use launcher::{show_launcher, LauncherState};
 use tab_bar::TabDrag;
+#[cfg(test)]
+use titlebar::TitlebarControlRects;
 use titlebar::{
     alt_drag_resize_direction, handle_system_menu_shortcut,
     handle_window_resize_borders as render_window_resize_borders,
-    is_system_menu_open as is_titlebar_system_menu_open, resize_cursor_icon,
-    show_custom_title_bar as render_custom_title_bar, CustomTitlebarConfig, TitlebarAction,
-    TitlebarControlRects,
+    intercept_border_resize_raw_input, is_system_menu_open as is_titlebar_system_menu_open,
+    non_primary_buttons_mask,
+    resize_cursor_icon, show_custom_title_bar as render_custom_title_bar, titlebar_control_rects,
+    CustomTitlebarConfig, ResizeBorderOutcome, TitlebarAction,
 };
 
 const MAIN_TITLEBAR_SCOPE_ID: &str = "custom_title_bar";
@@ -413,6 +416,7 @@ pub struct ContraApp {
     custom_titlebar: bool,
     alt_drag: AltDragState,
     pending_ctrl_tab_delta: isize,
+    pending_border_resize: Option<egui::viewport::ResizeDirection>,
     last_window_title: String,
     has_presented_first_frame: bool,
 }
@@ -521,6 +525,7 @@ impl ContraApp {
             custom_titlebar: false,
             alt_drag: AltDragState::default(),
             pending_ctrl_tab_delta: 0,
+            pending_border_resize: None,
             last_window_title: String::new(),
             has_presented_first_frame: false,
         };
@@ -618,7 +623,6 @@ impl ContraApp {
     fn poll_startup_fonts(&mut self, ctx: &egui::Context, before_begin_pass: bool) {
         let was_awaiting = self.awaiting_startup_fonts;
         let mut changed = false;
-        let mut slots_changed = false;
         let mut had_error = false;
         let mut close_rx = false;
         if let Some(rx) = &self.startup_fonts_rx {
@@ -642,7 +646,6 @@ impl ContraApp {
                                     self.font_state.set_slot_face(slot, Some(face));
                                     self.settings_dialog.set_font_error(slot, None);
                                     changed = true;
-                                    slots_changed = true;
                                 }
                                 Err(err) => {
                                     eprintln!("contra: warning: {err}");
@@ -686,7 +689,7 @@ impl ContraApp {
         if changed {
             self.font_state.install(ctx);
             self.font_generation = self.font_generation.wrapping_add(1);
-            if was_awaiting && slots_changed && !before_begin_pass {
+            if was_awaiting && !before_begin_pass {
                 // `ctx.set_fonts` takes effect on the next `begin_pass`, so hold text
                 // rendering until the following pass uses the newly installed font atlas.
                 self.pending_font_apply = true;
@@ -1793,7 +1796,8 @@ impl ContraApp {
         ctx: &egui::Context,
         hide_text: bool,
         open_system_menu: bool,
-    ) -> TitlebarControlRects {
+        resize_started: bool,
+    ) {
         let title = self.active_window_title().to_owned();
         #[cfg(target_os = "macos")]
         let close_shortcut = "Cmd+Q";
@@ -1808,6 +1812,7 @@ impl ContraApp {
                 is_maximized: self.is_maximized(ctx),
                 hide_text,
                 open_system_menu,
+                resize_started,
                 allow_settings: !self.has_modal_open(),
                 close_tooltip: "Close (Ctrl+Q)",
                 close_menu_label: "Close",
@@ -1840,7 +1845,7 @@ impl ContraApp {
                 Some(TitlebarAction::OpenSettings) | None => {}
             }
         }
-        outcome.controls_rects
+        let _ = outcome.controls_rects;
     }
 
     /// Pre-filters root-viewport input before `egui`'s `begin_pass`:
@@ -1861,6 +1866,7 @@ impl ContraApp {
             return;
         }
         self.pending_ctrl_tab_delta = 0;
+        self.pending_border_resize = None;
         if self.allow_close {
             return;
         }
@@ -1886,9 +1892,6 @@ impl ContraApp {
             }
             self.settings_dialog.preprocess_raw_input(ctx, raw_input);
         }
-        if !self.alt_drag.enabled {
-            return;
-        }
         let is_fullscreen = raw_input
             .viewport()
             .fullscreen
@@ -1899,19 +1902,46 @@ impl ContraApp {
             .maximized
             .or_else(|| ctx.input(|i| i.viewport().maximized))
             .unwrap_or(self.is_maximized);
-        let backend_focused = raw_input.viewport().focused.unwrap_or(raw_input.focused);
-        let cancel_egui_drag = self.alt_drag.filter_events(
-            &mut raw_input.events,
-            AltDragFrameInput {
-                modifiers: raw_input.modifiers,
-                backend_focused,
-                time: raw_input.time,
-                is_fullscreen,
+        let mut alt_drag_consumed = false;
+        if self.alt_drag.enabled {
+            let backend_focused = raw_input.viewport().focused.unwrap_or(raw_input.focused);
+            let cancel_egui_drag = self.alt_drag.filter_events(
+                &mut raw_input.events,
+                AltDragFrameInput {
+                    modifiers: raw_input.modifiers,
+                    backend_focused,
+                    time: raw_input.time,
+                    is_fullscreen,
+                    is_maximized,
+                },
+            );
+            if cancel_egui_drag {
+                ctx.stop_dragging();
+                alt_drag_consumed = true;
+            }
+        }
+        // Run after `alt_drag.filter_events` so `Alt+Primary` on an outer edge is
+        // handled as an Alt-drag move instead of triggering a border resize.
+        if self.custom_titlebar && !alt_drag_consumed && self.alt_drag.pending.is_none() {
+            let initial_mask = ctx.input(|i| non_primary_buttons_mask(&i.pointer));
+            if let Some(dir) = intercept_border_resize_raw_input(
+                ctx,
+                raw_input,
+                ctx.content_rect(),
+                initial_mask,
                 is_maximized,
-            },
-        );
-        if cancel_egui_drag {
-            ctx.stop_dragging();
+                is_fullscreen,
+                self.alt_drag.enabled,
+                |pos| {
+                    ctx.layer_id_at(pos)
+                        .is_some_and(|id| id.order > egui::Order::Background)
+                },
+            ) {
+                ctx.stop_dragging();
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                self.alt_drag.on_compositor_drag_started();
+                self.pending_border_resize = Some(dir);
+            }
         }
     }
 
@@ -1928,37 +1958,42 @@ impl ContraApp {
         );
     }
 
-    fn handle_window_resize_borders(
-        &mut self,
-        ctx: &egui::Context,
-        controls_rects: TitlebarControlRects,
-    ) -> Option<egui::CursorIcon> {
-        let outcome = render_window_resize_borders(
+    fn handle_window_resize_borders(&mut self, ctx: &egui::Context) -> ResizeBorderOutcome {
+        let intercepted = self.pending_border_resize.take();
+        let is_maximized = self.is_maximized(ctx);
+        let is_fullscreen = self.is_fullscreen(ctx);
+        let controls_rects =
+            titlebar_control_rects(ctx, ctx.content_rect(), is_maximized, is_fullscreen);
+        let mut outcome = render_window_resize_borders(
             ctx,
             egui::Id::new(MAIN_TITLEBAR_SCOPE_ID),
-            self.is_maximized(ctx),
-            self.is_fullscreen(ctx),
+            is_maximized,
+            is_fullscreen,
             self.allow_close,
             controls_rects,
         );
-        if outcome.started {
+        if let Some(dir) = intercepted {
+            let cursor = resize_cursor_icon(dir);
+            ctx.set_cursor_icon(cursor);
+            outcome.cursor = Some(cursor);
+            outcome.started = true;
+        } else if outcome.started {
             self.alt_drag.on_compositor_drag_started();
         }
-        outcome.cursor
+        outcome
     }
 
     fn show_startup_loading_frame(&mut self, ctx: &egui::Context, palette: &Palette) {
         self.capture_window_size(ctx);
-        let titlebar_controls_rects = if self.custom_titlebar {
-            self.show_custom_title_bar(ctx, true, false)
+        let resize_outcome = if self.custom_titlebar {
+            self.handle_window_resize_borders(ctx)
         } else {
-            TitlebarControlRects::default()
+            ResizeBorderOutcome::default()
         };
-        let resize_cursor = if self.custom_titlebar {
-            self.handle_window_resize_borders(ctx, titlebar_controls_rects)
-        } else {
-            None
-        };
+        let resize_cursor = resize_outcome.cursor;
+        if self.custom_titlebar {
+            self.show_custom_title_bar(ctx, true, false, resize_outcome.started);
+        }
         self.show_tab_bar_loading_chrome(ctx);
         CentralPanel::default().show(ctx, |ui| {
             self.show_active_tab_loading_chrome(ui, palette);
@@ -2289,8 +2324,12 @@ impl ContraApp {
         // Any `ctx.set_fonts` queued during the previous pass has been applied by
         // `begin_pass`, so clear the single-frame hold before polling new events.
         self.pending_font_apply = false;
-        self.poll_startup_fonts(ctx, false);
-        self.poll_font_slot_loads(ctx);
+        // Only poll startup fonts before rendering while still on the loading
+        // chrome; active-pass completions are polled after all viewports render so
+        // `font_generation` never advances ahead of `egui`'s font atlas swap.
+        if self.is_waiting_for_startup_fonts() {
+            self.poll_startup_fonts(ctx, false);
+        }
         self.update_manager.poll(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
@@ -2352,16 +2391,15 @@ impl ContraApp {
         let text_gamma_before: TextGammaSettings = self.settings.text_gamma;
         self.capture_window_size(ctx);
 
-        let titlebar_controls_rects = if self.custom_titlebar {
-            self.show_custom_title_bar(ctx, false, open_system_menu)
+        let resize_outcome = if self.custom_titlebar {
+            self.handle_window_resize_borders(ctx)
         } else {
-            TitlebarControlRects::default()
+            ResizeBorderOutcome::default()
         };
-        let resize_cursor = if self.custom_titlebar {
-            self.handle_window_resize_borders(ctx, titlebar_controls_rects)
-        } else {
-            None
-        };
+        let resize_cursor = resize_outcome.cursor;
+        if self.custom_titlebar {
+            self.show_custom_title_bar(ctx, false, open_system_menu, resize_outcome.started);
+        }
         self.show_tab_bar(ctx, &palette);
         // Materialize a deferred background tab if `self.active` landed on one.
         self.materialize_active_tab(ctx);
@@ -2567,6 +2605,12 @@ impl ContraApp {
             self.prefs_dirty = true;
             ctx.request_repaint();
         }
+        // Poll async font loads after all viewports finish rendering and after
+        // `sync_font_slot` has processed any new selection so `font_generation`
+        // stays locked to `begin_pass`'s atlas update and error reverts do not
+        // re-trigger a load.
+        self.poll_startup_fonts(ctx, false);
+        self.poll_font_slot_loads(ctx);
 
         if !self.allow_close {
             self.apply_tab_frame_actions(ctx, main_tab_actions, true);
@@ -2762,6 +2806,7 @@ impl AltDragState {
     fn on_compositor_drag_started(&mut self) {
         self.non_alt_buttons_down.clear();
         self.unfocused_press = None;
+        self.pending = None;
     }
 
     fn start_alt_drag_request(

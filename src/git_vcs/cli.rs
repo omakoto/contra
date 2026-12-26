@@ -288,12 +288,13 @@ impl GitDiffCliSpec {
                     .iter()
                     .any(|arg| arg.contains("..")))
         {
-            let parsed = parse_git_diff_args(&repo_root, &raw_diff_args);
-            let _ = resolve_diff_sides(
+            let parsed = parse_git_diff_args_with_cancel(&repo_root, &raw_diff_args, None)?;
+            let _ = resolve_diff_sides_with_cancel(
                 &repo_root,
                 &parsed.revisions,
                 parsed.extra_revision.as_deref(),
                 parsed.is_cached,
+                None,
             )?;
         }
         Ok(Self {
@@ -374,9 +375,30 @@ impl GitDiffRequest {
         all_submodules: bool,
         no_rename_detection: bool,
     ) -> Result<Self, String> {
+        Self::from_diff_cli_with_cancel(
+            work_dir,
+            raw_args,
+            include_untracked,
+            all_submodules,
+            no_rename_detection,
+            None,
+        )
+    }
+
+    pub(crate) fn from_diff_cli_with_cancel(
+        work_dir: PathBuf,
+        raw_args: Vec<OsString>,
+        include_untracked: bool,
+        all_submodules: bool,
+        no_rename_detection: bool,
+        cancel: Option<&super::LfsCancelToken>,
+    ) -> Result<Self, String> {
+        if cancel.is_some_and(super::LfsCancelToken::is_cancelled) {
+            return Err("Cancelled.".into());
+        }
         validate_git_diff_args(&raw_args)?;
         let repo_root = find_repo_root(&work_dir)?;
-        let parsed = parse_git_diff_args(&repo_root, &raw_args);
+        let parsed = parse_git_diff_args_with_cancel(&repo_root, &raw_args, cancel)?;
         let no_renames = no_rename_detection || parsed.no_renames;
 
         if all_submodules {
@@ -399,11 +421,12 @@ impl GitDiffRequest {
             });
         }
 
-        let (left, right) = resolve_diff_sides(
+        let (left, right) = resolve_diff_sides_with_cancel(
             &repo_root,
             &parsed.revisions,
             parsed.extra_revision.as_deref(),
             parsed.is_cached,
+            cancel,
         )?;
 
         Ok(Self {
@@ -531,7 +554,16 @@ pub(super) struct ParsedDiffArgs {
     no_renames: bool,
 }
 
+#[cfg(test)]
 pub(super) fn parse_git_diff_args(repo_root: &Path, args: &[OsString]) -> ParsedDiffArgs {
+    parse_git_diff_args_with_cancel(repo_root, args, None).unwrap_or_default()
+}
+
+fn parse_git_diff_args_with_cancel(
+    repo_root: &Path,
+    args: &[OsString],
+    cancel: Option<&super::LfsCancelToken>,
+) -> Result<ParsedDiffArgs, String> {
     let mut out = ParsedDiffArgs::default();
     let mut i = 0usize;
     let mut in_paths = false;
@@ -558,14 +590,17 @@ pub(super) fn parse_git_diff_args(repo_root: &Path, args: &[OsString]) -> Parsed
         }
         if let Some(s) = arg.to_str() {
             let has_range = out.revisions.iter().any(|r| r.contains(".."));
-            if out.revisions.len() < 2 && !has_range && is_valid_rev_or_range(repo_root, s) {
+            if out.revisions.len() < 2
+                && !has_range
+                && is_valid_rev_or_range(repo_root, s, cancel)?
+            {
                 out.revisions.push(s.to_owned());
                 i += 1;
                 continue;
             }
             if (out.revisions.len() >= 2 || has_range)
                 && out.extra_revision.is_none()
-                && is_valid_commit_or_range(repo_root, s)
+                && is_valid_commit_or_range(repo_root, s, cancel)?
             {
                 out.extra_revision = Some(s.to_owned());
                 i += 1;
@@ -576,63 +611,98 @@ pub(super) fn parse_git_diff_args(repo_root: &Path, args: &[OsString]) -> Parsed
         out.pathspecs.push(arg.clone());
         i += 1;
     }
-    out
+    Ok(out)
 }
 
-fn is_valid_rev(repo_root: &Path, rev: &str) -> bool {
-    if rev.is_empty() {
-        return true;
-    }
-    if rev.starts_with('-') {
-        return false;
-    }
-    git_command(repo_root)
-        .args(["rev-parse", "--verify", "--quiet", rev])
-        .output()
-        .is_ok_and(|o| o.status.success())
+fn run_git_rev_parse_quiet(
+    repo_root: &Path,
+    spec: &str,
+    cancel: Option<&super::LfsCancelToken>,
+) -> Result<bool, String> {
+    let mut cmd = git_command(repo_root);
+    cmd.args(["rev-parse", "--verify", "--quiet", spec]);
+    let output = match cancel {
+        Some(token) => match super::run_cancellable_output(&mut cmd, token) {
+            Ok(Some(o)) => o,
+            Ok(None) => return Err("Cancelled.".into()),
+            Err(_) => return Ok(false),
+        },
+        None => match cmd.output() {
+            Ok(o) => o,
+            Err(_) => return Ok(false),
+        },
+    };
+    Ok(output.status.success())
 }
 
-fn is_valid_commit(repo_root: &Path, rev: &str) -> bool {
+fn is_valid_rev(
+    repo_root: &Path,
+    rev: &str,
+    cancel: Option<&super::LfsCancelToken>,
+) -> Result<bool, String> {
     if rev.is_empty() {
-        return true;
+        return Ok(true);
     }
     if rev.starts_with('-') {
-        return false;
+        return Ok(false);
+    }
+    run_git_rev_parse_quiet(repo_root, rev, cancel)
+}
+
+fn is_valid_commit(
+    repo_root: &Path,
+    rev: &str,
+    cancel: Option<&super::LfsCancelToken>,
+) -> Result<bool, String> {
+    if rev.is_empty() {
+        return Ok(true);
+    }
+    if rev.starts_with('-') {
+        return Ok(false);
     }
     let spec = format!("{rev}^{{commit}}");
-    git_command(repo_root)
-        .args(["rev-parse", "--verify", "--quiet", &spec])
-        .output()
-        .is_ok_and(|o| o.status.success())
+    run_git_rev_parse_quiet(repo_root, &spec, cancel)
 }
 
-fn matches_rev_or_range(arg: &str, check: impl Fn(&str) -> bool) -> bool {
+fn matches_rev_or_range(
+    arg: &str,
+    check: impl Fn(&str) -> Result<bool, String>,
+) -> Result<bool, String> {
     if arg.is_empty() {
-        return false;
+        return Ok(false);
     }
     if let Some((left, right)) = arg.split_once("...").or_else(|| arg.split_once("..")) {
         if left.is_empty() && right.is_empty() {
-            return false;
+            return Ok(false);
         }
-        check(left) && check(right)
+        Ok(check(left)? && check(right)?)
     } else {
         check(arg)
     }
 }
 
-fn is_valid_rev_or_range(repo_root: &Path, arg: &str) -> bool {
-    matches_rev_or_range(arg, |rev| is_valid_rev(repo_root, rev))
+fn is_valid_rev_or_range(
+    repo_root: &Path,
+    arg: &str,
+    cancel: Option<&super::LfsCancelToken>,
+) -> Result<bool, String> {
+    matches_rev_or_range(arg, |rev| is_valid_rev(repo_root, rev, cancel))
 }
 
-fn is_valid_commit_or_range(repo_root: &Path, arg: &str) -> bool {
-    matches_rev_or_range(arg, |rev| is_valid_commit(repo_root, rev))
+fn is_valid_commit_or_range(
+    repo_root: &Path,
+    arg: &str,
+    cancel: Option<&super::LfsCancelToken>,
+) -> Result<bool, String> {
+    matches_rev_or_range(arg, |rev| is_valid_commit(repo_root, rev, cancel))
 }
 
-fn resolve_diff_sides(
+fn resolve_diff_sides_with_cancel(
     repo_root: &Path,
     revisions: &[String],
     extra_revision: Option<&str>,
     is_cached: bool,
+    cancel: Option<&super::LfsCancelToken>,
 ) -> Result<(GitSide, GitSide), String> {
     if let Some(extra) = extra_revision {
         return Err(format!(
@@ -652,7 +722,7 @@ fn resolve_diff_sides(
             if let Some((l, r)) = rev.split_once("...") {
                 let left_ref = if l.is_empty() { "HEAD" } else { l };
                 let right_ref = if r.is_empty() { "HEAD" } else { r };
-                let base = run_merge_base(repo_root, left_ref, right_ref)?;
+                let base = run_merge_base(repo_root, left_ref, right_ref, cancel)?;
                 (
                     GitSide::Tree {
                         rev: base,
@@ -689,11 +759,24 @@ fn resolve_diff_sides(
     Ok((left, right))
 }
 
-fn run_merge_base(repo_root: &Path, left: &str, right: &str) -> Result<String, String> {
-    let output = git_command(repo_root)
-        .args(["merge-base", left, right])
-        .output()
-        .map_err(|err| format!("Failed to run git merge-base: {err}"))?;
+fn run_merge_base(
+    repo_root: &Path,
+    left: &str,
+    right: &str,
+    cancel: Option<&super::LfsCancelToken>,
+) -> Result<String, String> {
+    let mut cmd = git_command(repo_root);
+    cmd.args(["merge-base", left, right]);
+    let output = match cancel {
+        Some(token) => match super::run_cancellable_output(&mut cmd, token) {
+            Ok(Some(o)) => o,
+            Ok(None) => return Err("Cancelled.".into()),
+            Err(err) => return Err(format!("Failed to run git merge-base: {err}")),
+        },
+        None => cmd
+            .output()
+            .map_err(|err| format!("Failed to run git merge-base: {err}"))?,
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();

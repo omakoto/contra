@@ -282,13 +282,13 @@ impl ContraApp {
     }
 
     fn show_settings_button(&self, ui: &mut Ui, actions: &mut TabBarActions) {
-        if ui
+        let resp = ui
             .selectable_label(self.settings_dialog.open, "Settings")
             .on_hover_text(format!(
                 "Open or close application settings ({SETTINGS_SHORTCUT_LABEL})"
-            ))
-            .clicked()
-        {
+            ));
+        if resp.clicked() {
+            consume_keyboard_activation(ui, &resp);
             actions.toggle_settings = true;
         }
     }
@@ -322,7 +322,9 @@ impl ContraApp {
         let btn = Button::new(RichText::new(label).small().color(color))
             .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
             .corner_radius(3.0);
-        if ui.add(btn).on_hover_text(tooltip).clicked() {
+        let resp = ui.add(btn).on_hover_text(tooltip);
+        if resp.clicked() {
+            consume_keyboard_activation(ui, &resp);
             actions.open_about = true;
         }
     }
@@ -421,10 +423,14 @@ impl ContraApp {
             let long_pressed = !was_dragging
                 && tab.drag_stopped_by(egui::PointerButton::Primary)
                 && tab.contains_pointer();
+            if clicked {
+                consume_keyboard_activation(ui, tab);
+            }
             if clicked || long_pressed {
                 actions.select = Some(entry.id);
             }
             if !was_dragging && close.clicked() {
+                consume_keyboard_activation(ui, close);
                 actions.close = Some(entry.id);
             }
             if !was_dragging
@@ -646,8 +652,24 @@ impl ContraApp {
     }
 }
 
+/// Consumes the activation key after a keyboard-triggered button click so
+/// `apply_tab_bar_actions` surrendering focus before `CentralPanel` cannot let
+/// the same `Enter` double-fire in a newly focused `Launcher` or `RepoTopTab`.
+fn consume_keyboard_activation(ui: &Ui, resp: &egui::Response) {
+    if resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) {
+        const ACTIVATE: &[(egui::Modifiers, egui::Key, ())] = &[
+            (egui::Modifiers::NONE, egui::Key::Enter, ()),
+            (egui::Modifiers::SHIFT, egui::Key::Enter, ()),
+            (egui::Modifiers::NONE, egui::Key::Space, ()),
+        ];
+        let _ = ui.input_mut(|i| crate::consume_exact_binding(i, ACTIVATE));
+    }
+}
+
 fn show_new_tab_button(ui: &mut Ui, actions: &mut TabBarActions) {
-    if ui.button("+").on_hover_text("New comparison (Ctrl+N)").clicked() {
+    let resp = ui.button("+").on_hover_text("New comparison (Ctrl+N)");
+    if resp.clicked() {
+        consume_keyboard_activation(ui, &resp);
         actions.new_tab = true;
     }
 }

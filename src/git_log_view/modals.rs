@@ -4,8 +4,8 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, pos2, vec2, Align, CentralPanel, EventFilter, FontId, Id, Key, Label, Layout, Modifiers,
-    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui, Window,
+    self, vec2, Align, CentralPanel, EventFilter, FontId, Id, Key, Label, Layout, Modifiers, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TopBottomPanel, Ui, Window,
 };
 
 use crate::editor_pane::{
@@ -30,6 +30,7 @@ const EXTERNAL_AMEND_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) const MAX_MUTATION_LOG_BYTES: usize = 512 * 1024;
 pub(super) const MAX_MUTATION_LOG_HIGH_WATER: usize = MAX_MUTATION_LOG_BYTES * 2;
 pub(super) const TRUNCATED_LOG_BANNER: &str = "[earlier output truncated]\n";
+const MAX_MUTATION_DISPLAY_LINE_BYTES: usize = 16 * 1024;
 
 /// Editor presentation settings forwarded from `ContraApp` to the Git log's
 /// internal commit-message amend editor.
@@ -760,6 +761,7 @@ pub(super) struct MutationModalState {
     pub(super) activity_label: String,
     pub(super) handle: Option<GitLogMutationHandle>,
     pub(super) log: String,
+    line_ranges: Vec<std::ops::Range<usize>>,
     pub(super) status: MutationStatus,
     pub(super) scroll_to_bottom: bool,
     pub(super) scroll_y: f32,
@@ -788,6 +790,7 @@ impl MutationModalState {
             activity_label,
             handle: Some(handle),
             log: String::new(),
+            line_ranges: Vec::new(),
             status: MutationStatus::Running,
             scroll_to_bottom: true,
             scroll_y: 0.0,
@@ -801,8 +804,27 @@ impl MutationModalState {
         if chunk.is_empty() {
             return;
         }
+        let prev_len = self.log.len();
         self.log.push_str(chunk);
+        if self.trim_log_if_needed() {
+            self.rebuild_line_ranges();
+        } else {
+            self.index_appended_lines(prev_len);
+        }
+    }
+
+    /// Replaces the retained log when the producer evicted older unread chunks
+    /// from the bounded channel, preserving the truncation banner before `chunks`.
+    pub(super) fn replace_with_truncated_batch<S: AsRef<str>>(&mut self, chunks: &[S]) {
+        self.log.clear();
+        self.log.push_str(TRUNCATED_LOG_BANNER);
+        let total: usize = chunks.iter().map(|c| c.as_ref().len()).sum();
+        self.log.reserve(total.min(MAX_MUTATION_LOG_HIGH_WATER));
+        for chunk in chunks {
+            self.log.push_str(chunk.as_ref());
+        }
         self.trim_log_if_needed();
+        self.rebuild_line_ranges();
         self.scroll_to_bottom = true;
     }
 
@@ -812,17 +834,21 @@ impl MutationModalState {
         if total == 0 {
             return;
         }
+        let prev_len = self.log.len();
         self.log.reserve(total);
         for chunk in chunks {
             self.log.push_str(chunk.as_ref());
         }
-        self.trim_log_if_needed();
-        self.scroll_to_bottom = true;
+        if self.trim_log_if_needed() {
+            self.rebuild_line_ranges();
+        } else {
+            self.index_appended_lines(prev_len);
+        }
     }
 
-    fn trim_log_if_needed(&mut self) {
+    fn trim_log_if_needed(&mut self) -> bool {
         if self.log.len() <= MAX_MUTATION_LOG_HIGH_WATER {
-            return;
+            return false;
         }
         let keep_budget = MAX_MUTATION_LOG_BYTES.saturating_sub(TRUNCATED_LOG_BANNER.len());
         let mut drop_at = self.log.len().saturating_sub(keep_budget);
@@ -841,6 +867,62 @@ impl MutationModalState {
         if self.log.capacity() > MAX_MUTATION_LOG_HIGH_WATER * 2 {
             self.log.shrink_to(MAX_MUTATION_LOG_HIGH_WATER);
         }
+        true
+    }
+
+    fn rebuild_line_ranges(&mut self) {
+        self.line_ranges.clear();
+        self.index_appended_lines(0);
+    }
+
+    fn index_appended_lines(&mut self, from_byte: usize) {
+        if self.log.is_empty() {
+            return;
+        }
+        // Resume the trailing unterminated line if the previous append did not end in `\n`.
+        let mut line_start = if from_byte > 0 && self.log.as_bytes()[from_byte - 1] != b'\n' {
+            self.line_ranges
+                .pop()
+                .map_or(0, |range| range.start)
+        } else {
+            from_byte
+        };
+        let bytes = self.log.as_bytes();
+        let mut i = from_byte;
+        while i < bytes.len() {
+            if bytes[i] == b'\n' {
+                let end = if i > line_start && bytes[i - 1] == b'\r' {
+                    i - 1
+                } else {
+                    i
+                };
+                self.line_ranges.push(line_start..end);
+                line_start = i + 1;
+            }
+            i += 1;
+        }
+        if line_start < bytes.len() {
+            let end = bytes.len();
+            self.line_ranges.push(line_start..end);
+        }
+    }
+
+    fn display_line(&self, idx: usize) -> std::borrow::Cow<'_, str> {
+        let Some(range) = self.line_ranges.get(idx).cloned() else {
+            return std::borrow::Cow::Borrowed("");
+        };
+        let raw = &self.log[range];
+        if raw.len() <= MAX_MUTATION_DISPLAY_LINE_BYTES {
+            return std::borrow::Cow::Borrowed(raw);
+        }
+        let mut cut = MAX_MUTATION_DISPLAY_LINE_BYTES;
+        while cut > 0 && !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        std::borrow::Cow::Owned(format!(
+            "{} ... [line truncated; click Copy for full output]",
+            &raw[..cut]
+        ))
     }
 }
 
@@ -874,7 +956,6 @@ impl GitLogTab {
         if open {
             let header_id = self.id.with("mutation_header");
             let footer_id = self.id.with("mutation_footer");
-            let log_edit_id = self.id.with(("mutation_log_edit", state.generation));
             let log_scroll_id = self.id.with(("mutation_log_scroll", state.generation));
             let mut window = Window::new(&state.title)
                 .id(self.id.with("mutation_modal"))
@@ -968,37 +1049,46 @@ impl GitLogTab {
                     });
 
                 CentralPanel::default()
-                    .frame(egui::Frame::NONE)
+                    .frame(
+                        egui::Frame::group(ui.style())
+                            .fill(ui.visuals().extreme_bg_color)
+                            .inner_margin(egui::Margin::symmetric(6, 4)),
+                    )
                     .show_inside(ui, |ui| {
-                        let scroll_out = ScrollArea::vertical()
+                        // Zero vertical item spacing before `show_rows` so the scroll
+                        // area's stride calculation matches the rendered label spacing,
+                        // and use the exact font row height rather than a floor above it.
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+                        let row_height = ui.fonts_mut(|f| f.row_height(&font_id)).max(1.0);
+                        let line_count = state.line_ranges.len();
+                        let mut scroll = ScrollArea::both()
                             .id_salt(log_scroll_id)
                             .auto_shrink([false, false])
                             .animated(false)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                let avail = ui.available_size();
-                                let mut log_view = state.log.as_str();
-                                let resp = ui.add(
-                                    TextEdit::multiline(&mut log_view)
-                                        .id(log_edit_id)
-                                        .code_editor()
-                                        .desired_width(f32::INFINITY)
-                                        .min_size(avail),
-                                );
-                                if state.scroll_to_bottom {
-                                    let bottom = Rect::from_min_size(
-                                        pos2(
-                                            resp.rect.left(),
-                                            (resp.rect.bottom() - 1.0).max(resp.rect.top()),
-                                        ),
-                                        vec2(1.0, 1.0),
+                            .stick_to_bottom(true);
+                        if state.scroll_to_bottom && line_count > 0 {
+                            let target = (line_count as f32 * row_height).max(0.0);
+                            scroll = scroll.vertical_scroll_offset(target);
+                        }
+                        // Virtualize mutation output rows so noisy commands up to the
+                        // 1 MiB high-water cap do not clone or re-layout the whole log.
+                        let scroll_out =
+                            scroll.show_rows(ui, row_height, line_count, |ui, range| {
+                                for idx in range {
+                                    let line = state.display_line(idx);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(line.as_ref()).font(font_id.clone()),
+                                        )
+                                        .selectable(true)
+                                        .extend(),
                                     );
-                                    ui.scroll_to_rect(bottom, Some(Align::BOTTOM));
-                                    if !ui.is_sizing_pass() {
-                                        state.scroll_to_bottom = false;
-                                    }
                                 }
                             });
+                        if state.scroll_to_bottom && !ui.is_sizing_pass() {
+                            state.scroll_to_bottom = false;
+                        }
                         state.scroll_y = scroll_out.state.offset.y;
                     });
             });
@@ -1306,7 +1396,12 @@ impl GitLogTab {
                     }
                 });
                 ui.add_space(4.0);
-                let row_height = metrics.row_height.max(ui.spacing().interact_size.y);
+                let primary_line_h = ui.fonts_mut(|f| f.row_height(&metrics.primary))
+                    + 2.0 * ui.spacing().button_padding.y;
+                let row_height = metrics
+                    .row_height
+                    .max(primary_line_h)
+                    .max(ui.spacing().interact_size.y);
                 let row_stride = row_height + ui.spacing().item_spacing.y;
                 if kb_moved {
                     state.pending_scroll_to = crate::scroll_row_into_view(
@@ -1359,13 +1454,21 @@ impl GitLogTab {
                                         .font(metrics.mono_small.clone())
                                         .color(badge_color),
                                 );
-                                let label_text = match &item.orig_path {
+                                let raw_label = match &item.orig_path {
                                     Some(orig) => {
                                         format!("{} -> {}", orig.display(), item.path.display())
                                     }
                                     None => item.path.display().to_string(),
                                 };
-                                let resp = ui.selectable_label(is_sel, label_text);
+                                let label_text =
+                                    raw_label.replace('\r', "\\r").replace('\n', "\\n");
+                                let resp = ui.add(
+                                    egui::Button::selectable(
+                                        is_sel,
+                                        RichText::new(label_text).font(metrics.primary.clone()),
+                                    )
+                                    .truncate(),
+                                );
                                 if resp.clicked() {
                                     state.selected_idx = idx;
                                     ui.memory_mut(|m| m.request_focus(list_focus_id));

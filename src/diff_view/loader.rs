@@ -10,7 +10,8 @@ use eframe::egui;
 
 use crate::git_vcs::{
     fetch_local_lfs_object, find_local_lfs_object, format_byte_size,
-    parse_lfs_pointer, read_git_blob_probed, try_find_repo_root, GitBlobLoad, LfsCancelToken,
+    parse_lfs_pointer, read_git_blob_text_probed, try_find_repo_root, GitBlobTextLoad,
+    LfsCancelToken,
     LfsFetchError, LfsPointer, MAX_LFS_POINTER_BYTES,
 };
 use crate::text_buf::{DiskStamp, LoadOutcome, TextBuffer};
@@ -146,14 +147,27 @@ pub(super) struct LoadedPane {
 ///
 /// Rejects symlinks, non-regular files, and files modified concurrently during
 /// comparison so the pane only binds to an exact, stable working-tree match.
+#[cfg(test)]
 pub(super) fn match_worktree_file(path: &Path, blob_bytes: &[u8]) -> Option<DiskStamp> {
+    match_worktree_file_chunks(path, blob_bytes.len() as u64, std::iter::once(blob_bytes))
+}
+
+fn match_worktree_file_rope(path: &Path, rope: &ropey::Rope) -> Option<DiskStamp> {
+    match_worktree_file_chunks(path, rope.len_bytes() as u64, rope.chunks().map(str::as_bytes))
+}
+
+fn match_worktree_file_chunks<'a>(
+    path: &Path,
+    expected_len: u64,
+    mut chunks: impl Iterator<Item = &'a [u8]>,
+) -> Option<DiskStamp> {
     let sym_meta = fs::symlink_metadata(path).ok()?;
-    if !sym_meta.file_type().is_file() || sym_meta.len() != blob_bytes.len() as u64 {
+    if !sym_meta.file_type().is_file() || sym_meta.len() != expected_len {
         return None;
     }
     let mut file = fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() || meta.len() != blob_bytes.len() as u64 {
+    if !meta.file_type().is_file() || meta.len() != expected_len {
         return None;
     }
     #[cfg(unix)]
@@ -165,7 +179,8 @@ pub(super) fn match_worktree_file(path: &Path, blob_bytes: &[u8]) -> Option<Disk
     }
     let stamp = DiskStamp::from_metadata(&meta);
     let mut buf = [0u8; 64 * 1024];
-    let mut offset = 0usize;
+    let mut current: &[u8] = &[];
+    let mut total = 0u64;
     loop {
         let n = match file.read(&mut buf) {
             Ok(0) => break,
@@ -173,13 +188,24 @@ pub(super) fn match_worktree_file(path: &Path, blob_bytes: &[u8]) -> Option<Disk
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return None,
         };
-        let end = offset.checked_add(n)?;
-        if end > blob_bytes.len() || buf[..n] != blob_bytes[offset..end] {
+        total = total.checked_add(n as u64)?;
+        if total > expected_len {
             return None;
         }
-        offset = end;
+        let mut slice = &buf[..n];
+        while !slice.is_empty() {
+            if current.is_empty() {
+                current = chunks.next()?;
+            }
+            let take = slice.len().min(current.len());
+            if slice[..take] != current[..take] {
+                return None;
+            }
+            slice = &slice[take..];
+            current = &current[take..];
+        }
     }
-    if offset != blob_bytes.len() {
+    if total != expected_len || !current.is_empty() || chunks.any(|c| !c.is_empty()) {
         return None;
     }
     let after_meta = file.metadata().ok()?;
@@ -454,15 +480,16 @@ fn load_git_blob_pane(
     let mut resolved_lfs = false;
     let mut lfs_content_loaded = false;
     let mut prompt_fetch_lfs = false;
-    let outcome = match read_git_blob_probed(&repo_root, &spec, cancel) {
-        Ok(GitBlobLoad::Bytes(bytes)) => {
-            if !matches!(lfs_mode, LfsLoadMode::Disabled) {
-                lfs_info = parse_lfs_pointer(&bytes).map(|pointer| PaneLfsInfo {
+    let check_lfs = !matches!(lfs_mode, LfsLoadMode::Disabled);
+    let outcome = match read_git_blob_text_probed(&repo_root, &spec, check_lfs, cancel) {
+        Ok(GitBlobTextLoad::Text(blob)) => {
+            if let Some(pointer) = blob.lfs_pointer {
+                lfs_info = Some(PaneLfsInfo {
                     repo_root: repo_root.clone(),
                     pointer,
                 });
             }
-            let mut outcome = TextBuffer::from_bytes(&bytes);
+            let mut outcome = blob.outcome;
             if let Some(info) = lfs_info.as_ref().filter(|_| lfs_mode.resolves_lfs()) {
                 let applied = apply_lfs_resolution(
                     resolve_local_lfs_outcome(
@@ -481,7 +508,9 @@ fn load_git_blob_pane(
                 prompt_fetch_lfs = applied.prompt_fetch;
             } else if !outcome.read_only {
                 if let Some(wt_path) = worktree_match {
-                    if let Some(stamp) = match_worktree_file(&wt_path, &bytes) {
+                    // Valid UTF-8 blobs retain exact raw bytes in `rope`, so we can
+                    // verify the worktree file without keeping a contiguous copy.
+                    if let Some(stamp) = match_worktree_file_rope(&wt_path, outcome.buffer.rope()) {
                         outcome.disk_stamp = stamp;
                         force_read_only = false;
                         bound_worktree = Some(wt_path);
@@ -490,8 +519,8 @@ fn load_git_blob_pane(
             }
             Ok(outcome)
         }
-        Ok(GitBlobLoad::Binary) => Ok(TextBuffer::binary_load_outcome()),
-        Ok(GitBlobLoad::Missing) => Ok(LoadOutcome {
+        Ok(GitBlobTextLoad::Binary) => Ok(TextBuffer::binary_load_outcome()),
+        Ok(GitBlobTextLoad::Missing) => Ok(LoadOutcome {
             buffer: TextBuffer::new(),
             notice: Some(missing_notice),
             read_only: true,

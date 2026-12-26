@@ -2195,16 +2195,73 @@ fn read_git_blob_probed_enforces_size_limit_and_dashdash_and_env_override_list()
         read_git_blob_probed_with_limit(root, OsStr::new("HEAD:large.txt"), &cancel, 10 * 1024)
             .is_err()
     );
-    assert!(matches!(
-        read_git_blob_probed_with_limit(root, OsStr::new("HEAD:large.txt"), &cancel, 12 * 1024)
-            .unwrap(),
-        GitBlobLoad::Bytes(b) if b.len() == 12 * 1024
-    ));
+    // Exact cap must not over-allocate via amortized doubling past `max_bytes`.
+    match read_git_blob_probed_with_limit(root, OsStr::new("HEAD:large.txt"), &cancel, 12 * 1024)
+        .unwrap()
+    {
+        GitBlobLoad::Bytes(b) => {
+            assert_eq!(b.len(), 12 * 1024);
+            assert!(b.capacity() <= 12 * 1024, "cap={}", b.capacity());
+        }
+        _ => panic!("expected text bytes"),
+    }
+    match read_git_blob_text_probed(root, OsStr::new("HEAD:exact.txt"), true, &cancel).unwrap() {
+        GitBlobTextLoad::Text(blob) => {
+            assert_eq!(blob.outcome.buffer.rope().to_string(), "0123456789");
+            assert!(blob.lfs_pointer.is_none());
+        }
+        _ => panic!("expected streamed text blob"),
+    }
     assert!(matches!(
         read_git_blob_probed_with_limit(root, OsStr::new("HEAD:large.bin"), &cancel, 10 * 1024)
             .unwrap(),
         GitBlobLoad::Binary
     ));
+    assert!(matches!(
+        read_git_blob_text_probed(root, OsStr::new("HEAD:large.bin"), true, &cancel).unwrap(),
+        GitBlobTextLoad::Binary
+    ));
+    assert!(matches!(
+        read_git_blob_text_probed(root, OsStr::new("HEAD:does-not-exist.txt"), true, &cancel)
+            .unwrap(),
+        GitBlobTextLoad::Missing
+    ));
     // Leading `--` separates `git cat-file` options from the object spec.
     assert!(read_git_blob_probed(root, OsStr::new("--help"), &cancel).is_err());
+}
+
+#[test]
+fn revert_entries_rolls_back_unstaged_rename_when_restore_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run_git(root, &["init", "-q"]);
+    run_git(root, &["config", "user.name", "Test"]);
+    run_git(root, &["config", "user.email", "test@example.com"]);
+    fs::write(root.join("old.txt"), "hello\n").unwrap();
+    run_git(root, &["add", "--", "old.txt"]);
+    run_git(root, &["commit", "-q", "-m", "init"]);
+
+    run_git(root, &["mv", "--", "old.txt", "new.txt"]);
+    let entries = run_git_status(root).unwrap();
+    let rename_entry = entries
+        .iter()
+        .find(|e| e.rel_path == Path::new("new.txt"))
+        .expect("staged rename entry should exist");
+    // Use a nonexistent revision so `git restore --source=...` fails after
+    // `git rm --cached -- new.txt` has already removed `new.txt` from the index.
+    let missing_rev = GitSide::Tree {
+        rev: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
+        label: "missing".into(),
+    };
+    assert!(revert_entries(&missing_rev, &[rename_entry]).is_err());
+    let staged = Command::new("git")
+        .current_dir(root)
+        .args(["ls-files", "--stage", "--", "new.txt"])
+        .output()
+        .unwrap();
+    assert!(
+        !staged.stdout.is_empty(),
+        "new.txt must remain staged in the index after git restore rollback"
+    );
+    assert!(root.join("new.txt").exists());
 }

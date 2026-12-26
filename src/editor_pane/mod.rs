@@ -23,8 +23,9 @@ mod wrap_layout;
 mod tests;
 
 use line_layout::{
-    build_line_layout_jobs_for_row, hash_row_decoration, seg_col_to_x,
-    splice_preedit_into_layout_job, CacheEpoch, CachedLine,
+    build_line_layout_jobs_for_row, estimate_unwrapped_max_cols, hash_row_decoration, seg_col_to_x,
+    splice_preedit_into_layout_job, unwrapped_raw_to_vis_bounded, CacheEpoch, CachedLine,
+    MAX_UNWRAPPED_LAYOUT_COLS, TRUNCATED_LINE_SUFFIX,
 };
 use wrap_layout::{
     line_raw_to_vis_col, line_vis_to_raw_col, line_visual_len, tab_advance, vis_col_to_segment,
@@ -320,7 +321,12 @@ impl EditorPane {
         mappings: &CompiledFiletypeMappings,
     ) {
         let first_line = buf.first_line_prefix(MAX_FIRST_LINE_DETECT_BYTES);
-        self.estimated_max_cols = buf.estimate_max_line_cols(INITIAL_WIDTH_SAMPLE_LINES).max(40);
+        self.estimated_max_cols = estimate_unwrapped_max_cols(
+            &buf,
+            INITIAL_WIDTH_SAMPLE_LINES,
+            self.wrap_layout.tab_width,
+        )
+        .max(40);
         self.max_line_px = 0.0;
         self.buf = buf;
         self.syntax_hint = syntax_hint.cloned().or_else(|| self.path.clone());
@@ -643,10 +649,12 @@ impl EditorPane {
         self.desired_col = None;
         self.ime_preedit = None;
         self.search_match = None;
-        self.estimated_max_cols = self
-            .buf
-            .estimate_max_line_cols(INITIAL_WIDTH_SAMPLE_LINES)
-            .max(40);
+        self.estimated_max_cols = estimate_unwrapped_max_cols(
+            &self.buf,
+            INITIAL_WIDTH_SAMPLE_LINES,
+            self.wrap_layout.tab_width,
+        )
+        .max(40);
         self.max_line_px = 0.0;
         self.wrap_layout.sync_current(&self.buf);
         self.pending_scroll_to_cursor = true;
@@ -772,7 +780,12 @@ impl EditorPane {
         };
         let min_content_w = match wrap_width {
             Some(w) => w as f32 * char_w + TEXT_LEFT_PAD + right_pad,
-            None => self.estimated_max_cols as f32 * char_w + TEXT_LEFT_PAD + right_pad,
+            None => {
+                // Match the unwrapped shaping cap plus its truncation banner so
+                // huge single-line files do not leave mostly blank scroll range.
+                let max_cols = MAX_UNWRAPPED_LAYOUT_COLS + TRUNCATED_LINE_SUFFIX.chars().count();
+                self.estimated_max_cols.min(max_cols) as f32 * char_w + TEXT_LEFT_PAD + right_pad
+            }
         };
         self.max_line_px = self.max_line_px.max(min_content_w);
         let scrollbar_reserve = if ui.spacing().scroll.floating {
@@ -2425,7 +2438,44 @@ impl EditorPane {
         char_w: f32,
         wrap_width: Option<usize>,
     ) {
-        let (vis_row, seg_idx, col_in_seg) = self.cursor_visual_location(wrap_width);
+        let (vis_row, cursor_x) = if wrap_width.is_none() {
+            // Avoid cloning or scanning past the shaped unwrapped prefix on huge
+            // tabbed or multi-byte lines; use the cached layout when present and
+            // fall back to a dual byte/column-bounded chunk scan on cache miss.
+            let cursor_x = self
+                .galley_cache
+                .get(&self.cursor.line)
+                .and_then(|entry| {
+                    let clamped = entry.raw_to_vis(self.cursor.col).min(entry.vis_len);
+                    entry
+                        .segments
+                        .get(&0)
+                        .map(|galley| seg_col_to_x(galley, clamped))
+                })
+                .unwrap_or_else(|| {
+                    let (vis_col, _) = unwrapped_raw_to_vis_bounded(
+                        &self.buf,
+                        self.cursor.line,
+                        self.cursor.col,
+                        self.wrap_layout.tab_width,
+                    );
+                    vis_col as f32 * char_w
+                });
+            (self.cursor.line, cursor_x)
+        } else {
+            let (vis_row, seg_idx, col_in_seg) = self.cursor_visual_location(wrap_width);
+            let cursor_x = self
+                .galley_cache
+                .get(&self.cursor.line)
+                .and_then(|entry| {
+                    entry
+                        .segments
+                        .get(&seg_idx)
+                        .map(|galley| seg_col_to_x(galley, col_in_seg))
+                })
+                .unwrap_or(col_in_seg as f32 * char_w);
+            (vis_row, cursor_x)
+        };
         let top = vis_row as f32 * row_height;
         let bottom = top + row_height;
         if top < self.scroll_y {
@@ -2433,11 +2483,6 @@ impl EditorPane {
         } else if bottom > self.scroll_y + viewport_height {
             self.set_scroll_y(bottom - viewport_height);
         }
-        let cursor_x = self
-            .galley_cache
-            .get(&self.cursor.line)
-            .and_then(|entry| entry.segments.get(&seg_idx))
-            .map_or(col_in_seg as f32 * char_w, |galley| seg_col_to_x(galley, col_in_seg));
         let margin = char_w * 4.0;
         if cursor_x < self.scroll_x {
             self.set_scroll_x((cursor_x - margin).max(0.0));
