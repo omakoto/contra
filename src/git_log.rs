@@ -14,6 +14,7 @@ use rayon::prelude::*;
 use crate::git_vcs::{
     configure_isolated_process_group, get_submodule_paths, git_command, git_literal_command,
     has_head_commit, GitDiffMode, GitDiffRequest, GitSide, LfsCancelToken, EMPTY_TREE_SHA,
+    SHORT_HASH_ABBREV_ARG,
 };
 
 pub const DEFAULT_MAX_COMMITS: usize = 5000;
@@ -370,20 +371,14 @@ pub fn spawn_git_log_stream(
     GitLogStreamHandle { rx, cancel }
 }
 
-fn stream_commits(
-    repo_root: &Path,
-    subdir: Option<&Path>,
-    max_commits: usize,
-    cancel: &AtomicBool,
-    tx: &mpsc::Sender<GitLogEvent>,
-    notifier: &crate::RepaintNotifier,
-) -> Result<(), String> {
+fn build_git_log_command(repo_root: &Path, subdir: Option<&Path>, max_commits: usize) -> Command {
     let mut cmd = git_literal_command(repo_root);
     cmd.args([
         "log",
         "-z",
         "--no-show-signature",
         "--decorate=short",
+        SHORT_HASH_ABBREV_ARG,
         "-n",
         &max_commits.to_string(),
         "--date=format:%Y-%m-%d %H:%M:%S",
@@ -394,6 +389,18 @@ fn stream_commits(
             cmd.arg("--").arg(sub);
         }
     }
+    cmd
+}
+
+fn stream_commits(
+    repo_root: &Path,
+    subdir: Option<&Path>,
+    max_commits: usize,
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<GitLogEvent>,
+    notifier: &crate::RepaintNotifier,
+) -> Result<(), String> {
+    let mut cmd = build_git_log_command(repo_root, subdir, max_commits);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd
@@ -684,22 +691,7 @@ fn load_commits(
     merge_bases: &HashSet<String>,
     max_commits: usize,
 ) -> Result<Vec<GitLogCommit>, String> {
-    let mut cmd = git_literal_command(repo_root);
-    cmd.args([
-        "log",
-        "-z",
-        "--no-show-signature",
-        "--decorate=short",
-        "-n",
-        &max_commits.to_string(),
-        "--date=format:%Y-%m-%d %H:%M:%S",
-        "--format=%H%x1f%h%x1f%ad%x1f%aE%x1f%D%x1f%s",
-    ]);
-    if let Some(sub) = subdir {
-        if !sub.as_os_str().is_empty() && sub != Path::new(".") {
-            cmd.arg("--").arg(sub);
-        }
-    }
+    let mut cmd = build_git_log_command(repo_root, subdir, max_commits);
     let output = cmd
         .output()
         .map_err(|err| format!("Failed to invoke git log: {err}"))?;
@@ -2958,7 +2950,7 @@ fn format_repo_summary_preview(header: &str, dir: &Path) -> String {
         let remaining = MAX_PREVIEW_BYTES - out.len();
         if let Some(log) = run_git_text_bounded(
             dir,
-            &["log", "-n", "5", "--oneline", "--color=always"],
+            &["log", "-n", "5", "--oneline", SHORT_HASH_ABBREV_ARG, "--color=always"],
             remaining,
         ) {
             if !log.trim().is_empty() {
@@ -3191,11 +3183,21 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         run_git(root, &["add", "sub/b.txt"]);
         run_git(root, &["commit", "-q", "-m", "add sub/b.txt"]);
         let c2 = run_git(root, &["rev-parse", "HEAD"]);
+        // Override repo-local `core.abbrev = 40` (as configured by ABFS) so displayed
+        // short hashes remain 8 characters.
+        run_git(root, &["config", "core.abbrev", "40"]);
 
         // Clean repo: no [Local changes] row.
         let clean = load_git_log(root, None).unwrap();
         assert_eq!(clean.commit_count, 2);
         assert!(!clean.rows.iter().any(|r| matches!(r, GitLogRow::LocalChanges)));
+        match clean.rows.first() {
+            Some(GitLogRow::Commit(commit)) => {
+                assert_eq!(commit.short_hash, &c2[..8]);
+                assert_eq!(commit.full_hash, c2);
+            }
+            other => panic!("expected Commit row, got {other:?}"),
+        }
 
         // Subdir filter limits commits to those touching `sub`.
         let sub_only = load_git_log(root, Some(Path::new("sub"))).unwrap();

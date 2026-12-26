@@ -60,6 +60,41 @@ fn parses_porcelain_v1_nul_records() {
 }
 
 #[test]
+fn resolve_header_summary_abbreviates_hash_when_core_abbrev_is_40() {
+    let dir = init_temp_repo();
+    fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+    run_git(dir.path(), &["add", "a.txt"]);
+    run_git(dir.path(), &["commit", "-q", "-m", "subject line"]);
+    run_git(dir.path(), &["config", "core.abbrev", "40"]);
+    let full = String::from_utf8(
+        Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let full = full.trim();
+    let req = GitDiffRequest {
+        repo_root: dir.path().to_path_buf(),
+        left: GitSide::Tree {
+            rev: EMPTY_TREE_SHA.to_owned(),
+            label: "empty".to_owned(),
+        },
+        right: GitSide::Tree {
+            rev: full.to_owned(),
+            label: "HEAD".to_owned(),
+        },
+        mode: GitDiffMode::Status,
+    };
+    let summary = resolve_header_summary(&req, &LfsCancelToken::new()).unwrap();
+    assert_eq!(summary, format!("{} subject line", &full[..8]));
+}
+
+#[test]
 fn parses_diff_raw_z_with_renames_copies_and_skips_submodules() {
     let root = Path::new("/repo");
     let raw = concat!(

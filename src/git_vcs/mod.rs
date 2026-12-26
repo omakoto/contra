@@ -48,6 +48,11 @@ pub use tree::{
 /// used as the left base when diffing a root commit with no parent.
 pub const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
+/// Minimum abbreviated commit hash length passed to display-oriented `git log`
+/// calls so repo-local overrides (such as ABFS's `core.abbrev = 40`) do not
+/// expand compact hash columns, while still letting Git lengthen on collisions.
+pub(crate) const SHORT_HASH_ABBREV_ARG: &str = "--abbrev=8";
+
 /// Builds a Git blob specification such as `HEAD:<path>` or `:2:<path>` while
 /// preserving arbitrary non-UTF-8 path bytes on Unix.
 pub fn git_blob_spec(prefix: &str, rel_path: &Path) -> OsString {
@@ -531,7 +536,15 @@ fn resolve_header_summary(request: &GitDiffRequest, cancel: &LfsCancelToken) -> 
         _ => None,
     }?;
     let mut cmd = git_command(&request.repo_root);
-    cmd.args(["log", "-1", "--no-show-signature", "--format=%h %s", target_rev, "--"]);
+    cmd.args([
+        "log",
+        "-1",
+        "--no-show-signature",
+        SHORT_HASH_ABBREV_ARG,
+        "--format=%h %s",
+        target_rev,
+        "--",
+    ]);
     let output = run_cancellable_output(&mut cmd, cancel).ok()??;
     if !output.status.success() {
         return None;

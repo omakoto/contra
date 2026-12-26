@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,14 +14,49 @@ use rayon::prelude::*;
 
 use crate::git_vcs::{
     bytes_to_path_buf, configure_isolated_process_group, finish_stderr, git_command,
-    normalize_canonical_path, sanitize_git_env, spawn_stderr_collector, SUBPROCESS_STDERR_CAP,
-    SUBPROCESS_STDERR_DRAIN_WAIT,
+    normalize_canonical_path, sanitize_git_env, spawn_stderr_collector, SHORT_HASH_ABBREV_ARG,
+    SUBPROCESS_STDERR_CAP, SUBPROCESS_STDERR_DRAIN_WAIT,
 };
 
 const INITIAL_BATCH_CAPACITY: usize = 32;
 const SCAN_FLUSH_INTERVAL: Duration = Duration::from_millis(80);
 const MAX_MANIFEST_WALK_DEPTH: usize = 4;
 const MAX_MANIFEST_WALK_ENTRIES: usize = 512;
+const MAX_SYMREF_DEPTH: u8 = 8;
+const MAX_SMALL_REF_FILE_BYTES: u64 = 4096;
+const MAX_PACKED_REFS_BYTES: u64 = 16 * 1024 * 1024;
+/// Grace period added to `.abfs.mount-details` mtime so index files rewritten
+/// during an ABFS remount are not misclassified as locally modified.
+const ABFS_REMOUNT_GRACE: Duration = Duration::from_secs(60);
+/// Top-level Android workspace directories checked in the lowest-priority scan
+/// tier because they are rarely modified relative to platform source trees.
+const DEPRIORITIZED_TOP_DIRS: &[&str] = &[
+    "developers",
+    "development",
+    "external",
+    "kernel",
+    "pdk",
+    "prebuilts",
+    "sdk",
+    "toolchain",
+];
+/// Git-dir markers indicating an in-progress merge, cherry-pick, revert, or rebase.
+const IN_PROGRESS_GIT_STATES: &[&str] = &[
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "REBASE_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+];
+/// Workspace files written by `repo sync` whose latest mtime estimates when
+/// the checkout last completed a sync.
+const REPO_SYNC_MTIME_MARKERS: &[&str] = &[
+    "manifests.git/config",
+    "project.list",
+    ".repo_checkouttimes.json",
+    ".repo_localsyncstate.json",
+];
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_STATUS_PREVIEW_LINES: usize = 60;
 const MAX_LOCAL_COMMITS_PREVIEW: usize = 20;
@@ -752,32 +787,71 @@ fn parse_porcelain_z_status_in(
     (branch, dirty_files)
 }
 
-/// Resolves the active `repo` manifest tracking ref (`refs/remotes/m/<branch>`)
-/// from `.repo/manifests.git/config` when present.
-fn detect_manifest_remote_ref(repo_top: &Path) -> Option<String> {
-    let manifests_git = repo_top.join(".repo").join("manifests.git");
-    if !manifests_git.is_dir() {
-        return None;
-    }
+fn run_git_dir_trimmed(git_dir: &Path, args: &[&str], cancel: &RepoCancelToken) -> Option<String> {
     let mut cmd = Command::new("git");
     sanitize_git_env(&mut cmd);
-    let out = cmd
-        .arg("--git-dir")
-        .arg(&manifests_git)
-        .args(["config", "--get", "branch.default.merge"])
-        .output()
-        .ok()?;
+    cmd.arg("--git-dir").arg(git_dir).args(args);
+    let out = run_fast_cancellable_output(&mut cmd, cancel).ok()??;
     if !out.status.success() {
         return None;
     }
     let raw = String::from_utf8(out.stdout).ok()?;
     let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn manifest_remote_ref_from_merge(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
     let branch = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
-    if branch.is_empty() || branch.contains("..") {
+    if !is_safe_relative_git_ref(branch) {
         None
     } else {
         Some(format!("refs/remotes/m/{branch}"))
     }
+}
+
+/// Resolves the active `repo` manifest tracking ref (`refs/remotes/m/<branch>`)
+/// from `.repo/manifests.git` when present. Checks `branch.default.merge` first
+/// (standard `repo`), then the active symbolic `HEAD` branch's merge target
+/// (ABFS workspaces configure `[branch "<name>"]` rather than `[branch "default"]`),
+/// and finally `repo.syncstate.branch.default.merge`.
+fn detect_manifest_remote_ref(repo_top: &Path, cancel: &RepoCancelToken) -> Option<String> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let manifests_git = repo_top.join(".repo").join("manifests.git");
+    if !manifests_git.is_dir() {
+        return None;
+    }
+    if let Some(merge) = run_git_dir_trimmed(
+        &manifests_git,
+        &["config", "--local", "--get", "branch.default.merge"],
+        cancel,
+    ) {
+        return manifest_remote_ref_from_merge(&merge);
+    }
+    if let Some(head_ref) =
+        run_git_dir_trimmed(&manifests_git, &["symbolic-ref", "-q", "HEAD"], cancel)
+    {
+        if let Some(head_branch) = head_ref.strip_prefix("refs/heads/") {
+            if !head_branch.is_empty() && head_branch != "default" && !head_branch.contains('\0') {
+                let key = format!("branch.{head_branch}.merge");
+                if let Some(merge) = run_git_dir_trimmed(
+                    &manifests_git,
+                    &["config", "--local", "--get", &key],
+                    cancel,
+                ) {
+                    return manifest_remote_ref_from_merge(&merge);
+                }
+            }
+        }
+    }
+    let sync_merge = run_git_dir_trimmed(
+        &manifests_git,
+        &["config", "--local", "--get", "repo.syncstate.branch.default.merge"],
+        cancel,
+    )?;
+    manifest_remote_ref_from_merge(&sync_merge)
 }
 
 /// Parses `git show-ref --head --dereference` output and reports
@@ -1127,39 +1201,300 @@ fn try_read_project_list(repo_top: &Path) -> Option<Vec<PathBuf>> {
     (!paths.is_empty()).then_some(paths)
 }
 
-/// Orders project indices by `.git/index` byte size descending (Longest
-/// Processing Time first) so large repositories start immediately rather than
-/// straggling at the tail of the parallel scan, while UI results remain keyed
-/// by alphabetical index. Returns `None` if cancelled during statting.
-fn compute_lpt_work_order(
-    repo_top: &Path,
-    paths: &[PathBuf],
-    cancel: &RepoCancelToken,
-) -> Option<Vec<usize>> {
-    let projects_git_root = repo_top.join(".repo").join("projects");
-    let mut sized = Vec::with_capacity(paths.len());
-    for (idx, rel) in paths.iter().enumerate() {
-        if cancel.is_cancelled() {
+fn is_safe_relative_git_ref(refname: &str) -> bool {
+    if refname.is_empty()
+        || refname.starts_with('/')
+        || refname.ends_with('/')
+        || refname.contains("..")
+        || refname
+            .bytes()
+            .any(|b| b == 0 || b == b'\\' || b == b':' || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    refname
+        .split('/')
+        .all(|comp| !comp.is_empty() && comp != "." && comp != "..")
+        && Path::new(refname)
+            .components()
+            .all(|comp| matches!(comp, Component::Normal(_)))
+}
+
+fn is_git_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_small_text_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Streams `packed-refs` using a single file handle and bounded read budget so
+/// parallel pre-scans do not buffer multi-megabyte `packed-refs` files in memory.
+/// Prefers the peeled `^<oid>` target for annotated tags and stops early when
+/// the file advertises `sorted` ordering past `refname`.
+fn lookup_packed_ref(packed_path: &Path, refname: &str) -> Option<String> {
+    let file = fs::File::open(packed_path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut reader = BufReader::new(file.take(MAX_PACKED_REFS_BYTES));
+    let needle = refname.as_bytes();
+    let mut line_buf = Vec::new();
+    let mut found: Option<String> = None;
+    let mut is_sorted = false;
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).ok()?;
+        if n == 0 {
+            // If we stopped because the byte cap fell right on a newline after a
+            // matched tag entry, a following `^<oid>` peeled line may be truncated.
+            if found.is_some() && reader.get_ref().limit() == 0 {
+                return None;
+            }
+            return found;
+        }
+        let ended_with_nl = line_buf.ends_with(b"\n");
+        if !ended_with_nl && reader.get_ref().limit() == 0 {
             return None;
         }
-        let sz = fs::metadata(repo_top.join(rel).join(".git").join("index"))
-            .or_else(|_| {
-                let mut git_dir = projects_git_root.join(rel).into_os_string();
-                git_dir.push(".git");
-                fs::metadata(PathBuf::from(git_dir).join("index"))
-            })
-            .map_or(0, |m| m.len());
-        sized.push((sz, idx));
+        let line = line_buf
+            .strip_suffix(b"\n")
+            .unwrap_or(&line_buf);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if line[0] == b'#' {
+            if let Some(traits) = line.strip_prefix(b"# pack-refs with:") {
+                is_sorted = traits.split(|&b| b == b' ').any(|tok| tok == b"sorted");
+            }
+            continue;
+        }
+        if line[0] == b'^' {
+            if found.is_some() {
+                let peeled = std::str::from_utf8(&line[1..]).ok()?.trim();
+                return is_git_oid(peeled).then(|| peeled.to_owned());
+            }
+            continue;
+        }
+        if found.is_some() {
+            return found;
+        }
+        if let Some(space) = line.iter().position(|&b| b == b' ') {
+            let ref_bytes = &line[space + 1..];
+            if ref_bytes == needle {
+                let sha = std::str::from_utf8(&line[..space]).ok()?.trim();
+                if is_git_oid(sha) {
+                    found = Some(sha.to_owned());
+                }
+            } else if is_sorted && ref_bytes > needle {
+                return None;
+            }
+        }
     }
-    sized.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    Some(sized.into_iter().map(|(_, idx)| idx).collect())
+}
+
+/// Resolves a ref under `refs/` in a `files`-backend Git common directory by
+/// following loose symbolic refs up to `MAX_SYMREF_DEPTH` and streaming
+/// `packed-refs` on miss. Returns `None` if unresolved.
+fn resolve_files_ref(common_dir: &Path, refname: &str, depth: u8) -> Option<String> {
+    if depth > MAX_SYMREF_DEPTH
+        || !refname.starts_with("refs/")
+        || !is_safe_relative_git_ref(refname)
+    {
+        return None;
+    }
+    if let Some(raw) = read_small_text_file(&common_dir.join(refname), MAX_SMALL_REF_FILE_BYTES) {
+        let val = raw.trim();
+        if let Some(target) = val.strip_prefix("ref:") {
+            return resolve_files_ref(common_dir, target.trim(), depth + 1);
+        }
+        return is_git_oid(val).then(|| val.to_owned());
+    }
+    lookup_packed_ref(&common_dir.join("packed-refs"), refname)
+}
+
+/// Resolves the Git metadata directory for `rel`, checking `.repo/projects/<rel>.git`
+/// first to avoid dereferencing working-tree symlinks, and falling back to
+/// `<repo_top>/<rel>/.git` (including non-empty gitfile `gitdir:` indirection)
+/// for plain checkouts and `--use-local-gitdirs` workspaces.
+fn resolve_project_git_dir(projects_git_root: &Path, repo_top: &Path, rel: &Path) -> PathBuf {
+    let mut repo_git_dir = projects_git_root.join(rel).into_os_string();
+    repo_git_dir.push(".git");
+    let repo_git_path = PathBuf::from(repo_git_dir);
+    if repo_git_path.is_dir() {
+        return repo_git_path;
+    }
+    let local_git = repo_top.join(rel).join(".git");
+    if local_git.is_file() {
+        if let Some(raw) = read_small_text_file(&local_git, MAX_SMALL_REF_FILE_BYTES) {
+            if let Some(target) = raw.trim().strip_prefix("gitdir:").map(str::trim) {
+                if !target.is_empty() {
+                    let target_path = Path::new(target);
+                    return if target_path.is_absolute() {
+                        target_path.to_path_buf()
+                    } else {
+                        repo_top.join(rel).join(target_path)
+                    };
+                }
+            }
+        }
+    }
+    local_git
+}
+
+/// Resolves the shared Git common directory (`reftable/`, `refs/`, `packed-refs`)
+/// for linked worktrees via `git_dir/commondir`, falling back to `git_dir`.
+fn resolve_common_git_dir(git_dir: &Path) -> PathBuf {
+    if let Some(raw) = read_small_text_file(&git_dir.join("commondir"), MAX_SMALL_REF_FILE_BYTES) {
+        let target = raw.trim();
+        if !target.is_empty() {
+            let target_path = Path::new(target);
+            return if target_path.is_absolute() {
+                target_path.to_path_buf()
+            } else {
+                git_dir.join(target_path)
+            };
+        }
+    }
+    git_dir.to_path_buf()
+}
+
+fn detect_last_sync_mtime(repo_top: &Path) -> Option<SystemTime> {
+    let repo_dir = repo_top.join(".repo");
+    let mut latest = REPO_SYNC_MTIME_MARKERS
+        .iter()
+        .filter_map(|rel| fs::metadata(repo_dir.join(rel)).ok()?.modified().ok())
+        .max();
+    if let Some(mount_mt) = fs::metadata(repo_top.join(".abfs.mount-details"))
+        .ok()
+        .and_then(|m| m.modified().ok())
+    {
+        let cutoff = mount_mt.checked_add(ABFS_REMOUNT_GRACE).unwrap_or(mount_mt);
+        latest = Some(latest.map_or(cutoff, |cur| cur.max(cutoff)));
+    }
+    latest
+}
+
+fn is_deprioritized_project(rel: &Path) -> bool {
+    matches!(
+        rel.components().next(),
+        Some(Component::Normal(name)) if name.to_str().is_some_and(|s| DEPRIORITIZED_TOP_DIRS.contains(&s))
+    )
+}
+
+/// Checks lightweight Git-dir metadata (without spawning subprocesses) to decide
+/// whether `git_dir` is likely to have local commits, a checked-out branch, or
+/// staged/in-progress changes. Only affects scan priority; every project is still
+/// fully inspected.
+fn is_project_likely_changed(
+    git_dir: &Path,
+    index_mtime: Option<SystemTime>,
+    manifest_remote_ref: Option<&str>,
+    sync_mtime: Option<SystemTime>,
+) -> bool {
+    if IN_PROGRESS_GIT_STATES
+        .iter()
+        .any(|marker| git_dir.join(marker).exists())
+    {
+        return true;
+    }
+    // Detect backend per project using the common Git dir so mixed `files` /
+    // `reftable` workspaces and linked worktrees (`commondir`) are handled accurately.
+    let common_dir = resolve_common_git_dir(git_dir);
+    if common_dir.join("reftable").is_dir() {
+        if git_dir.join("COMMIT_EDITMSG").exists() {
+            return true;
+        }
+        // Check `index` rather than `reftable/tables.list` because background Git
+        // maintenance compacts reftables without any local working-tree change.
+        if let (Some(idx_mt), Some(sync_mt)) = (index_mtime, sync_mtime) {
+            if idx_mt > sync_mt {
+                return true;
+            }
+        }
+        return false;
+    }
+    let Some(raw_head) = read_small_text_file(&git_dir.join("HEAD"), MAX_SMALL_REF_FILE_BYTES)
+    else {
+        return false;
+    };
+    let head = raw_head.trim();
+    if let Some(target) = head.strip_prefix("ref:") {
+        let target = target.trim();
+        return target.starts_with("refs/heads/") && target != "refs/heads/.invalid";
+    }
+    if is_git_oid(head) {
+        if let Some(mref) = manifest_remote_ref {
+            if let Some(manifest_oid) = resolve_files_ref(&common_dir, mref, 0) {
+                return !manifest_oid.eq_ignore_ascii_case(head);
+            }
+        }
+    }
+    false
+}
+
+/// Orders project indices into three priority tiers — likely-changed (0), normal
+/// directories (1), and deprioritized directories (2) — sorting within each tier
+/// by `.git/index` byte size descending (LPT) with alphabetical tie-breaking so
+/// likely-changed repos surface quickly without leaving large repos straggling
+/// at the tail of a tier. UI rows remain keyed by alphabetical index. Returns
+/// `None` if cancelled during the metadata pre-scan.
+fn compute_scan_work_order(
+    repo_top: &Path,
+    paths: &[PathBuf],
+    manifest_remote_ref: Option<&str>,
+    cancel: &RepoCancelToken,
+) -> Option<Vec<usize>> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let projects_git_root = repo_top.join(".repo").join("projects");
+    let sync_mtime = detect_last_sync_mtime(repo_top);
+    let mut ranked: Vec<(u8, u64, usize)> = paths
+        .par_iter()
+        .enumerate()
+        .map(|(idx, rel)| {
+            if cancel.is_cancelled() {
+                return (2, 0, idx);
+            }
+            let git_dir = resolve_project_git_dir(&projects_git_root, repo_top, rel);
+            let index_meta = fs::metadata(git_dir.join("index")).ok();
+            let index_size = index_meta.as_ref().map_or(0, fs::Metadata::len);
+            let index_mtime = index_meta.and_then(|m| m.modified().ok());
+            let tier = if is_project_likely_changed(
+                &git_dir,
+                index_mtime,
+                manifest_remote_ref,
+                sync_mtime,
+            ) {
+                0
+            } else if is_deprioritized_project(rel) {
+                2
+            } else {
+                1
+            };
+            (tier, index_size, idx)
+        })
+        .collect();
+    if cancel.is_cancelled() {
+        return None;
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    Some(ranked.into_iter().map(|(_, _, idx)| idx).collect())
 }
 
 /// Dynamically pops work items from `work_order` across `worker_threads`
-/// parallel workers using a shared atomic cursor so the largest LPT projects
+/// parallel workers using a shared atomic cursor so highest-priority projects
 /// at the head of `work_order` run concurrently from `t = 0` rather than being
 /// serialized onto a single Rayon slice chunk.
-fn dispatch_lpt_work(
+fn dispatch_scan_work(
     work_order: &[usize],
     worker_threads: usize,
     cancel: &RepoCancelToken,
@@ -1399,10 +1734,10 @@ fn run_repo_scan_worker(
         return;
     }
 
-    let Some(work_order) = compute_lpt_work_order(&repo_top, &paths, &cancel) else {
+    let manifest_remote_ref = detect_manifest_remote_ref(&repo_top, &cancel);
+    if cancel.is_cancelled() {
         return;
-    };
-    let manifest_remote_ref = detect_manifest_remote_ref(&repo_top);
+    }
 
     let worker_threads = thread::available_parallelism()
         .map_or(8, |n| (n.get() * 3 / 4).clamp(4, 48))
@@ -1464,13 +1799,17 @@ fn run_repo_scan_worker(
         }
     };
 
+    let run_scan = || {
+        let Some(work_order) =
+            compute_scan_work_order(&repo_top, &paths, manifest_remote_ref.as_deref(), &cancel)
+        else {
+            return;
+        };
+        dispatch_scan_work(&work_order, worker_threads, &cancel, scan_one);
+    };
     match shared_repo_scan_pool() {
-        Some(pool) => pool.install(|| {
-            dispatch_lpt_work(&work_order, worker_threads, &cancel, scan_one);
-        }),
-        None => {
-            dispatch_lpt_work(&work_order, worker_threads, &cancel, scan_one);
-        }
+        Some(pool) => pool.install(run_scan),
+        None => run_scan(),
     }
 
     if cancel.is_cancelled() {
@@ -1717,6 +2056,7 @@ fn build_repo_project_preview(
             "log",
             "--color=always",
             "--no-show-signature",
+            SHORT_HASH_ABBREV_ARG,
             LOG_PREVIEW_FORMAT,
             "-n",
             &local_limit,
@@ -1764,6 +2104,7 @@ fn build_repo_project_preview(
             "log",
             "--color=always",
             "--no-show-signature",
+            SHORT_HASH_ABBREV_ARG,
             LOG_PREVIEW_FORMAT,
             "-n",
             &recent_limit,
@@ -2376,14 +2717,14 @@ mod tests {
         fs::write(top.join("frameworks/base/.git/index"), vec![0u8; 5000]).unwrap();
         fs::write(top.join("packages/apps/.git/index"), vec![0u8; 4000]).unwrap();
         let cancel = RepoCancelToken::new();
-        let order = compute_lpt_work_order(&top, &paths, &cancel).unwrap();
+        let order = compute_scan_work_order(&top, &paths, None, &cancel).unwrap();
         assert_eq!(order, vec![2, 3, 0, 1]);
 
         let barrier = std::sync::Barrier::new(2);
         let dispatched = Mutex::new(Vec::new());
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         pool.install(|| {
-            dispatch_lpt_work(&order, 2, &cancel, |idx| {
+            dispatch_scan_work(&order, 2, &cancel, |idx| {
                 if idx == 2 || idx == 3 {
                     barrier.wait();
                 }
@@ -2466,5 +2807,317 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
         assert_eq!(parse_repo_list_bytes_strict(b"/abs/repo\n"), None);
         assert_eq!(parse_repo_list_bytes_strict(b".repo/manifests\n"), None);
         assert_eq!(parse_repo_list_bytes_strict(b"foo\0bar\n"), None);
+    }
+
+    #[test]
+    fn detect_manifest_remote_ref_supports_default_abfs_branch_and_syncstate() {
+        let cancel = RepoCancelToken::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("ws");
+        let mg = top.join(".repo/manifests.git");
+        fs::create_dir_all(&mg).unwrap();
+        let run_mg = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("LC_ALL", "C")
+                .arg("--git-dir")
+                .arg(&mg)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git --git-dir {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&mg, &["init", "--bare", "-q", "-b", "main"]);
+
+        // 1. Standard repo: `branch.default.merge` wins.
+        run_mg(&["config", "branch.default.merge", "refs/heads/main-without-vendor"]);
+        assert_eq!(
+            detect_manifest_remote_ref(&top, &cancel).as_deref(),
+            Some("refs/remotes/m/main-without-vendor")
+        );
+
+        // 2. ABFS layout: no `[branch "default"]`, uses symbolic HEAD's branch section.
+        run_mg(&["config", "--unset", "branch.default.merge"]);
+        run_mg(&["config", "branch.main.merge", "refs/heads/main"]);
+        assert_eq!(
+            detect_manifest_remote_ref(&top, &cancel).as_deref(),
+            Some("refs/remotes/m/main")
+        );
+
+        // 3. Missing branch config falls back to `repo.syncstate.branch.default.merge`.
+        run_mg(&["config", "--unset", "branch.main.merge"]);
+        run_mg(&["config", "repo.syncstate.branch.default.merge", "refs/heads/release"]);
+        assert_eq!(
+            detect_manifest_remote_ref(&top, &cancel).as_deref(),
+            Some("refs/remotes/m/release")
+        );
+
+        // 4. Non-branch symbolic HEAD does not look up `branch.<short>.merge`.
+        run_mg(&["config", "--unset", "repo.syncstate.branch.default.merge"]);
+        run_mg(&["config", "branch.v1.merge", "refs/heads/wrong"]);
+        run_mg(&["symbolic-ref", "HEAD", "refs/tags/v1"]);
+        assert_eq!(detect_manifest_remote_ref(&top, &cancel), None);
+
+        // 5. Rejects traversal segments, embedded `..`, and whitespace in configured merge ref.
+        for bad in ["refs/heads/../escape", "refs/heads/foo..bar", "refs/heads/has space"] {
+            run_mg(&["config", "branch.default.merge", bad]);
+            assert_eq!(detect_manifest_remote_ref(&top, &cancel), None, "bad={bad}");
+        }
+    }
+
+    fn write_file_with_mtime(path: &Path, bytes: &[u8], mtime: SystemTime) {
+        let mut file = fs::File::create(path).unwrap();
+        io::Write::write_all(&mut file, bytes).unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    #[test]
+    fn compute_scan_work_order_prioritizes_three_tiers_with_lpt_within_tiers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("ws");
+        let repo_projects = top.join(".repo/projects");
+        fs::create_dir_all(&repo_projects).unwrap();
+        let mref = "refs/remotes/m/main";
+        let synced_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other_oid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let sync_time = base_time + Duration::from_secs(10);
+
+        let make_files_git = |rel: &str, head: &str, idx_bytes: usize| {
+            let gd = repo_projects.join(format!("{rel}.git"));
+            fs::create_dir_all(gd.join("refs/remotes/m")).unwrap();
+            fs::write(gd.join("HEAD"), format!("{head}\n")).unwrap();
+            write_file_with_mtime(&gd.join("index"), &vec![0u8; idx_bytes], base_time);
+            gd
+        };
+
+        // Tier 1 (normal), synced via symbolic ref -> sorted packed-refs.
+        let art = make_files_git("art", synced_oid, 5_000);
+        fs::write(art.join(mref), "ref: refs/remotes/goog/main\n").unwrap();
+        fs::write(
+            art.join("packed-refs"),
+            format!(
+                "# pack-refs with: peeled fully-peeled sorted \n\
+                 {synced_oid} refs/remotes/goog/main\n\
+                 {other_oid} refs/tags/z-later\n"
+            ),
+        )
+        .unwrap();
+
+        // Synced via annotated tag peeled line in packed-refs -> stays Tier 1.
+        let bionic = make_files_git("bionic", synced_oid, 1_000);
+        fs::write(bionic.join(mref), "ref: refs/tags/v1\n").unwrap();
+        fs::write(
+            bionic.join("packed-refs"),
+            format!("1111111111111111111111111111111111111111 refs/tags/v1\n^{synced_oid}\n"),
+        )
+        .unwrap();
+
+        // Non-deprioritized directory whose name merely starts with `external`.
+        let ext_extra = make_files_git("external_extra", synced_oid, 2_000);
+        fs::write(ext_extra.join(mref), format!("{synced_oid}\n")).unwrap();
+
+        // Tier 2 (deprioritized): huge `external/big` and exact `development` repo.
+        let ext_big = make_files_git("external/big", synced_oid, 90_000);
+        fs::write(ext_big.join(mref), format!("{synced_oid}\n")).unwrap();
+        let dev = make_files_git("development", synced_oid, 10_000);
+        fs::write(dev.join(mref), format!("{synced_oid}\n")).unwrap();
+
+        // Tier 0 (`files` on local branch, small index) beats huge Tier 1/2 repos.
+        make_files_git("packages/small_branch", "ref: refs/heads/topic", 50);
+
+        // Tier 0 (`files` detached HEAD differing from manifest ref, via local `.git` dir).
+        let local_git = top.join("frameworks/base/.git");
+        fs::create_dir_all(local_git.join("refs/remotes/m")).unwrap();
+        fs::write(local_git.join("HEAD"), format!("{other_oid}\n")).unwrap();
+        fs::write(local_git.join(mref), format!("{synced_oid}\n")).unwrap();
+        write_file_with_mtime(&local_git.join("index"), &vec![0u8; 500], base_time);
+
+        // Tier 0 (`reftable` with COMMIT_EDITMSG) vs clean `reftable` (Tier 1).
+        let rt_dirty = repo_projects.join("system/rt_dirty.git");
+        fs::create_dir_all(rt_dirty.join("reftable")).unwrap();
+        fs::write(rt_dirty.join("HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        fs::write(rt_dirty.join("COMMIT_EDITMSG"), "wip\n").unwrap();
+        write_file_with_mtime(&rt_dirty.join("index"), &vec![0u8; 200], base_time);
+
+        let rt_clean = repo_projects.join("system/rt_clean.git");
+        fs::create_dir_all(rt_clean.join("reftable")).unwrap();
+        fs::write(rt_clean.join("HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        write_file_with_mtime(&rt_clean.join("index"), &vec![0u8; 3_000], base_time);
+
+        // Tier 0 (`reftable` whose `index` is newer than sync marker).
+        let rt_staged = repo_projects.join("system/rt_staged.git");
+        fs::create_dir_all(rt_staged.join("reftable")).unwrap();
+        fs::write(rt_staged.join("HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+
+        // Symref loop must fail safe (no infinite recursion, stays Tier 1).
+        let looped = make_files_git("tools/looped", synced_oid, 500);
+        fs::write(looped.join(mref), "ref: refs/remotes/m/other\n").unwrap();
+        fs::write(looped.join("refs/remotes/m/other"), "ref: refs/remotes/m/main\n").unwrap();
+
+        write_file_with_mtime(&top.join(".repo/project.list"), b"placeholder\n", sync_time);
+        // Touching `reftable/tables.list` after sync must NOT promote `rt_clean`.
+        write_file_with_mtime(
+            &rt_clean.join("reftable/tables.list"),
+            b"0x01.ref\n",
+            sync_time + Duration::from_secs(10),
+        );
+        // Updating `index` after sync MUST promote `rt_staged`.
+        write_file_with_mtime(
+            &rt_staged.join("index"),
+            &vec![0u8; 100],
+            sync_time + Duration::from_secs(10),
+        );
+
+        let mut paths: Vec<PathBuf> = [
+            "art",
+            "bionic",
+            "development",
+            "external/big",
+            "external_extra",
+            "frameworks/base",
+            "packages/small_branch",
+            "system/rt_clean",
+            "system/rt_dirty",
+            "system/rt_staged",
+            "tools/looped",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        paths.sort();
+
+        let cancel = RepoCancelToken::new();
+        let ordered = || -> Vec<&str> {
+            compute_scan_work_order(&top, &paths, Some(mref), &cancel)
+                .unwrap()
+                .into_iter()
+                .map(|i| paths[i].to_str().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            ordered(),
+            vec![
+                // Tier 0 (LPT): 500, 200, 100, 50
+                "frameworks/base",
+                "system/rt_dirty",
+                "system/rt_staged",
+                "packages/small_branch",
+                // Tier 1 (LPT): 5000, 3000, 2000, 1000, 500
+                "art",
+                "system/rt_clean",
+                "external_extra",
+                "bionic",
+                "tools/looped",
+                // Tier 2 (LPT): 90000, 10000
+                "external/big",
+                "development",
+            ]
+        );
+
+        // ABFS grace window: `mount_mt < idx_mt <= mount_mt + ABFS_REMOUNT_GRACE`
+        // suppresses `rt_staged`, while `idx_mt > mount_mt + ABFS_REMOUNT_GRACE`
+        // promotes it back to Tier 0.
+        let mount_time = sync_time + Duration::from_secs(5);
+        write_file_with_mtime(&top.join(".abfs.mount-details"), b"{}\n", mount_time);
+        let inside_grace = ordered();
+        assert_eq!(
+            &inside_grace[..3],
+            &["frameworks/base", "system/rt_dirty", "packages/small_branch"]
+        );
+        assert_eq!(inside_grace[8], "system/rt_staged");
+
+        write_file_with_mtime(
+            &rt_staged.join("index"),
+            &vec![0u8; 100],
+            mount_time + ABFS_REMOUNT_GRACE + Duration::from_secs(1),
+        );
+        assert_eq!(ordered()[2], "system/rt_staged");
+    }
+
+    #[test]
+    fn work_order_metadata_guards_refs_gitfile_commondir_state_and_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("ws");
+        fs::create_dir_all(top.join(".repo")).unwrap();
+
+        // Reject unprefixed refs, drive-letter prefixes, and embedded `..`.
+        assert!(!is_safe_relative_git_ref("D:/refs/heads/main"));
+        assert!(!is_safe_relative_git_ref("refs/heads/a..b"));
+        let sample_gd = tmp.path().join("sample.git");
+        fs::create_dir_all(&sample_gd).unwrap();
+        fs::write(sample_gd.join("config"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
+        assert_eq!(resolve_files_ref(&sample_gd, "config", 0), None);
+
+        // Linked worktree via `gitdir:` + `commondir` detects `reftable` and `COMMIT_EDITMSG`.
+        let common = tmp.path().join("shared.git");
+        let wt_git = common.join("worktrees/wt1");
+        fs::create_dir_all(common.join("reftable")).unwrap();
+        fs::create_dir_all(&wt_git).unwrap();
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        fs::write(wt_git.join("COMMIT_EDITMSG"), "worktree edit\n").unwrap();
+        let wt_dir = top.join("wt_proj");
+        fs::create_dir_all(&wt_dir).unwrap();
+        fs::write(wt_dir.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+
+        // Empty `gitdir:` must NOT inspect working-tree `HEAD` or `MERGE_HEAD`.
+        let empty_wt = top.join("empty_gitdir");
+        fs::create_dir_all(&empty_wt).unwrap();
+        fs::write(empty_wt.join(".git"), "gitdir:   \n").unwrap();
+        fs::write(empty_wt.join("HEAD"), "ref: refs/heads/decoy\n").unwrap();
+        fs::write(empty_wt.join("MERGE_HEAD"), "decoy\n").unwrap();
+
+        // In-progress `REVERT_HEAD` promotes even without a local branch.
+        let rev_git = top.join("reverting/.git");
+        fs::create_dir_all(&rev_git).unwrap();
+        fs::write(rev_git.join("HEAD"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
+        fs::write(rev_git.join("REVERT_HEAD"), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n")
+            .unwrap();
+
+        let paths = vec![
+            PathBuf::from("empty_gitdir"),
+            PathBuf::from("reverting"),
+            PathBuf::from("wt_proj"),
+        ];
+        let cancel = RepoCancelToken::new();
+        let ordered: Vec<&str> = compute_scan_work_order(&top, &paths, None, &cancel)
+            .unwrap()
+            .into_iter()
+            .map(|i| paths[i].to_str().unwrap())
+            .collect();
+        assert_eq!(ordered, vec!["reverting", "wt_proj", "empty_gitdir"]);
+
+        // Pre-cancelled token returns `None`.
+        cancel.cancel();
+        assert_eq!(compute_scan_work_order(&top, &paths, None, &cancel), None);
+    }
+
+    #[test]
+    fn preview_abbreviates_hashes_to_eight_chars_when_core_abbrev_is_40() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo_with_remote(tmp.path());
+        let proj = tmp.path().join("proj");
+        fs::write(proj.join("a.txt"), "v2\n").unwrap();
+        run_git(&proj, &["add", "a.txt"]);
+        run_git(&proj, &["commit", "-q", "-m", "local change"]);
+        run_git(&proj, &["config", "core.abbrev", "40"]);
+        let full_head = run_git(&proj, &["rev-parse", "HEAD"]);
+        assert_eq!(full_head.len(), 40);
+
+        let preview =
+            build_repo_project_preview(&proj, true, 1, None, &RepoCancelToken::new()).unwrap();
+        assert!(
+            preview.contains(&full_head[..8]),
+            "expected 8-char hash prefix in preview:\n{preview}"
+        );
+        assert!(
+            !preview.contains(&full_head),
+            "did not expect full 40-char hash in preview:\n{preview}"
+        );
     }
 }
