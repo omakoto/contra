@@ -1867,16 +1867,38 @@ fn find_all_in_line(
         return;
     }
     let byte_to_raw_char = build_lower_byte_to_raw_char(raw, lower.len());
+    let pattern = needle.as_bytes();
+    let m = pattern.len();
+    if m == 0 {
+        return;
+    }
+    let lps = kmp_prefix_table(pattern);
+    let mut matched = 0usize;
     let mut min_col = 0usize;
-    for (byte_start, matched) in lower.match_indices(needle) {
-        let col_start = byte_to_raw_char[byte_start];
-        let col_end = byte_to_raw_char[byte_start + matched.len()];
-        if col_start == usize::MAX || col_end == usize::MAX {
-            continue;
+    // Use KMP so rejecting a hit that ends or starts inside a multi-char lowercase
+    // expansion still checks overlapping starts in linear time (matching `find_in_line`).
+    for (idx, &b) in lower.as_bytes().iter().enumerate() {
+        while matched > 0 && b != pattern[matched] {
+            matched = lps[matched - 1];
         }
-        if col_start >= min_col && col_end > col_start {
-            out.push((col_start, col_end));
-            min_col = col_end;
+        if b == pattern[matched] {
+            matched += 1;
+            if matched == m {
+                let byte_start = idx + 1 - m;
+                let col_start = byte_to_raw_char[byte_start];
+                let col_end = byte_to_raw_char[byte_start + m];
+                if col_start != usize::MAX
+                    && col_end != usize::MAX
+                    && col_start >= min_col
+                    && col_end > col_start
+                {
+                    out.push((col_start, col_end));
+                    min_col = col_end;
+                    matched = 0;
+                } else {
+                    matched = lps[matched - 1];
+                }
+            }
         }
     }
 }
@@ -2970,6 +2992,15 @@ mod tests {
             find_in_line(&only_dotted, &bad_q, Some(&bad_l), StartBound::Any, false, true),
             None
         );
+
+        // `find_all_in_line` / `replace_all` must recover from an overlapping hit
+        // ending inside `İ` (`U+0130`) instead of skipping the trailing literal match.
+        let mut shadowed = TextBuffer::from_str_content("\u{0130}\u{0130}i");
+        let (replaced, after) =
+            shadowed.replace_all("\u{0130}i", "X", false, Pos::default(), None);
+        assert_eq!(replaced, 1);
+        assert_eq!(after, Pos { line: 0, col: 2 });
+        assert_eq!(shadowed.rope().to_string(), "\u{0130}X");
     }
 
     #[test]

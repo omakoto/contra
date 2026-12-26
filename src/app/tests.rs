@@ -7824,6 +7824,58 @@ fn window_resize_border_suppresses_primary_press_for_downstream_widgets() {
     assert!(!release_dragged);
 }
 
+#[test]
+fn intercept_border_resize_preserves_prior_primary_events_in_same_frame() {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let inside = egui::pos2(400.0, 300.0);
+    let edge = egui::pos2(2.0, 300.0);
+    let mut raw = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![
+            egui::Event::PointerButton {
+                pos: inside,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: edge,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: edge,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    };
+    let dir = intercept_border_resize_raw_input(
+        30.0,
+        &mut raw,
+        screen,
+        0,
+        false,
+        false,
+        false,
+        |_| false,
+    );
+    assert!(dir.is_some());
+    assert_eq!(raw.events.len(), 1);
+    assert!(matches!(
+        raw.events[0],
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            ..
+        } if pos == inside
+    ));
+}
+
 
 
 

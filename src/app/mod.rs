@@ -48,12 +48,12 @@ use tab_bar::TabDrag;
 #[cfg(test)]
 use titlebar::TitlebarControlRects;
 use titlebar::{
-    alt_drag_resize_direction, handle_system_menu_shortcut,
+    alt_drag_resize_direction, apply_intercepted_border_resize, handle_system_menu_shortcut,
     handle_window_resize_borders as render_window_resize_borders,
     intercept_border_resize_raw_input, is_system_menu_open as is_titlebar_system_menu_open,
-    non_primary_buttons_mask,
-    resize_cursor_icon, show_custom_title_bar as render_custom_title_bar, titlebar_control_rects,
-    CustomTitlebarConfig, ResizeBorderOutcome, TitlebarAction,
+    non_primary_buttons_mask, resize_cursor_icon,
+    show_custom_title_bar as render_custom_title_bar, titlebar_control_rects, titlebar_height, CustomTitlebarConfig, ResizeBorderOutcome,
+    TitlebarAction, WindowShortcutOutcome,
 };
 
 const MAIN_TITLEBAR_SCOPE_ID: &str = "custom_title_bar";
@@ -1500,7 +1500,7 @@ impl ContraApp {
             && is_titlebar_system_menu_open(ctx, egui::Id::new(MAIN_TITLEBAR_SCOPE_ID))
     }
 
-    fn handle_window_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+    fn handle_window_shortcuts(&mut self, ctx: &egui::Context) -> WindowShortcutOutcome {
         let mut ctrl_tab_delta = std::mem::take(&mut self.pending_ctrl_tab_delta);
         // Also consume Ctrl+Tab / Shift+Ctrl+Tab directly from InputState for
         // callers that invoke `handle_window_shortcuts` without `raw_input_hook`.
@@ -1512,7 +1512,10 @@ impl ContraApp {
         if self.custom_titlebar
             && handle_system_menu_shortcut(ctx, egui::Id::new(MAIN_TITLEBAR_SCOPE_ID))
         {
-            return true;
+            return WindowShortcutOutcome {
+                open_system_menu: true,
+                suppress_resize: false,
+            };
         }
 
         #[derive(Clone, Copy)]
@@ -1590,23 +1593,31 @@ impl ContraApp {
             BINDINGS
         };
         let action = ctx.input_mut(|i| crate::consume_exact_binding(i, active_bindings));
+        let mut suppress_resize = false;
         match action {
-            Some(WinAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(WinAction::Quit) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                suppress_resize = true;
+            }
             Some(WinAction::NewTab) => {
                 surrender_focus_and_popups(ctx);
                 self.push_launcher_tab();
             }
             Some(WinAction::CloseTab) => {
+                let closing_last = self.tabs.len() <= 1;
                 surrender_focus_and_popups(ctx);
                 self.request_close_tab(ctx, self.active);
+                suppress_resize = closing_last || self.pending_close_id.is_some();
             }
             Some(WinAction::ToggleFullscreen) => {
                 crate::context_menu::close_any(ctx);
                 self.toggle_fullscreen(ctx);
+                suppress_resize = self.is_fullscreen;
             }
             Some(WinAction::ToggleMaximize) => {
                 crate::context_menu::close_any(ctx);
                 self.toggle_maximize(ctx);
+                suppress_resize = self.is_maximized;
             }
             Some(WinAction::ToggleSettings) => self.toggle_settings_dialog(ctx),
             Some(WinAction::OpenShortcuts) => {
@@ -1657,7 +1668,10 @@ impl ContraApp {
                 }
             }
         }
-        false
+        WindowShortcutOutcome {
+            open_system_menu: false,
+            suppress_resize,
+        }
     }
 
     fn handle_zoom_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1925,7 +1939,7 @@ impl ContraApp {
         if self.custom_titlebar && !alt_drag_consumed && self.alt_drag.pending.is_none() {
             let initial_mask = ctx.input(|i| non_primary_buttons_mask(&i.pointer));
             if let Some(dir) = intercept_border_resize_raw_input(
-                ctx,
+                titlebar_height(ctx),
                 raw_input,
                 ctx.content_rect(),
                 initial_mask,
@@ -1937,9 +1951,6 @@ impl ContraApp {
                         .is_some_and(|id| id.order > egui::Order::Background)
                 },
             ) {
-                ctx.stop_dragging();
-                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
-                self.alt_drag.on_compositor_drag_started();
                 self.pending_border_resize = Some(dir);
             }
         }
@@ -1958,10 +1969,19 @@ impl ContraApp {
         );
     }
 
-    fn handle_window_resize_borders(&mut self, ctx: &egui::Context) -> ResizeBorderOutcome {
+    fn handle_window_resize_borders(
+        &mut self,
+        ctx: &egui::Context,
+        suppress_resize: bool,
+    ) -> ResizeBorderOutcome {
         let intercepted = self.pending_border_resize.take();
         let is_maximized = self.is_maximized(ctx);
         let is_fullscreen = self.is_fullscreen(ctx);
+        let can_start = !suppress_resize
+            && !self.allow_close
+            && !is_maximized
+            && !is_fullscreen
+            && !ctx.input(|i| i.viewport().close_requested());
         let controls_rects =
             titlebar_control_rects(ctx, ctx.content_rect(), is_maximized, is_fullscreen);
         let mut outcome = render_window_resize_borders(
@@ -1969,14 +1989,17 @@ impl ContraApp {
             egui::Id::new(MAIN_TITLEBAR_SCOPE_ID),
             is_maximized,
             is_fullscreen,
-            self.allow_close,
+            !can_start || intercepted.is_some(),
             controls_rects,
         );
         if let Some(dir) = intercepted {
-            let cursor = resize_cursor_icon(dir);
-            ctx.set_cursor_icon(cursor);
-            outcome.cursor = Some(cursor);
-            outcome.started = true;
+            // Defer `stop_dragging` and `BeginResize` until after `begin_pass`
+            // so any preserved prior `Primary` release completes first and
+            // same-frame close/maximize/fullscreen requests are respected.
+            if can_start {
+                apply_intercepted_border_resize(ctx, dir, &mut outcome);
+                self.alt_drag.on_compositor_drag_started();
+            }
         } else if outcome.started {
             self.alt_drag.on_compositor_drag_started();
         }
@@ -1986,7 +2009,7 @@ impl ContraApp {
     fn show_startup_loading_frame(&mut self, ctx: &egui::Context, palette: &Palette) {
         self.capture_window_size(ctx);
         let resize_outcome = if self.custom_titlebar {
-            self.handle_window_resize_borders(ctx)
+            self.handle_window_resize_borders(ctx, false)
         } else {
             ResizeBorderOutcome::default()
         };
@@ -2379,20 +2402,21 @@ impl ContraApp {
 
         let ime_active_before =
             self.has_active_ime_preedit() || crate::editor_pane::ctx_has_ime_activity(ctx);
-        let open_system_menu =
+        let shortcut_outcome =
             if !self.has_modal_open() && !self.allow_close && !ime_active_before {
                 self.handle_window_shortcuts(ctx)
             } else {
                 self.pending_ctrl_tab_delta = 0;
-                false
+                WindowShortcutOutcome::default()
             };
+        let open_system_menu = shortcut_outcome.open_system_menu;
 
         let prefs_before = self.prefs_snapshot();
         let text_gamma_before: TextGammaSettings = self.settings.text_gamma;
         self.capture_window_size(ctx);
 
         let resize_outcome = if self.custom_titlebar {
-            self.handle_window_resize_borders(ctx)
+            self.handle_window_resize_borders(ctx, shortcut_outcome.suppress_resize)
         } else {
             ResizeBorderOutcome::default()
         };

@@ -1272,7 +1272,7 @@ pub fn copy_entry_checked_with_source(
     if can_atomic_replace {
         let expect_absent = expected_dst.is_some_and(|e| !e.exists);
         let rename_res = if expect_absent {
-            rename_no_replace(&staged, dst, ft.is_dir())
+            rename_no_replace(&staged, dst, ft.is_dir(), true)
         } else {
             fs::rename(&staged, dst)
         };
@@ -1306,24 +1306,40 @@ pub fn copy_entry_checked_with_source(
             dst.display()
         ));
     }
-    let backup_is_dir = fs::symlink_metadata(&backup).is_ok_and(|m| m.file_type().is_dir());
-    if expected_dst.is_some_and(|e| backup_is_dir != e.is_dir) {
-        cleanup_staged_temp(&staged);
-        if let Err(err) = rename_no_replace(&backup, dst, backup_is_dir) {
+    let backup_is_dir = match fs::symlink_metadata(&backup) {
+        Ok(meta) => meta.file_type().is_dir(),
+        Err(err) => {
+            cleanup_staged_temp(&staged);
             return Err(format!(
-                "{DEST_CHANGED_ERR} Failed to restore previous destination from {}: {err}",
+                "Failed to inspect displaced destination {} at {}: {err}",
+                dst.display(),
                 backup.display()
             ));
         }
-        return Err(DEST_CHANGED_ERR.into());
-    }
-    if let Err(err) = fs::rename(&staged, dst) {
-        let _ = fs::rename(&backup, dst);
+    };
+    let rollback_backup = |backup_is_dir: bool, base_msg: String| -> String {
+        // Never allow a replacing fallback during rollback so a concurrently
+        // created entry at `dst` cannot be clobbered while `backup` is safe.
+        match rename_no_replace(&backup, dst, backup_is_dir, false) {
+            Ok(()) => base_msg,
+            Err(rb_err) => format!(
+                "{base_msg} Failed to restore previous destination from {}: {rb_err}",
+                backup.display()
+            ),
+        }
+    };
+    if expected_dst.is_some_and(|e| backup_is_dir != e.is_dir) {
         cleanup_staged_temp(&staged);
-        return Err(format!(
-            "Failed to install copied entry at {}: {err}",
-            dst.display()
-        ));
+        return Err(rollback_backup(backup_is_dir, DEST_CHANGED_ERR.into()));
+    }
+    if let Err(err) = rename_no_replace(&staged, dst, ft.is_dir(), true) {
+        cleanup_staged_temp(&staged);
+        let base_msg = if err.kind() == io::ErrorKind::AlreadyExists {
+            DEST_CHANGED_ERR.into()
+        } else {
+            format!("Failed to install copied entry at {}: {err}", dst.display())
+        };
+        return Err(rollback_backup(backup_is_dir, base_msg));
     }
     match delete_entry(&backup) {
         Ok(()) => Ok(None),
@@ -1335,10 +1351,16 @@ pub fn copy_entry_checked_with_source(
 }
 
 /// Renames `src` to `dst` without overwriting an entry created concurrently,
-/// returning `ErrorKind::AlreadyExists` when `dst` already exists. Falls back to
-/// `hard_link` + `remove_file` (or `fs::rename` for directories) only when the
-/// underlying platform/filesystem lacks non-replacing rename support.
-fn rename_no_replace(src: &Path, dst: &Path, is_dir: bool) -> io::Result<()> {
+/// returning `ErrorKind::AlreadyExists` when `dst` already exists. When the
+/// platform/filesystem lacks native non-replacing rename, tries `hard_link` +
+/// `remove_file` for non-directories; only falls back to a pre-checked
+/// `fs::rename` when `allow_replacing_fallback` is `true`.
+fn rename_no_replace(
+    src: &Path,
+    dst: &Path,
+    is_dir: bool,
+    allow_replacing_fallback: bool,
+) -> io::Result<()> {
     #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
     {
         use std::ffi::{c_char, c_int, c_uint, CString};
@@ -1398,7 +1420,7 @@ fn rename_no_replace(src: &Path, dst: &Path, is_dir: bool) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let _ = is_dir;
+        let _ = (is_dir, allow_replacing_fallback);
         #[link(name = "kernel32")]
         extern "system" {
             fn MoveFileExW(
@@ -1425,10 +1447,36 @@ fn rename_no_replace(src: &Path, dst: &Path, is_dir: bool) -> io::Result<()> {
                     return Ok(());
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
+                Err(err) if !allow_replacing_fallback => return Err(err),
                 Err(_) => {}
             }
+        } else if !allow_replacing_fallback {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "non-replacing directory rename is not supported on this filesystem",
+            ));
         }
-        fs::rename(src, dst)
+        if fs::symlink_metadata(dst).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            ));
+        }
+        fs::rename(src, dst).map_err(|err| {
+            let already_exists = if is_dir {
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotADirectory
+                )
+            } else {
+                err.kind() == io::ErrorKind::IsADirectory
+            };
+            if already_exists {
+                io::Error::new(io::ErrorKind::AlreadyExists, err)
+            } else {
+                err
+            }
+        })
     }
 }
 
@@ -2609,7 +2657,7 @@ mod tests {
         let b = dir.path().join("b.txt");
         fs::write(&a, "new").unwrap();
         fs::write(&b, "keep").unwrap();
-        let rerr = rename_no_replace(&a, &b, false).unwrap_err();
+        let rerr = rename_no_replace(&a, &b, false, false).unwrap_err();
         assert_eq!(rerr.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(&b).unwrap(), "keep");
 

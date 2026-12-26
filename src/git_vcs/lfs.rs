@@ -335,6 +335,8 @@ pub fn find_local_lfs_object(
 struct TrackedProcess {
     pid: u32,
     #[cfg(unix)]
+    graceful: bool,
+    #[cfg(unix)]
     soft_signaled_at: Option<Instant>,
     terminated: bool,
     #[cfg(windows)]
@@ -385,10 +387,11 @@ impl LfsCancelToken {
         }
     }
 
-    /// Signals active subprocess trees to shut down gracefully (`SIGTERM` on Unix so
-    /// Git's signal handlers can clean up `.lock` files before exiting), allowing
-    /// `terminate_gracefully_and_clear` on the worker thread to escalate to `SIGKILL`
-    /// only if the process ignores `SIGTERM` past the grace timeout.
+    /// Signals mutating subprocess trees (registered via `register_pid_graceful`)
+    /// to shut down gracefully (`SIGTERM` on Unix so Git's signal handlers can clean
+    /// up `.lock` files before exiting), while immediately killing read-only helpers
+    /// registered via `register_pid` so callers blocked in synchronous pipe reads
+    /// cannot hang on a `SIGTERM`-ignoring or `SIGTTIN`-stopped child.
     pub fn cancel_graceful(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,7 +399,10 @@ impl LfsCancelToken {
             if !entry.terminated {
                 #[cfg(unix)]
                 {
-                    if entry.soft_signaled_at.is_none() {
+                    if !entry.graceful {
+                        entry.terminated = true;
+                        terminate_process_tree(entry.pid);
+                    } else if entry.soft_signaled_at.is_none() {
                         entry.soft_signaled_at = Some(Instant::now());
                         soft_terminate_process_tree(entry.pid);
                     }
@@ -430,6 +436,8 @@ impl LfsCancelToken {
         guard.push(TrackedProcess {
             pid,
             #[cfg(unix)]
+            graceful: false,
+            #[cfg(unix)]
             soft_signaled_at: None,
             terminated: false,
             #[cfg(windows)]
@@ -453,6 +461,8 @@ impl LfsCancelToken {
         };
         guard.push(TrackedProcess {
             pid,
+            #[cfg(unix)]
+            graceful: true,
             #[cfg(unix)]
             soft_signaled_at,
             terminated: false,
@@ -632,14 +642,31 @@ impl LfsCancelToken {
     }
 }
 
-/// Places a non-interactive child into its own process group (`pgid == pid`)
-/// via `CommandExt::process_group(0)` so `std` can stay on `posix_spawn`
-/// without `fork()` page-table duplication while still supporting `-pgid` kills.
+/// Places a non-interactive child into its own process group (`pgid == pid`).
+/// When already detached from any controlling terminal, uses
+/// `CommandExt::process_group(0)` so `std` stays on `posix_spawn` without `fork()`
+/// page-table duplication; when a controlling terminal is attached (e.g. `--wait`),
+/// delegates to `configure_isolated_process_group` (`setsid()`) so helpers opening
+/// `/dev/tty` fail with `ENXIO` instead of stopping on `SIGTTIN` / `SIGTTOU`.
 pub(crate) fn configure_fast_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        // POSIX `ENXIO` is 6 across Linux, macOS, and BSDs; only stay on
+        // `process_group(0)` when confirmed detached from any controlling tty
+        // so transient errors (e.g. `EINTR`, `EMFILE`) fail closed to `setsid()`.
+        const ENXIO: i32 = 6;
+        let no_controlling_tty = matches!(
+            std::fs::File::open("/dev/tty"),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(ENXIO)
+        );
+        if no_controlling_tty {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        } else {
+            configure_isolated_process_group(cmd);
+        }
     }
     #[cfg(not(unix))]
     {
@@ -1269,6 +1296,39 @@ mod tests {
         token.cancel_graceful();
         let status = token.terminate_gracefully_and_clear(&mut child, Duration::from_secs(1));
         assert!(status.is_some_and(|s| s.success()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_graceful_immediately_kills_non_graceful_sigterm_ignoring_child() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "trap '' TERM; printf ready; exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_isolated_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+
+        let token = LfsCancelToken::new();
+        assert!(token.register_pid(pid));
+
+        let mut stdout = child.stdout.take().unwrap();
+        let mut ready = [0u8; 5];
+        stdout.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"ready");
+
+        // `register_pid` marks read-only helpers as non-graceful so `cancel_graceful`
+        // kills them immediately instead of leaving synchronous `read()` wedged.
+        token.cancel_graceful();
+        let start = Instant::now();
+        let mut tail = Vec::new();
+        stdout.read_to_end(&mut tail).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stdout read was not unblocked by cancel_graceful"
+        );
+        token.terminate_and_clear(&mut child);
     }
 }
 

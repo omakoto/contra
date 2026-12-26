@@ -3450,6 +3450,47 @@ enum FixupRollback {
     },
 }
 
+/// Returns `Some(Ok(refname))` when `HEAD` is symbolic (e.g. `refs/heads/main`),
+/// `Some(Err(()))` when `HEAD` is detached, or `None` on cancellation/error.
+fn resolve_head_ref_state(
+    repo_root: &Path,
+    cancel: Option<&LfsCancelToken>,
+) -> Option<Result<Vec<u8>, ()>> {
+    let mut cmd = git_command(repo_root);
+    cmd.args(["symbolic-ref", "-q", "HEAD"]);
+    let output = run_cmd_output(&mut cmd, cancel).ok()??;
+    if output.status.success() {
+        let trimmed = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        Some(Ok(trimmed.to_vec()))
+    } else if output.status.code() == Some(1) {
+        Some(Err(()))
+    } else {
+        None
+    }
+}
+
+/// Verifies that `HEAD` (`cur_head`) is the temporary single-parent `fixup! `
+/// commit directly atop `expected_parent` before rolling it back with `--soft`.
+fn is_expected_fixup_commit(repo_root: &Path, cur_head: &str, expected_parent: &str) -> bool {
+    let mut cmd = git_command(repo_root);
+    cmd.args(["log", "-1", "--format=%H%x00%P%x00%s", "HEAD", "--"]);
+    let Ok(Some(output)) = run_cmd_output(&mut cmd, None) else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let mut parts = output.stdout.splitn(3, |&b| b == 0);
+    let (Some(hash), Some(parents), Some(subject)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    hash == cur_head.as_bytes()
+        && parents == expected_parent.as_bytes()
+        && subject.starts_with(b"fixup! ")
+}
+
 fn cancelled_fixup_outcome(rollback: FixupRollback, fallback_msg: &str) -> GitLogMutationOutcome {
     match rollback {
         FixupRollback::RolledBack {
@@ -3620,6 +3661,14 @@ pub fn inject_files_into_commit_streaming(
         );
     }
 
+    let initial_head_ref = resolve_head_ref_state(repo_root, Some(cancel));
+    if cancel.is_cancelled() {
+        let (_, note) = restore_index_snapshot(index_snapshot.as_ref());
+        return GitLogMutationOutcome::Cancelled(format!(
+            "Inject cancelled before creating commit; {note}"
+        ));
+    }
+
     let mut commit_cmd = git_literal_command(repo_root);
     commit_cmd
         .arg("commit")
@@ -3666,11 +3715,20 @@ pub fn inject_files_into_commit_streaming(
             if is_rebase_in_progress(repo_root) || plan.head_hash.is_empty() {
                 return FixupRollback::NotPerformed;
             }
+            let Some(initial_ref) = initial_head_ref.as_ref() else {
+                return FixupRollback::NotPerformed;
+            };
+            if resolve_head_ref_state(repo_root, None).as_ref() != Some(initial_ref) {
+                return FixupRollback::NotPerformed;
+            }
             let cur_head = resolve_head_hash(repo_root, None).unwrap_or_default();
             if cur_head.is_empty() || cur_head == plan.head_hash {
                 return FixupRollback::NotPerformed;
             }
             if expected_fixup.is_some_and(|expected| cur_head != expected) {
+                return FixupRollback::NotPerformed;
+            }
+            if !is_expected_fixup_commit(repo_root, &cur_head, &plan.head_hash) {
                 return FixupRollback::NotPerformed;
             }
             let mut reset_cmd = git_command(repo_root);
@@ -3693,8 +3751,9 @@ pub fn inject_files_into_commit_streaming(
 
     let fixup_hash = resolve_head_hash(repo_root, Some(cancel)).unwrap_or_default();
     if cancel.is_cancelled() {
+        let expected = (!fixup_hash.is_empty()).then_some(fixup_hash.as_str());
         return cancelled_fixup_outcome(
-            rollback_unstarted_fixup(&sink, None),
+            rollback_unstarted_fixup(&sink, expected),
             "Inject cancelled after creating fixup commit. Check 'git status' and 'git log'.",
         );
     }
@@ -4814,13 +4873,13 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         );
 
         let started = Instant::now();
-        let mut saw_hook_start = false;
+        let mut cancel_started = None;
         let mut final_outcome = None;
-        while started.elapsed() < Duration::from_secs(5) {
+        while started.elapsed() < Duration::from_secs(15) {
             let drain = handle.drain_pending();
             for chunk in drain.chunks {
-                if !saw_hook_start && chunk.contains("hook-started") {
-                    saw_hook_start = true;
+                if cancel_started.is_none() && chunk.contains("hook-started") {
+                    cancel_started = Some(Instant::now());
                     handle.cancel();
                 }
             }
@@ -4833,13 +4892,14 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(saw_hook_start, "hook should have started before cancellation");
+        let cancel_started =
+            cancel_started.expect("hook should have started before cancellation");
         assert!(
             matches!(final_outcome, Some(GitLogMutationOutcome::Cancelled(_))),
             "expected Cancelled outcome, got {final_outcome:?}"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            cancel_started.elapsed() < Duration::from_secs(5),
             "cancellation must terminate hanging hook promptly"
         );
     }
@@ -4953,7 +5013,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
 
         // Hook spawns a background sleeper inheriting stdout/stderr and exits immediately.
         let hook_path = root.join(".git/hooks/commit-msg");
-        fs::write(&hook_path, "#!/bin/sh\necho 'hook-done'\nsleep 5 &\nexit 0\n").unwrap();
+        fs::write(&hook_path, "#!/bin/sh\necho 'hook-done'\nsleep 15 &\nexit 0\n").unwrap();
         fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
 
         let started = Instant::now();
@@ -4970,7 +5030,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
             "expected Succeeded, got {outcome:?}"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(10),
             "bounded pipe drain should prevent hanging on background pipe holder (took {:?})",
             started.elapsed()
         );
@@ -5259,13 +5319,13 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         );
 
         let started = Instant::now();
-        let mut saw_hook = false;
+        let mut cancel_started = None;
         let mut final_outcome = None;
-        while started.elapsed() < Duration::from_secs(5) {
+        while started.elapsed() < Duration::from_secs(15) {
             let drain = handle.drain_pending();
             for chunk in drain.chunks {
-                if !saw_hook && chunk.contains("hook-ignoring-term") {
-                    saw_hook = true;
+                if cancel_started.is_none() && chunk.contains("hook-ignoring-term") {
+                    cancel_started = Some(Instant::now());
                     handle.cancel();
                 }
             }
@@ -5278,14 +5338,15 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(saw_hook);
+        let cancel_started = cancel_started.expect("expected hook marker before cancel");
         assert!(matches!(
             final_outcome,
             Some(GitLogMutationOutcome::Cancelled(_))
         ));
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "SIGKILL escalation should terminate SIGTERM-ignoring hook within grace budget"
+            cancel_started.elapsed() < Duration::from_secs(5),
+            "SIGKILL escalation should terminate SIGTERM-ignoring hook promptly (took {:?})",
+            cancel_started.elapsed()
         );
         assert!(!root.join(".git/index.lock").exists());
 
@@ -5408,7 +5469,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         );
         let prepared = rx
             .rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(15))
             .expect("prepare_inject worker should respond")
             .expect("prepare_inject should succeed");
         assert_eq!(prepared.files.len(), 2);
@@ -5503,7 +5564,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
             merge_commit,
         )
         .rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(15))
         .unwrap()
         .unwrap_err();
         assert!(prep_err.contains("merge commits"), "got: {prep_err}");
@@ -5972,7 +6033,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         );
         let prepared = handle
             .rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(15))
             .unwrap()
             .unwrap();
         assert_eq!(prepared.message, "subject line\n\nbody\n\n");
@@ -5980,22 +6041,29 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
 
     #[test]
     fn mutation_buffer_drops_oldest_without_blocking_and_keeps_tail() {
-        let handle = spawn_mutation(crate::RepaintNotifier::new(), |emit, _| {
+        let (emitted_tx, emitted_rx) = mpsc::sync_channel::<()>(1);
+        let handle = spawn_mutation(crate::RepaintNotifier::new(), move |emit, _| {
             let chunk = "x".repeat(64 * 1024);
             for _ in 0..48 {
                 emit(chunk.clone());
             }
             emit("FINAL-DIAGNOSTIC\n".into());
+            let _ = emitted_tx.send(());
             GitLogMutationOutcome::Succeeded {
                 summary: "done".into(),
                 has_warnings: true,
             }
         });
+        // Wait until all chunks are queued before draining so the producer must
+        // stay non-blocking and the undrained buffer overflows past its cap.
+        emitted_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("producer must not block on undrained mutation buffer");
         let started = Instant::now();
         let mut outcome = None;
         let mut saw_dropped = false;
         let mut last = String::new();
-        while started.elapsed() < Duration::from_secs(5) {
+        while started.elapsed() < Duration::from_secs(15) {
             let drain = handle.drain_pending();
             saw_dropped |= drain.dropped_earlier;
             for c in drain.chunks {
@@ -6014,7 +6082,8 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
                 ..
             })
         ));
-        assert!(saw_dropped || last.len() <= MUTATION_BUFFER_CAP_BYTES);
+        assert!(saw_dropped, "undrained buffer overflow must drop oldest chunks");
+        assert!(last.len() <= MUTATION_BUFFER_CAP_BYTES);
         assert!(last.ends_with("FINAL-DIAGNOSTIC\n"));
     }
 

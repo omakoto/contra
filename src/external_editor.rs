@@ -98,6 +98,15 @@ impl ExternalEditorConfig {
                 #[cfg(target_os = "windows")]
                 {
                     let prepared = prepare_windows_system_default_file(path)?;
+                    // Verify the file exists before `ShellExecuteW` so Windows'
+                    // `PathResolve` cannot resolve an extensionless missing path
+                    // (e.g. `Makefile`) to a sibling executable (`Makefile.exe`).
+                    if !std::fs::metadata(&prepared).is_ok_and(|m| m.is_file()) {
+                        return Err(format!(
+                            "Refusing to open '{}' with the default system application because it does not exist as a regular file.",
+                            path.display()
+                        ));
+                    }
                     open_with_system_default(&prepared)
                 }
                 #[cfg(not(target_os = "windows"))]

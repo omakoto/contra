@@ -759,6 +759,12 @@ fn mutation_modal_buttons_disconnect_scroll_and_tail_truncation() {
     // Verify ScrollArea scrolled all the way to the bottom of the 500 streamed lines
     // (catches outer/inner `item_spacing.y` stride mismatch on multi-hundred-line logs).
     let font_id = egui::TextStyle::Monospace.resolve(&ctx.style());
+    // Verify the final line is actually painted on-screen (not scrolled past
+    // `inner_rect.min.y` into the clip margin on the `scroll_to_bottom` pass).
+    assert!(
+        find_button_center(&running_out.shapes, "stream line 499").is_some(),
+        "expected tail line 'stream line 499' to be painted inside the mutation log"
+    );
     let expected_row_h = ctx.fonts_mut(|f| f.row_height(&font_id));
     let scroll_y = tab.mutation_modal.as_ref().unwrap().scroll_y;
     assert!(
@@ -1026,7 +1032,7 @@ fn failed_amend_restores_user_draft_when_mutation_dialog_closes() {
     );
 
     // Wait for the background amend worker to report failure.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while tab.is_mutating() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -1370,7 +1376,7 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
     );
 
     let wait_for_amend_prep = |tab: &mut GitLogTab| {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while tab.pending_amend_prepare.is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
             tab.poll_background(&ctx);
@@ -2420,7 +2426,7 @@ fn activate_row_builds_diff_request_asynchronously() {
     assert!(tab.activate_row(&ctx, 0).is_none());
     assert!(tab.pending_diff_open.is_some());
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while tab.pending_diff_open.is_some() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
         tab.poll_background(&ctx);

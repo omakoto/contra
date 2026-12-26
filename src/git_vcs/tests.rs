@@ -2265,3 +2265,76 @@ fn revert_entries_rolls_back_unstaged_rename_when_restore_fails() {
     );
     assert!(root.join("new.txt").exists());
 }
+
+#[test]
+fn revert_entries_does_not_restage_dest_for_already_restored_source_in_failed_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run_git(root, &["init", "-q"]);
+    run_git(root, &["config", "user.name", "Test"]);
+    run_git(root, &["config", "user.email", "test@example.com"]);
+    fs::write(root.join("a_old.txt"), "hello\n").unwrap();
+    fs::create_dir(root.join("z_dir")).unwrap();
+    fs::write(root.join("z_dir/b.txt"), "world\n").unwrap();
+    run_git(root, &["add", "--", "a_old.txt", "z_dir/b.txt"]);
+    run_git(root, &["commit", "-q", "-m", "init"]);
+
+    run_git(root, &["mv", "--", "a_old.txt", "a_new.txt"]);
+    fs::write(root.join("a_new.txt"), "edited\n").unwrap();
+    run_git(root, &["add", "--", "a_new.txt"]);
+    // Remove `z_dir/b.txt`, read its `GitEntry`, then place a directory + read-only
+    // parent so the single chunk restores `a_old.txt` and then fails on `z_dir/b.txt`.
+    fs::remove_file(root.join("z_dir/b.txt")).unwrap();
+    let entries = run_git_status(root).unwrap();
+    let rename_entry = entries
+        .iter()
+        .find(|e| e.rel_path == Path::new("a_new.txt"))
+        .expect("rename entry");
+    let blocked_entry = entries
+        .iter()
+        .find(|e| e.rel_path == Path::new("z_dir/b.txt"))
+        .expect("deleted entry");
+    fs::create_dir(root.join("z_dir/b.txt")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("z_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let head = GitSide::Tree {
+        rev: "HEAD".into(),
+        label: "HEAD".into(),
+    };
+    let res = revert_entries(&head, &[rename_entry, blocked_entry]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(root.join("z_dir"), fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(unix)]
+    {
+        assert!(res.is_err());
+        let old_staged = Command::new("git")
+            .current_dir(root)
+            .args(["ls-files", "--stage", "--", "a_old.txt"])
+            .output()
+            .unwrap();
+        let new_staged = Command::new("git")
+            .current_dir(root)
+            .args(["ls-files", "--stage", "--", "a_new.txt"])
+            .output()
+            .unwrap();
+        if !old_staged.stdout.is_empty() {
+            assert!(
+                new_staged.stdout.is_empty(),
+                "a_new.txt must not be re-staged alongside already-restored a_old.txt"
+            );
+        } else {
+            assert!(
+                !new_staged.stdout.is_empty(),
+                "a_new.txt must be rolled back into the index when a_old.txt was not restored"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = res;
+}

@@ -19,9 +19,10 @@ use crate::settings::MIN_WINDOW_SIZE;
 use crate::theme::Palette;
 
 use super::titlebar::{
-    handle_system_menu_shortcut, handle_window_resize_borders, intercept_border_resize_raw_input,
-    is_system_menu_open, non_primary_buttons_mask, resize_cursor_icon, show_custom_title_bar,
-    titlebar_control_rects, CustomTitlebarConfig, TitlebarAction, WindowDisplayState,
+    apply_intercepted_border_resize, handle_system_menu_shortcut, handle_window_resize_borders,
+    intercept_border_resize_raw_input, is_system_menu_open, non_primary_buttons_mask,
+    show_custom_title_bar, titlebar_control_rects, titlebar_height, CustomTitlebarConfig,
+    TitlebarAction, WindowDisplayState, WindowShortcutOutcome,
 };
 use super::{
     dispatch_alt_drag_request, focus_main_window, patterns_eq, poll_tab_entry_mutation,
@@ -35,6 +36,7 @@ struct DetachedAltDragEntry {
     alt_drag: AltDragState,
     display: WindowDisplayState,
     last_screen_rect: Option<egui::Rect>,
+    initial_non_primary_mask: u8,
     has_modal: bool,
     popup_rects: Vec<egui::Rect>,
     pending_border_resize: Option<egui::viewport::ResizeDirection>,
@@ -44,21 +46,20 @@ struct DetachedAltDragEntry {
 /// resize), and outer-border primary resize presses on immediate child
 /// viewports before `PointerState::begin_pass` runs, since `eframe` only
 /// invokes `App::raw_input_hook` for the root viewport.
+///
+/// Stores only snapshotted scalars/rects rather than an `egui::Context` handle
+/// to avoid a permanent `Arc` reference cycle through `Context`'s plugin registry.
 #[derive(Default)]
 struct DetachedAltDragPlugin {
-    ctx: Option<egui::Context>,
     enabled: bool,
     custom_titlebar: bool,
+    bar_height: f32,
     entries: HashMap<egui::ViewportId, DetachedAltDragEntry>,
 }
 
 impl egui::Plugin for DetachedAltDragPlugin {
     fn debug_name(&self) -> &'static str {
         "contra::detached_alt_drag"
-    }
-
-    fn setup(&mut self, ctx: &egui::Context) {
-        self.ctx = Some(ctx.clone());
     }
 
     fn on_end_pass(&mut self, ctx: &egui::Context) {
@@ -69,9 +70,11 @@ impl egui::Plugin for DetachedAltDragPlugin {
         let Some(entry) = self.entries.get_mut(&vp_id) else {
             return;
         };
-        // Snapshot geometry and popup/modal layers while this viewport is active,
-        // because `input_hook` runs before `Context::begin_pass` switches viewports.
+        // Snapshot geometry, pointer buttons, and popup/modal layers while this
+        // viewport is active, because `input_hook` runs before `begin_pass`
+        // switches viewports and holds no `Context` reference.
         entry.last_screen_rect = Some(ctx.content_rect());
+        entry.initial_non_primary_mask = ctx.input(|i| non_primary_buttons_mask(&i.pointer));
         let (has_modal, popup_rects) = ctx.memory(|m| {
             let has_modal = m.top_modal_layer().is_some();
             let rects = m
@@ -119,25 +122,20 @@ impl egui::Plugin for DetachedAltDragPlugin {
             );
         }
         if self.custom_titlebar && !alt_drag_consumed && entry.alt_drag.pending.is_none() {
-            if let Some(ctx) = self.ctx.clone() {
-                let fallback_rect = entry.last_screen_rect.unwrap_or(egui::Rect::NOTHING);
-                let initial_mask = ctx.input_for(vp_id, |i| non_primary_buttons_mask(&i.pointer));
-                let has_modal = entry.has_modal;
-                let popup_rects = &entry.popup_rects;
-                if let Some(dir) = intercept_border_resize_raw_input(
-                    &ctx,
-                    input,
-                    fallback_rect,
-                    initial_mask,
-                    is_maximized,
-                    is_fullscreen,
-                    self.enabled,
-                    |pos| has_modal || popup_rects.iter().any(|r| r.contains(pos)),
-                ) {
-                    ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::BeginResize(dir));
-                    entry.alt_drag.on_compositor_drag_started();
-                    entry.pending_border_resize = Some(dir);
-                }
+            let fallback_rect = entry.last_screen_rect.unwrap_or(egui::Rect::NOTHING);
+            let has_modal = entry.has_modal;
+            let popup_rects = &entry.popup_rects;
+            if let Some(dir) = intercept_border_resize_raw_input(
+                self.bar_height,
+                input,
+                fallback_rect,
+                entry.initial_non_primary_mask,
+                is_maximized,
+                is_fullscreen,
+                self.enabled,
+                |pos| has_modal || popup_rects.iter().any(|r| r.contains(pos)),
+            ) {
+                entry.pending_border_resize = Some(dir);
             }
         }
     }
@@ -357,18 +355,22 @@ impl ContraApp {
         let mut survivors = Vec::with_capacity(detached_list.len());
         let mut to_reattach = Vec::new();
 
+        let bar_height = titlebar_height(ctx);
         for mut detached in detached_list {
             let builder = detached.viewport_builder(self.custom_titlebar);
             let viewport_id = detached.viewport_id;
             let tab_id = detached.entry.id;
             let title_before = detached.entry.window_title.clone();
+            let initial_mask = ctx.input_for(viewport_id, |i| non_primary_buttons_mask(&i.pointer));
 
             {
                 let mut plugin = alt_drag_plugin.lock();
                 plugin.enabled = self.alt_drag.enabled;
                 plugin.custom_titlebar = self.custom_titlebar;
+                plugin.bar_height = bar_height;
                 let entry = plugin.entries.entry(viewport_id).or_default();
                 entry.display = detached.display;
+                entry.initial_non_primary_mask = initial_mask;
             }
 
             let actions = ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, class| {
@@ -486,34 +488,50 @@ impl ContraApp {
         scope_id: egui::Id,
         detached: &mut DetachedTab,
         actions: &mut DetachedWindowActions,
-    ) -> bool {
+    ) -> WindowShortcutOutcome {
         if self.custom_titlebar && handle_system_menu_shortcut(ctx, scope_id) {
-            return true;
+            return WindowShortcutOutcome {
+                open_system_menu: true,
+                suppress_resize: false,
+            };
         }
         let Some(shortcut) = consume_detached_shortcut(ctx) else {
-            return false;
+            return WindowShortcutOutcome::default();
         };
+        let mut suppress_resize = false;
         match shortcut {
-            DetachedShortcut::Quit => actions.request_quit = true,
+            DetachedShortcut::Quit => {
+                actions.request_quit = true;
+                suppress_resize = true;
+            }
             DetachedShortcut::NewTab => actions.new_tab = true,
             DetachedShortcut::CloseTab => {
                 surrender_focus_and_popups(ctx);
                 if self.request_close_detached_tab(ctx, detached) {
                     actions.disposition = Some(DetachedDisposition::Close);
                 }
+                suppress_resize = actions.disposition.is_some() || detached.pending_close;
             }
             DetachedShortcut::ToggleFullscreen => {
+                let entering = !detached.display.is_fullscreen(ctx);
                 crate::context_menu::close_any(ctx);
                 detached.display.toggle_fullscreen(ctx);
+                suppress_resize = entering;
             }
             DetachedShortcut::ToggleMaximize => {
+                let entering =
+                    detached.display.is_fullscreen(ctx) || !detached.display.is_maximized(ctx);
                 crate::context_menu::close_any(ctx);
                 detached.display.toggle_maximize(ctx);
+                suppress_resize = entering;
             }
             DetachedShortcut::ToggleSettings => actions.toggle_settings = true,
             DetachedShortcut::OpenShortcuts => actions.open_shortcuts = true,
         }
-        false
+        WindowShortcutOutcome {
+            open_system_menu: false,
+            suppress_resize,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -615,20 +633,29 @@ impl ContraApp {
         let ime_active_before = detached.entry.kind.has_active_ime_preedit()
             || crate::editor_pane::ctx_has_ime_activity(ctx);
         let modal_open_before = detached.has_modal_open(self.pending_quit);
-        let open_system_menu = if actions.disposition.is_none()
+        let shortcut_outcome = if actions.disposition.is_none()
             && !modal_open_before
             && !self.allow_close
             && !ime_active_before
         {
             self.handle_detached_shortcuts(ctx, scope_id, detached, &mut actions)
         } else {
-            false
+            WindowShortcutOutcome::default()
         };
+        let open_system_menu = shortcut_outcome.open_system_menu;
 
         let (resize_cursor, resize_started) = if self.custom_titlebar {
             let intercepted = take_pending_detached_border_resize(ctx, detached.viewport_id);
             let is_maximized = detached.display.is_maximized(ctx);
             let is_fullscreen = detached.display.is_fullscreen(ctx);
+            let can_start = !shortcut_outcome.suppress_resize
+                && !self.allow_close
+                && !actions.request_quit
+                && !detached.pending_close
+                && actions.disposition.is_none()
+                && !is_maximized
+                && !is_fullscreen
+                && !ctx.input(|i| i.viewport().close_requested());
             let controls_rects =
                 titlebar_control_rects(ctx, ctx.content_rect(), is_maximized, is_fullscreen);
             let mut outcome = handle_window_resize_borders(
@@ -636,15 +663,14 @@ impl ContraApp {
                 scope_id,
                 is_maximized,
                 is_fullscreen,
-                self.allow_close,
+                !can_start || intercepted.is_some(),
                 controls_rects,
             );
             if let Some(dir) = intercepted {
-                ctx.stop_dragging();
-                let cursor = resize_cursor_icon(dir);
-                ctx.set_cursor_icon(cursor);
-                outcome.cursor = Some(cursor);
-                outcome.started = true;
+                if can_start {
+                    apply_intercepted_border_resize(ctx, dir, &mut outcome);
+                    notify_detached_compositor_drag(ctx, detached.viewport_id);
+                }
             } else if outcome.started {
                 notify_detached_compositor_drag(ctx, detached.viewport_id);
             }

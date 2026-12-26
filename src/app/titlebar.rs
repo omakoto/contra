@@ -121,9 +121,10 @@ fn compute_titlebar_control_rects_in(full_rect: egui::Rect, edge_inset: f32) -> 
 }
 
 /// Computes the custom titlebar's icon and window-control rectangles directly
-/// from `screen_rect` so resize-border hit testing can run before panels render.
-pub(super) fn titlebar_control_rects(
-    ctx: &egui::Context,
+/// from `screen_rect` and a precomputed `bar_height` so callers without a
+/// `Context` handle (such as viewport input hooks) can reuse the exact layout.
+pub(super) fn titlebar_control_rects_with_height(
+    bar_height: f32,
     screen_rect: egui::Rect,
     is_maximized: bool,
     is_fullscreen: bool,
@@ -131,7 +132,6 @@ pub(super) fn titlebar_control_rects(
     if is_fullscreen || !screen_rect.is_positive() {
         return TitlebarControlRects::default();
     }
-    let bar_height = titlebar_height(ctx);
     let edge_inset = if is_maximized {
         0.0
     } else {
@@ -146,6 +146,17 @@ pub(super) fn titlebar_control_rects(
         left: Some(icon_rect),
         right: Some(btn_rect),
     }
+}
+
+/// Computes the custom titlebar's icon and window-control rectangles directly
+/// from `screen_rect` so resize-border hit testing can run before panels render.
+pub(super) fn titlebar_control_rects(
+    ctx: &egui::Context,
+    screen_rect: egui::Rect,
+    is_maximized: bool,
+    is_fullscreen: bool,
+) -> TitlebarControlRects {
+    titlebar_control_rects_with_height(titlebar_height(ctx), screen_rect, is_maximized, is_fullscreen)
 }
 
 /// Returns a bitmask of currently pressed non-primary pointer buttons so
@@ -171,7 +182,7 @@ pub(super) fn non_primary_buttons_mask(pointer: &egui::PointerState) -> u8 {
 /// `potential_click_id`, `click_id`, or `drag_started`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn intercept_border_resize_raw_input(
-    ctx: &egui::Context,
+    bar_height: f32,
     raw_input: &mut egui::RawInput,
     fallback_screen_rect: egui::Rect,
     initial_non_primary_mask: u8,
@@ -187,10 +198,11 @@ pub(super) fn intercept_border_resize_raw_input(
     if !screen_rect.is_positive() {
         return None;
     }
-    let controls_rects = titlebar_control_rects(ctx, screen_rect, is_maximized, is_fullscreen);
+    let controls_rects =
+        titlebar_control_rects_with_height(bar_height, screen_rect, is_maximized, is_fullscreen);
     let mut non_primary_mask = initial_non_primary_mask;
-    let mut matched_dir = None;
-    for ev in &raw_input.events {
+    let mut matched = None;
+    for (idx, ev) in raw_input.events.iter().enumerate() {
         if let egui::Event::PointerButton {
             pos,
             button,
@@ -216,24 +228,29 @@ pub(super) fn intercept_border_resize_raw_input(
                 && !over_popup(*pos)
             {
                 if let Some(dir) = window_resize_direction(screen_rect, *pos) {
-                    matched_dir = Some(dir);
+                    matched = Some((idx, dir));
                     break;
                 }
             }
         }
     }
-    if matched_dir.is_some() {
-        raw_input.events.retain(|ev| {
-            !matches!(
+    let (match_idx, dir) = matched?;
+    // Preserve earlier `Primary` events in the same coalesced frame so prior
+    // releases/clicks finish cleanly in `begin_pass` before the border resize.
+    let mut idx = 0usize;
+    raw_input.events.retain(|ev| {
+        let keep = idx < match_idx
+            || !matches!(
                 ev,
                 egui::Event::PointerButton {
                     button: egui::PointerButton::Primary,
                     ..
                 }
-            )
-        });
-    }
-    matched_dir
+            );
+        idx += 1;
+        keep
+    });
+    Some(dir)
 }
 
 pub(super) fn system_menu_owner_id(scope_id: egui::Id) -> egui::Id {
@@ -831,6 +848,27 @@ pub(super) struct ResizeBorderOutcome {
     pub started: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WindowShortcutOutcome {
+    pub(super) open_system_menu: bool,
+    pub(super) suppress_resize: bool,
+}
+
+/// Applies a border resize intercepted during raw-input preprocessing once
+/// same-frame guards have passed.
+pub(super) fn apply_intercepted_border_resize(
+    ctx: &egui::Context,
+    dir: egui::ResizeDirection,
+    outcome: &mut ResizeBorderOutcome,
+) {
+    ctx.stop_dragging();
+    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    let cursor = resize_cursor_icon(dir);
+    ctx.set_cursor_icon(cursor);
+    outcome.cursor = Some(cursor);
+    outcome.started = true;
+}
+
 /// Handles outer-edge resize cursors, `ViewportCommand::BeginResize`, and a
 /// subtle 1px frame outline when using the in-app borderless window chrome.
 /// Call before content panels so initiating a resize suppresses the primary
@@ -840,7 +878,7 @@ pub(super) fn handle_window_resize_borders(
     scope_id: egui::Id,
     is_maximized: bool,
     is_fullscreen: bool,
-    allow_close: bool,
+    suppress_start: bool,
     controls_rects: TitlebarControlRects,
 ) -> ResizeBorderOutcome {
     if is_maximized || is_fullscreen {
@@ -894,7 +932,7 @@ pub(super) fn handle_window_resize_borders(
     if let Some(dir) = window_resize_direction(screen_rect, pos) {
         let cursor = resize_cursor_icon(dir);
         ctx.set_cursor_icon(cursor);
-        if primary_pressed && !allow_close {
+        if primary_pressed && !suppress_start {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
             // Clear the primary press and cached pointer state so panels and
             // content rendered later in this pass (and on a subsequent release)

@@ -76,14 +76,20 @@ fn restore_staged_entries(repo_root: &Path, records: &[&[u8]]) -> Result<(), Str
         let output = child
             .wait_with_output()
             .map_err(|err| format!("Failed waiting for git update-index rollback: {err}"))?;
-        if let Some(err) = write_err {
-            return Err(format!("Failed writing rollback entries to git update-index: {err}"));
-        }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return Err(if !detail.is_empty() {
+                format!("git update-index rollback failed: {detail}")
+            } else if let Some(err) = write_err {
+                format!("git update-index rollback failed ({}): {err}", output.status)
+            } else {
+                format!("git update-index rollback failed ({})", output.status)
+            });
+        }
+        if let Some(err) = write_err {
             return Err(format!(
-                "git update-index rollback failed: {}",
-                stderr.trim()
+                "Failed writing rollback entries to git update-index: {err}"
             ));
         }
     }
@@ -197,10 +203,13 @@ pub(super) fn same_file_on_disk(a: &Path, b: &Path) -> bool {
     file_identity(a).is_some_and(|id| file_identity(b).as_ref() == Some(&id))
 }
 
-fn collect_restored_file_ids(repo_root: &Path, restore_paths: &[&Path]) -> HashSet<FileId> {
+fn collect_restored_file_ids(
+    repo_root: &Path,
+    restore_paths: &HashSet<&Path>,
+) -> HashSet<FileId> {
     restore_paths
         .iter()
-        .filter_map(|src| file_identity(&repo_root.join(src)))
+        .filter_map(|src| file_identity(&crate::join_git_rel_path(repo_root, src)))
         .collect()
 }
 
@@ -332,7 +341,39 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
         // `[...]`) or leading `:` match only exact paths, and chunk to avoid argv limits.
         let mut group_failed = false;
         let mut restored_sources: HashSet<&Path> = HashSet::new();
+        let mut index_restored_sources: HashSet<&Path> = HashSet::new();
+        let mut failed_chunk_paths: Vec<&Path> = Vec::new();
+        let is_tree_restore = matches!(left, GitSide::Tree { .. });
+        let rename_source_set: HashSet<&Path> = group
+            .iter()
+            .filter(|e| matches!(e.kind, GitStatusKind::Renamed) && e.rel_path != e.left_path())
+            .map(|e| e.left_path())
+            .collect();
         for chunk in chunk_paths_for_argv(&active_restore_paths) {
+            let chunk_rename_sources: Vec<&Path> = if is_tree_restore && !staged_snapshot.is_empty()
+            {
+                chunk
+                    .iter()
+                    .copied()
+                    .filter(|p| rename_source_set.contains(p))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let pre_source_stage = if chunk_rename_sources.is_empty() {
+                None
+            } else {
+                // Abort before invoking `git restore` if the pre-chunk index cannot be
+                // snapshotted, so we never guess whether a partial chunk staged a source.
+                match snapshot_staged_entries(repo_root, &chunk_rename_sources) {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(err) => {
+                        errors.push(err);
+                        group_failed = true;
+                        break;
+                    }
+                }
+            };
             let mut cmd = git_literal_command(repo_root);
             cmd.arg("restore");
             match left {
@@ -356,6 +397,24 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
                 Ok(output) => {
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     errors.push(format!("git restore failed: {}", stderr.trim()));
+                    // `git restore --staged --worktree` does not roll back earlier paths
+                    // in a failed chunk; inspect which rename sources already entered or
+                    // changed in the index so we do not re-stage both source and dest.
+                    if let Some(pre) = pre_source_stage {
+                        if let Ok(post) = snapshot_staged_entries(repo_root, &chunk_rename_sources)
+                        {
+                            for src in chunk_rename_sources {
+                                if post.contains_key(src) && post.get(src) != pre.get(src) {
+                                    index_restored_sources.insert(src);
+                                }
+                            }
+                        } else {
+                            // Fail safe against re-staging duplicate case-aliased entries
+                            // if the post-failure index cannot be inspected.
+                            index_restored_sources.extend(chunk_rename_sources);
+                        }
+                    }
+                    failed_chunk_paths.extend(chunk.iter().copied());
                     group_failed = true;
                     break;
                 }
@@ -366,36 +425,49 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
                 }
             }
         }
-        if group_failed {
-            if !staged_snapshot.is_empty() {
-                let mut rollback_records: Vec<&[u8]> = Vec::new();
-                for dest in &dests_to_unlink {
-                    let source_restored = group.iter().any(|entry| {
-                        matches!(entry.kind, GitStatusKind::Renamed)
-                            && entry.rel_path == *dest
-                            && restored_sources.contains(entry.left_path())
-                    });
-                    if source_restored {
-                        continue;
-                    }
-                    if let Some(records) = staged_snapshot.get(*dest) {
-                        rollback_records.extend(records.iter().map(Vec::as_slice));
-                    }
+        if group_failed && !staged_snapshot.is_empty() {
+            let mut rollback_records: Vec<&[u8]> = Vec::new();
+            for dest in &dests_to_unlink {
+                let source_restored = group.iter().any(|entry| {
+                    matches!(entry.kind, GitStatusKind::Renamed)
+                        && entry.rel_path == *dest
+                        && (restored_sources.contains(entry.left_path())
+                            || index_restored_sources.contains(entry.left_path()))
+                });
+                if source_restored {
+                    continue;
                 }
-                if let Err(err) = restore_staged_entries(repo_root, &rollback_records) {
-                    errors.push(err);
+                if let Some(records) = staged_snapshot.get(*dest) {
+                    rollback_records.extend(records.iter().map(Vec::as_slice));
                 }
             }
-            continue;
+            if let Err(err) = restore_staged_entries(repo_root, &rollback_records) {
+                errors.push(err);
+            }
         }
 
-        // Unlink worktree rename destinations whose index removal succeeded, skipping
-        // paths that refer to the same on-disk entry as a restored source (such as
+        // Unlink worktree rename destinations whose paired source was restored in a
+        // succeeded chunk (skipping paths aliasing a restored source on disk, such as
         // case-only renames on case-insensitive filesystems).
-        if !dests_to_unlink.is_empty() {
-            let restored_ids = collect_restored_file_ids(repo_root, &active_restore_paths);
+        if !dests_to_unlink.is_empty() && !restored_sources.is_empty() {
+            // Also protect files from a partially failed chunk so an unlink for an
+            // earlier chunk cannot delete a case-alias already restored in that chunk.
+            let restored_ids = if failed_chunk_paths.is_empty() {
+                collect_restored_file_ids(repo_root, &restored_sources)
+            } else {
+                let mut protected = restored_sources.clone();
+                protected.extend(failed_chunk_paths.iter().copied());
+                collect_restored_file_ids(repo_root, &protected)
+            };
             for dest in dests_to_unlink {
-                let abs_dest = repo_root.join(dest);
+                let all_sources_restored = group.iter().all(|entry| {
+                    !(matches!(entry.kind, GitStatusKind::Renamed) && entry.rel_path == dest)
+                        || restored_sources.contains(entry.left_path())
+                });
+                if !all_sources_restored {
+                    continue;
+                }
+                let abs_dest = crate::join_git_rel_path(repo_root, dest);
                 if file_identity(&abs_dest).is_some_and(|id| restored_ids.contains(&id)) {
                     continue;
                 }
@@ -409,7 +481,7 @@ pub fn revert_entries(left: &GitSide, entries: &[&GitEntry]) -> Result<usize, St
             let dest_failed = matches!(entry.kind, GitStatusKind::Renamed)
                 && entry.rel_path != entry.left_path()
                 && failed_dests.contains(entry.rel_path.as_path());
-            if !dest_failed {
+            if restored_sources.contains(entry.left_path()) && !dest_failed {
                 total += 1;
             }
         }

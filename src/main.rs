@@ -99,45 +99,82 @@ pub fn path_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Joins a Git-reported relative path (which uses `/` separators on all OSes)
+/// onto `root`, converting separators to `\` on Windows so paths joined onto a
+/// verbatim `\\?\` root remain accepted by Win32 and `std::fs`.
+pub(crate) fn join_git_rel_path(root: &Path, rel: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let mut out = root.to_path_buf();
+        for comp in rel.components() {
+            if !matches!(comp, Component::CurDir) {
+                out.push(comp.as_os_str());
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        root.join(rel)
+    }
+}
+
 /// Encodes a Windows path as a NUL-terminated UTF-16 buffer for raw Win32 APIs,
-/// rejecting embedded NULs and adding a `\\?\` (or `\\?\UNC\`) verbatim prefix
-/// when the path reaches `MAX_PATH` (260 UTF-16 code units).
+/// rejecting embedded NULs, normalizing `/` inside verbatim `\\?\` paths, and
+/// resolving relative paths before applying a `\\?\` (or `\\?\UNC\`) prefix when
+/// the resolved path reaches Win32's 248-unit long-path threshold.
 #[cfg(windows)]
 pub(crate) fn encode_win32_path(path: &Path) -> std::io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Prefix;
 
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.contains(&0) {
+    let raw_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw_wide.contains(&0) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "NUL in Windows path",
         ));
     }
-    const WIN32_MAX_PATH: usize = 260;
-    if wide.len() + 1 >= WIN32_MAX_PATH {
-        let abs = if path.is_relative() {
-            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-        } else {
-            path.to_path_buf()
-        };
-        let norm = normalize_path(&abs, None);
-        let is_extended = |p: Prefix<'_>| {
-            matches!(
-                p,
-                Prefix::Verbatim(_)
-                    | Prefix::VerbatimUNC(_, _)
-                    | Prefix::VerbatimDisk(_)
-                    | Prefix::DeviceNS(_)
-            )
-        };
-        let prefix = match norm.components().next() {
-            Some(Component::Prefix(p)) if !is_extended(p.kind()) => Some(p.kind()),
-            _ => None,
-        };
-        let to_backslash = |u: u16| if u == b'/' as u16 { b'\\' as u16 } else { u };
-        let extended: Option<Vec<u16>> = match prefix {
-            Some(Prefix::UNC(_, _)) => {
+    let to_backslash = |u: u16| if u == b'/' as u16 { b'\\' as u16 } else { u };
+    let is_verbatim = |p: Prefix<'_>| {
+        matches!(
+            p,
+            Prefix::Verbatim(_) | Prefix::VerbatimUNC(_, _) | Prefix::VerbatimDisk(_)
+        )
+    };
+    if matches!(path.components().next(), Some(Component::Prefix(p)) if is_verbatim(p.kind())) {
+        return Ok(raw_wide.into_iter().map(to_backslash).chain(Some(0)).collect());
+    }
+
+    let resolved = if path.is_relative() {
+        std::path::absolute(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let resolved_wide: Vec<u16> = resolved.as_os_str().encode_wide().collect();
+    if resolved_wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "NUL in Windows path",
+        ));
+    }
+    if matches!(resolved.components().next(), Some(Component::Prefix(p)) if is_verbatim(p.kind())) {
+        return Ok(resolved_wide
+            .into_iter()
+            .map(to_backslash)
+            .chain(Some(0))
+            .collect());
+    }
+
+    // Match Rust std's `get_long_path` 248-unit threshold (covers both directory
+    // APIs capped at 248 and file APIs capped at 260 including trailing NUL).
+    const WIN32_LONG_PATH_THRESHOLD: usize = 248;
+    let mut wide = resolved_wide;
+    if wide.len() >= WIN32_LONG_PATH_THRESHOLD {
+        let norm = normalize_path(&resolved, None);
+        let mut comps = norm.components();
+        let extended: Option<Vec<u16>> = match (comps.next(), comps.next()) {
+            (Some(Component::Prefix(p)), _) if matches!(p.kind(), Prefix::UNC(_, _)) => {
                 let raw: Vec<u16> = norm.as_os_str().encode_wide().map(to_backslash).collect();
                 raw.strip_prefix(&[b'\\' as u16, b'\\' as u16]).map(|rest| {
                     "\\\\?\\UNC\\"
@@ -146,12 +183,16 @@ pub(crate) fn encode_win32_path(path: &Path) -> std::io::Result<Vec<u16>> {
                         .collect()
                 })
             }
-            Some(Prefix::Disk(_)) => Some(
-                "\\\\?\\"
-                    .encode_utf16()
-                    .chain(norm.as_os_str().encode_wide().map(to_backslash))
-                    .collect(),
-            ),
+            (Some(Component::Prefix(p)), Some(Component::RootDir))
+                if matches!(p.kind(), Prefix::Disk(_)) =>
+            {
+                Some(
+                    "\\\\?\\"
+                        .encode_utf16()
+                        .chain(norm.as_os_str().encode_wide().map(to_backslash))
+                        .collect(),
+                )
+            }
             _ => None,
         };
         if let Some(ext) = extended {

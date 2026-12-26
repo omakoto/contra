@@ -765,6 +765,7 @@ pub(super) struct MutationModalState {
     pub(super) status: MutationStatus,
     pub(super) scroll_to_bottom: bool,
     pub(super) scroll_y: f32,
+    last_hbar_h: f32,
 }
 
 impl Drop for MutationModalState {
@@ -794,12 +795,12 @@ impl MutationModalState {
             status: MutationStatus::Running,
             scroll_to_bottom: true,
             scroll_y: 0.0,
+            last_hbar_h: 0.0,
         }
     }
 
-    /// Appends streamed output, evicting oldest lines in place once the buffer
-    /// exceeds `MAX_MUTATION_LOG_HIGH_WATER` so recent diagnostics stay visible
-    /// without reallocating or shifting on every chunk.
+    /// Appends a single status/notice chunk (e.g. Cancel or close-blocked) and
+    /// scrolls it into view, evicting oldest lines once past the high-water cap.
     pub(super) fn append_output(&mut self, chunk: &str) {
         if chunk.is_empty() {
             return;
@@ -811,6 +812,7 @@ impl MutationModalState {
         } else {
             self.index_appended_lines(prev_len);
         }
+        self.scroll_to_bottom = true;
     }
 
     /// Replaces the retained log when the producer evicted older unread chunks
@@ -1055,22 +1057,41 @@ impl GitLogTab {
                             .inner_margin(egui::Margin::symmetric(6, 4)),
                     )
                     .show_inside(ui, |ui| {
+                        use eframe::egui::emath::GuiRounding as _;
                         // Zero vertical item spacing before `show_rows` so the scroll
-                        // area's stride calculation matches the rendered label spacing,
-                        // and use the exact font row height rather than a floor above it.
+                        // area's stride calculation matches rendered labels, and apply
+                        // `epaint`'s pixel rounding so row height matches each galley.
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let font_id = egui::TextStyle::Monospace.resolve(ui.style());
-                        let row_height = ui.fonts_mut(|f| f.row_height(&font_id)).max(1.0);
+                        let row_height = ui
+                            .fonts_mut(|f| f.row_height(&font_id))
+                            .round_to_pixels(ui.pixels_per_point())
+                            .round_ui()
+                            .max(1.0);
                         let line_count = state.line_ranges.len();
+                        let avail_h = ui.available_height();
                         let mut scroll = ScrollArea::both()
                             .id_salt(log_scroll_id)
                             .auto_shrink([false, false])
                             .animated(false)
                             .stick_to_bottom(true);
-                        if state.scroll_to_bottom && line_count > 0 {
-                            let target = (line_count as f32 * row_height).max(0.0);
+                        let applied_target = if state.scroll_to_bottom && line_count > 0 {
+                            // Subtract estimated viewport height so `show_rows` places the
+                            // final rows inside the clip rect before `ScrollArea` clamps,
+                            // adding 1 pt of slack on overflow so rounding lands squarely
+                            // on `available_offset` and re-engages `stick_to_bottom`.
+                            let view_h = (avail_h - state.last_hbar_h).max(0.0);
+                            let raw_target = (line_count as f32 * row_height - view_h).max(0.0);
+                            let target = if raw_target > 0.0 {
+                                raw_target + 1.0
+                            } else {
+                                0.0
+                            };
                             scroll = scroll.vertical_scroll_offset(target);
-                        }
+                            Some(raw_target)
+                        } else {
+                            None
+                        };
                         // Virtualize mutation output rows so noisy commands up to the
                         // 1 MiB high-water cap do not clone or re-layout the whole log.
                         let scroll_out =
@@ -1086,8 +1107,25 @@ impl GitLogTab {
                                     );
                                 }
                             });
-                        if state.scroll_to_bottom && !ui.is_sizing_pass() {
-                            state.scroll_to_bottom = false;
+                        if !ui.is_sizing_pass() {
+                            let prev_hbar_h = state.last_hbar_h;
+                            state.last_hbar_h = (avail_h - scroll_out.inner_rect.height()).max(0.0);
+                            if let Some(target) = applied_target {
+                                let max_offset_y = (scroll_out.content_size.y
+                                    - scroll_out.inner_rect.height())
+                                .max(0.0);
+                                let hbar_grew = state.last_hbar_h > prev_hbar_h + 0.5;
+                                if hbar_grew && scroll_out.state.offset.y < max_offset_y - 0.5 {
+                                    ui.ctx().request_repaint();
+                                } else {
+                                    state.scroll_to_bottom = false;
+                                    if (scroll_out.state.offset.y - target).abs() > 0.5 {
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+                            } else {
+                                state.scroll_to_bottom = false;
+                            }
                         }
                         state.scroll_y = scroll_out.state.offset.y;
                     });

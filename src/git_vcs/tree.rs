@@ -122,7 +122,7 @@ impl GitEntry {
     }
 
     pub fn abs_worktree_path(&self) -> PathBuf {
-        self.repo_root.join(&self.rel_path)
+        crate::join_git_rel_path(&self.repo_root, &self.rel_path)
     }
 
     /// Returns `true` when this entry can be reverted from `left` into the working

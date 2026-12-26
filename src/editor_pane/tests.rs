@@ -2397,11 +2397,27 @@ fn unwrapped_tab_line_caps_expanded_columns_and_clamps_cursor_scroll() {
     let multibyte = "─".repeat(MAX_UNWRAPPED_LAYOUT_COLS);
     let expected_chars = super::line_layout::MAX_UNWRAPPED_LAYOUT_BYTES / 3;
     pane.set_buffer(TextBuffer::from_str_content(&multibyte), None, &mappings);
+    pane.ensure_estimated_max_cols(8);
     assert!(
         pane.estimated_max_cols <= expected_chars + TRUNCATED_LINE_SUFFIX.chars().count(),
         "estimated_max_cols={}",
         pane.estimated_max_cols
     );
+    assert!(pane.estimated_max_cols >= expected_chars);
+
+    // Shrinking `tab_width` recomputes `estimated_max_cols` instead of pinning the
+    // wider estimate from the earlier tab width.
+    pane.set_buffer(TextBuffer::from_str_content(&tabs), None, &mappings);
+    pane.ensure_estimated_max_cols(32);
+    let wide_est = pane.estimated_max_cols;
+    pane.ensure_estimated_max_cols(2);
+    assert!(
+        pane.estimated_max_cols < wide_est / 2,
+        "expected estimate to shrink from {wide_est}, got {}",
+        pane.estimated_max_cols
+    );
+
+    pane.set_buffer(TextBuffer::from_str_content(&multibyte), None, &mappings);
     pane.cursor = Pos {
         line: 0,
         col: MAX_UNWRAPPED_LAYOUT_COLS,

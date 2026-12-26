@@ -241,6 +241,7 @@ pub struct EditorPane {
     scroll_dirty_y: bool,
     last_inner_size: egui::Vec2,
     estimated_max_cols: usize,
+    estimated_max_cols_tab_width: Option<usize>,
     max_line_px: f32,
     wrap_layout: WrapLayout,
     cache_epoch: CacheEpoch,
@@ -282,6 +283,7 @@ impl EditorPane {
             scroll_dirty_y: false,
             last_inner_size: vec2(400.0, 400.0),
             estimated_max_cols: 80,
+            estimated_max_cols_tab_width: None,
             max_line_px: 0.0,
             wrap_layout: WrapLayout::default(),
             cache_epoch: CacheEpoch {
@@ -321,12 +323,8 @@ impl EditorPane {
         mappings: &CompiledFiletypeMappings,
     ) {
         let first_line = buf.first_line_prefix(MAX_FIRST_LINE_DETECT_BYTES);
-        self.estimated_max_cols = estimate_unwrapped_max_cols(
-            &buf,
-            INITIAL_WIDTH_SAMPLE_LINES,
-            self.wrap_layout.tab_width,
-        )
-        .max(40);
+        self.estimated_max_cols = 40;
+        self.estimated_max_cols_tab_width = None;
         self.max_line_px = 0.0;
         self.buf = buf;
         self.syntax_hint = syntax_hint.cloned().or_else(|| self.path.clone());
@@ -649,12 +647,8 @@ impl EditorPane {
         self.desired_col = None;
         self.ime_preedit = None;
         self.search_match = None;
-        self.estimated_max_cols = estimate_unwrapped_max_cols(
-            &self.buf,
-            INITIAL_WIDTH_SAMPLE_LINES,
-            self.wrap_layout.tab_width,
-        )
-        .max(40);
+        self.estimated_max_cols = 40;
+        self.estimated_max_cols_tab_width = None;
         self.max_line_px = 0.0;
         self.wrap_layout.sync_current(&self.buf);
         self.pending_scroll_to_cursor = true;
@@ -747,18 +741,26 @@ impl EditorPane {
         self.wrap_layout.sync(&self.buf, wrap_width, tab_width);
         let font_bits = font_id.size.to_bits();
         let ppp_bits = ui.ctx().pixels_per_point().to_bits();
-        if self.cache_epoch.font_generation != font_generation
+        let layout_changed = self.cache_epoch.font_generation != font_generation
             || self.cache_epoch.font_bits != font_bits
             || self.cache_epoch.ppp_bits != ppp_bits
             || self.cache_epoch.wrap_width != wrap_width
             || self.cache_epoch.tab_width != tab_width
-            || self.cache_epoch.show_whitespace != view_opts.show_whitespace
-        {
+            || self.cache_epoch.show_whitespace != view_opts.show_whitespace;
+        if layout_changed {
             self.max_line_px = 0.0;
             if self.cache_epoch.wrap_width != wrap_width || self.cache_epoch.tab_width != tab_width
             {
                 self.desired_col = None;
             }
+        }
+        // Invalidate cached galleys before `ensure_cursor_visible` runs so edits
+        // or layout changes on this frame never measure against stale entries.
+        if layout_changed || self.cache_epoch.revision != self.buf.revision() {
+            self.galley_cache.clear();
+        }
+        if wrap_width.is_none() && self.estimated_max_cols_tab_width != Some(tab_width) {
+            self.ensure_estimated_max_cols(tab_width);
         }
 
         let row_height = editor_row_height(ui, font_id);
@@ -2311,14 +2313,14 @@ impl EditorPane {
     }
 
     fn cursor_visual_location(&self, wrap_width: Option<usize>) -> (usize, usize, usize) {
-        let (vis_col, vis_len) = line_raw_to_vis_col(
-            &self.buf,
-            self.cursor.line,
-            self.cursor.col,
-            self.wrap_layout.tab_width,
-        );
+        let line = self
+            .cursor
+            .line
+            .min(self.buf.editor_line_count().saturating_sub(1));
+        let (vis_col, vis_len) =
+            line_raw_to_vis_col(&self.buf, line, self.cursor.col, self.wrap_layout.tab_width);
         let (seg_idx, col_in_seg) = vis_col_to_segment(vis_col, vis_len, wrap_width);
-        let vis_row = self.line_to_visual_start(self.cursor.line) + seg_idx;
+        let vis_row = self.line_to_visual_start(line) + seg_idx;
         (vis_row, seg_idx, col_in_seg)
     }
 
@@ -2430,6 +2432,12 @@ impl EditorPane {
         self.pending_scroll_to_cursor = true;
     }
 
+    fn ensure_estimated_max_cols(&mut self, tab_width: usize) {
+        self.estimated_max_cols =
+            estimate_unwrapped_max_cols(&self.buf, INITIAL_WIDTH_SAMPLE_LINES, tab_width).max(40);
+        self.estimated_max_cols_tab_width = Some(tab_width);
+    }
+
     fn ensure_cursor_visible(
         &mut self,
         row_height: f32,
@@ -2438,13 +2446,21 @@ impl EditorPane {
         char_w: f32,
         wrap_width: Option<usize>,
     ) {
+        let clamped_line = self
+            .cursor
+            .line
+            .min(self.buf.editor_line_count().saturating_sub(1));
+        let cache_valid = self.cache_epoch.revision == self.buf.revision()
+            && self.cache_epoch.wrap_width == wrap_width
+            && self.cache_epoch.tab_width == self.wrap_layout.tab_width;
+        let cached_entry = cache_valid
+            .then(|| self.galley_cache.get(&clamped_line))
+            .flatten();
         let (vis_row, cursor_x) = if wrap_width.is_none() {
             // Avoid cloning or scanning past the shaped unwrapped prefix on huge
             // tabbed or multi-byte lines; use the cached layout when present and
             // fall back to a dual byte/column-bounded chunk scan on cache miss.
-            let cursor_x = self
-                .galley_cache
-                .get(&self.cursor.line)
+            let cursor_x = cached_entry
                 .and_then(|entry| {
                     let clamped = entry.raw_to_vis(self.cursor.col).min(entry.vis_len);
                     entry
@@ -2455,18 +2471,16 @@ impl EditorPane {
                 .unwrap_or_else(|| {
                     let (vis_col, _) = unwrapped_raw_to_vis_bounded(
                         &self.buf,
-                        self.cursor.line,
+                        clamped_line,
                         self.cursor.col,
                         self.wrap_layout.tab_width,
                     );
                     vis_col as f32 * char_w
                 });
-            (self.cursor.line, cursor_x)
+            (clamped_line, cursor_x)
         } else {
             let (vis_row, seg_idx, col_in_seg) = self.cursor_visual_location(wrap_width);
-            let cursor_x = self
-                .galley_cache
-                .get(&self.cursor.line)
+            let cursor_x = cached_entry
                 .and_then(|entry| {
                     entry
                         .segments

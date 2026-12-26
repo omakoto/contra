@@ -652,8 +652,24 @@ impl RepoTopTab {
         // Suppress Escape on the frame an external widget blurs on Escape or while
         // preview label text is selected so `LabelSelectionState` clears it first.
         let allow_escape = !blurred_other_widget && !has_label_selection;
+        if !allow_escape && has_label_selection && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ui.ctx().request_repaint();
+        }
         let trigger = self.show_project_list(ui, palette, &metrics, keys_active, allow_escape);
         let action = self.apply_row_trigger(ui.ctx(), trigger);
+        if ui.is_enabled()
+            && shortcuts_enabled
+            && !self.is_context_menu_open()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && (toolbar.filter_focused || toolbar.control_focused || popup_open)
+            && ui.ctx().memory(|m| m.focused()).is_none()
+        {
+            // Restore focus to the project list immediately on the frame a toolbar
+            // control blurs or a context menu closes, and schedule a repaint so
+            // `had_focus_last_frame` enables the arrow-key focus lock before input.
+            ui.ctx().memory_mut(|m| m.request_focus(list_focus_id));
+            ui.ctx().request_repaint();
+        }
         self.non_list_had_focus = ui
             .ctx()
             .memory(|m| m.focused())

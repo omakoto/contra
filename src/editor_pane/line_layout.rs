@@ -81,6 +81,16 @@ pub(super) fn unwrapped_raw_to_vis_bounded(
     target_raw_col: usize,
     tab_width: usize,
 ) -> (usize, bool) {
+    unwrapped_raw_to_vis_bounded_inner(buf, row, target_raw_col, tab_width, None)
+}
+
+fn unwrapped_raw_to_vis_bounded_inner(
+    buf: &TextBuffer,
+    row: usize,
+    target_raw_col: usize,
+    tab_width: usize,
+    known_has_tab: Option<bool>,
+) -> (usize, bool) {
     let rope = buf.rope();
     if row >= rope.len_lines() {
         return (0, false);
@@ -89,8 +99,12 @@ pub(super) fn unwrapped_raw_to_vis_bounded(
     let line_slice = rope.line(row);
     let stripped_bytes = buf.stripped_line_len_bytes(row);
     let over_bytes = stripped_bytes > MAX_UNWRAPPED_LAYOUT_BYTES;
-    if !over_bytes && !line_slice.chunks().any(|c| c.as_bytes().contains(&b'\t')) {
-        return (target_raw_col.min(buf.line_len_chars(row)), false);
+    if !over_bytes {
+        let has_tab = known_has_tab
+            .unwrap_or_else(|| line_slice.chunks().any(|c| c.as_bytes().contains(&b'\t')));
+        if !has_tab {
+            return (target_raw_col.min(buf.line_len_chars(row)), false);
+        }
     }
     let mut bytes = 0usize;
     let mut raw_col = 0usize;
@@ -122,6 +136,21 @@ pub(super) fn unwrapped_raw_to_vis_bounded(
     (vis_col, false)
 }
 
+fn line_prefix_has_tab(line_slice: ropey::RopeSlice<'_>, max_bytes: usize) -> bool {
+    let mut rem = max_bytes;
+    for chunk in line_slice.chunks() {
+        if rem == 0 {
+            break;
+        }
+        let take = chunk.len().min(rem);
+        if chunk.as_bytes()[..take].contains(&b'\t') {
+            return true;
+        }
+        rem -= take;
+    }
+    false
+}
+
 /// Estimates the maximum shaped unwrapped column count across the first
 /// `sample_lines`, applying the same dual byte/visual-column prefix cap (plus
 /// truncation suffix) used when shaping so multi-byte lines do not inflate the
@@ -131,17 +160,53 @@ pub(super) fn estimate_unwrapped_max_cols(
     sample_lines: usize,
     tab_width: usize,
 ) -> usize {
+    // Cap total bytes scanned on the UI thread across sampled lines so files with
+    // thousands of 128 KiB+ lines do not stall the first unwrapped frame.
+    const MAX_SAMPLE_SCAN_BYTES: usize = 4 * 1024 * 1024;
     let limit = buf.editor_line_count().min(sample_lines);
     let tw = tab_width.max(1);
     let suffix_cols = TRUNCATED_LINE_SUFFIX.chars().count();
+    let cap = MAX_UNWRAPPED_LAYOUT_COLS + suffix_cols;
+    let rope = buf.rope();
     let mut max_cols = 0usize;
+    let mut scanned_bytes = 0usize;
     for row in 0..limit {
+        if max_cols >= cap {
+            break;
+        }
         let stripped_bytes = buf.stripped_line_len_bytes(row);
+        if stripped_bytes.saturating_mul(tw).min(cap) <= max_cols {
+            continue;
+        }
         if stripped_bytes > MAX_UNWRAPPED_LAYOUT_BYTES
             || stripped_bytes.saturating_mul(tw) > MAX_UNWRAPPED_LAYOUT_COLS
         {
-            let (vis_len, truncated) = unwrapped_raw_to_vis_bounded(buf, row, usize::MAX, tw);
-            max_cols = max_cols.max(vis_len + usize::from(truncated) * suffix_cols);
+            let line_slice = rope.line(row);
+            let inspect_bytes = stripped_bytes.min(MAX_UNWRAPPED_LAYOUT_BYTES);
+            let has_tab = if tw > 1 {
+                if scanned_bytes.saturating_add(inspect_bytes) > MAX_SAMPLE_SCAN_BYTES {
+                    break;
+                }
+                scanned_bytes += inspect_bytes;
+                line_prefix_has_tab(line_slice, inspect_bytes)
+            } else {
+                false
+            };
+            let est = if !has_tab && stripped_bytes > MAX_UNWRAPPED_LAYOUT_BYTES {
+                // `ropey::RopeSlice::byte_to_char` maps a mid-character byte offset
+                // to the owning character index, which equals the count of complete
+                // UTF-8 scalar values fitting within `MAX_UNWRAPPED_LAYOUT_BYTES`.
+                line_slice.byte_to_char(MAX_UNWRAPPED_LAYOUT_BYTES) + suffix_cols
+            } else if !has_tab {
+                buf.line_len_chars(row)
+            } else {
+                // Charge the char-by-char expansion pass against the shared sample budget.
+                scanned_bytes = scanned_bytes.saturating_add(inspect_bytes);
+                let (vis_len, truncated) =
+                    unwrapped_raw_to_vis_bounded_inner(buf, row, usize::MAX, tw, Some(true));
+                vis_len + usize::from(truncated) * suffix_cols
+            };
+            max_cols = max_cols.max(est.min(cap));
         } else {
             max_cols = max_cols.max(buf.line_len_chars(row));
         }

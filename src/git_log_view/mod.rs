@@ -310,9 +310,22 @@ impl GitLogTab {
             Some("Wait for the Git operation to finish (or cancel it) before closing.".into());
     }
 
-    fn clear_pending_tasks(&mut self) {
+    fn clear_pending_edit_preps(&mut self) {
+        let had_prep = self.inject_prep_rx.is_some() || self.pending_amend_prepare.is_some();
         self.inject_prep_rx = None;
         self.pending_amend_prepare = None;
+        if had_prep
+            && matches!(
+                self.status_message.as_deref(),
+                Some("Checking uncommitted changes..." | "Checking commit for amend...")
+            )
+        {
+            self.status_message = None;
+        }
+    }
+
+    fn clear_pending_tasks(&mut self) {
+        self.clear_pending_edit_preps();
         self.pending_diff_open = None;
         self.ready_open_diff = None;
     }
@@ -898,8 +911,7 @@ impl GitLogTab {
                 None
             }
             GitLogRow::AllSubmodules => {
-                self.pending_diff_open = None;
-                self.ready_open_diff = None;
+                self.clear_pending_tasks();
                 let request = build_all_submodules_diff_request(&self.repo_root);
                 self.base_target = None;
                 Some(GitLogOpenDiff { request })
@@ -908,8 +920,7 @@ impl GitLogTab {
                 let target = row.diff_target()?;
                 let base = self.base_target.take();
                 self.diff_open_generation = self.diff_open_generation.wrapping_add(1);
-                self.ready_open_diff = None;
-                self.pending_diff_open = None;
+                self.clear_pending_tasks();
                 self.pending_diff_open = Some(PendingDiffOpen {
                     generation: self.diff_open_generation,
                     handle: spawn_build_diff_request(
@@ -1028,14 +1039,18 @@ impl GitLogTab {
     }
 
     fn start_inject_for_row(&mut self, ctx: &egui::Context, idx: usize) {
-        if self.mutation_modal.is_some() || self.inject_prep_rx.is_some() {
+        if self.mutation_modal.is_some() {
             return;
         }
         let Some(GitLogRow::Commit(commit)) = self.rows.get(idx).cloned() else {
+            self.clear_pending_edit_preps();
             self.status_message = Some("Select a commit to inject local changes into.".into());
             return;
         };
-        self.pending_amend_prepare = None;
+        if self.inject_prep_rx.is_some() {
+            return;
+        }
+        self.clear_pending_tasks();
         self.status_message = Some("Checking uncommitted changes...".into());
         self.inject_prep_rx = Some(spawn_prepare_inject(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
@@ -1049,7 +1064,7 @@ impl GitLogTab {
             return;
         }
         let Some(GitLogRow::Commit(commit)) = self.rows.get(idx).cloned() else {
-            self.pending_amend_prepare = None;
+            self.clear_pending_edit_preps();
             self.status_message = Some("Select a commit to amend its message.".into());
             return;
         };
@@ -1061,7 +1076,7 @@ impl GitLogTab {
             // user's latest selection wins instead of opening the earlier row.
             self.pending_amend_prepare = None;
         }
-        self.inject_prep_rx = None;
+        self.clear_pending_tasks();
         self.amend_prep_generation = self.amend_prep_generation.wrapping_add(1);
         self.status_message = Some("Checking commit for amend...".into());
         self.pending_amend_prepare = Some(PendingAmendPrepare {
@@ -1198,10 +1213,12 @@ impl GitLogTab {
                 }
                 RowTrigger::Inject(idx) => {
                     self.set_selected_row(Some(idx));
+                    open_diff = None;
                     self.start_inject_for_row(ui.ctx(), idx);
                 }
                 RowTrigger::AmendMessage(idx) => {
                     self.set_selected_row(Some(idx));
+                    open_diff = None;
                     self.start_amend_for_row(ui.ctx(), idx, palette.id);
                 }
             }
@@ -1470,6 +1487,7 @@ impl GitLogTab {
                             LogKey::Inject => {
                                 if let Some(idx) = self.selected_row {
                                     if let Some(tip) = self.known_edit_block_message(idx, true) {
+                                        self.clear_pending_edit_preps();
                                         self.status_message = Some(tip.to_owned());
                                     } else {
                                         trigger = Some(RowTrigger::Inject(idx));
@@ -1479,7 +1497,7 @@ impl GitLogTab {
                             LogKey::AmendMessage => {
                                 if let Some(idx) = self.selected_row {
                                     if let Some(tip) = self.known_edit_block_message(idx, false) {
-                                        self.pending_amend_prepare = None;
+                                        self.clear_pending_edit_preps();
                                         self.status_message = Some(tip.to_owned());
                                     } else {
                                         trigger = Some(RowTrigger::AmendMessage(idx));
