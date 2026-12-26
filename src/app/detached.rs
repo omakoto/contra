@@ -212,6 +212,7 @@ enum DetachedShortcut {
     Quit,
     NewTab,
     CloseTab,
+    ReattachTab,
     ToggleFullscreen,
     ToggleMaximize,
     ToggleSettings,
@@ -233,6 +234,7 @@ fn consume_detached_shortcut(ctx: &egui::Context) -> Option<DetachedShortcut> {
         (CMD, Key::Q, DetachedShortcut::Quit),
         (CMD, Key::N, DetachedShortcut::NewTab),
         (CMD, Key::W, DetachedShortcut::CloseTab),
+        (ALT, Key::Enter, DetachedShortcut::ReattachTab),
         (NONE, Key::F11, DetachedShortcut::ToggleFullscreen),
         (ALT, Key::X, DetachedShortcut::ToggleMaximize),
         SETTINGS_SHORTCUT,
@@ -284,7 +286,9 @@ impl ContraApp {
             return;
         }
         surrender_focus_and_popups(ctx);
-        self.tab_drag = None;
+        if self.tab_drag.take().is_some() {
+            ctx.stop_dragging();
+        }
 
         let mut entry = self.tabs.remove(index);
         if self.pending_close_id == Some(entry.id) {
@@ -512,6 +516,11 @@ impl ContraApp {
                 }
                 suppress_resize = actions.disposition.is_some() || detached.pending_close;
             }
+            DetachedShortcut::ReattachTab => {
+                surrender_focus_and_popups(ctx);
+                actions.disposition = Some(DetachedDisposition::Reattach);
+                suppress_resize = true;
+            }
             DetachedShortcut::ToggleFullscreen => {
                 let entering = !detached.display.is_fullscreen(ctx);
                 crate::context_menu::close_any(ctx);
@@ -556,9 +565,9 @@ impl ContraApp {
                 open_system_menu,
                 resize_started,
                 allow_settings,
-                close_tooltip: "Move back to main window",
+                close_tooltip: "Move back to main window (Alt+Enter)",
                 close_menu_label: "Move back to main window",
-                close_menu_shortcut: None,
+                close_menu_shortcut: Some("Alt+Enter"),
             },
         );
         if !self.allow_close {
@@ -915,7 +924,7 @@ fn show_detached_top_bar(ui: &mut egui::Ui, tab_title: &str) -> bool {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if ui
             .button("Move to main window")
-            .on_hover_text("Move this tab back to the main window")
+            .on_hover_text("Move this tab back to the main window (Alt+Enter)")
             .clicked()
         {
             reattach = true;

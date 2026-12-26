@@ -1529,6 +1529,7 @@ impl ContraApp {
             Quit,
             NewTab,
             CloseTab,
+            DetachTab,
             ToggleFullscreen,
             ToggleMaximize,
             ToggleSettings,
@@ -1558,6 +1559,7 @@ impl ContraApp {
             (CMD, Key::Q, WinAction::Quit),
             (CMD, Key::N, WinAction::NewTab),
             (CMD, Key::W, WinAction::CloseTab),
+            (ALT, Key::Enter, WinAction::DetachTab),
             (NONE, Key::F11, WinAction::ToggleFullscreen),
             (ALT, Key::X, WinAction::ToggleMaximize),
             SETTINGS_SHORTCUT,
@@ -1614,6 +1616,9 @@ impl ContraApp {
                 surrender_focus_and_popups(ctx);
                 self.request_close_tab(ctx, self.active);
                 suppress_resize = closing_last || self.pending_close_id.is_some();
+            }
+            Some(WinAction::DetachTab) => {
+                self.detach_tab(ctx, self.active);
             }
             Some(WinAction::ToggleFullscreen) => {
                 crate::context_menu::close_any(ctx);

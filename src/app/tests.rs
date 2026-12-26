@@ -6369,6 +6369,105 @@ fn quitting_main_window_checks_and_saves_unsaved_edits_in_detached_tabs() {
 }
 
 #[test]
+fn alt_enter_detaches_and_reattaches_tabs_and_respects_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "left\n").unwrap();
+    std::fs::write(&b, "right\n").unwrap();
+    let target = LaunchTarget::Files {
+        paths: vec![a, b.clone()],
+        labels: Vec::new(),
+        output: None,
+    };
+    let mut h = ImmediateViewportHarness::new(target, 2, false);
+    h.wait_for_file_diff_loaded(0);
+    h.frame(vec![egui::Event::Text("edited ".into())]);
+    assert!(h.app.tabs[0].kind.has_unsaved());
+    let file_tab_id = h.app.tabs[0].id;
+
+    // While Settings is open, Alt+Enter must not detach the tab underneath.
+    h.app.open_settings_dialog(&h.ctx);
+    h.frame(vec![key_press_event(Key::Enter, Modifiers::ALT)]);
+    assert_eq!(h.app.tabs.len(), 2);
+    assert!(h.app.detached.is_empty());
+    h.app.settings_dialog.close();
+    h.frame(vec![]);
+
+    // Alt+Enter in the main window detaches the active tab without inserting a newline.
+    h.frame(vec![key_press_event(Key::Enter, Modifiers::ALT)]);
+    assert_eq!(h.app.tabs.len(), 1);
+    assert_eq!(h.app.detached.len(), 1);
+    assert_eq!(h.app.detached[0].entry.id, file_tab_id);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+
+    // Alt+Enter in the main window with only one tab remaining is a no-op.
+    h.frame(vec![key_press_event(Key::Enter, Modifiers::ALT)]);
+    assert_eq!(h.app.tabs.len(), 1);
+    assert_eq!(h.app.detached.len(), 1);
+
+    // While a modal is open inside the detached window, Alt+Enter must not reattach it.
+    h.app.detached[0].pending_close = true;
+    h.queue_child_events(vp_id, vec![key_press_event(Key::Enter, Modifiers::ALT)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.detached.len(), 1);
+    h.app.detached[0].pending_close = false;
+    h.frame(vec![]);
+
+    // Alt+Enter in the detached window moves the tab back to the main window intact.
+    h.queue_child_events(vp_id, vec![key_press_event(Key::Enter, Modifiers::ALT)]);
+    let out = h.frame(vec![]);
+    assert!(h.app.detached.is_empty());
+    assert_eq!(h.app.tabs.len(), 2);
+    assert_eq!(h.app.tabs[h.app.active].id, file_tab_id);
+    assert!(h.app.tabs[h.app.active].kind.has_unsaved());
+    assert!(
+        out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Focus),
+        "reattaching with Alt+Enter must focus the main window"
+    );
+    if let Tab::FileDiff(tab) = &mut h.app.tabs[h.app.active].kind {
+        assert!(tab.save_all());
+    } else {
+        panic!("expected reattached FileDiff tab");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "edited right\n",
+        "Alt+Enter detach/reattach must not leak a newline into the focused editor"
+    );
+}
+
+#[test]
+fn alt_enter_during_tab_drag_stops_egui_drag_without_resurrecting_it() {
+    let mut h = TabBarHarness::new(3, TabBarPosition::Top);
+    let ids = h.ids();
+    let start = h.tab_rect(ids[1]).center();
+    let moved = egui::pos2(start.x + 25.0, start.y);
+
+    h.button(start, egui::PointerButton::Primary, true);
+    h.move_to(moved);
+    assert!(h.app.tab_drag.is_some());
+    assert!(h.ctx.is_being_dragged(super::tab_bar::tab_item_id(ids[1])));
+
+    // Detach active tab 0 via Alt+Enter while dragging tab 1: must cancel the
+    // drag and not immediately resurrect it later in the same frame.
+    h.frame(vec![
+        egui::Event::PointerMoved(moved),
+        key_press_event(Key::Enter, Modifiers::ALT),
+    ]);
+    assert_eq!(h.app.detached.len(), 1);
+    assert_eq!(h.app.detached[0].entry.id, ids[0]);
+    assert!(
+        h.app.tab_drag.is_none(),
+        "Alt+Enter must cancel an in-progress tab drag without resurrecting it"
+    );
+    assert!(!h.ctx.is_being_dragged(super::tab_bar::tab_item_id(ids[1])));
+}
+
+#[test]
 fn detached_embedded_fallback_renders_window_and_reattaches_on_move_back() {
     let mut h = TabBarHarness::new(2, TabBarPosition::Top);
     let ids = h.ids();

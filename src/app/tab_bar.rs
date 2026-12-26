@@ -460,7 +460,7 @@ impl ContraApp {
                 let outcome = show_context_menu(ui, &menu_owner, open_menu_at, |menu| {
                     if menu.add_button(
                         can_detach,
-                        Button::new("Detach to new window"),
+                        Button::new("Detach to new window").shortcut_text("Alt+Enter"),
                         None,
                         (!can_detach).then_some("Cannot detach the only tab in the main window"),
                     ) {

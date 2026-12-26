@@ -123,6 +123,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
         entries: &[
             ShortcutEntry { keys: "Ctrl+N", action: "Open new comparison tab" },
             ShortcutEntry { keys: "Ctrl+W", action: "Close active tab" },
+            ShortcutEntry {
+                keys: "Alt+Enter",
+                action: "Detach active tab to new window / move detached tab back",
+            },
             ShortcutEntry { keys: "Ctrl+Q", action: "Quit application" },
             ShortcutEntry { keys: "F11", action: "Toggle fullscreen" },
             ShortcutEntry { keys: "Alt+X", action: "Toggle maximize" },
@@ -4738,6 +4742,7 @@ mod tests {
             }
         }
         assert!(all_keys.contains(&"Alt+X"));
+        assert!(all_keys.contains(&"Alt+Enter"));
         assert!(all_keys.contains(&"F11"));
         assert!(all_keys.contains(&"Ctrl+Tab"));
         assert!(all_keys.contains(&"Shift+Ctrl+Tab"));
