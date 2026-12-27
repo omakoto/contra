@@ -9380,6 +9380,329 @@ fn markdown_cli_fallback_launcher_and_tab_restore_work_end_to_end() {
     ));
 }
 
+#[test]
+fn wheel_scroll_speed_plugin_scales_scroll_by_setting_across_units_viewports_and_multipass() {
+    #[derive(Clone, Copy)]
+    struct ScrollProbe {
+        viewport_id: egui::ViewportId,
+        unit: egui::MouseWheelUnit,
+        delta: egui::Vec2,
+        modifiers: Modifiers,
+        request_discard_pass0: bool,
+        with_scroll_area: bool,
+    }
 
+    impl ScrollProbe {
+        fn line(delta: egui::Vec2) -> Self {
+            Self {
+                viewport_id: egui::ViewportId::ROOT,
+                unit: egui::MouseWheelUnit::Line,
+                delta,
+                modifiers: Modifiers::NONE,
+                request_discard_pass0: false,
+                with_scroll_area: false,
+            }
+        }
+
+        fn point(delta: egui::Vec2) -> Self {
+            Self {
+                unit: egui::MouseWheelUnit::Point,
+                ..Self::line(delta)
+            }
+        }
+    }
+
+    struct ScrollSample {
+        first_frame: egui::Vec2,
+        total: egui::Vec2,
+        zoom: f32,
+        scroll_area_offset_y: f32,
+    }
+
+    let measure_scroll = |ctx: &egui::Context, clock: &mut f64, probe: ScrollProbe| -> ScrollSample {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let hover = egui::pos2(200.0, 200.0);
+        let make_raw = |time: f64, events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput {
+                viewport_id: probe.viewport_id,
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                screen_rect: Some(screen),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            raw.viewports.entry(probe.viewport_id).or_default();
+            raw
+        };
+
+        let mut first_frame = egui::Vec2::ZERO;
+        let mut total = egui::Vec2::ZERO;
+        let mut zoom = 1.0_f32;
+        let mut scroll_area_offset_y = 0.0_f32;
+
+        // Prime frame so `stable_dt` and pointer hover are established before wheel input.
+        *clock += 1.0 / 60.0;
+        let prime_events = if probe.with_scroll_area {
+            vec![egui::Event::PointerMoved(hover)]
+        } else {
+            Vec::new()
+        };
+        let _ = ctx.run(make_raw(*clock, prime_events), |ctx| {
+            if probe.with_scroll_area {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = egui::ScrollArea::vertical()
+                        .id_salt(("wheel_test_scroll", probe.viewport_id))
+                        .show(ui, |ui| {
+                            ui.allocate_space(egui::vec2(400.0, 4000.0));
+                        });
+                    scroll_area_offset_y = out.state.offset.y;
+                });
+            }
+        });
+
+        for frame in 0..40 {
+            *clock += 1.0 / 60.0;
+            let events = if frame == 0 {
+                vec![egui::Event::MouseWheel {
+                    unit: probe.unit,
+                    delta: probe.delta,
+                    modifiers: probe.modifiers,
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut discarded_this_frame = false;
+            let _ = ctx.run(make_raw(*clock, events), |ctx| {
+                let (scroll, z) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+                if frame == 0 {
+                    first_frame += scroll;
+                }
+                total += scroll;
+                zoom *= z;
+                if probe.with_scroll_area {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = egui::ScrollArea::vertical()
+                            .id_salt(("wheel_test_scroll", probe.viewport_id))
+                            .show(ui, |ui| {
+                                ui.allocate_space(egui::vec2(400.0, 4000.0));
+                            });
+                        scroll_area_offset_y = out.state.offset.y;
+                    });
+                }
+                if probe.request_discard_pass0 && frame == 0 && !discarded_this_frame {
+                    discarded_this_frame = true;
+                    ctx.request_discard("verify multipass does not double-scale scroll");
+                }
+            });
+        }
+        ScrollSample {
+            first_frame,
+            total,
+            zoom,
+            scroll_area_offset_y,
+        }
+    };
+    let measure_baseline = |probe: ScrollProbe| -> ScrollSample {
+        let mut clock = 1.0;
+        measure_scroll(&egui::Context::default(), &mut clock, probe)
+    };
+
+    let line_probe = ScrollProbe::line(egui::vec2(0.0, -1.0));
+    let point_probe = ScrollProbe::point(egui::vec2(0.0, -15.0));
+    let child_vp = egui::ViewportId::from_hash_of("detached_wheel_test");
+    let small_child_probe = ScrollProbe {
+        viewport_id: child_vp,
+        ..ScrollProbe::point(egui::vec2(0.0, -4.0))
+    };
+    let horiz_probe = ScrollProbe {
+        modifiers: Modifiers::SHIFT,
+        ..line_probe
+    };
+    let zoom_probe = ScrollProbe {
+        modifiers: Modifiers::COMMAND,
+        ..ScrollProbe::line(egui::vec2(0.0, 1.0))
+    };
+    let multipass_probe = ScrollProbe {
+        request_discard_pass0: true,
+        ..line_probe
+    };
+    let area_probe = ScrollProbe {
+        with_scroll_area: true,
+        ..line_probe
+    };
+
+    let base_line = measure_baseline(line_probe);
+    let base_point = measure_baseline(point_probe);
+    let base_small = measure_baseline(small_child_probe);
+    let base_horiz = measure_baseline(horiz_probe);
+    let base_zoom = measure_baseline(zoom_probe);
+    let base_multipass = measure_baseline(multipass_probe);
+    let base_area = measure_baseline(area_probe);
+
+    // Default ContraApp uses DEFAULT_WHEEL_SCROLL_SPEED (3x).
+    let ctx_app = egui::Context::default();
+    let mut app = ContraApp::new(&ctx_app, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    assert_eq!(app.settings.wheel_scroll_speed, DEFAULT_WHEEL_SCROLL_SPEED);
+    // Re-applying the same setting must update the existing plugin rather than compounding it.
+    apply_wheel_scroll_speed(&ctx_app, DEFAULT_WHEEL_SCROLL_SPEED);
+
+    let mut app_clock = 1.0;
+    let app_line = measure_scroll(&ctx_app, &mut app_clock, line_probe);
+    assert!(base_line.total.y < -10.0);
+    assert!(
+        (app_line.total.y - base_line.total.y * DEFAULT_WHEEL_SCROLL_SPEED).abs() < 1e-3,
+        "expected 3x line scroll: app={} base={}",
+        app_line.total.y,
+        base_line.total.y
+    );
+
+    // Wayland / high-res mouse Point delta (>= 8pt, smoothed).
+    let app_point = measure_scroll(&ctx_app, &mut app_clock, point_probe);
+    assert!(
+        (app_point.total.y - base_point.total.y * DEFAULT_WHEEL_SCROLL_SPEED).abs() < 1e-3,
+        "expected 3x smoothed point scroll: app={} base={}",
+        app_point.total.y,
+        base_point.total.y
+    );
+
+    // Small trackpad Point delta (< 8pt, immediate / unsmoothed) stays single-frame
+    // and scaled by 3x on a detached child viewport as well.
+    let mut child_clock = 1.0;
+    let app_small = measure_scroll(&ctx_app, &mut child_clock, small_child_probe);
+    assert_eq!(base_small.first_frame, base_small.total);
+    assert_eq!(
+        app_small.first_frame, app_small.total,
+        "small Point delta must stay single-frame (unsmoothed)"
+    );
+    assert!(
+        (app_small.first_frame.y - base_small.first_frame.y * DEFAULT_WHEEL_SCROLL_SPEED).abs()
+            < 1e-3,
+        "expected 3x single-frame point scroll on child viewport: app={} base={}",
+        app_small.first_frame.y,
+        base_small.first_frame.y
+    );
+
+    // Shift+wheel horizontal scroll is scaled consistently.
+    let app_horiz = measure_scroll(&ctx_app, &mut app_clock, horiz_probe);
+    assert_eq!(app_horiz.total.y, 0.0);
+    assert!(
+        (app_horiz.total.x - base_horiz.total.x * DEFAULT_WHEEL_SCROLL_SPEED).abs() < 1e-3,
+        "expected 3x Shift+wheel horizontal scroll: app={} base={}",
+        app_horiz.total.x,
+        base_horiz.total.x
+    );
+
+    // Ctrl/Cmd + wheel zoom stays at 1x zoom speed and produces zero scroll.
+    let app_zoom = measure_scroll(&ctx_app, &mut app_clock, zoom_probe);
+    assert_eq!(base_zoom.total, egui::Vec2::ZERO);
+    assert_eq!(app_zoom.total, egui::Vec2::ZERO);
+    assert!(base_zoom.zoom > 1.0);
+    assert!(
+        (app_zoom.zoom - base_zoom.zoom).abs() < 1e-4,
+        "zoom speed should stay 1x: app={} base={}",
+        app_zoom.zoom,
+        base_zoom.zoom
+    );
+
+    // Multi-pass frame (`ctx.request_discard`) must not compound the multiplier.
+    let multipass_app = measure_scroll(&ctx_app, &mut app_clock, multipass_probe);
+    assert!(
+        (multipass_app.total.y - base_multipass.total.y * DEFAULT_WHEEL_SCROLL_SPEED).abs() < 1e-3,
+        "multipass discard must not double-scale scroll: app={} base={}",
+        multipass_app.total.y,
+        base_multipass.total.y
+    );
+
+    // Real ScrollArea advances 3x as far at default setting, and updates live when
+    // `settings.wheel_scroll_speed` changes (e.g. to 1x and 10x).
+    let app_area_3x = measure_scroll(&ctx_app, &mut app_clock, area_probe);
+    assert!(base_area.scroll_area_offset_y > 10.0);
+    assert!(
+        (app_area_3x.scroll_area_offset_y
+            - base_area.scroll_area_offset_y * DEFAULT_WHEEL_SCROLL_SPEED)
+            .abs()
+            < 1e-2,
+        "expected ScrollArea offset 3x: app={} base={}",
+        app_area_3x.scroll_area_offset_y,
+        base_area.scroll_area_offset_y
+    );
+
+    // End-to-end live sync: open Settings, step the Wheel scroll speed slider up to 10x,
+    // close Settings, and verify `prefs_dirty` is set and the plugin reflects 10x immediately.
+    let run_settings_frame = |app: &mut ContraApp, clock: &mut f64, events: Vec<egui::Event>| {
+        *clock += 1.0 / 60.0;
+        let mut raw = egui::RawInput {
+            time: Some(*clock),
+            predicted_dt: 1.0 / 60.0,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        app.preprocess_raw_input(&ctx_app, &mut raw);
+        ctx_app.run(raw, |ctx| app.update_ui(ctx))
+    };
+    app.open_settings_dialog(&ctx_app);
+    let _ = run_settings_frame(&mut app, &mut app_clock, Vec::new());
+    let mut found_slider = false;
+    for _ in 0..25 {
+        let _ = run_settings_frame(
+            &mut app,
+            &mut app_clock,
+            vec![key_press_event(Key::Tab, Modifiers::NONE)],
+        );
+        // Skip the active Settings tab strip so ArrowRight does not switch tabs.
+        if ctx_app.memory(|m| m.focused())
+            == Some(egui::Id::new(crate::settings_view::SETTINGS_ACTIVE_TAB_ID))
+        {
+            continue;
+        }
+        let before = app.settings.wheel_scroll_speed;
+        let _ = run_settings_frame(
+            &mut app,
+            &mut app_clock,
+            vec![key_press_event(Key::ArrowRight, Modifiers::NONE)],
+        );
+        if app.settings.wheel_scroll_speed > before {
+            found_slider = true;
+            break;
+        }
+    }
+    assert!(found_slider, "Settings UI tab must expose Wheel scroll speed slider");
+    for _ in 0..20 {
+        let _ = run_settings_frame(
+            &mut app,
+            &mut app_clock,
+            vec![key_press_event(Key::ArrowRight, Modifiers::NONE)],
+        );
+    }
+    assert!((app.settings.wheel_scroll_speed - 10.0).abs() < 1e-4);
+    assert!(
+        app.prefs_dirty,
+        "changing wheel_scroll_speed in Settings must mark prefs_dirty"
+    );
+    app.settings_dialog.open = false;
+    let app_line_10x = measure_scroll(&ctx_app, &mut app_clock, line_probe);
+    assert!(
+        (app_line_10x.total.y - base_line.total.y * 10.0).abs() < 1e-3,
+        "expected 10x line scroll after live Settings update: app={} base={}",
+        app_line_10x.total.y,
+        base_line.total.y
+    );
+
+    // Setting 1x matches stock egui exactly.
+    apply_wheel_scroll_speed(&ctx_app, 1.0);
+    let app_line_1x = measure_scroll(&ctx_app, &mut app_clock, line_probe);
+    assert!(
+        (app_line_1x.total.y - base_line.total.y).abs() < 1e-3,
+        "expected 1x line scroll to match baseline: app={} base={}",
+        app_line_1x.total.y,
+        base_line.total.y
+    );
+}
 
 

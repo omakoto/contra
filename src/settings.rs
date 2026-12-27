@@ -45,6 +45,9 @@ pub const MAX_UI_ZOOM: f32 = 4.0;
 pub const DEFAULT_VERTICAL_TAB_BAR_WIDTH: f32 = 200.0;
 pub const MIN_VERTICAL_TAB_BAR_WIDTH: f32 = 120.0;
 pub const MAX_VERTICAL_TAB_BAR_WIDTH: f32 = 420.0;
+pub const DEFAULT_WHEEL_SCROLL_SPEED: f32 = 3.0;
+pub const MIN_WHEEL_SCROLL_SPEED: f32 = 1.0;
+pub const MAX_WHEEL_SCROLL_SPEED: f32 = 10.0;
 pub const MAX_RECENT_GIT_REPO_DIRS: usize = 8;
 
 /// Where the tab bar is docked in the window.
@@ -96,6 +99,7 @@ pub struct Settings {
     pub check_for_updates: bool,
     pub tab_bar_position: TabBarPosition,
     pub vertical_tab_bar_width: f32,
+    pub wheel_scroll_speed: f32,
     pub window_size: [f32; 2],
     pub ui_zoom: f32,
     pub git_log_preview_height: f32,
@@ -137,6 +141,7 @@ impl Default for Settings {
             check_for_updates: true,
             tab_bar_position: TabBarPosition::default(),
             vertical_tab_bar_width: DEFAULT_VERTICAL_TAB_BAR_WIDTH,
+            wheel_scroll_speed: DEFAULT_WHEEL_SCROLL_SPEED,
             window_size: DEFAULT_WINDOW_SIZE,
             ui_zoom: DEFAULT_UI_ZOOM,
             git_log_preview_height: DEFAULT_GIT_LOG_PREVIEW_HEIGHT,
@@ -607,6 +612,7 @@ impl Settings {
         } else {
             DEFAULT_VERTICAL_TAB_BAR_WIDTH
         };
+        settings.wheel_scroll_speed = sanitize_wheel_scroll_speed(settings.wheel_scroll_speed);
         settings.text_gamma = settings.text_gamma.sanitized();
         settings.diff_pane_splits = settings.diff_pane_splits.sanitized();
         settings.recent_git_repo_dirs =
@@ -647,6 +653,7 @@ impl Settings {
             check_for_updates,
             tab_bar_position,
             vertical_tab_bar_width,
+            wheel_scroll_speed,
             window_size,
             ui_zoom,
             git_log_preview_height,
@@ -743,6 +750,9 @@ impl Settings {
         if vertical_tab_bar_width.to_bits() != before.vertical_tab_bar_width.to_bits() {
             self.vertical_tab_bar_width = *vertical_tab_bar_width;
         }
+        if wheel_scroll_speed.to_bits() != before.wheel_scroll_speed.to_bits() {
+            self.wheel_scroll_speed = *wheel_scroll_speed;
+        }
         if window_size[0].to_bits() != before.window_size[0].to_bits()
             || window_size[1].to_bits() != before.window_size[1].to_bits()
         {
@@ -824,6 +834,14 @@ pub(crate) fn sanitize_ui_zoom(value: f32) -> f32 {
         value.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
     } else {
         DEFAULT_UI_ZOOM
+    }
+}
+
+pub(crate) fn sanitize_wheel_scroll_speed(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(MIN_WHEEL_SCROLL_SPEED, MAX_WHEEL_SCROLL_SPEED)
+    } else {
+        DEFAULT_WHEEL_SCROLL_SPEED
     }
 }
 
@@ -1047,6 +1065,7 @@ mod tests {
             check_for_updates: false,
             tab_bar_position: TabBarPosition::Left,
             vertical_tab_bar_width: 260.0,
+            wheel_scroll_speed: 7.5,
             window_size: [1600.0, 950.0],
             ui_zoom: 1.3,
             git_log_preview_height: 320.0,
@@ -1130,11 +1149,12 @@ mod tests {
         assert!(loaded.git_vcs.show_conflicted);
         assert_eq!(loaded.tab_bar_position, TabBarPosition::Top);
         assert_eq!(loaded.vertical_tab_bar_width, DEFAULT_VERTICAL_TAB_BAR_WIDTH);
+        assert_eq!(loaded.wheel_scroll_speed, DEFAULT_WHEEL_SCROLL_SPEED);
 
         let clamped = dir.path().join("clamped.json");
         fs::write(
             &clamped,
-            r#"{"wrap_width": 5, "ui_zoom": 0.02, "tab_bar_position": "left", "vertical_tab_bar_width": 5000.0, "file_diff": {"ignore_whitespace": false}}"#,
+            r#"{"wrap_width": 5, "ui_zoom": 0.02, "tab_bar_position": "left", "vertical_tab_bar_width": 5000.0, "wheel_scroll_speed": 99.0, "file_diff": {"ignore_whitespace": false}}"#,
         )
         .unwrap();
         let loaded = Settings::load_from_path(&clamped).unwrap();
@@ -1142,12 +1162,23 @@ mod tests {
         assert_eq!(loaded.ui_zoom, MIN_UI_ZOOM);
         assert_eq!(loaded.tab_bar_position, TabBarPosition::Left);
         assert_eq!(loaded.vertical_tab_bar_width, MAX_VERTICAL_TAB_BAR_WIDTH);
+        assert_eq!(loaded.wheel_scroll_speed, MAX_WHEEL_SCROLL_SPEED);
         assert_eq!(loaded.file_diff.ignore_whitespace, WhitespaceMode::None);
 
+        let low_scroll = dir.path().join("low_scroll.json");
+        fs::write(&low_scroll, r#"{"wheel_scroll_speed": 0.25}"#).unwrap();
+        let loaded = Settings::load_from_path(&low_scroll).unwrap();
+        assert_eq!(loaded.wheel_scroll_speed, MIN_WHEEL_SCROLL_SPEED);
+
         let invalid_zoom = dir.path().join("invalid_zoom.json");
-        fs::write(&invalid_zoom, r#"{"ui_zoom": -2.0}"#).unwrap();
+        fs::write(
+            &invalid_zoom,
+            r#"{"ui_zoom": -2.0, "wheel_scroll_speed": -1.0}"#,
+        )
+        .unwrap();
         let loaded = Settings::load_from_path(&invalid_zoom).unwrap();
         assert_eq!(loaded.ui_zoom, DEFAULT_UI_ZOOM);
+        assert_eq!(loaded.wheel_scroll_speed, DEFAULT_WHEEL_SCROLL_SPEED);
 
         let empty_repo_dirs = dir.path().join("empty_repo_dirs.json");
         fs::write(&empty_repo_dirs, r#"{"repo_frequently_modified_dirs": []}"#).unwrap();

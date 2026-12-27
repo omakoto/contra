@@ -20,8 +20,9 @@ use crate::markdown_view::{MarkdownCache, MarkdownViewTab};
 use crate::repo_view::{RepoTopOpenAction, RepoTopTab};
 use crate::self_update::UpdateManager;
 use crate::settings::{
-    sanitize_ui_zoom, DirDiffSettings, FileDiffSettings, GitVcsSettings, LoadedSettings, Settings,
-    TabBarPosition, TextGammaSettings, DEFAULT_UI_ZOOM, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
+    sanitize_ui_zoom, sanitize_wheel_scroll_speed, DirDiffSettings, FileDiffSettings,
+    GitVcsSettings, LoadedSettings, Settings, TabBarPosition, TextGammaSettings, DEFAULT_UI_ZOOM,
+    DEFAULT_WHEEL_SCROLL_SPEED, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
 };
 use crate::settings_view::{SettingsDialog, SettingsDialogStatus};
 use crate::syntax::FiletypeMappingRule;
@@ -69,6 +70,47 @@ pub(super) const RESTORE_TAB_SHORTCUT_LABEL: &str = "Shift+Cmd+T";
 pub(super) const RESTORE_TAB_SHORTCUT_LABEL: &str = "Shift+Ctrl+T";
 
 const MAX_CLOSED_TABS: usize = 50;
+
+/// Scales `InputState::smooth_scroll_delta` at the start of every viewport pass
+/// by the configured wheel scroll speed multiplier.
+///
+/// Running after `InputState::begin_pass` ensures `egui`'s own `MouseWheel`
+/// zoom handling (`smooth_scroll_delta_for_zoom`) and `Point` smoothing
+/// threshold (`delta.length() < 8.0`) see the unmodified input, while every
+/// `ScrollArea` (including popups and detached viewports) receives scaled
+/// scroll deltas.
+struct WheelScrollSpeedPlugin {
+    multiplier: f32,
+}
+
+impl Default for WheelScrollSpeedPlugin {
+    fn default() -> Self {
+        Self {
+            multiplier: DEFAULT_WHEEL_SCROLL_SPEED,
+        }
+    }
+}
+
+impl egui::Plugin for WheelScrollSpeedPlugin {
+    fn debug_name(&self) -> &'static str {
+        "contra::wheel_scroll_speed"
+    }
+
+    fn on_begin_pass(&mut self, ctx: &egui::Context) {
+        let multiplier = self.multiplier;
+        if (multiplier - 1.0).abs() > f32::EPSILON {
+            ctx.input_mut(|i| {
+                i.smooth_scroll_delta *= multiplier;
+            });
+        }
+    }
+}
+
+fn apply_wheel_scroll_speed(ctx: &egui::Context, speed: f32) {
+    let multiplier = sanitize_wheel_scroll_speed(speed);
+    let plugin = ctx.plugin_or_default::<WheelScrollSpeedPlugin>();
+    plugin.lock().multiplier = multiplier;
+}
 
 struct TabEntry {
     id: u64,
@@ -470,6 +512,7 @@ struct PrefsSnapshot {
     recent_git_repo_dirs: Vec<String>,
     check_for_updates: bool,
     tab_bar_position: TabBarPosition,
+    wheel_scroll_speed_bits: u32,
     file_diff: FileDiffSettings,
     dir_diff: DirDiffSettings,
     git_vcs: GitVcsSettings,
@@ -584,6 +627,7 @@ impl ContraApp {
             o.zoom_with_keyboard = false;
             o.zoom_factor = initial_zoom;
         });
+        apply_wheel_scroll_speed(ctx, loaded.settings.wheel_scroll_speed);
         let initial_dark = loaded.settings.theme.is_dark();
         loaded.settings.theme.apply_to_ctx_with_gamma(
             ctx,
@@ -708,6 +752,7 @@ impl ContraApp {
             recent_git_repo_dirs: self.settings.recent_git_repo_dirs.clone(),
             check_for_updates: self.settings.check_for_updates,
             tab_bar_position: self.settings.tab_bar_position,
+            wheel_scroll_speed_bits: self.settings.wheel_scroll_speed.to_bits(),
             file_diff: self.settings.file_diff,
             dir_diff: self.settings.dir_diff,
             git_vcs: self.settings.git_vcs,
@@ -3030,6 +3075,9 @@ impl ContraApp {
         self.sync_font_slot(ctx, FontSlot::Ui, &prefs_before.ui_font_family);
         if self.settings.ui_font_size.to_bits() != prefs_before.ui_font_size_bits {
             apply_ui_font_size(ctx, self.settings.ui_font_size);
+        }
+        if self.settings.wheel_scroll_speed.to_bits() != prefs_before.wheel_scroll_speed_bits {
+            apply_wheel_scroll_speed(ctx, self.settings.wheel_scroll_speed);
         }
         if self.prefs_snapshot() != prefs_before {
             self.prefs_dirty = true;

@@ -21,8 +21,9 @@ use crate::self_update::{
 };
 use crate::settings::{
     settings_path, Settings, TabBarPosition, TextGammaSettings, DEFAULT_FONT_SIZE,
-    DEFAULT_TAB_WIDTH, DEFAULT_UI_FONT_SIZE, DEFAULT_WRAP_WIDTH, MAX_FONT_SIZE, MAX_TAB_WIDTH,
-    MAX_WRAP_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH, MIN_WRAP_WIDTH,
+    DEFAULT_TAB_WIDTH, DEFAULT_UI_FONT_SIZE, DEFAULT_WHEEL_SCROLL_SPEED, DEFAULT_WRAP_WIDTH,
+    MAX_FONT_SIZE, MAX_TAB_WIDTH, MAX_WHEEL_SCROLL_SPEED, MAX_WRAP_WIDTH, MIN_FONT_SIZE,
+    MIN_TAB_WIDTH, MIN_WHEEL_SCROLL_SPEED, MIN_WRAP_WIDTH,
 };
 use crate::syntax::{
     is_plain_text_name, selectable_syntaxes, supported_filetypes, validate_filetype_mapping_syntax,
@@ -83,6 +84,9 @@ impl SettingsTab {
     }
 }
 
+#[cfg(test)]
+pub(crate) const SETTINGS_ACTIVE_TAB_ID: &str = "contra_settings_active_tab";
+#[cfg(not(test))]
 const SETTINGS_ACTIVE_TAB_ID: &str = "contra_settings_active_tab";
 const SETTINGS_CLOSE_BTN_ID: &str = "contra_settings_close_btn";
 const SETTINGS_COMBO_STATE_ID: &str = "contra_settings_combo_kb_state";
@@ -1129,6 +1133,12 @@ impl SettingsDialog {
                             &mut settings.tab_bar_position,
                             &mut focus_tracker,
                         );
+                        ui.add_space(8.0);
+                        interaction = interaction.merge(show_wheel_scroll_speed_control(
+                            ui,
+                            &mut settings.wheel_scroll_speed,
+                            &mut focus_tracker,
+                        ));
                         ui.add_space(10.0);
                         ui.separator();
                         ui.add_space(8.0);
@@ -3908,94 +3918,141 @@ fn show_diff_color_strength_picker(
     });
 }
 
+const TEXT_COLOR_GAMMA_LABEL: &str = "Text color gamma";
+const FONT_COVERAGE_GAMMA_LABEL: &str = "Font coverage gamma";
+const WHEEL_SCROLL_SPEED_LABEL: &str = "Wheel scroll speed";
+
+fn ui_slider_label_width(ui: &Ui) -> f32 {
+    let body_font = TextStyle::Body.resolve(ui.style());
+    let text_color = ui.visuals().strong_text_color();
+    ui.fonts_mut(|f| {
+        [
+            TEXT_COLOR_GAMMA_LABEL,
+            FONT_COVERAGE_GAMMA_LABEL,
+            WHEEL_SCROLL_SPEED_LABEL,
+        ]
+        .into_iter()
+        .map(|label| {
+            f.layout_no_wrap(label.to_owned(), body_font.clone(), text_color)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max)
+        .ceil()
+            + 6.0
+    })
+}
+
 fn show_text_gamma_controls(
     ui: &mut Ui,
     theme: ThemeId,
     text_gamma: &mut TextGammaSettings,
     focus_tracker: &mut FocusTracker,
 ) -> SectionInteraction {
-    const TEXT_COLOR_GAMMA_LABEL: &str = "Text color gamma";
-    const FONT_COVERAGE_GAMMA_LABEL: &str = "Font coverage gamma";
     let dark = theme.is_dark();
-
-    let body_font = TextStyle::Body.resolve(ui.style());
-    let text_color = ui.visuals().strong_text_color();
-    let label_w = ui.fonts_mut(|f| {
-        let w1 = f
-            .layout_no_wrap(
-                TEXT_COLOR_GAMMA_LABEL.to_owned(),
-                body_font.clone(),
-                text_color,
-            )
-            .size()
-            .x;
-        let w2 = f
-            .layout_no_wrap(FONT_COVERAGE_GAMMA_LABEL.to_owned(), body_font, text_color)
-            .size()
-            .x;
-        w1.max(w2).ceil() + 6.0
-    });
+    let label_w = ui_slider_label_width(ui);
 
     // Scope slider/DragValue IDs by theme polarity so an in-progress DragValue
     // edit buffer for Light themes cannot carry into Dark themes on theme switch.
     let mut interaction = SectionInteraction::default();
     ui.push_id(("settings_text_gamma", dark), |ui| {
-        interaction = interaction.merge(show_gamma_slider_row(
+        interaction = interaction.merge(show_labeled_slider_row(
             ui,
-            TEXT_COLOR_GAMMA_LABEL,
-            "Applies c^(1/gamma) to text colors only, leaving backgrounds untouched (< 1.0 darkens, > 1.0 brightens). Saved separately for Light and Dark themes.",
-            label_w,
+            LabeledSliderSpec {
+                label: TEXT_COLOR_GAMMA_LABEL,
+                tooltip: "Applies c^(1/gamma) to text colors only, leaving backgrounds untouched (< 1.0 darkens, > 1.0 brightens). Saved separately for Light and Dark themes.",
+                label_w,
+                range: MIN_TEXT_COLOR_GAMMA..=MAX_TEXT_COLOR_GAMMA,
+                step_by: Some(0.05),
+                suffix: "",
+                default_value: DEFAULT_TEXT_COLOR_GAMMA,
+            },
             text_gamma.color_gamma_mut(dark),
-            MIN_TEXT_COLOR_GAMMA..=MAX_TEXT_COLOR_GAMMA,
-            DEFAULT_TEXT_COLOR_GAMMA,
             focus_tracker,
         ));
-        interaction = interaction.merge(show_gamma_slider_row(
+        interaction = interaction.merge(show_labeled_slider_row(
             ui,
-            FONT_COVERAGE_GAMMA_LABEL,
-            "Applies coverage^gamma to glyph anti-aliasing alpha without changing backgrounds or hues (< 1.0 heavier strokes, > 1.0 thinner strokes). Saved separately for Light and Dark themes.",
-            label_w,
+            LabeledSliderSpec {
+                label: FONT_COVERAGE_GAMMA_LABEL,
+                tooltip: "Applies coverage^gamma to glyph anti-aliasing alpha without changing backgrounds or hues (< 1.0 heavier strokes, > 1.0 thinner strokes). Saved separately for Light and Dark themes.",
+                label_w,
+                range: MIN_FONT_COVERAGE_GAMMA..=MAX_FONT_COVERAGE_GAMMA,
+                step_by: Some(0.05),
+                suffix: "",
+                default_value: DEFAULT_FONT_COVERAGE_GAMMA,
+            },
             text_gamma.font_coverage_gamma_mut(dark),
-            MIN_FONT_COVERAGE_GAMMA..=MAX_FONT_COVERAGE_GAMMA,
-            DEFAULT_FONT_COVERAGE_GAMMA,
             focus_tracker,
         ));
     });
     interaction
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show_gamma_slider_row(
+fn show_wheel_scroll_speed_control(
     ui: &mut Ui,
-    label: &str,
-    tooltip: &str,
+    wheel_scroll_speed: &mut f32,
+    focus_tracker: &mut FocusTracker,
+) -> SectionInteraction {
+    show_labeled_slider_row(
+        ui,
+        LabeledSliderSpec {
+            label: WHEEL_SCROLL_SPEED_LABEL,
+            tooltip: "Multiplier applied to mouse wheel scrolling across all views (1x to 10x).",
+            label_w: ui_slider_label_width(ui),
+            range: MIN_WHEEL_SCROLL_SPEED..=MAX_WHEEL_SCROLL_SPEED,
+            step_by: Some(0.5),
+            suffix: "x",
+            default_value: DEFAULT_WHEEL_SCROLL_SPEED,
+        },
+        wheel_scroll_speed,
+        focus_tracker,
+    )
+}
+
+struct LabeledSliderSpec<'a> {
+    label: &'a str,
+    tooltip: &'a str,
     label_w: f32,
-    value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
+    step_by: Option<f64>,
+    suffix: &'a str,
     default_value: f32,
+}
+
+fn show_labeled_slider_row(
+    ui: &mut Ui,
+    spec: LabeledSliderSpec<'_>,
+    value: &mut f32,
     focus_tracker: &mut FocusTracker,
 ) -> SectionInteraction {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
-            vec2(label_w, ui.spacing().interact_size.y),
+            vec2(spec.label_w, ui.spacing().interact_size.y),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.label(RichText::new(label).strong())
-                    .on_hover_text(tooltip);
+                ui.label(RichText::new(spec.label).strong())
+                    .on_hover_text(spec.tooltip);
             },
         );
         ui.spacing_mut().slider_width = (ui.available_width() - 150.0).clamp(70.0, 220.0);
-        let (slider_id, slider_interaction) =
-            show_slider_with_drag_value(ui, value, range, Some(0.05), "", false, focus_tracker);
+        let (slider_id, slider_interaction) = show_slider_with_drag_value(
+            ui,
+            value,
+            spec.range,
+            spec.step_by,
+            spec.suffix,
+            false,
+            focus_tracker,
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let reset_resp = ui.add_enabled(
-                (*value - default_value).abs() > 1e-4,
+                (*value - spec.default_value).abs() > 1e-4,
                 Button::new("Reset"),
             );
             focus_tracker.track(&reset_resp);
             if reset_resp.clicked() {
                 let was_focused = reset_resp.has_focus();
-                *value = default_value;
+                *value = spec.default_value;
                 if was_focused {
                     ui.memory_mut(|m| m.request_focus(slider_id));
                     ui.ctx().request_repaint();
@@ -6769,5 +6826,113 @@ mod tests {
         );
         assert_eq!(dialog.font_cursors[slot_idx], 0);
         assert_eq!(dialog.font_list_scroll[slot_idx].offset_y, 0.0);
+    }
+
+    #[test]
+    fn wheel_scroll_speed_slider_edits_clamps_and_resets_to_default() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let palette = Palette::dark();
+        let font_catalog = FontCatalogState::default();
+        let mut dialog = SettingsDialog {
+            open: true,
+            active_tab: SettingsTab::Ui,
+            ..SettingsDialog::default()
+        };
+        run_dialog(&ctx, &mut dialog, &mut settings, &palette, &font_catalog, vec![]);
+        assert_eq!(settings.wheel_scroll_speed, DEFAULT_WHEEL_SCROLL_SPEED);
+
+        // Tab through the UI tab until ArrowRight changes `wheel_scroll_speed`,
+        // locating its slider in the keyboard focus order.
+        let mut slider_id = None;
+        for _ in 0..25 {
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &palette,
+                &font_catalog,
+                vec![key_evt(Key::Tab, Modifiers::NONE)],
+            );
+            if ctx.memory(|m| m.focused()) == Some(Id::new(SETTINGS_ACTIVE_TAB_ID)) {
+                continue;
+            }
+            let before = settings.wheel_scroll_speed;
+            let status = run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &palette,
+                &font_catalog,
+                vec![key_evt(Key::ArrowRight, Modifiers::NONE)],
+            );
+            if settings.wheel_scroll_speed > before {
+                assert!(
+                    status.defer_persist,
+                    "focused wheel scroll speed slider must defer settings persistence"
+                );
+                slider_id = ctx.memory(|m| m.focused());
+                break;
+            }
+        }
+        let slider_id = slider_id.expect("Tab must reach the Wheel scroll speed slider");
+
+        // Stepping right clamps cleanly at MAX_WHEEL_SCROLL_SPEED (10x).
+        for _ in 0..20 {
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &palette,
+                &font_catalog,
+                vec![key_evt(Key::ArrowRight, Modifiers::NONE)],
+            );
+        }
+        assert!((settings.wheel_scroll_speed - MAX_WHEEL_SCROLL_SPEED).abs() < 1e-4);
+
+        // Tab past the DragValue to the now-enabled Reset button and activate it.
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Tab, Modifiers::NONE)],
+        );
+        run_dialog(
+            &ctx,
+            &mut dialog,
+            &mut settings,
+            &palette,
+            &font_catalog,
+            vec![key_evt(Key::Enter, Modifiers::NONE)],
+        );
+        assert!(
+            (settings.wheel_scroll_speed - DEFAULT_WHEEL_SCROLL_SPEED).abs() < 1e-4,
+            "Reset must restore DEFAULT_WHEEL_SCROLL_SPEED (3x), got {}",
+            settings.wheel_scroll_speed
+        );
+        // Reset becoming disabled must hand focus back to the slider so stepping left
+        // clamps cleanly at MIN_WHEEL_SCROLL_SPEED (1x).
+        assert_eq!(ctx.memory(|m| m.focused()), Some(slider_id));
+        for _ in 0..10 {
+            run_dialog(
+                &ctx,
+                &mut dialog,
+                &mut settings,
+                &palette,
+                &font_catalog,
+                vec![key_evt(Key::ArrowLeft, Modifiers::NONE)],
+            );
+        }
+        assert!((settings.wheel_scroll_speed - MIN_WHEEL_SCROLL_SPEED).abs() < 1e-4);
     }
 }
