@@ -105,10 +105,16 @@ fn format_tab_title(repo_top: &Path) -> String {
 }
 
 impl RepoTopTab {
-    pub fn new(ctx: &egui::Context, id_seed: u64, repo_top: PathBuf) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        id_seed: u64,
+        repo_top: PathBuf,
+        frequently_modified_dirs: Vec<String>,
+    ) -> Self {
         let scan = spawn_repo_scan(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
             repo_top.clone(),
+            frequently_modified_dirs,
         );
         Self::new_with_scan(id_seed, repo_top, scan)
     }
@@ -173,7 +179,7 @@ impl RepoTopTab {
         had_text
     }
 
-    fn refresh(&mut self, ctx: &egui::Context) {
+    fn refresh(&mut self, ctx: &egui::Context, frequently_modified_dirs: &[String]) {
         self.scan = None;
         self.pending_restore_path = self
             .selected_path
@@ -198,6 +204,7 @@ impl RepoTopTab {
         self.scan = Some(spawn_repo_scan(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
             self.repo_top.clone(),
+            frequently_modified_dirs.to_vec(),
         ));
     }
 
@@ -542,6 +549,7 @@ impl RepoTopTab {
             .show_inside(ui, |_ui| {});
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -549,6 +557,7 @@ impl RepoTopTab {
         tree_font_size: f32,
         font_generation: u64,
         preview_height: &mut f32,
+        frequently_modified_dirs: &[String],
         shortcuts_enabled: bool,
     ) -> Option<RepoTopOpenAction> {
         self.poll_background();
@@ -571,7 +580,7 @@ impl RepoTopTab {
         } else if toolbar.refresh
             || (shortcuts_enabled && !popup_open && crate::refresh_shortcut_pressed(ui))
         {
-            self.refresh(ui.ctx());
+            self.refresh(ui.ctx(), frequently_modified_dirs);
         } else if toolbar.refilter {
             self.rebuild_visible(RebuildScrollMode::RevealSelected);
         }
@@ -1427,7 +1436,7 @@ mod tests {
         let mut action = None;
         let _ = ctx.run(input, |ctx| {
             CentralPanel::default().show(ctx, |ui| {
-                action = tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+                action = tab.show(ui, &palette, 13.0, 0, &mut preview_h, &[], true);
             });
         });
         action
@@ -1865,9 +1874,9 @@ mod tests {
         // Select `cts` then verify rapid double-refresh preserves `pending_restore_path`.
         tab.set_selected_row(Some(1));
         assert_eq!(tab.selected_path, Some(PathBuf::from("cts")));
-        tab.refresh(&ctx);
+        tab.refresh(&ctx, &[]);
         assert_eq!(tab.pending_restore_path, Some(PathBuf::from("cts")));
-        tab.refresh(&ctx);
+        tab.refresh(&ctx, &[]);
         assert_eq!(
             tab.pending_restore_path,
             Some(PathBuf::from("cts")),
@@ -1939,7 +1948,7 @@ mod tests {
             |input| {
                 ctx.run(input, |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+                        tab.show(ui, &palette, 13.0, 0, &mut preview_h, &[], true);
                     });
                 })
             },
@@ -1959,7 +1968,7 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+                    tab.show(ui, &palette, 13.0, 0, &mut preview_h, &[], true);
                 });
             });
         }
@@ -1991,7 +2000,7 @@ mod tests {
         let mut preview_h = 180.0;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             CentralPanel::default().show(ctx, |ui| {
-                tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+                tab.show(ui, &palette, 13.0, 0, &mut preview_h, &[], true);
                 let metrics = tree_font_metrics(ui, 13.0);
                 let text = build_project_row_layout_job(&tab.projects[0], true, &palette, &metrics).text;
                 assert!(text.contains("[topic]"), "{text}");
@@ -2006,7 +2015,7 @@ mod tests {
         let gen_after_first = tab.preview_generation;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             CentralPanel::default().show(ctx, |ui| {
-                tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+                tab.show(ui, &palette, 13.0, 0, &mut preview_h, &[], true);
             });
         });
         assert_eq!(tab.preview_generation, gen_after_first);
@@ -2183,7 +2192,7 @@ mod tests {
                     ctx.memory_mut(|m| m.request_focus(resp.id));
                 });
                 CentralPanel::default().show(ctx, |ui| {
-                    action = tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+                    action = tab.show(ui, &palette, 13.0, 0, &mut preview_h, &[], true);
                 });
             });
             action

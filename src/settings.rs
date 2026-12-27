@@ -16,6 +16,7 @@ use crate::filters::{
     default_file_filters, default_text_filters, FileFilterRule, TextFilterRule,
 };
 use crate::fonts::FontSlot;
+use crate::repo_top::default_repo_frequently_modified_dirs;
 use crate::syntax::FiletypeMappingRule;
 use crate::text_buf::write_file_atomic;
 use crate::theme::{
@@ -89,6 +90,7 @@ pub struct Settings {
     pub trim_blank_lines: bool,
     pub text_filters: Vec<TextFilterRule>,
     pub filetype_mappings: Vec<FiletypeMappingRule>,
+    pub repo_frequently_modified_dirs: Vec<String>,
     pub check_for_updates: bool,
     pub tab_bar_position: TabBarPosition,
     pub vertical_tab_bar_width: f32,
@@ -128,6 +130,7 @@ impl Default for Settings {
             trim_blank_lines: false,
             text_filters: default_text_filters(),
             filetype_mappings: Vec::new(),
+            repo_frequently_modified_dirs: default_repo_frequently_modified_dirs(),
             check_for_updates: true,
             tab_bar_position: TabBarPosition::default(),
             vertical_tab_bar_width: DEFAULT_VERTICAL_TAB_BAR_WIDTH,
@@ -595,6 +598,7 @@ impl Settings {
             trim_blank_lines,
             text_filters,
             filetype_mappings,
+            repo_frequently_modified_dirs,
             check_for_updates,
             tab_bar_position,
             vertical_tab_bar_width,
@@ -676,6 +680,9 @@ impl Settings {
         }
         if *filetype_mappings != before.filetype_mappings {
             self.filetype_mappings = filetype_mappings.clone();
+        }
+        if *repo_frequently_modified_dirs != before.repo_frequently_modified_dirs {
+            self.repo_frequently_modified_dirs = repo_frequently_modified_dirs.clone();
         }
         if *check_for_updates != before.check_for_updates {
             self.check_for_updates = *check_for_updates;
@@ -875,6 +882,10 @@ mod tests {
                 pattern: "*.bp BUILD".into(),
                 syntax: "Python".into(),
             }],
+            repo_frequently_modified_dirs: vec![
+                "frameworks/base".into(),
+                "packages/modules/Wifi".into(),
+            ],
             check_for_updates: false,
             tab_bar_position: TabBarPosition::Left,
             vertical_tab_bar_width: 260.0,
@@ -947,6 +958,10 @@ mod tests {
         assert_eq!(loaded.file_filters, default_file_filters());
         assert_eq!(loaded.text_filters, default_text_filters());
         assert!(loaded.filetype_mappings.is_empty());
+        assert_eq!(
+            loaded.repo_frequently_modified_dirs,
+            default_repo_frequently_modified_dirs()
+        );
         assert!(loaded.check_for_updates);
         assert_eq!(loaded.window_size, [DEFAULT_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]]);
         assert_eq!(loaded.ui_zoom, MAX_UI_ZOOM);
@@ -974,6 +989,11 @@ mod tests {
         fs::write(&invalid_zoom, r#"{"ui_zoom": -2.0}"#).unwrap();
         let loaded = Settings::load_from_path(&invalid_zoom).unwrap();
         assert_eq!(loaded.ui_zoom, DEFAULT_UI_ZOOM);
+
+        let empty_repo_dirs = dir.path().join("empty_repo_dirs.json");
+        fs::write(&empty_repo_dirs, r#"{"repo_frequently_modified_dirs": []}"#).unwrap();
+        let loaded = Settings::load_from_path(&empty_repo_dirs).unwrap();
+        assert!(loaded.repo_frequently_modified_dirs.is_empty());
 
         let partial_gamma = dir.path().join("partial_gamma.json");
         fs::write(&partial_gamma, r#"{"text_gamma": {"light_color": 0.7}}"#).unwrap();
@@ -1072,6 +1092,7 @@ mod tests {
             pattern: "*.bp".into(),
             syntax: "Python".into(),
         }];
+        instance_a.repo_frequently_modified_dirs = vec!["frameworks/base".into(), "art".into()];
         instance_a.save_merged_to_path(&path, &initial).unwrap();
 
         // Instance B (started from `initial`) changes wrap_lines, window_size, and ui_zoom and saves.
@@ -1087,6 +1108,10 @@ mod tests {
         assert_eq!(on_disk.theme, ThemeId::SolarizedDark);
         assert!(!on_disk.file_diff.lock_scroll);
         assert_eq!(on_disk.filetype_mappings, instance_a.filetype_mappings);
+        assert_eq!(
+            on_disk.repo_frequently_modified_dirs,
+            instance_a.repo_frequently_modified_dirs
+        );
         assert!(on_disk.wrap_lines);
         assert_eq!(on_disk.window_size, [1500.0, 900.0]);
         assert_eq!(on_disk.ui_zoom, 1.4);

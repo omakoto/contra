@@ -14,6 +14,7 @@ use crate::filters::{
 use crate::fonts::{
     tree_arrow_width, tree_font_metrics, FontCatalogState, FontSlot, SystemFont,
 };
+use crate::repo_top::{default_repo_frequently_modified_dirs, validate_frequently_modified_dir};
 use crate::self_update::{
     build_info, compare_url, format_short_commit, short_commit, InAppUpdateState, UpdateCheckState,
     UpdateManager, UPDATE_CLI_COMMAND,
@@ -41,6 +42,7 @@ pub(crate) enum SettingsTab {
     FileFilters,
     TextFilters,
     SupportedFiletypes,
+    RepoFrequentlyModifiedDirs,
     Shortcuts,
     About,
 }
@@ -52,6 +54,7 @@ impl SettingsTab {
         Self::FileFilters,
         Self::TextFilters,
         Self::SupportedFiletypes,
+        Self::RepoFrequentlyModifiedDirs,
         Self::Shortcuts,
         Self::About,
     ];
@@ -63,6 +66,7 @@ impl SettingsTab {
             Self::FileFilters => "File Filters",
             Self::TextFilters => "Text Filters",
             Self::SupportedFiletypes => "Supported filetypes",
+            Self::RepoFrequentlyModifiedDirs => "Repo",
             Self::Shortcuts => "Shortcuts",
             Self::About => "About",
         }
@@ -659,9 +663,12 @@ pub struct SettingsDialog {
     selected_file_filter: Option<usize>,
     selected_text_filter: Option<usize>,
     selected_filetype_mapping: Option<usize>,
+    selected_repo_frequently_modified_dir: Option<usize>,
     scroll_file_filter_selection: bool,
     scroll_text_filter_selection: bool,
     scroll_filetype_mapping_selection: bool,
+    scroll_repo_frequently_modified_dir_selection: bool,
+    focus_repo_frequently_modified_dir_selection: bool,
     text_regex_validation_cache: HashMap<String, Option<String>>,
     editor_env_hint: String,
     config_path_label: String,
@@ -717,9 +724,12 @@ impl Default for SettingsDialog {
             selected_file_filter: Some(0),
             selected_text_filter: Some(0),
             selected_filetype_mapping: None,
+            selected_repo_frequently_modified_dir: Some(0),
             scroll_file_filter_selection: false,
             scroll_text_filter_selection: false,
             scroll_filetype_mapping_selection: false,
+            scroll_repo_frequently_modified_dir_selection: false,
+            focus_repo_frequently_modified_dir_selection: false,
             text_regex_validation_cache: HashMap::new(),
             editor_env_hint,
             config_path_label,
@@ -747,6 +757,7 @@ impl SettingsDialog {
         self.stashed_nav_events.clear();
         self.non_settings_widget_focused_before_pass = false;
         self.pending_body_scroll = None;
+        self.focus_repo_frequently_modified_dir_selection = false;
     }
 
     fn record_leaving_focus(&mut self, id: Option<Id>) {
@@ -837,6 +848,8 @@ impl SettingsDialog {
             self.active_tab = next;
             self.focus_order.clear();
             self.pending_body_scroll = None;
+            self.focus_repo_frequently_modified_dir_selection = false;
+            self.scroll_repo_frequently_modified_dir_selection = false;
         }
         clear_combo_kb_state(ctx);
         let active_tab_id = Id::new(SETTINGS_ACTIVE_TAB_ID);
@@ -1062,6 +1075,8 @@ impl SettingsDialog {
                     palette,
                     &mut focus_tracker,
                 ) {
+                    self.focus_repo_frequently_modified_dir_selection = false;
+                    self.scroll_repo_frequently_modified_dir_selection = false;
                     clear_combo_kb_state(ctx);
                     egui::Popup::close_all(ctx);
                 }
@@ -1153,6 +1168,17 @@ impl SettingsDialog {
                             &mut self.selected_filetype_mapping,
                             &mut self.scroll_filetype_mapping_selection,
                             &mut self.filetype_query,
+                            palette,
+                            &mut focus_tracker,
+                        );
+                    }
+                    SettingsTab::RepoFrequentlyModifiedDirs => {
+                        interaction = show_repo_frequently_modified_dirs_tab(
+                            ui,
+                            &mut settings.repo_frequently_modified_dirs,
+                            &mut self.selected_repo_frequently_modified_dir,
+                            &mut self.scroll_repo_frequently_modified_dir_selection,
+                            &mut self.focus_repo_frequently_modified_dir_selection,
                             palette,
                             &mut focus_tracker,
                         );
@@ -2118,6 +2144,161 @@ fn show_supported_filetypes_tab(
     }
 
     interaction = interaction.merge(filter_interaction);
+    interaction
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_repo_frequently_modified_dirs_table(
+    ui: &mut Ui,
+    dirs: &mut [String],
+    selected: &mut Option<usize>,
+    scroll_to_selected: bool,
+    focus_selected: bool,
+    palette: &Palette,
+    focus_tracker: &mut FocusTracker,
+) -> SectionInteraction {
+    let mut interaction = SectionInteraction::default();
+    if let Some(sel) = *selected {
+        if sel >= dirs.len() {
+            *selected = (!dirs.is_empty()).then_some(dirs.len().saturating_sub(1));
+        }
+    }
+
+    egui::Frame::group(ui.style())
+        .inner_margin(4.0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(2.0);
+                ui.label(RichText::new("Directory").strong());
+            });
+            ui.separator();
+            ScrollArea::vertical()
+                .id_salt(("repo_frequently_modified_dirs", "scroll"))
+                .max_height(210.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if dirs.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No frequently modified directories configured. Click '+' to add one.",
+                            )
+                            .small()
+                            .color(palette.muted),
+                        );
+                        return;
+                    }
+                    for (idx, dir) in dirs.iter_mut().enumerate() {
+                        let is_selected = *selected == Some(idx);
+                        let err = validate_frequently_modified_dir(dir).err();
+                        let row_resp = egui::Frame::NONE
+                            .fill(if is_selected {
+                                palette.active_line_tint
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .inner_margin(egui::Margin::symmetric(2, 2))
+                            .show(ui, |ui| {
+                                ui.push_id(("repo_frequently_modified_dir", idx), |ui| {
+                                    let mut edit = TextEdit::singleline(dir)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("e.g. frameworks/base or build");
+                                    if err.is_some() {
+                                        edit = edit.text_color(palette.status_error);
+                                    }
+                                    let edit_resp = ui.add(edit);
+                                    if focus_selected && is_selected {
+                                        edit_resp.request_focus();
+                                    }
+                                    focus_tracker.track(&edit_resp);
+                                    if focus_tracker.is_newly_focused(&edit_resp)
+                                        || edit_resp.clicked()
+                                        || edit_resp.drag_started()
+                                    {
+                                        *selected = Some(idx);
+                                    }
+                                    interaction.escape_blocked |=
+                                        edit_resp.has_focus() || edit_resp.lost_focus();
+                                    interaction.editing_settings |= edit_resp.has_focus();
+                                    interaction.owns_vertical_arrows |= edit_resp.has_focus();
+                                    if let Some(msg) = err {
+                                        edit_resp.on_hover_text(msg);
+                                        ui.label(
+                                            RichText::new(msg).small().color(palette.status_error),
+                                        );
+                                    }
+                                });
+                            });
+                        if scroll_to_selected && is_selected {
+                            row_resp.response.scroll_to_me(None);
+                        }
+                        if row_resp.response.contains_pointer()
+                            && ui.input(|i| i.pointer.primary_clicked())
+                        {
+                            *selected = Some(idx);
+                        }
+                    }
+                });
+        });
+    interaction
+}
+
+fn show_repo_frequently_modified_dirs_tab(
+    ui: &mut Ui,
+    dirs: &mut Vec<String>,
+    selected: &mut Option<usize>,
+    scroll_to_selected: &mut bool,
+    focus_selected: &mut bool,
+    palette: &Palette,
+    focus_tracker: &mut FocusTracker,
+) -> SectionInteraction {
+    ui.label(RichText::new("Frequently modified directories").strong());
+    ui.label(
+        RichText::new("Check the following git projects first")
+            .small()
+            .color(palette.muted),
+    );
+    ui.add_space(6.0);
+
+    let scroll_now = std::mem::take(scroll_to_selected);
+    let focus_now = std::mem::take(focus_selected);
+    let interaction = show_repo_frequently_modified_dirs_table(
+        ui,
+        dirs,
+        selected,
+        scroll_now,
+        focus_now,
+        palette,
+        focus_tracker,
+    );
+
+    ui.add_space(6.0);
+    let prev_len = dirs.len();
+    let mut reset = false;
+    if show_ordered_list_controls(
+        ui,
+        dirs,
+        selected,
+        "Add directory",
+        "Remove selected directory",
+        String::new,
+        "Reset defaults",
+        true,
+        false,
+        &mut reset,
+        focus_tracker,
+    ) {
+        *scroll_to_selected = true;
+        if dirs.len() > prev_len {
+            *focus_selected = true;
+            ui.ctx().request_repaint();
+        }
+    }
+    if reset {
+        *dirs = default_repo_frequently_modified_dirs();
+        *selected = (!dirs.is_empty()).then_some(0);
+        *scroll_to_selected = true;
+    }
+
     interaction
 }
 
@@ -5204,6 +5385,124 @@ mod tests {
             dialog.open,
             "Escape while editing a filetype mapping pattern must blur the input instead of closing Settings"
         );
+    }
+
+    #[test]
+    fn repo_frequently_modified_dirs_tab_supports_add_edit_delete_reorder_and_reset() {
+        assert_eq!(SettingsTab::RepoFrequentlyModifiedDirs.label(), "Repo");
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        assert_eq!(
+            settings.repo_frequently_modified_dirs,
+            vec!["frameworks/base", "frameworks/native", "cts", "build"]
+        );
+        let palette = Palette::dark();
+        let font_catalog = FontCatalogState::default();
+        let mut dialog = SettingsDialog {
+            open: true,
+            active_tab: SettingsTab::RepoFrequentlyModifiedDirs,
+            ..SettingsDialog::default()
+        };
+        let mut update_manager = UpdateManager::default();
+
+        let mut run = |dialog: &mut SettingsDialog,
+                       settings: &mut Settings,
+                       events: Vec<egui::Event>|
+         -> SettingsDialogStatus {
+            let mut raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            dialog.preprocess_raw_input(&ctx, &mut raw);
+            let mut status = SettingsDialogStatus::default();
+            let _ = ctx.run(raw, |ctx| {
+                status = dialog.show(ctx, settings, &palette, &font_catalog, &mut update_manager);
+            });
+            status
+        };
+
+        // Initial render does not defer persistence.
+        let status = run(&mut dialog, &mut settings, vec![]);
+        assert!(!status.defer_persist);
+
+        // Focus ring on this tab with 4 rows:
+        // ActiveTab, row0..row3 (4 edits), '+', '-', 'v' (up is disabled for row 0), Reset, Close.
+        // Tab twice: ActiveTab -> row0 (first inline editbox).
+        let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+        let status = run(&mut dialog, &mut settings, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+        assert!(
+            status.defer_persist,
+            "focusing a directory editbox should defer persistence while editing"
+        );
+        // Edit row 0 inline and verify Escape blurs the editbox without closing Settings.
+        let _ = run(&mut dialog, &mut settings, vec![egui::Event::Text("/packages".into())]);
+        assert_eq!(settings.repo_frequently_modified_dirs[0], "frameworks/base/packages");
+        let status = run(&mut dialog, &mut settings, vec![key_evt(Key::Escape, Modifiers::NONE)]);
+        assert!(dialog.open);
+        assert!(!status.defer_persist);
+
+        // Tab to '+' (row0..row3 + '+') and press Space to add a new row; it focuses the new row.
+        // Focus order from blurred -> ActiveTab (1), row0 (2), row1 (3), row2 (4), row3 (5), '+' (6).
+        for _ in 0..6 {
+            let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+        }
+        let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Space, Modifiers::NONE)]);
+        assert_eq!(settings.repo_frequently_modified_dirs.len(), 5);
+        assert_eq!(settings.repo_frequently_modified_dirs[4], "");
+        // Next frame delivers focus to the newly added row's inline editbox.
+        let status = run(&mut dialog, &mut settings, vec![]);
+        assert!(status.defer_persist);
+        let _ = run(&mut dialog, &mut settings, vec![egui::Event::Text("art".into())]);
+        assert_eq!(settings.repo_frequently_modified_dirs[4], "art");
+
+        // Tab from row4 -> '+' -> '-' and press Space to delete the selected row ("art").
+        let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+        let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+        let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Space, Modifiers::NONE)]);
+        assert_eq!(
+            settings.repo_frequently_modified_dirs,
+            vec!["frameworks/base/packages", "frameworks/native", "cts", "build"]
+        );
+        assert_eq!(dialog.selected_repo_frequently_modified_dir, Some(3));
+
+        // Tab from '-' -> '^' (enabled for row 3) and press Space to move "build" up.
+        let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+        let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Space, Modifiers::NONE)]);
+        assert_eq!(
+            settings.repo_frequently_modified_dirs,
+            vec!["frameworks/base/packages", "frameworks/native", "build", "cts"]
+        );
+        assert_eq!(dialog.selected_repo_frequently_modified_dir, Some(2));
+
+        // Tab from '^' -> 'v' and press Space to move "build" back down.
+        let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+        let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Space, Modifiers::NONE)]);
+        assert_eq!(
+            settings.repo_frequently_modified_dirs,
+            vec!["frameworks/base/packages", "frameworks/native", "cts", "build"]
+        );
+        assert_eq!(dialog.selected_repo_frequently_modified_dir, Some(3));
+
+        // After 'v' becomes disabled at the bottom, focus falls back to '^';
+        // Tab from '^' -> 'Reset defaults' and press Space to restore defaults.
+        let _ = run(&mut dialog, &mut settings, vec![]);
+        let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+        let _ = run(&mut dialog, &mut settings, vec![key_evt(Key::Space, Modifiers::NONE)]);
+        assert_eq!(
+            settings.repo_frequently_modified_dirs,
+            default_repo_frequently_modified_dirs()
+        );
+
+        // Invalid path (`..`) renders cleanly without panicking or closing the dialog.
+        settings.repo_frequently_modified_dirs = vec!["../invalid".into()];
+        let _ = run(&mut dialog, &mut settings, vec![]);
+        assert!(dialog.open);
+
+        // Emptying the list renders the empty placeholder cleanly and clears selection.
+        settings.repo_frequently_modified_dirs.clear();
+        let _ = run(&mut dialog, &mut settings, vec![]);
+        assert_eq!(dialog.selected_repo_frequently_modified_dir, None);
+        assert!(dialog.open);
     }
 
     fn key_evt(key: Key, modifiers: Modifiers) -> egui::Event {

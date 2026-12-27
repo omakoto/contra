@@ -4866,13 +4866,14 @@ fn settings_dialog_traps_tab_and_shift_tab_focus_within_dialog_over_main_window(
     run_eframe(&ctx, &mut app, vec![settings_shortcut]);
     assert!(app.settings_dialog.open);
 
-    // Cycle Ctrl+Tab across all 7 Settings tabs and wrap back to Ui without changing app.active.
+    // Cycle Ctrl+Tab across all 8 Settings tabs and wrap back to Ui without changing app.active.
     let ctrl = Modifiers::CTRL.plus(Modifiers::COMMAND);
     let expected_tabs = [
         crate::settings_view::SettingsTab::Editor,
         crate::settings_view::SettingsTab::FileFilters,
         crate::settings_view::SettingsTab::TextFilters,
         crate::settings_view::SettingsTab::SupportedFiletypes,
+        crate::settings_view::SettingsTab::RepoFrequentlyModifiedDirs,
         crate::settings_view::SettingsTab::Shortcuts,
         crate::settings_view::SettingsTab::About,
         crate::settings_view::SettingsTab::Ui,

@@ -48,6 +48,54 @@ const DEPRIORITIZED_TOP_DIRS: &[&str] = &[
     "sdk",
     "toolchain",
 ];
+
+/// Default user-configurable directories prioritized at the top of Android
+/// `repo` workspace scans.
+pub fn default_repo_frequently_modified_dirs() -> Vec<String> {
+    vec![
+        "frameworks/base".into(),
+        "frameworks/native".into(),
+        "cts".into(),
+        "build".into(),
+    ]
+}
+
+/// Parses a user-configured frequently-modified directory entry into normalized
+/// relative path components, ignoring leading/trailing/repeated separators and
+/// `.` segments. Returns `None` for empty entries, root/current-dir-only inputs,
+/// or paths containing `..`.
+fn parse_frequently_modified_dir_components(raw: &str) -> Option<Vec<&str>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut comps = Vec::new();
+    for part in trimmed.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            name => comps.push(name),
+        }
+    }
+    (!comps.is_empty()).then_some(comps)
+}
+
+/// Validates a non-empty frequently-modified directory entry for settings UI
+/// feedback. Empty/whitespace-only entries are allowed and ignored during scans.
+pub fn validate_frequently_modified_dir(raw: &str) -> Result<(), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.split(['/', '\\']).any(|part| part == "..") {
+        return Err("Directory path cannot contain '..'");
+    }
+    if parse_frequently_modified_dir_components(trimmed).is_some() {
+        Ok(())
+    } else {
+        Err("Enter a repo-relative directory path (e.g. frameworks/base)")
+    }
+}
 /// Git-dir markers indicating an in-progress merge, cherry-pick, revert, or rebase.
 const IN_PROGRESS_GIT_STATES: &[&str] = &[
     "MERGE_HEAD",
@@ -2100,6 +2148,64 @@ fn is_deprioritized_project(rel: &Path) -> bool {
     )
 }
 
+/// Marks projects in `paths` matched by any entry in `frequently_modified_dirs`.
+/// Matching works by path components in both directions:
+/// - Forward: any project whose components start with the entry's components
+///   (e.g. `"build"` matches `"build/soong"` and `"build/make"`, not `"buildables"`).
+/// - Reverse: the deepest enclosing project whose components are a prefix of the
+///   entry (e.g. `"frameworks/base/packages"` matches `"frameworks/base"` without
+///   promoting an outer ancestor project when nested git projects exist).
+fn compute_frequently_modified_flags(
+    paths: &[PathBuf],
+    frequently_modified_dirs: &[String],
+) -> Vec<bool> {
+    let mut flags = vec![false; paths.len()];
+    let entries: Vec<Vec<&str>> = frequently_modified_dirs
+        .iter()
+        .filter_map(|raw| parse_frequently_modified_dir_components(raw))
+        .collect();
+    if entries.is_empty() || paths.is_empty() {
+        return flags;
+    }
+
+    let project_comps: Vec<Vec<&OsStr>> = paths
+        .iter()
+        .map(|p| {
+            p.components()
+                .filter_map(|c| match c {
+                    Component::Normal(name) => Some(name),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+
+    for entry in &entries {
+        let mut deepest_enclosing: Option<(usize, usize)> = None;
+        for (idx, p_comps) in project_comps.iter().enumerate() {
+            if p_comps.is_empty() {
+                continue;
+            }
+            if p_comps.len() >= entry.len()
+                && p_comps.iter().zip(entry.iter()).all(|(p, e)| *p == *e)
+            {
+                flags[idx] = true;
+            }
+            if entry.len() >= p_comps.len()
+                && entry.iter().zip(p_comps.iter()).all(|(e, p)| *p == *e)
+                && deepest_enclosing.is_none_or(|(_, best_len)| p_comps.len() > best_len)
+            {
+                deepest_enclosing = Some((idx, p_comps.len()));
+            }
+        }
+        if let Some((idx, _)) = deepest_enclosing {
+            flags[idx] = true;
+        }
+    }
+
+    flags
+}
+
 /// Result of inspecting a project's `files`-backend `HEAD` against `manifest_remote_ref`.
 struct FilesHeadCheck {
     /// `true` when `HEAD` is on a local branch or its resolved OID differs from
@@ -2198,16 +2304,23 @@ struct ScanWorkPlan {
     head_matches_manifest: Vec<bool>,
 }
 
-/// Orders project indices into three priority tiers — likely-changed (0), normal
-/// directories (1), and deprioritized directories (2) — sorting within each tier
-/// by `.git/index` byte size descending (LPT) with alphabetical tie-breaking so
-/// likely-changed repos surface quickly without leaving large repos straggling
-/// at the tail of a tier. UI rows remain keyed by alphabetical index. Returns
-/// `None` if cancelled during the metadata pre-scan.
+/// Orders project indices into priority tiers:
+/// - Tier 0: user-configured frequently modified directories that are likely changed
+/// - Tier 1: remaining user-configured frequently modified directories
+/// - Tier 2: other likely-changed projects
+/// - Tier 3: normal directories
+/// - Tier 4: deprioritized directories
+///
+/// Within each tier, projects are sorted by `.git/index` byte size descending
+/// (LPT) with alphabetical tie-breaking so prioritized and likely-changed repos
+/// surface quickly without leaving large repos straggling at the tail of a tier.
+/// UI rows remain keyed by alphabetical index. Returns `None` if cancelled
+/// during the metadata pre-scan.
 fn compute_scan_work_plan(
     repo_top: &Path,
     paths: &[PathBuf],
     manifest_remote_ref: Option<&str>,
+    frequently_modified_dirs: &[String],
     cancel: &RepoCancelToken,
 ) -> Option<ScanWorkPlan> {
     if cancel.is_cancelled() {
@@ -2215,12 +2328,13 @@ fn compute_scan_work_plan(
     }
     let projects_git_root = repo_top.join(".repo").join("projects");
     let sync_mtime = detect_last_sync_mtime(repo_top);
+    let frequently_modified = compute_frequently_modified_flags(paths, frequently_modified_dirs);
     let mut ranked: Vec<(u8, u64, usize, bool)> = paths
         .par_iter()
         .enumerate()
         .map(|(idx, rel)| {
             if cancel.is_cancelled() {
-                return (2, 0, idx, false);
+                return (4, 0, idx, false);
             }
             let git_dir = resolve_project_git_dir(&projects_git_root, repo_top, rel);
             let index_meta = fs::metadata(git_dir.join("index")).ok();
@@ -2232,12 +2346,14 @@ fn compute_scan_work_plan(
                 manifest_remote_ref,
                 sync_mtime,
             );
-            let tier = if likely_changed {
-                0
-            } else if is_deprioritized_project(rel) {
+            let tier = if frequently_modified[idx] {
+                if likely_changed { 0 } else { 1 }
+            } else if likely_changed {
                 2
+            } else if is_deprioritized_project(rel) {
+                4
             } else {
-                1
+                3
             };
             (tier, index_size, idx, matches_manifest)
         })
@@ -2262,9 +2378,17 @@ fn compute_scan_work_order(
     repo_top: &Path,
     paths: &[PathBuf],
     manifest_remote_ref: Option<&str>,
+    frequently_modified_dirs: &[String],
     cancel: &RepoCancelToken,
 ) -> Option<Vec<usize>> {
-    compute_scan_work_plan(repo_top, paths, manifest_remote_ref, cancel).map(|plan| plan.order)
+    compute_scan_work_plan(
+        repo_top,
+        paths,
+        manifest_remote_ref,
+        frequently_modified_dirs,
+        cancel,
+    )
+    .map(|plan| plan.order)
 }
 
 /// Dynamically pops work items from `work_order` across `worker_threads`
@@ -2293,8 +2417,18 @@ fn dispatch_scan_work(
 /// Spawns a cancellable background scan (reading `.repo/project.list` when fresh
 /// or falling back to `repo list -p`), followed by a multi-threaded Rayon
 /// inspection of every project's Git status and HEAD ref.
-pub fn spawn_repo_scan(notifier: crate::RepaintNotifier, repo_top: PathBuf) -> RepoScanHandle {
-    spawn_repo_scan_inner(notifier, repo_top, OsString::from("repo"), true)
+pub fn spawn_repo_scan(
+    notifier: crate::RepaintNotifier,
+    repo_top: PathBuf,
+    frequently_modified_dirs: Vec<String>,
+) -> RepoScanHandle {
+    spawn_repo_scan_inner(
+        notifier,
+        repo_top,
+        OsString::from("repo"),
+        true,
+        frequently_modified_dirs,
+    )
 }
 
 #[cfg(test)]
@@ -2303,7 +2437,7 @@ pub(crate) fn spawn_repo_scan_with_bin(
     repo_top: PathBuf,
     repo_bin: OsString,
 ) -> RepoScanHandle {
-    spawn_repo_scan_inner(notifier, repo_top, repo_bin, false)
+    spawn_repo_scan_inner(notifier, repo_top, repo_bin, false, Vec::new())
 }
 
 fn spawn_repo_scan_inner(
@@ -2311,6 +2445,7 @@ fn spawn_repo_scan_inner(
     repo_top: PathBuf,
     repo_bin: OsString,
     allow_project_list_cache: bool,
+    frequently_modified_dirs: Vec<String>,
 ) -> RepoScanHandle {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(RepoCancelToken::new());
@@ -2324,6 +2459,7 @@ fn spawn_repo_scan_inner(
                 repo_top,
                 repo_bin,
                 allow_project_list_cache,
+                frequently_modified_dirs,
                 tx,
                 cancel_worker,
             );
@@ -2498,6 +2634,7 @@ fn run_repo_scan_worker(
     repo_top: PathBuf,
     repo_bin: OsString,
     allow_project_list_cache: bool,
+    frequently_modified_dirs: Vec<String>,
     tx: mpsc::Sender<RepoScanEvent>,
     cancel: Arc<RepoCancelToken>,
 ) {
@@ -2611,9 +2748,13 @@ fn run_repo_scan_worker(
     };
 
     let run_scan = || {
-        let Some(plan) =
-            compute_scan_work_plan(&repo_top, &paths, manifest_remote_ref.as_deref(), &cancel)
-        else {
+        let Some(plan) = compute_scan_work_plan(
+            &repo_top,
+            &paths,
+            manifest_remote_ref.as_deref(),
+            &frequently_modified_dirs,
+            &cancel,
+        ) else {
             return;
         };
         dispatch_scan_work(&plan.order, worker_threads, &cancel, |idx| {
@@ -3658,7 +3799,7 @@ mod tests {
         fs::write(top.join("frameworks/base/.git/index"), vec![0u8; 5000]).unwrap();
         fs::write(top.join("packages/apps/.git/index"), vec![0u8; 4000]).unwrap();
         let cancel = RepoCancelToken::new();
-        let order = compute_scan_work_order(&top, &paths, None, &cancel).unwrap();
+        let order = compute_scan_work_order(&top, &paths, None, &[], &cancel).unwrap();
         assert_eq!(order, vec![2, 3, 0, 1]);
 
         let barrier = std::sync::Barrier::new(2);
@@ -3934,7 +4075,7 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
 
         let cancel = RepoCancelToken::new();
         let ordered = || -> Vec<&str> {
-            compute_scan_work_order(&top, &paths, Some(mref), &cancel)
+            compute_scan_work_order(&top, &paths, Some(mref), &[], &cancel)
                 .unwrap()
                 .into_iter()
                 .map(|i| paths[i].to_str().unwrap())
@@ -4026,7 +4167,7 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
             PathBuf::from("wt_proj"),
         ];
         let cancel = RepoCancelToken::new();
-        let ordered: Vec<&str> = compute_scan_work_order(&top, &paths, None, &cancel)
+        let ordered: Vec<&str> = compute_scan_work_order(&top, &paths, None, &[], &cancel)
             .unwrap()
             .into_iter()
             .map(|i| paths[i].to_str().unwrap())
@@ -4035,7 +4176,171 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
 
         // Pre-cancelled token returns `None`.
         cancel.cancel();
-        assert_eq!(compute_scan_work_order(&top, &paths, None, &cancel), None);
+        assert_eq!(compute_scan_work_order(&top, &paths, None, &[], &cancel), None);
+    }
+
+    #[test]
+    fn frequently_modified_dirs_defaults_validation_and_bidirectional_matching() {
+        assert_eq!(
+            default_repo_frequently_modified_dirs(),
+            vec!["frameworks/base", "frameworks/native", "cts", "build"]
+        );
+
+        assert!(validate_frequently_modified_dir("").is_ok());
+        assert!(validate_frequently_modified_dir("   ").is_ok());
+        assert!(validate_frequently_modified_dir("frameworks/base").is_ok());
+        assert!(validate_frequently_modified_dir("  ./frameworks/base/  ").is_ok());
+        assert!(validate_frequently_modified_dir("build\\soong").is_ok());
+        assert!(validate_frequently_modified_dir(".").is_err());
+        assert!(validate_frequently_modified_dir("/").is_err());
+        assert!(validate_frequently_modified_dir("../frameworks/base").is_err());
+        assert!(validate_frequently_modified_dir("frameworks/../base").is_err());
+
+        let paths: Vec<PathBuf> = [
+            "art",
+            "build/make",
+            "build/soong",
+            "buildables",
+            "cts",
+            "external/foo",
+            "frameworks",
+            "frameworks/base",
+            "frameworks/base/packages/sub",
+            "frameworks/base2",
+            "frameworks/native",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+
+        let matched = |entries: &[&str]| -> Vec<&str> {
+            let owned: Vec<String> = entries.iter().map(|s| (*s).to_owned()).collect();
+            let flags = compute_frequently_modified_flags(&paths, &owned);
+            paths
+                .iter()
+                .zip(flags)
+                .filter(|&(_, ok)| ok)
+                .map(|(p, _)| p.to_str().unwrap())
+                .collect()
+        };
+
+        // Forward prefix matches whole path components only ("build" -> "build/*", not "buildables").
+        assert_eq!(matched(&["build"]), vec!["build/make", "build/soong"]);
+
+        // Reverse match promotes the deepest enclosing git project ("frameworks/base", not outer
+        // "frameworks"), while also forward-matching nested git projects under the entry.
+        assert_eq!(
+            matched(&["frameworks/base/packages"]),
+            vec!["frameworks/base", "frameworks/base/packages/sub"]
+        );
+
+        // Exact match on a nested git project must not also promote its outer ancestor project.
+        assert_eq!(
+            matched(&["frameworks/base"]),
+            vec!["frameworks/base", "frameworks/base/packages/sub"]
+        );
+
+        // Reverse match when no nested child project exists promotes only the enclosing project.
+        assert_eq!(
+            matched(&["frameworks/native/services/surfaceflinger"]),
+            vec!["frameworks/native"]
+        );
+
+        // Leading/trailing/repeated slashes, `./`, backslashes, and whitespace normalize cleanly;
+        // empty, `.`, `/`, and `..` entries are ignored and never match all projects.
+        assert_eq!(
+            matched(&["", "   ", ".", "/", "../art", " ./external\\foo// "]),
+            vec!["external/foo"]
+        );
+    }
+
+    #[test]
+    fn compute_scan_work_order_prioritizes_frequently_modified_dirs_in_highest_tier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("ws");
+        let repo_projects = top.join(".repo/projects");
+        fs::create_dir_all(&repo_projects).unwrap();
+        let mref = "refs/remotes/m/main";
+        let synced_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other_oid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        let make_files_git = |rel: &str, head: &str, idx_bytes: usize| {
+            let gd = repo_projects.join(format!("{rel}.git"));
+            fs::create_dir_all(gd.join("refs/remotes/m")).unwrap();
+            fs::write(gd.join("HEAD"), format!("{head}\n")).unwrap();
+            fs::write(gd.join(mref), format!("{synced_oid}\n")).unwrap();
+            write_file_with_mtime(&gd.join("index"), &vec![0u8; idx_bytes], base_time);
+        };
+
+        // Tier 0: frequently modified + likely changed (small & large).
+        make_files_git("build/soong", "ref: refs/heads/topic", 100);
+        make_files_git("frameworks/base", other_oid, 400);
+
+        // Tier 1: frequently modified + clean (including an explicitly prioritized `external/*`
+        // project that must override `DEPRIORITIZED_TOP_DIRS`).
+        make_files_git("build/make", synced_oid, 300);
+        make_files_git("cts", synced_oid, 800);
+        make_files_git("external/priority_dep", synced_oid, 50);
+
+        // Tier 2: other likely-changed projects (not in frequently modified list).
+        make_files_git("packages/apps/Settings", "ref: refs/heads/work", 5_000);
+
+        // Tier 3: normal clean projects (`buildables` must not match `"build"`).
+        make_files_git("art", synced_oid, 2_000);
+        make_files_git("buildables", synced_oid, 9_000);
+
+        // Tier 4: remaining deprioritized projects.
+        make_files_git("external/other", synced_oid, 50_000);
+
+        let mut paths: Vec<PathBuf> = [
+            "art",
+            "build/make",
+            "build/soong",
+            "buildables",
+            "cts",
+            "external/other",
+            "external/priority_dep",
+            "frameworks/base",
+            "packages/apps/Settings",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        paths.sort();
+
+        let freq = vec![
+            "frameworks/base/packages".to_owned(),
+            "build".to_owned(),
+            "cts".to_owned(),
+            "external/priority_dep".to_owned(),
+        ];
+        let cancel = RepoCancelToken::new();
+        let ordered: Vec<&str> = compute_scan_work_order(&top, &paths, Some(mref), &freq, &cancel)
+            .unwrap()
+            .into_iter()
+            .map(|i| paths[i].to_str().unwrap())
+            .collect();
+
+        assert_eq!(
+            ordered,
+            vec![
+                // Tier 0: frequently modified + likely changed (LPT: 400, 100)
+                "frameworks/base",
+                "build/soong",
+                // Tier 1: frequently modified + clean (LPT: 800, 300, 50)
+                "cts",
+                "build/make",
+                "external/priority_dep",
+                // Tier 2: other likely changed
+                "packages/apps/Settings",
+                // Tier 3: normal (LPT: 9000, 2000)
+                "buildables",
+                "art",
+                // Tier 4: deprioritized
+                "external/other",
+            ]
+        );
     }
 
     #[test]
@@ -4259,9 +4564,14 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/local-checkpoint
 
         // Matching branch HEAD hits the files-backend match while preserving branch name.
         assert!(check_files_head(&git_dir, &git_dir, Some(mref)).matches_manifest);
-        let plan =
-            compute_scan_work_plan(tmp.path(), &[PathBuf::from("proj")], Some(mref), &cancel)
-                .unwrap();
+        let plan = compute_scan_work_plan(
+            tmp.path(),
+            &[PathBuf::from("proj")],
+            Some(mref),
+            &[],
+            &cancel,
+        )
+        .unwrap();
         assert_eq!(plan.head_matches_manifest, vec![true]);
         let on_branch = inspect_repo_project_with_manifest_ref(
             tmp.path(),

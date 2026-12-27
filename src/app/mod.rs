@@ -276,6 +276,7 @@ fn render_tab_entry(
                 render.settings.tree_font_size,
                 render.font_generation,
                 &mut render.settings.git_log_preview_height,
+                &render.settings.repo_frequently_modified_dirs,
                 shortcuts_enabled,
             );
         }
@@ -352,6 +353,7 @@ struct PrefsSnapshot {
     trim_blank_lines: bool,
     text_filters: Vec<TextFilterRule>,
     filetype_mappings: Vec<FiletypeMappingRule>,
+    repo_frequently_modified_dirs: Vec<String>,
     check_for_updates: bool,
     tab_bar_position: TabBarPosition,
     file_diff: FileDiffSettings,
@@ -577,6 +579,7 @@ impl ContraApp {
             trim_blank_lines: self.settings.trim_blank_lines,
             text_filters: self.settings.text_filters.clone(),
             filetype_mappings: self.settings.filetype_mappings.clone(),
+            repo_frequently_modified_dirs: self.settings.repo_frequently_modified_dirs.clone(),
             check_for_updates: self.settings.check_for_updates,
             tab_bar_position: self.settings.tab_bar_position,
             file_diff: self.settings.file_diff,
@@ -1190,7 +1193,12 @@ impl ContraApp {
                 );
             }
             (LaunchTarget::RepoTop { repo_top }, _) => {
-                let tab = RepoTopTab::new(ctx, id, repo_top);
+                let tab = RepoTopTab::new(
+                    ctx,
+                    id,
+                    repo_top,
+                    self.settings.repo_frequently_modified_dirs.clone(),
+                );
                 self.push_tab_with_activation(
                     id,
                     Tab::RepoTop(Box::new(tab)),
