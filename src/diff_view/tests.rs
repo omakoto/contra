@@ -4905,3 +4905,185 @@ fn markdown_diff_supports_toolbar_and_per_pane_preview_toggle_and_swap() {
     assert!(has_text(&hdr_out.shapes, "MD"));
     assert!(!has_text(&hdr_out.shapes, "Ln 1, Col 1"));
 }
+
+#[test]
+fn markdown_diff_preview_pane_scrolls_with_keyboard_only_for_focused_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_md = dir.path().join("left.md");
+    let right_md = dir.path().join("right.md");
+    let mut long_md = String::from("# Long Markdown\n\n");
+    for i in 1..=100 {
+        long_md.push_str(&format!("- Line item {i}\n"));
+    }
+    fs::write(&left_md, &long_md).unwrap();
+    fs::write(&right_md, &long_md).unwrap();
+
+    let ctx = egui::Context::default();
+    let specs = vec![
+        PaneSpec {
+            label: "left.md".into(),
+            path: Some(left_md.clone()),
+            save_path: Some(left_md.clone()),
+            source: PaneSource::File(left_md),
+            reload_source: None,
+        },
+        PaneSpec {
+            label: "right.md".into(),
+            path: Some(right_md.clone()),
+            save_path: Some(right_md.clone()),
+            source: PaneSource::File(right_md),
+            reload_source: None,
+        },
+    ];
+    let mut tab = FileDiffTab::new(
+        &ctx,
+        902,
+        "left.md | right.md".into(),
+        specs,
+        &FileDiffSettings::default(),
+        false,
+        Vec::new(),
+        &[],
+        ThemeId::Dark,
+    );
+    let mut prefs = FileDiffSettings::default();
+    let mut appearance = TestAppearance::default();
+    let palette = Palette::dark();
+    let ext = ExternalEditorConfig {
+        use_default_system_editor: true,
+        command: String::new(),
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 360.0));
+    let key_evt = |key: Key, modifiers: Modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let mut run = |tab: &mut FileDiffTab, events: Vec<egui::Event>| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut app_ref = appearance.borrow();
+                    tab.show(
+                        ui,
+                        &mut prefs,
+                        &mut app_ref,
+                        &palette,
+                        0,
+                        EditorViewOptions::default(),
+                        &ext,
+                        true,
+                    );
+                });
+            },
+        );
+    };
+
+    for _ in 0..200 {
+        run(&mut tab, Vec::new());
+        if !tab.is_loading() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Enter Markdown preview via Alt+M (focused pane is 0).
+    tab.focused_pane = 0;
+    run(&mut tab, vec![key_evt(Key::M, Modifiers::ALT)]);
+    run(&mut tab, Vec::new());
+    run(&mut tab, Vec::new());
+    assert!(tab.pane_markdown_scroll_states[0].max_scroll_y() > 300.0);
+
+    // Space and End scroll only focused pane 0, leaving pane 1 at top.
+    run(&mut tab, vec![key_evt(Key::Space, Modifiers::NONE)]);
+    assert!(tab.pane_markdown_scroll_states[0].scroll_y() > 0.0);
+    assert_eq!(tab.pane_markdown_scroll_states[1].scroll_y(), 0.0);
+
+    run(&mut tab, vec![key_evt(Key::End, Modifiers::NONE)]);
+    let max_0 = tab.pane_markdown_scroll_states[0].max_scroll_y();
+    assert!((tab.pane_markdown_scroll_states[0].scroll_y() - max_0).abs() < 1.0);
+    assert_eq!(tab.pane_markdown_scroll_states[1].scroll_y(), 0.0);
+
+    run(&mut tab, vec![key_evt(Key::Home, Modifiers::NONE)]);
+    assert_eq!(tab.pane_markdown_scroll_states[0].scroll_y(), 0.0);
+
+    // Clicking inside pane 1 switches keyboard scrolling to pane 1.
+    let click_right = Pos2::new(screen.width() * 0.75, screen.height() * 0.6);
+    run(
+        &mut tab,
+        vec![
+            egui::Event::PointerMoved(click_right),
+            egui::Event::PointerButton {
+                pos: click_right,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: click_right,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(tab.focused_pane, 1);
+    run(&mut tab, vec![key_evt(Key::PageDown, Modifiers::NONE)]);
+    assert_eq!(tab.pane_markdown_scroll_states[0].scroll_y(), 0.0);
+    assert!(tab.pane_markdown_scroll_states[1].scroll_y() > 0.0);
+
+    run(&mut tab, vec![key_evt(Key::Space, Modifiers::SHIFT)]);
+    assert_eq!(tab.pane_markdown_scroll_states[1].scroll_y(), 0.0);
+
+    // Alt+PageUp switches focus back to pane 0, and Alt+\ swaps panes cleanly.
+    run(&mut tab, vec![key_evt(Key::PageUp, Modifiers::ALT)]);
+    run(&mut tab, Vec::new());
+    assert_eq!(tab.focused_pane, 0);
+    run(&mut tab, vec![key_evt(Key::End, Modifiers::NONE)]);
+    assert!(tab.pane_markdown_scroll_states[0].scroll_y() > 300.0);
+
+    run(&mut tab, vec![key_evt(Key::Backslash, Modifiers::ALT)]);
+    run(&mut tab, Vec::new());
+    assert_eq!(tab.focused_pane, 1);
+    assert!(tab.pane_markdown_scroll_states[1].scroll_y() > 300.0);
+    run(&mut tab, vec![key_evt(Key::Home, Modifiers::NONE)]);
+    assert_eq!(tab.pane_markdown_scroll_states[1].scroll_y(), 0.0);
+
+    // Programmatic focus transfer from another widget (such as pressing Space on
+    // the toolbar "Markdown" button) must NOT also page down on the same frame.
+    run(&mut tab, vec![key_evt(Key::M, Modifiers::ALT)]);
+    assert!(!tab.any_markdown_preview());
+    let other_btn = Id::new("toolbar_markdown_btn");
+    ctx.memory_mut(|m| m.request_focus(other_btn));
+    tab.toggle_all_markdown_preview();
+    run(
+        &mut tab,
+        vec![
+            key_evt(Key::Space, Modifiers::NONE),
+            egui::Event::Text(" ".into()),
+        ],
+    );
+    assert!(tab.any_markdown_preview());
+    assert_eq!(
+        tab.pane_markdown_scroll_states[tab.focused_pane].scroll_y(),
+        0.0,
+        "Space activating a toolbar button must not leak into Markdown page-down on the same frame"
+    );
+
+    // Open modal suppresses scroll keys.
+    run(&mut tab, Vec::new());
+    tab.pending_modal = Some(FileDiffModal::Reload);
+    run(&mut tab, vec![key_evt(Key::End, Modifiers::NONE)]);
+    assert_eq!(
+        tab.pane_markdown_scroll_states[tab.focused_pane].scroll_y(),
+        0.0,
+        "scroll keys must be suppressed while a modal is open"
+    );
+}

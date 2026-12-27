@@ -218,6 +218,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Toggle rendered Markdown preview",
             },
             ShortcutEntry {
+                keys: "Up / Down / PgUp / PgDn / Space / Shift+Space / Home / End",
+                action: "Scroll Markdown view",
+            },
+            ShortcutEntry {
                 keys: "F9",
                 action: "Toggle outer diffmap overview strips",
             },

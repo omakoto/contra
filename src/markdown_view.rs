@@ -151,6 +151,168 @@ fn read_markdown_file(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Vertical scroll position and keyboard navigation state shared by standalone
+/// [`MarkdownViewTab`] and `FileDiffTab` Markdown preview panes.
+#[derive(Default)]
+pub(crate) struct MarkdownScrollState {
+    scroll_y: f32,
+    max_scroll_y: f32,
+    viewport_h: f32,
+}
+
+impl MarkdownScrollState {
+    /// Claims arrow-key focus when appropriate and handles standard scroll keys
+    /// (`Up`/`Down`, `PageUp`/`PageDown`, `Space`, `Shift+Space`, `Home`, `End`).
+    /// Returns a vertical scroll offset to apply to the `ScrollArea` when the
+    /// position changed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_keyboard_scroll(
+        &mut self,
+        ui: &Ui,
+        focus_id: Id,
+        allow_shortcuts: bool,
+        pointer_focus: bool,
+        programmatic_focus: bool,
+        auto_claim_if_unfocused: bool,
+    ) -> Option<f32> {
+        if !allow_shortcuts || !ui.is_enabled() || egui::Popup::is_any_open(ui.ctx()) {
+            return None;
+        }
+        let focused_now = ui.ctx().memory(|m| m.focused());
+        let had_other_focus = focused_now.is_some_and(|id| id != focus_id);
+        let wants_focus = pointer_focus
+            || programmatic_focus
+            || (auto_claim_if_unfocused && focused_now.is_none());
+        if wants_focus {
+            let requested = ui.memory_mut(|m| {
+                if m.focused() != Some(focus_id) {
+                    m.request_focus(focus_id);
+                    true
+                } else {
+                    false
+                }
+            });
+            if requested {
+                // Request a follow-up pass so `set_focus_lock_filter` takes
+                // effect once `had_focus_last_frame(focus_id)` becomes true.
+                ui.ctx().request_repaint();
+            }
+        }
+        let focus_on_view = focused_now == Some(focus_id) || wants_focus;
+        if !focus_on_view {
+            return None;
+        }
+        ui.memory_mut(|m| {
+            if m.focused() == Some(focus_id) {
+                // Lock arrow keys so egui's spatial focus navigation does not
+                // jump onto toolbar buttons or sibling panes, while keeping Tab
+                // unlocked for keyboard navigation.
+                m.set_focus_lock_filter(
+                    focus_id,
+                    egui::EventFilter {
+                        tab: false,
+                        vertical_arrows: true,
+                        horizontal_arrows: true,
+                        escape: false,
+                    },
+                );
+            }
+        });
+        // Skip scroll keys on the frame a non-pointer focus transfer pulls focus
+        // off another widget (e.g. pressing Space on a toolbar button that opens
+        // Markdown preview) so the button's activation key does not also scroll.
+        if programmatic_focus && had_other_focus && !pointer_focus {
+            return None;
+        }
+
+        #[derive(Clone, Copy)]
+        enum ScrollAction {
+            Line(i32),
+            Page(i32),
+            Top,
+            Bottom,
+        }
+        const NONE: Modifiers = Modifiers::NONE;
+        const SHIFT: Modifiers = Modifiers::SHIFT;
+        const BINDINGS: &[(Modifiers, Key, ScrollAction)] = &[
+            (NONE, Key::ArrowUp, ScrollAction::Line(-1)),
+            (NONE, Key::ArrowDown, ScrollAction::Line(1)),
+            (NONE, Key::PageUp, ScrollAction::Page(-1)),
+            (NONE, Key::PageDown, ScrollAction::Page(1)),
+            (NONE, Key::Space, ScrollAction::Page(1)),
+            (SHIFT, Key::Space, ScrollAction::Page(-1)),
+            (NONE, Key::Home, ScrollAction::Top),
+            (NONE, Key::End, ScrollAction::Bottom),
+        ];
+
+        let actions = ui.input_mut(|i| crate::drain_exact_bindings(i, BINDINGS));
+        if actions.is_empty() {
+            return None;
+        }
+        let line_step = (ui.text_style_height(&egui::TextStyle::Body) * 3.0).max(36.0);
+        let page_step = if self.viewport_h > 0.0 {
+            (self.viewport_h - line_step)
+                .max(self.viewport_h * 0.85)
+                .max(line_step)
+        } else {
+            line_step * 10.0
+        };
+        let mut target = self.scroll_y;
+        for action in actions {
+            target = match action {
+                ScrollAction::Line(delta) => target + delta as f32 * line_step,
+                ScrollAction::Page(delta) => target + delta as f32 * page_step,
+                ScrollAction::Top => 0.0,
+                ScrollAction::Bottom => self.max_scroll_y,
+            };
+            target = target.clamp(0.0, self.max_scroll_y);
+        }
+        if (target - self.scroll_y).abs() > 0.05 {
+            self.scroll_y = target;
+            ui.ctx().request_repaint();
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    /// Records the scroll area's live geometry and registers `focus_id` in egui's
+    /// `used_ids` so it stays focusable across frames, participates in Tab
+    /// cycling, and retains its arrow-key `EventFilter`.
+    pub(crate) fn finish_scroll<R>(
+        &mut self,
+        ui: &Ui,
+        focus_id: Id,
+        out: &egui::scroll_area::ScrollAreaOutput<R>,
+    ) -> egui::Response {
+        self.viewport_h = out.inner_rect.height().max(0.0);
+        self.max_scroll_y = (out.content_size.y - out.inner_rect.height()).max(0.0);
+        self.scroll_y = out.state.offset.y.clamp(0.0, self.max_scroll_y);
+        let resp = ui.interact(
+            out.inner_rect,
+            focus_id,
+            Sense::focusable_noninteractive(),
+        );
+        if resp.gained_focus()
+            || resp.lost_focus()
+            || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Tab)))
+        {
+            ui.ctx().request_repaint();
+        }
+        resp
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_y(&self) -> f32 {
+        self.scroll_y
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_scroll_y(&self) -> f32 {
+        self.max_scroll_y
+    }
+}
+
 /// Standalone tab that renders a Markdown file with a toggleable raw view.
 pub struct MarkdownViewTab {
     id: Id,
@@ -162,6 +324,8 @@ pub struct MarkdownViewTab {
     error: Option<String>,
     status_message: Option<String>,
     load_handle: Option<MarkdownLoadHandle>,
+    preview_scroll: MarkdownScrollState,
+    raw_scroll: MarkdownScrollState,
 }
 
 impl MarkdownViewTab {
@@ -182,6 +346,8 @@ impl MarkdownViewTab {
             error: None,
             status_message: None,
             load_handle: Some(handle),
+            preview_scroll: MarkdownScrollState::default(),
+            raw_scroll: MarkdownScrollState::default(),
         }
     }
 
@@ -351,6 +517,12 @@ impl MarkdownViewTab {
         ui.painter().rect_filled(body_rect, 0.0, palette.editor_bg);
         ui.allocate_rect(body_rect, Sense::hover());
 
+        let scroll_focus_id = self.id.with("scroll_focus");
+        let clicked_body = ui.is_enabled()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.rect_contains_pointer(body_rect)
+            && ui.input(|i| i.pointer.primary_pressed());
+
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(body_rect)
@@ -377,51 +549,75 @@ impl MarkdownViewTab {
         }
 
         if self.raw_mode {
-            ScrollArea::both()
+            let target_y = self.raw_scroll.handle_keyboard_scroll(
+                &child,
+                scroll_focus_id,
+                shortcuts_enabled,
+                clicked_body,
+                false,
+                true,
+            );
+            let mut scroll = ScrollArea::both()
                 .id_salt(self.id.with("raw_scroll"))
-                .auto_shrink([false, false])
-                .show(&mut child, |ui| {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.add(
-                            egui::Label::new(RichText::new(&self.content).monospace())
-                                .selectable(true),
-                        );
-                        ui.add_space(12.0);
-                    });
+                .auto_shrink([false, false]);
+            if let Some(y) = target_y {
+                scroll = scroll.vertical_scroll_offset(y);
+            }
+            let out = scroll.show(&mut child, |ui| {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(&self.content).monospace()).selectable(true),
+                    );
                     ui.add_space(12.0);
                 });
+                ui.add_space(12.0);
+            });
+            let _ = self.raw_scroll.finish_scroll(&child, scroll_focus_id, &out);
         } else {
+            let target_y = self.preview_scroll.handle_keyboard_scroll(
+                &child,
+                scroll_focus_id,
+                shortcuts_enabled,
+                clicked_body,
+                false,
+                true,
+            );
             let base_dir = self.path.parent();
-            ScrollArea::vertical()
+            let mut scroll = ScrollArea::vertical()
                 .id_salt(self.id.with("preview_scroll"))
-                .auto_shrink([false, false])
-                .show(&mut child, |ui| {
-                    let avail_w = ui.available_width();
-                    let pad_x = 20.0_f32.min((avail_w * 0.05).max(8.0));
-                    let content_w = (avail_w - pad_x * 2.0)
-                        .clamp(64.0, MAX_READABLE_COLUMN_WIDTH);
-                    let side_pad = ((avail_w - content_w) * 0.5).max(pad_x);
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(side_pad);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(content_w, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                show_markdown(
-                                    ui,
-                                    markdown_cache,
-                                    &self.content,
-                                    base_dir,
-                                    Some(content_w),
-                                );
-                            },
-                        );
-                    });
-                    ui.add_space(20.0);
+                .auto_shrink([false, false]);
+            if let Some(y) = target_y {
+                scroll = scroll.vertical_scroll_offset(y);
+            }
+            let out = scroll.show(&mut child, |ui| {
+                let avail_w = ui.available_width();
+                let pad_x = 20.0_f32.min((avail_w * 0.05).max(8.0));
+                let content_w = (avail_w - pad_x * 2.0).clamp(64.0, MAX_READABLE_COLUMN_WIDTH);
+                let side_pad = ((avail_w - content_w) * 0.5).max(pad_x);
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(side_pad);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(content_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            show_markdown(
+                                ui,
+                                markdown_cache,
+                                &self.content,
+                                base_dir,
+                                Some(content_w),
+                            );
+                        },
+                    );
                 });
+                ui.add_space(20.0);
+            });
+            let _ = self
+                .preview_scroll
+                .finish_scroll(&child, scroll_focus_id, &out);
         }
     }
 }
@@ -555,5 +751,162 @@ mod tests {
         std::fs::write(&bin_path, b"hello\0world").unwrap();
         let bin_err = read_markdown_file(&bin_path).unwrap_err();
         assert!(bin_err.contains("binary"));
+    }
+
+    #[test]
+    fn standalone_markdown_tab_scrolls_with_keyboard_keys_in_preview_and_raw_modes() {
+        let dir = tempdir().unwrap();
+        let md_path = dir.path().join("LONG.md");
+        let mut body = String::from("# Long Document\n\n");
+        for i in 1..=120 {
+            body.push_str(&format!("- Paragraph item {i} with enough text to scroll.\n"));
+        }
+        std::fs::write(&md_path, &body).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut tab = MarkdownViewTab::new(&ctx, 2, md_path);
+        let mut cache = MarkdownCache::default();
+        let palette = Palette::dark();
+        let ext = ExternalEditorConfig {
+            use_default_system_editor: true,
+            command: String::new(),
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 360.0));
+        let key_evt = |key: Key, modifiers: Modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut run = |tab: &mut MarkdownViewTab, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        tab.show(ui, &mut cache, &palette, &ext, true);
+                    });
+                },
+            );
+        };
+
+        for _ in 0..200 {
+            run(&mut tab, Vec::new());
+            if !tab.is_loading() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Settle layout and initial scroll_focus lock across consecutive frames.
+        run(&mut tab, Vec::new());
+        run(&mut tab, Vec::new());
+        let focus_id = tab.id.with("scroll_focus");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focus_id));
+        let max_y = tab.preview_scroll.max_scroll_y();
+        assert!(max_y > 400.0, "expected scrollable document, max_y={max_y}");
+        assert_eq!(tab.preview_scroll.scroll_y(), 0.0);
+
+        // ArrowDown and ArrowUp scroll in line steps and keep focus on `focus_id`.
+        run(&mut tab, vec![key_evt(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focus_id));
+        let after_down = tab.preview_scroll.scroll_y();
+        assert!(after_down > 0.0 && after_down < 200.0);
+        run(&mut tab, vec![key_evt(Key::ArrowUp, Modifiers::NONE)]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focus_id));
+        assert_eq!(tab.preview_scroll.scroll_y(), 0.0);
+
+        // Tab moves focus off the scroll view onto toolbar controls and cycles back.
+        let mut left_scroll_focus = false;
+        let mut returned_to_scroll_focus = false;
+        for _ in 0..12 {
+            run(&mut tab, vec![key_evt(Key::Tab, Modifiers::NONE)]);
+            run(&mut tab, Vec::new());
+            let cur = ctx.memory(|m| m.focused());
+            if cur != Some(focus_id) && cur.is_some() {
+                left_scroll_focus = true;
+            } else if left_scroll_focus && cur == Some(focus_id) {
+                returned_to_scroll_focus = true;
+                break;
+            }
+        }
+        assert!(left_scroll_focus, "Tab should move focus off scroll view to toolbar");
+        assert!(
+            returned_to_scroll_focus,
+            "Tab cycling should return focus to Markdown scroll view"
+        );
+        // Settle focus-lock filter after returning to `focus_id`.
+        run(&mut tab, Vec::new());
+
+        // Space and PageDown page forward; Shift+Space and PageUp page backward.
+        run(
+            &mut tab,
+            vec![
+                key_evt(Key::Space, Modifiers::NONE),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        let after_space = tab.preview_scroll.scroll_y();
+        assert!(after_space > after_down);
+
+        run(&mut tab, vec![key_evt(Key::PageDown, Modifiers::NONE)]);
+        let after_pgdn = tab.preview_scroll.scroll_y();
+        assert!(after_pgdn > after_space);
+
+        run(&mut tab, vec![key_evt(Key::PageUp, Modifiers::NONE)]);
+        assert!((tab.preview_scroll.scroll_y() - after_space).abs() < 1.0);
+
+        run(
+            &mut tab,
+            vec![
+                key_evt(Key::Space, Modifiers::SHIFT),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        assert!(tab.preview_scroll.scroll_y() < 1.0);
+
+        // End jumps to bottom and Home jumps back to top.
+        run(&mut tab, vec![key_evt(Key::End, Modifiers::NONE)]);
+        assert!((tab.preview_scroll.scroll_y() - max_y).abs() < 1.0);
+
+        run(&mut tab, vec![key_evt(Key::Home, Modifiers::NONE)]);
+        assert_eq!(tab.preview_scroll.scroll_y(), 0.0);
+
+        // When another widget holds keyboard focus, Space must not scroll the view.
+        ctx.memory_mut(|m| m.request_focus(Id::new("unrelated_focused_button")));
+        run(&mut tab, vec![key_evt(Key::Space, Modifiers::NONE)]);
+        assert_eq!(tab.preview_scroll.scroll_y(), 0.0);
+
+        // Clicking inside the body restores focus and keyboard scrolling in Raw mode too.
+        let body_click = egui::pos2(400.0, 200.0);
+        run(
+            &mut tab,
+            vec![
+                egui::Event::PointerMoved(body_click),
+                egui::Event::PointerButton {
+                    pos: body_click,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: body_click,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        run(&mut tab, vec![key_evt(Key::M, Modifiers::ALT)]);
+        assert!(tab.is_raw_mode());
+        run(&mut tab, Vec::new());
+        assert!(tab.raw_scroll.max_scroll_y() > 400.0);
+        run(&mut tab, vec![key_evt(Key::End, Modifiers::NONE)]);
+        assert!(tab.raw_scroll.scroll_y() > 400.0);
+        run(&mut tab, vec![key_evt(Key::Home, Modifiers::NONE)]);
+        assert_eq!(tab.raw_scroll.scroll_y(), 0.0);
     }
 }

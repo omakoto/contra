@@ -25,7 +25,7 @@ use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledTextFilters, TextFilterRule};
 use crate::git_vcs::{format_byte_size, LfsCancelToken, LfsPointer};
 use crate::markdown_view::{
-    is_markdown_path, is_markdown_syntax_name, show_markdown, MarkdownCache,
+    is_markdown_path, is_markdown_syntax_name, show_markdown, MarkdownCache, MarkdownScrollState,
 };
 use crate::settings::{DiffPaneSplits, FileDiffSettings, DEFAULT_DIFF_PANE_SPLITS};
 use crate::syntax::{CompiledFiletypeMappings, FiletypeMappingRule, SyntaxSelection};
@@ -207,6 +207,8 @@ pub struct FileDiffTab {
     pane_markdown_preview: Vec<bool>,
     /// Stable per-pane ScrollArea salt IDs carried across `Alt+\` pane swaps.
     pane_markdown_scroll_ids: Vec<usize>,
+    /// Per-pane keyboard scroll state for rendered Markdown preview panes.
+    pane_markdown_scroll_states: Vec<MarkdownScrollState>,
     /// Cached full-buffer strings for Markdown preview panes, keyed by `buf.revision()`.
     pane_markdown_text_cache: Vec<(u64, String)>,
 }
@@ -412,6 +414,9 @@ impl FileDiffTab {
             split_drag: None,
             pane_markdown_preview: vec![false; pane_count],
             pane_markdown_scroll_ids: (0..pane_count).collect(),
+            pane_markdown_scroll_states: (0..pane_count)
+                .map(|_| MarkdownScrollState::default())
+                .collect(),
             pane_markdown_text_cache: vec![(u64::MAX, String::new()); pane_count],
         };
         if !tab.is_loading() {
@@ -1461,6 +1466,7 @@ impl FileDiffTab {
         self.last_scroll_x.swap(0, right);
         self.pane_markdown_preview.swap(0, right);
         self.pane_markdown_scroll_ids.swap(0, right);
+        self.pane_markdown_scroll_states.swap(0, right);
         self.pane_markdown_text_cache.swap(0, right);
         if self.last_wrap_width.len() > right {
             self.last_wrap_width.swap(0, right);
@@ -2520,10 +2526,8 @@ impl FileDiffTab {
         }
         if let Some(pane_idx) = markdown_toggle_pane {
             self.pane_markdown_preview[pane_idx] = !self.pane_markdown_preview[pane_idx];
-            if !self.pane_markdown_preview[pane_idx] {
-                self.focused_pane = pane_idx;
-                self.needs_focus = true;
-            }
+            self.focused_pane = pane_idx;
+            self.needs_focus = true;
             ui.ctx().request_repaint();
         }
         let mut pane_view_opts = pane_view_opts;
@@ -2545,6 +2549,11 @@ impl FileDiffTab {
         };
         let mut any_context_menu_open = false;
         let mut context_action: Option<(usize, EditorContextAction)> = None;
+        let md_keyboard_enabled = editor_keyboard_enabled
+            && !self.bar_input_focused()
+            && !self.find_focus_pending
+            && !self.replace_focus_pending
+            && !self.goto_focus_pending;
         for (pane_idx, &editor_rect) in editor_rects.iter().enumerate() {
             if self.pane_markdown_preview[pane_idx] {
                 self.show_markdown_preview_pane(
@@ -2553,6 +2562,10 @@ impl FileDiffTab {
                     editor_rect,
                     appearance.markdown_cache,
                     palette,
+                    pane_idx == self.focused_pane,
+                    focus_target == Some(pane_idx),
+                    focus_target.is_none(),
+                    md_keyboard_enabled,
                 );
                 outputs.push(None);
                 continue;
@@ -4099,9 +4112,7 @@ impl FileDiffTab {
     fn toggle_all_markdown_preview(&mut self) {
         let next = !self.any_markdown_preview();
         self.pane_markdown_preview.fill(next);
-        if !next {
-            self.needs_focus = true;
-        }
+        self.needs_focus = true;
     }
 
     fn pane_base_dir(&self, pane_idx: usize) -> Option<&Path> {
@@ -4115,6 +4126,7 @@ impl FileDiffTab {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_markdown_preview_pane(
         &mut self,
         ui: &mut Ui,
@@ -4122,14 +4134,21 @@ impl FileDiffTab {
         editor_rect: Rect,
         markdown_cache: &mut MarkdownCache,
         palette: &Palette,
+        is_focused_pane: bool,
+        take_focus: bool,
+        allow_sync_focus_from_tab: bool,
+        keyboard_enabled: bool,
     ) {
         ui.painter().rect_filled(editor_rect, 0.0, palette.editor_bg);
-        if ui.is_enabled()
+        let scroll_id = self.pane_markdown_scroll_ids[pane_idx];
+        let focus_id = self.id.with(("md_preview_focus", scroll_id));
+        let clicked_pane = ui.is_enabled()
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.rect_contains_pointer(editor_rect)
-            && ui.input(|i| i.pointer.primary_pressed())
-        {
+            && ui.input(|i| i.pointer.primary_pressed());
+        if clicked_pane && self.focused_pane != pane_idx {
             self.focused_pane = pane_idx;
+            ui.ctx().request_repaint();
         }
 
         let mut child = ui.new_child(
@@ -4142,25 +4161,55 @@ impl FileDiffTab {
         let loading = self.panes[pane_idx].loading;
         let is_empty_with_notice =
             self.panes[pane_idx].buf.rope().len_chars() == 0 && self.panes[pane_idx].notice.is_some();
-        if loading {
-            child.add_space(16.0);
-            child.horizontal(|ui| {
-                ui.add_space(12.0);
-                ui.spinner();
-                ui.label("Loading...");
-            });
-            return;
-        }
-        if is_empty_with_notice {
-            if let Some(notice) = self.panes[pane_idx].notice.as_deref() {
+        if loading || is_empty_with_notice {
+            if (take_focus || clicked_pane) && ui.is_enabled() {
+                let requested = ui.memory_mut(|m| {
+                    if m.focused() != Some(focus_id) {
+                        m.request_focus(focus_id);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if requested {
+                    ui.ctx().request_repaint();
+                }
+            }
+            if loading {
+                child.add_space(16.0);
+                child.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.spinner();
+                    ui.label("Loading...");
+                });
+            } else if let Some(notice) = self.panes[pane_idx].notice.as_deref() {
                 child.add_space(16.0);
                 child.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.label(RichText::new(notice).color(palette.muted));
                 });
             }
+            let resp = child.interact(editor_rect, focus_id, Sense::focusable_noninteractive());
+            if allow_sync_focus_from_tab && resp.has_focus() && self.focused_pane != pane_idx {
+                self.focused_pane = pane_idx;
+                ui.ctx().request_repaint();
+            }
             return;
         }
+
+        let has_egui_focus = ui.ctx().memory(|m| m.focused()) == Some(focus_id);
+        let target_y = if is_focused_pane || clicked_pane || has_egui_focus {
+            self.pane_markdown_scroll_states[pane_idx].handle_keyboard_scroll(
+                &child,
+                focus_id,
+                keyboard_enabled,
+                clicked_pane,
+                take_focus,
+                is_focused_pane,
+            )
+        } else {
+            None
+        };
 
         let rev = self.panes[pane_idx].buf.revision();
         if self.pane_markdown_text_cache[pane_idx].0 != rev {
@@ -4170,35 +4219,44 @@ impl FileDiffTab {
         let base_dir = self.pane_base_dir(pane_idx).map(Path::to_path_buf);
         let text = &self.pane_markdown_text_cache[pane_idx].1;
 
-        egui::ScrollArea::vertical()
-            .id_salt(
-                self.id
-                    .with(("md_preview_scroll", self.pane_markdown_scroll_ids[pane_idx])),
-            )
-            .auto_shrink([false, false])
-            .show(&mut child, |ui| {
-                let avail_w = ui.available_width();
-                let pad_x = 14.0_f32.min((avail_w * 0.05).max(6.0));
-                let content_w = (avail_w - pad_x * 2.0).max(40.0);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(pad_x);
-                    ui.allocate_ui_with_layout(
-                        vec2(content_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            show_markdown(
-                                ui,
-                                markdown_cache,
-                                text,
-                                base_dir.as_deref(),
-                                Some(content_w),
-                            );
-                        },
-                    );
-                });
-                ui.add_space(14.0);
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(self.id.with(("md_preview_scroll", scroll_id)))
+            .auto_shrink([false, false]);
+        if let Some(y) = target_y {
+            scroll = scroll.vertical_scroll_offset(y);
+        }
+        let out = scroll.show(&mut child, |ui| {
+            let avail_w = ui.available_width();
+            let pad_x = 14.0_f32.min((avail_w * 0.05).max(6.0));
+            let content_w = (avail_w - pad_x * 2.0).max(40.0);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad_x);
+                ui.allocate_ui_with_layout(
+                    vec2(content_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        show_markdown(
+                            ui,
+                            markdown_cache,
+                            text,
+                            base_dir.as_deref(),
+                            Some(content_w),
+                        );
+                    },
+                );
             });
+            ui.add_space(14.0);
+        });
+        let focus_resp = self.pane_markdown_scroll_states[pane_idx].finish_scroll(
+            &child,
+            focus_id,
+            &out,
+        );
+        if allow_sync_focus_from_tab && focus_resp.has_focus() && self.focused_pane != pane_idx {
+            self.focused_pane = pane_idx;
+            ui.ctx().request_repaint();
+        }
     }
 }
 
