@@ -282,7 +282,12 @@ fn render_tab_entry(
     let mut actions = TabFrameActions::default();
     match &mut entry.kind {
         Tab::Launcher(state) => {
-            actions.launched = show_launcher(ui, state, shortcuts_enabled);
+            actions.launched = show_launcher(
+                ui,
+                state,
+                &mut render.settings.recent_git_repo_dirs,
+                shortcuts_enabled,
+            );
         }
         Tab::DeferredFileDiff(_) | Tab::DeferredGitLog(_) => {}
         Tab::FileDiff(file_tab) => {
@@ -335,6 +340,7 @@ fn render_tab_entry(
             );
             if was_pending && !vcs_tab.has_pending_cli() {
                 entry.window_title = window_title_for_dir(vcs_tab.repo_root());
+                render.settings.record_recent_git_repo_dir(vcs_tab.repo_root());
             }
         }
         Tab::GitLog(log_tab) => {
@@ -435,6 +441,7 @@ struct PrefsSnapshot {
     text_filters: Vec<TextFilterRule>,
     filetype_mappings: Vec<FiletypeMappingRule>,
     repo_frequently_modified_dirs: Vec<String>,
+    recent_git_repo_dirs: Vec<String>,
     check_for_updates: bool,
     tab_bar_position: TabBarPosition,
     file_diff: FileDiffSettings,
@@ -670,6 +677,7 @@ impl ContraApp {
             text_filters: self.settings.text_filters.clone(),
             filetype_mappings: self.settings.filetype_mappings.clone(),
             repo_frequently_modified_dirs: self.settings.repo_frequently_modified_dirs.clone(),
+            recent_git_repo_dirs: self.settings.recent_git_repo_dirs.clone(),
             check_for_updates: self.settings.check_for_updates,
             tab_bar_position: self.settings.tab_bar_position,
             file_diff: self.settings.file_diff,
@@ -995,6 +1003,12 @@ impl ContraApp {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    fn record_recent_git_repo_dir(&mut self, dir: &Path) {
+        if self.settings.record_recent_git_repo_dir(dir) {
+            self.prefs_dirty = true;
+        }
     }
 
     fn push_tab_with_activation(
@@ -1378,6 +1392,9 @@ impl ContraApp {
                     handle,
                 },
             ) => {
+                if pending_cli.is_none() {
+                    self.record_recent_git_repo_dir(&request.repo_root);
+                }
                 let tab = GitVcsTab::new_with_scan(
                     id,
                     *request,
@@ -1401,6 +1418,7 @@ impl ContraApp {
                     handle,
                 },
             ) => {
+                self.record_recent_git_repo_dir(&repo_root);
                 let tab = GitLogTab::new_with_stream(id, repo_root, subdir, handle);
                 self.push_tab_with_activation(
                     id,
@@ -1415,6 +1433,7 @@ impl ContraApp {
                 _,
                 PrefetchedTargetWork::RepoTop { repo_top, handle },
             ) => {
+                self.record_recent_git_repo_dir(&repo_top);
                 let tab = RepoTopTab::new_with_scan(id, repo_top, handle);
                 self.push_tab_with_activation(
                     id,
@@ -1467,6 +1486,7 @@ impl ContraApp {
                 );
             }
             (LaunchTarget::GitLog { repo_root, subdir }, _) => {
+                self.record_recent_git_repo_dir(&repo_root);
                 let tab = GitLogTab::new(ctx, id, repo_root, subdir);
                 self.push_tab_with_activation(
                     id,
@@ -1477,6 +1497,7 @@ impl ContraApp {
                 );
             }
             (LaunchTarget::RepoTop { repo_top }, _) => {
+                self.record_recent_git_repo_dir(&repo_top);
                 let tab = RepoTopTab::new(
                     ctx,
                     id,
@@ -1493,6 +1514,7 @@ impl ContraApp {
             }
             #[cfg(test)]
             (LaunchTarget::GitDiff(request), _) => {
+                self.record_recent_git_repo_dir(&request.repo_root);
                 let tab = GitVcsTab::new(ctx, id, request, &self.settings.git_vcs);
                 self.push_tab_with_activation(
                     id,
@@ -2337,6 +2359,7 @@ impl ContraApp {
     }
 
     fn show_active_tab_loading_chrome(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let mut resolved_vcs_root = None;
         let Some(entry) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -2350,7 +2373,9 @@ impl ContraApp {
                 let was_pending = vcs_tab.has_pending_cli();
                 vcs_tab.show_loading_chrome(ui);
                 if was_pending && !vcs_tab.has_pending_cli() {
-                    entry.window_title = window_title_for_dir(vcs_tab.repo_root());
+                    let root = vcs_tab.repo_root().to_path_buf();
+                    entry.window_title = window_title_for_dir(&root);
+                    resolved_vcs_root = Some(root);
                 }
             }
             Tab::GitLog(log_tab) => {
@@ -2359,6 +2384,9 @@ impl ContraApp {
             Tab::RepoTop(repo_tab) => {
                 repo_tab.show_loading_chrome(ui, palette, self.settings.git_log_preview_height);
             }
+        }
+        if let Some(root) = resolved_vcs_root {
+            self.record_recent_git_repo_dir(&root);
         }
     }
 

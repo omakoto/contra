@@ -688,7 +688,7 @@ pub(super) fn git_entry_specs(left: &GitSide, right: &GitSide, entry: &GitEntry)
     vec![left_spec, right_spec]
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(super) fn home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("USERPROFILE")
@@ -753,28 +753,27 @@ fn common_parent_of_files(paths: &[PathBuf], cwd: Option<&Path>) -> Option<PathB
     common_parent_of_dirs(&parents)
 }
 
+pub(super) fn abbreviate_home_path(dir: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home.filter(|h| h.is_absolute()) {
+        let norm_home = normalize_path(home, None);
+        if norm_home.parent().is_some() {
+            if let Ok(rel) = dir.strip_prefix(&norm_home) {
+                return if rel.as_os_str().is_empty() {
+                    "~".into()
+                } else {
+                    Path::new("~").join(rel).display().to_string()
+                };
+            }
+        }
+    }
+    dir.display().to_string()
+}
+
 pub(super) fn format_window_title(dir: Option<&Path>, home: Option<&Path>) -> String {
     let Some(dir) = dir else {
         return BASE_WINDOW_TITLE.into();
     };
-    let display = if let Some(home) = home.filter(|h| h.is_absolute()) {
-        let norm_home = normalize_path(home, None);
-        if norm_home.parent().is_some() {
-            if let Ok(rel) = dir.strip_prefix(&norm_home) {
-                if rel.as_os_str().is_empty() {
-                    "~".into()
-                } else {
-                    Path::new("~").join(rel).display().to_string()
-                }
-            } else {
-                dir.display().to_string()
-            }
-        } else {
-            dir.display().to_string()
-        }
-    } else {
-        dir.display().to_string()
-    };
+    let display = abbreviate_home_path(dir, home);
     format!("{BASE_WINDOW_TITLE} [{display}]")
 }
 

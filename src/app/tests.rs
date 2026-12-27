@@ -2454,9 +2454,10 @@ fn launcher_mode_button_enter_does_not_also_submit_compare() {
     };
 
     // First frame to lay out the launcher widgets.
+    let mut recent = Vec::new();
     let _ = ctx.run(egui::RawInput::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
-            let _ = show_launcher(ui, &mut state, true);
+            let _ = show_launcher(ui, &mut state, &mut recent, true);
         });
     });
 
@@ -2476,7 +2477,7 @@ fn launcher_mode_button_enter_does_not_also_submit_compare() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    submitted = show_launcher(ui, &mut state, true);
+                    submitted = show_launcher(ui, &mut state, &mut recent, true);
                 });
             },
         );
@@ -2495,7 +2496,7 @@ fn launcher_mode_button_enter_does_not_also_submit_compare() {
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                submitted = show_launcher(ui, &mut state, true);
+                submitted = show_launcher(ui, &mut state, &mut recent, true);
             });
         },
     );
@@ -8265,7 +8266,8 @@ fn launcher_enter_respects_focus_and_modifiers() {
                     other_clicked = resp.clicked();
                 });
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    submitted = show_launcher(ui, state, true);
+                    let mut recent = Vec::new();
+                    submitted = show_launcher(ui, state, &mut recent, true);
                 });
             },
         );
@@ -8316,7 +8318,8 @@ fn launcher_enter_respects_focus_and_modifiers() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    submitted = show_launcher(ui, state, true);
+                    let mut recent = Vec::new();
+                    submitted = show_launcher(ui, state, &mut recent, true);
                 });
             },
         );
@@ -8702,6 +8705,537 @@ fn contra_app_new_rejects_writable_settings_in_tests() {
         load_failed: false,
     };
     let _ = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+}
+
+#[test]
+fn top_level_git_and_repo_opens_record_recent_dirs_without_subproject_or_file_pollution() {
+    let git_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(git_dir.path().join(".git")).unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo_dir.path().join(".repo")).unwrap();
+    let subproject_dir = repo_dir.path().join("frameworks").join("base");
+    std::fs::create_dir_all(subproject_dir.join(".git")).unwrap();
+    let file_in_git = git_dir.path().join("README.md");
+    std::fs::write(&file_in_git, "hello\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::RepoTop {
+            repo_top: repo_dir.path().to_path_buf(),
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    let expected_repo = repo_dir.path().to_string_lossy().into_owned();
+    let expected_git = git_dir.path().to_string_lossy().into_owned();
+    assert_eq!(app.settings.recent_git_repo_dirs, vec![expected_repo.clone()]);
+    assert!(app.prefs_dirty);
+
+    // Drilling into an Android repo subproject must not pollute the recent list.
+    app.prefs_dirty = false;
+    app.open_repo_top_action(
+        &ctx,
+        RepoTopOpenAction::GitLog {
+            rel_path: PathBuf::from("frameworks/base"),
+            repo_root: subproject_dir.clone(),
+            background: false,
+        },
+        true,
+    );
+    app.open_repo_top_action(
+        &ctx,
+        RepoTopOpenAction::LocalDiff {
+            rel_path: PathBuf::from("frameworks/base"),
+            repo_root: subproject_dir,
+        },
+        true,
+    );
+    assert_eq!(app.settings.recent_git_repo_dirs, vec![expected_repo.clone()]);
+    assert!(!app.prefs_dirty);
+
+    // Opening a single-file git diff must not pollute the recent list.
+    app.open_target_with_activation(
+        &ctx,
+        LaunchTarget::GitFile {
+            repo_root: git_dir.path().to_path_buf(),
+            rel_path: PathBuf::from("README.md"),
+            abs_path: file_in_git,
+            left_label: None,
+            right_label: None,
+        },
+        PrefetchedTargetWork::None,
+        true,
+    );
+    assert_eq!(app.settings.recent_git_repo_dirs, vec![expected_repo.clone()]);
+    assert!(!app.prefs_dirty);
+
+    // Opening a commit diff from a GitLog tab must not pollute the recent list.
+    app.open_git_log_diff(
+        &ctx,
+        GitLogOpenDiff {
+            request: GitDiffRequest::status(git_dir.path().to_path_buf()),
+        },
+        true,
+    );
+    assert_eq!(app.settings.recent_git_repo_dirs, vec![expected_repo.clone()]);
+    assert!(!app.prefs_dirty);
+
+    // Opening a top-level GitLog records it at the front of the recent list.
+    app.open_target_with_activation(
+        &ctx,
+        LaunchTarget::GitLog {
+            repo_root: git_dir.path().to_path_buf(),
+            subdir: Some(PathBuf::from("src")),
+        },
+        PrefetchedTargetWork::None,
+        true,
+    );
+    assert_eq!(
+        app.settings.recent_git_repo_dirs,
+        vec![expected_git, expected_repo]
+    );
+    assert!(app.prefs_dirty);
+}
+
+#[test]
+fn deferred_git_diff_records_resolved_repo_root_and_ignores_failures() {
+    let resolved_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(resolved_dir.path().join(".git")).unwrap();
+    let placeholder_dir = resolved_dir.path().join("subdir");
+    std::fs::create_dir_all(&placeholder_dir).unwrap();
+    let resolved_root = crate::git_vcs::normalize_canonical_path(
+        resolved_dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| resolved_dir.path().to_path_buf()),
+    );
+    let expected_root = resolved_root.to_string_lossy().into_owned();
+
+    let make_deferred_app = |ctx: &egui::Context,
+                             result: crate::git_vcs::GitScanResult|
+     -> ContraApp {
+        let spec = GitDiffCliSpec::new(placeholder_dir.clone(), Vec::new(), false, false, false)
+            .unwrap();
+        let placeholder = spec.placeholder_request();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(result).unwrap();
+        let handle = crate::git_vcs::GitScanHandle {
+            rx,
+            cancel: Arc::new(crate::git_vcs::LfsCancelToken::new()),
+        };
+        let mut prefetch = StartupPrefetch::empty();
+        prefetch.work = PrefetchedTargetWork::GitScan {
+            request: Box::new(placeholder),
+            pending_cli: Some(spec.clone()),
+            handle,
+        };
+        ContraApp::new_with_prefetch(
+            ctx,
+            LaunchTarget::GitDiffDeferred(spec),
+            test_loaded_settings(),
+            1.0,
+            prefetch,
+        )
+    };
+
+    // 1. Resolution during normal `render_tab_entry` records the resolved root.
+    let ctx = egui::Context::default();
+    let mut app = make_deferred_app(
+        &ctx,
+        crate::git_vcs::GitScanResult {
+            resolved_request: Some(GitDiffRequest::status(resolved_root.clone())),
+            entries: Ok(Vec::new()),
+            tree: Vec::new(),
+            header_summary: None,
+            elapsed_ms: 0.0,
+            cancelled: false,
+        },
+    );
+    assert!(app.settings.recent_git_repo_dirs.is_empty());
+    let _ = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    assert_eq!(
+        app.settings.recent_git_repo_dirs,
+        vec![expected_root.clone()]
+    );
+    assert!(app.prefs_dirty);
+
+    // 2. Resolution during `show_active_tab_loading_chrome` also records it.
+    let ctx_loading = egui::Context::default();
+    let mut loading_app = make_deferred_app(
+        &ctx_loading,
+        crate::git_vcs::GitScanResult {
+            resolved_request: Some(GitDiffRequest::status(resolved_root.clone())),
+            entries: Ok(Vec::new()),
+            tree: Vec::new(),
+            header_summary: None,
+            elapsed_ms: 0.0,
+            cancelled: false,
+        },
+    );
+    loading_app.awaiting_startup_fonts = true;
+    let _ = run_app_frame(&ctx_loading, &mut loading_app, Vec::new(), false);
+    assert_eq!(loading_app.settings.recent_git_repo_dirs, vec![expected_root]);
+    assert!(loading_app.prefs_dirty);
+
+    // 3. Failed deferred resolution does not record the unresolved placeholder path.
+    let ctx_err = egui::Context::default();
+    let mut err_app = make_deferred_app(
+        &ctx_err,
+        crate::git_vcs::GitScanResult {
+            resolved_request: None,
+            entries: Err("not a git repository".into()),
+            tree: Vec::new(),
+            header_summary: None,
+            elapsed_ms: 0.0,
+            cancelled: false,
+        },
+    );
+    let _ = run_app_frame(&ctx_err, &mut err_app, Vec::new(), false);
+    assert!(err_app.settings.recent_git_repo_dirs.is_empty());
+    assert!(!err_app.prefs_dirty);
+}
+
+#[test]
+fn launcher_shows_recent_git_repo_dirs_and_opens_or_removes_on_click() {
+    let repo_a = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo_a.path().join(".repo")).unwrap();
+    let repo_b = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo_b.path().join(".repo")).unwrap();
+    let missing_dir = repo_a.path().join("does_not_exist");
+
+    let canon_dir = |p: &Path| {
+        crate::git_vcs::normalize_canonical_path(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let path_a = canon_dir(repo_a.path());
+    let path_b = canon_dir(repo_b.path());
+    let path_missing = missing_dir.to_string_lossy().into_owned();
+
+    let ctx = egui::Context::default();
+    let mut loaded = test_loaded_settings();
+    loaded.settings.recent_git_repo_dirs =
+        vec![path_a.clone(), path_b.clone(), path_missing.clone()];
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+    // Default launcher mode is TwoWayFile; recent git/repo dirs must still be shown.
+    assert!(matches!(
+        &app.tabs[0].kind,
+        Tab::Launcher(state) if state.mode == LauncherMode::TwoWayFile
+    ));
+
+    let out = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    assert!(
+        find_label_center(&out.shapes, "Recent Git / Repo Directories").is_some(),
+        "blank new tab should display Recent Git / Repo Directories section"
+    );
+
+    let find_text_containing = |shapes: &[egui::epaint::ClippedShape], needle: &str| {
+        fn visit(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(ts) if ts.galley.text().contains(needle) => {
+                    Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+                }
+                egui::epaint::Shape::Vec(list) => list.iter().find_map(|s| visit(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| visit(&cs.shape, needle))
+    };
+
+    // Clicking a missing recent directory reports an error on the launcher tab.
+    let missing_pos = find_text_containing(&out.shapes, "does_not_exist")
+        .expect("missing recent entry should be rendered");
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(missing_pos),
+            egui::Event::PointerButton {
+                pos: missing_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: missing_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        false,
+    );
+    assert!(matches!(
+        &app.tabs[0].kind,
+        Tab::Launcher(state) if state.error.is_some()
+    ));
+
+    // Clicking the × button removes the entry and marks settings dirty.
+    let out_after_err = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    let remove_pos = find_all_label_centers(&out_after_err.shapes, "×")
+        .into_iter()
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("remove button for last recent entry should be rendered");
+    app.prefs_dirty = false;
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(remove_pos),
+            egui::Event::PointerButton {
+                pos: remove_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: remove_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        false,
+    );
+    assert_eq!(app.settings.recent_git_repo_dirs, vec![path_a.clone(), path_b.clone()]);
+    assert!(app.prefs_dirty);
+
+    // Clicking the second valid entry opens it immediately, replaces the blank
+    // launcher tab, and promotes it to index 0 of recent_git_repo_dirs.
+    let out_ready = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    let name_b = repo_b.path().file_name().unwrap().to_string_lossy().into_owned();
+    let entry_b_pos = find_text_containing(&out_ready.shapes, &name_b)
+        .expect("second recent entry should be rendered");
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(entry_b_pos),
+            egui::Event::PointerButton {
+                pos: entry_b_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: entry_b_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        false,
+    );
+    assert_eq!(app.tabs.len(), 1);
+    assert!(matches!(&app.tabs[0].kind, Tab::RepoTop(_)));
+    assert_eq!(app.settings.recent_git_repo_dirs, vec![path_b, path_a]);
+
+    // On Unix, clicking a symlinked recent entry replaces the symlink spelling
+    // with the canonical root rather than duplicating it.
+    #[cfg(unix)]
+    {
+        let link_parent = tempfile::tempdir().unwrap();
+        let symlink_path = link_parent.path().join("repo_link");
+        std::os::unix::fs::symlink(repo_a.path(), &symlink_path).unwrap();
+        let symlink_str = symlink_path.to_string_lossy().into_owned();
+        let canon_a = canon_dir(repo_a.path());
+
+        let ctx_sym = egui::Context::default();
+        let mut loaded_sym = test_loaded_settings();
+        loaded_sym.settings.recent_git_repo_dirs = vec![symlink_str];
+        let mut sym_app = ContraApp::new(&ctx_sym, LaunchTarget::Empty, loaded_sym, 1.0);
+        let out_sym = run_app_frame(&ctx_sym, &mut sym_app, Vec::new(), false);
+        let link_pos = find_text_containing(&out_sym.shapes, "repo_link")
+            .expect("symlinked recent entry should be rendered");
+        let _ = run_app_frame(
+            &ctx_sym,
+            &mut sym_app,
+            vec![
+                egui::Event::PointerMoved(link_pos),
+                egui::Event::PointerButton {
+                    pos: link_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: link_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        assert!(matches!(&sym_app.tabs[0].kind, Tab::RepoTop(_)));
+        assert_eq!(sym_app.settings.recent_git_repo_dirs, vec![canon_a]);
+    }
+}
+
+#[test]
+fn launcher_recent_entry_keyboard_tab_opens_before_remove_and_does_not_submit_compare() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo_dir.path().join(".repo")).unwrap();
+    let file_dir = tempfile::tempdir().unwrap();
+    let f1 = file_dir.path().join("a.txt");
+    let f2 = file_dir.path().join("b.txt");
+    std::fs::write(&f1, "a\n").unwrap();
+    std::fs::write(&f2, "b\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut state = LauncherState {
+        mode: LauncherMode::TwoWayFile,
+        path_a: f1.display().to_string(),
+        path_b: f2.display().to_string(),
+        ..LauncherState::default()
+    };
+    let mut recent = vec![repo_dir.path().to_string_lossy().into_owned()];
+
+    let run = |state: &mut LauncherState, recent: &mut Vec<String>, events: Vec<egui::Event>| {
+        let mut launched = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    launched = show_launcher(ui, state, recent, true);
+                });
+            },
+        );
+        launched
+    };
+
+    // Initial layout frame.
+    assert!(run(&mut state, &mut recent, Vec::new()).is_none());
+    // Tab past 4 mode buttons + 2 path inputs + Compare button (7 tabs) to land
+    // on the first recent directory's open button (not its remove button).
+    for _ in 0..8 {
+        assert!(
+            run(
+                &mut state,
+                &mut recent,
+                vec![key_press_event(Key::Tab, Modifiers::NONE)]
+            )
+            .is_none()
+        );
+    }
+    let launched = run(
+        &mut state,
+        &mut recent,
+        vec![key_press_event(Key::Enter, Modifiers::NONE)],
+    );
+    assert!(
+        matches!(launched, Some(LaunchTarget::RepoTop { .. })),
+        "Tab + Enter after Compare should open the recent repo (not remove it or submit 2-way file compare), got {launched:?}"
+    );
+    assert_eq!(recent.len(), 1);
+}
+
+#[test]
+fn detached_launcher_recent_entry_opens_and_removes() {
+    let repo_a = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo_a.path().join(".repo")).unwrap();
+    let repo_b = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo_b.path().join(".repo")).unwrap();
+    let canon_dir = |p: &Path| {
+        crate::git_vcs::normalize_canonical_path(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let path_a = canon_dir(repo_a.path());
+    let path_b = canon_dir(repo_b.path());
+    let name_b = repo_b.path().file_name().unwrap().to_string_lossy().into_owned();
+
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 2, false);
+    h.app.settings.recent_git_repo_dirs = vec![path_a.clone(), path_b.clone()];
+    h.app.detach_tab(&h.ctx, 1);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+    h.frame(vec![]);
+
+    // Remove the first entry via × in the detached launcher window.
+    let child_shapes = h
+        .state
+        .borrow()
+        .outputs
+        .get(&vp_id)
+        .expect("detached launcher output should exist")
+        .shapes
+        .clone();
+    let first_remove = find_all_label_centers(&child_shapes, "×")
+        .into_iter()
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("detached launcher should render remove button");
+    h.app.prefs_dirty = false;
+    h.click_in_child(vp_id, first_remove);
+    assert_eq!(h.app.settings.recent_git_repo_dirs, vec![path_b.clone()]);
+    assert!(h.app.prefs_dirty);
+
+    // Click the remaining recent entry to open it in the main window and close the detached launcher.
+    h.frame(vec![]);
+    let child_shapes = h
+        .state
+        .borrow()
+        .outputs
+        .get(&vp_id)
+        .expect("detached launcher output should exist")
+        .shapes
+        .clone();
+    fn find_containing(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn visit(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(ts) if ts.galley.text().contains(needle) => {
+                    Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+                }
+                egui::epaint::Shape::Vec(list) => list.iter().find_map(|s| visit(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| visit(&cs.shape, needle))
+    }
+    let entry_b_pos = find_containing(&child_shapes, &name_b)
+        .expect("detached launcher should render remaining recent entry");
+    h.click_in_child(vp_id, entry_b_pos);
+
+    assert!(h.app.detached.is_empty());
+    assert!(matches!(h.app.tabs[h.app.active].kind, Tab::RepoTop(_)));
+    assert_eq!(h.app.settings.recent_git_repo_dirs, vec![path_b]);
+}
+
+#[test]
+fn abbreviate_home_path_and_recent_label_edge_cases() {
+    let home = Path::new("/home/alice");
+    assert_eq!(
+        super::launch::abbreviate_home_path(Path::new("/home/alice"), Some(home)),
+        "~"
+    );
+    assert_eq!(
+        super::launch::abbreviate_home_path(Path::new("/home/alice/src/contra"), Some(home)),
+        Path::new("~").join("src").join("contra").display().to_string()
+    );
+    assert_eq!(
+        super::launch::abbreviate_home_path(Path::new("/"), Some(home)),
+        "/"
+    );
+
+    let font = egui::FontId::proportional(13.0);
+    let c1 = egui::Color32::WHITE;
+    let c2 = egui::Color32::GRAY;
+    let root_job = super::launcher::build_recent_dir_label("/", Some(home), &font, c1, c2);
+    assert_eq!(root_job.text, "/");
+
+    let nl_job = super::launcher::build_recent_dir_label(
+        "/home/alice/my\nrepo\rdir",
+        Some(home),
+        &font,
+        c1,
+        c2,
+    );
+    assert!(!nl_job.text.contains('\n') && !nl_job.text.contains('\r'));
+    assert!(nl_job.text.starts_with("my repo dir  "));
 }
 
 
