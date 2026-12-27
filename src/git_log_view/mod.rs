@@ -4,8 +4,8 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, CentralPanel, EventFilter, Id, Key, Label, Layout, Modifiers, RichText,
-    ScrollArea, TopBottomPanel, Ui,
+    self, CentralPanel, EventFilter, Id, Key, Label, Modifiers, RichText, ScrollArea,
+    TopBottomPanel, Ui,
 };
 
 use crate::fonts::{tree_font_metrics, TreeFontMetrics};
@@ -93,6 +93,7 @@ pub struct GitLogTab {
     base_target: Option<DiffTarget>,
     error: Option<String>,
     status_message: Option<String>,
+    status_toast: crate::status_ui::StatusToastTracker,
     load_handle: Option<GitLogStreamHandle>,
     mutation_generation: u64,
     mutation_modal: Option<MutationModalState>,
@@ -177,6 +178,7 @@ impl GitLogTab {
             base_target: None,
             error: None,
             status_message: None,
+            status_toast: crate::status_ui::StatusToastTracker::default(),
             load_handle: Some(load_handle),
             mutation_generation: 0,
             mutation_modal: None,
@@ -310,8 +312,29 @@ impl GitLogTab {
                 modal.append_output(&format!("\n{NOTICE}"));
             }
         }
-        self.status_message =
-            Some("Wait for the Git operation to finish (or cancel it) before closing.".into());
+        self.set_status_message(
+            "Wait for the Git operation to finish (or cancel it) before closing.",
+        );
+    }
+
+    fn set_status_message(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+        self.status_toast.bump();
+    }
+
+    fn show_toast(&mut self, ui: &Ui, anchor_rect: egui::Rect, palette: &Palette) {
+        let persist = self.inject_prep_rx.is_some()
+            || self.pending_amend_prepare.is_some()
+            || self.pending_diff_open.is_some();
+        crate::status_ui::show_status_toast(
+            ui,
+            self.id,
+            anchor_rect,
+            &mut self.status_message,
+            &mut self.status_toast,
+            palette,
+            persist,
+        );
     }
 
     fn clear_pending_edit_preps(&mut self) {
@@ -538,13 +561,13 @@ impl GitLogTab {
                 self.stashed_amend_modal = None;
                 self.mutation_modal = None;
                 self.refresh(ctx);
-                self.status_message = Some(msg);
+                self.set_status_message(msg);
                 ctx.request_repaint();
             }
             PollOutcome::SucceededWithWarnings(msg) => {
                 self.stashed_amend_modal = None;
                 self.refresh(ctx);
-                self.status_message = Some(msg);
+                self.set_status_message(msg);
                 ctx.request_repaint();
             }
             PollOutcome::FinishedOpen => {
@@ -733,13 +756,13 @@ impl GitLogTab {
                 }
                 Ok(Err(err)) => {
                     self.inject_prep_rx = None;
-                    self.status_message = Some(err);
+                    self.set_status_message(err);
                     ctx.request_repaint();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.inject_prep_rx = None;
-                    self.status_message = Some("Failed to inspect uncommitted files.".into());
+                    self.set_status_message("Failed to inspect uncommitted files.");
                 }
             }
         }
@@ -766,7 +789,7 @@ impl GitLogTab {
                 Ok(Err(err)) => {
                     self.pending_amend_prepare = None;
                     if generation == self.amend_prep_generation && !err.is_empty() {
-                        self.status_message = Some(err);
+                        self.set_status_message(err);
                     }
                     ctx.request_repaint();
                 }
@@ -774,7 +797,7 @@ impl GitLogTab {
                 Err(TryRecvError::Disconnected) => {
                     self.pending_amend_prepare = None;
                     if generation == self.amend_prep_generation {
-                        self.status_message = Some("Failed to inspect commit for amend.".into());
+                        self.set_status_message("Failed to inspect commit for amend.");
                         ctx.request_repaint();
                     }
                 }
@@ -795,7 +818,7 @@ impl GitLogTab {
                 Ok(Err(err)) => {
                     self.pending_diff_open = None;
                     if generation == self.diff_open_generation && !err.is_empty() {
-                        self.status_message = Some(err);
+                        self.set_status_message(err);
                     }
                     ctx.request_repaint();
                 }
@@ -803,7 +826,7 @@ impl GitLogTab {
                 Err(TryRecvError::Disconnected) => {
                     self.pending_diff_open = None;
                     if generation == self.diff_open_generation {
-                        self.status_message = Some("Failed to prepare diff request.".into());
+                        self.set_status_message("Failed to prepare diff request.");
                         ctx.request_repaint();
                     }
                 }
@@ -876,18 +899,18 @@ impl GitLogTab {
         self.pending_restore_key = None;
         self.user_selected = true;
         let Some(target) = row.diff_target() else {
-            self.status_message = Some(
-                "Base selection is only available on commits and [Local changes].".into(),
+            self.set_status_message(
+                "Base selection is only available on commits and [Local changes].",
             );
             return;
         };
         if self.base_target.as_ref() == Some(&target) {
             self.base_target = None;
-            self.status_message = Some("Cleared base commit.".into());
+            self.set_status_message("Cleared base commit.");
         } else {
             let label = target.short_label().to_owned();
             self.base_target = Some(target);
-            self.status_message = Some(format!(
+            self.set_status_message(format!(
                 "Base set to {label}. Select another commit and press Enter for inclusive diff."
             ));
         }
@@ -1048,14 +1071,14 @@ impl GitLogTab {
         }
         let Some(GitLogRow::Commit(commit)) = self.rows.get(idx).cloned() else {
             self.clear_pending_edit_preps();
-            self.status_message = Some("Select a commit to inject local changes into.".into());
+            self.set_status_message("Select a commit to inject local changes into.");
             return;
         };
         if self.inject_prep_rx.is_some() {
             return;
         }
         self.clear_pending_tasks();
-        self.status_message = Some("Checking uncommitted changes...".into());
+        self.set_status_message("Checking uncommitted changes...");
         self.inject_prep_rx = Some(spawn_prepare_inject(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
             self.repo_root.clone(),
@@ -1069,7 +1092,7 @@ impl GitLogTab {
         }
         let Some(GitLogRow::Commit(commit)) = self.rows.get(idx).cloned() else {
             self.clear_pending_edit_preps();
-            self.status_message = Some("Select a commit to amend its message.".into());
+            self.set_status_message("Select a commit to amend its message.");
             return;
         };
         if let Some(pending) = &self.pending_amend_prepare {
@@ -1082,7 +1105,7 @@ impl GitLogTab {
         }
         self.clear_pending_tasks();
         self.amend_prep_generation = self.amend_prep_generation.wrapping_add(1);
-        self.status_message = Some("Checking commit for amend...".into());
+        self.set_status_message("Checking commit for amend...");
         self.pending_amend_prepare = Some(PendingAmendPrepare {
             generation: self.amend_prep_generation,
             commit_hash: commit.full_hash.clone(),
@@ -1129,6 +1152,7 @@ impl GitLogTab {
         preview_height: &mut f32,
         shortcuts_enabled: bool,
     ) -> Option<GitLogOpenDiff> {
+        let toast_anchor_rect = ui.available_rect_before_wrap();
         self.poll_background(ui.ctx());
         self.ensure_preview_for_selection(ui.ctx());
         if ui.is_enabled() && shortcuts_enabled {
@@ -1154,6 +1178,7 @@ impl GitLogTab {
             self.pending_keyboard_menu.clear();
             crate::context_menu::clear_open_context_menu(ui.ctx(), &mut self.open_context_menu_id);
             ui.colored_label(palette.status_error, err);
+            self.show_toast(ui, toast_anchor_rect, palette);
             return None;
         }
 
@@ -1204,7 +1229,7 @@ impl GitLogTab {
                     if let Some(GitLogRow::Commit(commit)) = self.rows.get(idx) {
                         let hash = commit.full_hash.clone();
                         ui.ctx().copy_text(hash.clone());
-                        self.status_message = Some(format!("Copied commit hash: {hash}"));
+                        self.set_status_message(format!("Copied commit hash: {hash}"));
                     }
                 }
                 RowTrigger::CopyShortHash(idx) => {
@@ -1212,7 +1237,7 @@ impl GitLogTab {
                     if let Some(GitLogRow::Commit(commit)) = self.rows.get(idx) {
                         let hash = commit.short_hash.clone();
                         ui.ctx().copy_text(hash.clone());
-                        self.status_message = Some(format!("Copied short hash: {hash}"));
+                        self.set_status_message(format!("Copied short hash: {hash}"));
                     }
                 }
                 RowTrigger::Inject(idx) => {
@@ -1230,13 +1255,32 @@ impl GitLogTab {
 
         // Refresh preview immediately if selection changed this frame.
         self.ensure_preview_for_selection(ui.ctx());
+        self.show_toast(ui, toast_anchor_rect, palette);
 
         open_diff
     }
 
     fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) {
-        ui.horizontal(|ui| {
-            let is_loading = self.load_handle.is_some();
+        let is_loading = self.load_handle.is_some();
+        let count_text = self.error.is_none().then(|| {
+            if is_loading {
+                format!("Loading... ({} commits)", self.commit_count)
+            } else {
+                format!("{} commits ({:.1} ms)", self.commit_count, self.elapsed_ms)
+            }
+        });
+        let trailing_items: Vec<_> = count_text
+            .as_deref()
+            .into_iter()
+            .map(|text| crate::status_ui::ToolbarStatusItem {
+                text,
+                color: palette.muted,
+            })
+            .collect();
+        let trailing = crate::status_ui::ToolbarTrailing::small(&trailing_items);
+        let mut trailing_drawn_inline = false;
+
+        ui.horizontal_wrapped(|ui| {
             let is_mutating = self.is_mutating();
             let is_preparing = self.inject_prep_rx.is_some()
                 || self.pending_amend_prepare.is_some()
@@ -1317,23 +1361,13 @@ impl GitLogTab {
                 }
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.error.is_none() {
-                    let count_text = if is_loading {
-                        format!("Loading... ({} commits)", self.commit_count)
-                    } else {
-                        format!("{} commits ({:.1} ms)", self.commit_count, self.elapsed_ms)
-                    };
-                    ui.label(RichText::new(count_text).small().color(palette.muted));
-                }
-                if let Some(msg) = &self.status_message {
-                    ui.separator();
-                    ui.label(RichText::new(msg).small().color(palette.status_modified));
-                }
-            });
+            trailing_drawn_inline = trailing.try_show_inline(ui);
         });
+        if !trailing_drawn_inline {
+            trailing.show_wrapped_row(ui);
+        }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(
                     "Enter: Open diff  |  Space: Toggle base  |  Esc: Clear base",
@@ -1482,7 +1516,7 @@ impl GitLogTab {
                                 if !blurred_other_widget {
                                     if self.base_target.is_some() {
                                         self.base_target = None;
-                                        self.status_message = Some("Cleared base commit.".into());
+                                        self.set_status_message("Cleared base commit.");
                                     } else {
                                         self.status_message = None;
                                     }
@@ -1492,7 +1526,7 @@ impl GitLogTab {
                                 if let Some(idx) = self.selected_row {
                                     if let Some(tip) = self.known_edit_block_message(idx, true) {
                                         self.clear_pending_edit_preps();
-                                        self.status_message = Some(tip.to_owned());
+                                        self.set_status_message(tip);
                                     } else {
                                         trigger = Some(RowTrigger::Inject(idx));
                                     }
@@ -1502,7 +1536,7 @@ impl GitLogTab {
                                 if let Some(idx) = self.selected_row {
                                     if let Some(tip) = self.known_edit_block_message(idx, false) {
                                         self.clear_pending_edit_preps();
-                                        self.status_message = Some(tip.to_owned());
+                                        self.set_status_message(tip);
                                     } else {
                                         trigger = Some(RowTrigger::AmendMessage(idx));
                                     }

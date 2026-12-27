@@ -117,6 +117,7 @@ pub struct GitVcsTab {
     list: TreeListState,
     error: Option<String>,
     status_message: Option<String>,
+    status_toast: crate::status_ui::StatusToastTracker,
     elapsed_ms: f32,
     scan: Option<GitScanHandle>,
     delta_scan: Option<GitLineDeltaHandle>,
@@ -175,6 +176,7 @@ impl GitVcsTab {
             list: TreeListState::new(),
             error: None,
             status_message: None,
+            status_toast: crate::status_ui::StatusToastTracker::default(),
             elapsed_ms: 0.0,
             scan: Some(scan),
             delta_scan: None,
@@ -229,8 +231,8 @@ impl GitVcsTab {
     }
 
     pub fn notify_close_blocked_by_mutation(&mut self) {
-        self.status_message = Some(
-            "Wait for the running Git working-tree action to finish before closing.".into(),
+        self.set_status_message(
+            "Wait for the running Git working-tree action to finish before closing.",
         );
     }
 
@@ -359,7 +361,7 @@ impl GitVcsTab {
             };
             let path = entry.abs_worktree_path();
             if !is_openable_regular_file(&path) {
-                self.status_message = Some(format!(
+                self.set_status_message(format!(
                     "{} is not an existing regular file in the working tree.",
                     entry.tree_path.display()
                 ));
@@ -367,13 +369,13 @@ impl GitVcsTab {
             }
             match external_editor.open_file(&path, 1) {
                 Ok(()) => {
-                    self.status_message = Some(format!(
+                    self.set_status_message(format!(
                         "Opened {} in external editor.",
                         entry.tree_path.display()
                     ));
                 }
                 Err(err) => {
-                    self.status_message = Some(err);
+                    self.set_status_message(err);
                 }
             }
             return;
@@ -397,7 +399,7 @@ impl GitVcsTab {
             }
         }
         if targets.len() > limit {
-            self.status_message = Some(format!(
+            self.set_status_message(format!(
                 "Refusing to open more than {limit} files in external editor at once; narrow your selection."
             ));
             return;
@@ -411,7 +413,7 @@ impl GitVcsTab {
             }
         }
         if !errors.is_empty() {
-            self.status_message = Some(if opened > 0 {
+            self.set_status_message(if opened > 0 {
                 format!(
                     "Opened {opened} file(s); errors: {}",
                     errors.join("; ")
@@ -420,14 +422,13 @@ impl GitVcsTab {
                 errors.join("; ")
             });
         } else if opened == 0 {
-            self.status_message =
-                Some("None of the selected files exist in the working tree.".into());
+            self.set_status_message("None of the selected files exist in the working tree.");
         } else if missing > 0 {
-            self.status_message = Some(format!(
+            self.set_status_message(format!(
                 "Opened {opened} file(s) in external editor (skipped {missing} missing from working tree)."
             ));
         } else {
-            self.status_message = Some(format!("Opened {opened} file(s) in external editor."));
+            self.set_status_message(format!("Opened {opened} file(s) in external editor."));
         }
     }
 
@@ -435,6 +436,23 @@ impl GitVcsTab {
         let rows = self.selected_file_row_indices();
         let entry_indices = self.entry_indices_for_rows(&rows);
         self.open_entries_external(&entry_indices, external_editor);
+    }
+
+    fn set_status_message(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+        self.status_toast.bump();
+    }
+
+    fn show_toast(&mut self, ui: &Ui, anchor_rect: egui::Rect, palette: &Palette) {
+        crate::status_ui::show_status_toast(
+            ui,
+            self.id,
+            anchor_rect,
+            &mut self.status_message,
+            &mut self.status_toast,
+            palette,
+            false,
+        );
     }
 
     fn open_entries_background(
@@ -448,7 +466,7 @@ impl GitVcsTab {
         if items.is_empty() {
             return None;
         }
-        self.status_message = Some(if items.len() == 1 {
+        self.set_status_message(if items.len() == 1 {
             format!("Opened {} in background.", items[0].entry.tree_path.display())
         } else {
             format!("Opened {} tabs in background.", items.len())
@@ -590,8 +608,9 @@ impl GitVcsTab {
             return;
         }
         if !self.is_worktree_right() {
-            self.status_message =
-                Some("Revert is only available when comparing against the working tree.".into());
+            self.set_status_message(
+                "Revert is only available when comparing against the working tree.",
+            );
             return;
         }
         let entries: Vec<GitEntry> = self
@@ -602,10 +621,10 @@ impl GitVcsTab {
             .cloned()
             .collect();
         if entries.is_empty() {
-            self.status_message = Some(if rows.len() > 1 {
-                "Selected files have no revertible left-side versions.".into()
+            self.set_status_message(if rows.len() > 1 {
+                "Selected files have no revertible left-side versions."
             } else {
-                "Selected entry has no revertible left-side version.".into()
+                "Selected entry has no revertible left-side version."
             });
             return;
         }
@@ -631,8 +650,9 @@ impl GitVcsTab {
             return;
         }
         if !self.is_worktree_right() {
-            self.status_message =
-                Some("Delete is only available when comparing against the working tree.".into());
+            self.set_status_message(
+                "Delete is only available when comparing against the working tree.",
+            );
             return;
         }
         let entries: Vec<GitEntry> = self
@@ -643,10 +663,10 @@ impl GitVcsTab {
             .cloned()
             .collect();
         if entries.is_empty() {
-            self.status_message = Some(if rows.len() > 1 {
-                "Selected files do not exist in the working tree.".into()
+            self.set_status_message(if rows.len() > 1 {
+                "Selected files do not exist in the working tree."
             } else {
-                "Selected entry does not exist in the working tree.".into()
+                "Selected entry does not exist in the working tree."
             });
             return;
         }
@@ -707,7 +727,7 @@ impl GitVcsTab {
                 self.action_gen = self.action_gen.wrapping_add(1);
             }
             Err(err) => {
-                self.status_message = Some(format!("Failed to start Git action thread: {err}"));
+                self.set_status_message(format!("Failed to start Git action thread: {err}"));
             }
         }
     }
@@ -764,7 +784,7 @@ impl GitVcsTab {
                 Ok(outcome) => {
                     self.action_rx = None;
                     self.action_gen = self.action_gen.wrapping_add(1);
-                    self.status_message = Some(outcome.status_message);
+                    self.set_status_message(outcome.status_message);
                     // Always rescan so partial batch mutations stay in sync with disk.
                     self.cancel_in_flight_scan();
                     self.scan = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
@@ -773,8 +793,7 @@ impl GitVcsTab {
                 Err(TryRecvError::Disconnected) => {
                     self.action_rx = None;
                     self.action_gen = self.action_gen.wrapping_add(1);
-                    self.status_message =
-                        Some("Git action thread terminated unexpectedly.".into());
+                    self.set_status_message("Git action thread terminated unexpectedly.");
                     self.cancel_in_flight_scan();
                     self.scan = Some(spawn_git_scan(ctx.clone(), self.request.clone()));
                 }
@@ -863,6 +882,35 @@ impl GitVcsTab {
         let (can_revert, can_delete) = self.selected_action_flags();
         let left_label = self.request.left.label().to_owned();
         let right_is_worktree = self.is_worktree_right();
+
+        let selected_text = self
+            .list
+            .has_multi_selection()
+            .then(|| format!("{} selected", self.list.selected_files().len()));
+        let summary_text = (self.action_rx.is_none() && self.scan.is_none() && self.error.is_none())
+            .then(|| {
+                let visible_files = self.visible_file_count;
+                format!(
+                    "{visible_files} / {} changed ({:.1} ms)",
+                    self.entries.len(),
+                    self.elapsed_ms
+                )
+            });
+        let mut trailing_items = Vec::with_capacity(2);
+        if let Some(text) = selected_text.as_deref() {
+            trailing_items.push(crate::status_ui::ToolbarStatusItem {
+                text,
+                color: palette.muted,
+            });
+        }
+        if let Some(text) = summary_text.as_deref() {
+            trailing_items.push(crate::status_ui::ToolbarStatusItem {
+                text,
+                color: palette.muted,
+            });
+        }
+        let trailing = crate::status_ui::ToolbarTrailing::body(&trailing_items);
+        let mut trailing_drawn_inline = false;
 
         ui.horizontal_wrapped(|ui| {
             if let Some((kind, _)) = &self.action_rx {
@@ -955,38 +1003,11 @@ impl GitVcsTab {
             );
             out.filter_focused = filter_input.focused;
             out.refilter |= filter_input.changed;
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut drew_right = false;
-                if self.action_rx.is_none() && self.scan.is_none() && self.error.is_none() {
-                    let visible_files = self.visible_file_count;
-                    ui.label(
-                        RichText::new(format!(
-                            "{visible_files} / {} changed ({:.1} ms)",
-                            self.entries.len(),
-                            self.elapsed_ms
-                        ))
-                        .color(palette.muted),
-                    );
-                    drew_right = true;
-                }
-                if self.list.has_multi_selection() {
-                    if drew_right {
-                        ui.separator();
-                    }
-                    ui.label(
-                        RichText::new(format!("{} selected", self.list.selected_files().len()))
-                            .color(palette.muted),
-                    );
-                    drew_right = true;
-                }
-                if let Some(msg) = &self.status_message {
-                    if drew_right {
-                        ui.separator();
-                    }
-                    ui.label(RichText::new(msg).color(palette.status_modified));
-                }
-            });
+            trailing_drawn_inline = trailing.try_show_inline(ui);
         });
+        if !trailing_drawn_inline {
+            trailing.show_wrapped_row(ui);
+        }
         out
     }
 
@@ -1571,12 +1592,12 @@ impl GitVcsTab {
                 } else {
                     "Directory does not exist on disk."
                 };
-                self.status_message = Some(open_directories_with_system_default(&dirs, missing_msg));
+                self.set_status_message(open_directories_with_system_default(&dirs, missing_msg));
                 None
             }
             Some(RowAction::CopyText { label, text }) => {
                 ctx.copy_text(text.clone());
-                self.status_message = Some(if text.contains('\n') {
+                self.set_status_message(if text.contains('\n') {
                     format!("Copied {label}.")
                 } else {
                     format!("Copied {label}: {text}")
@@ -1611,6 +1632,7 @@ impl GitVcsTab {
         external_editor: &ExternalEditorConfig,
         shortcuts_enabled: bool,
     ) -> Option<TreeOpenBatch<GitOpenAction>> {
+        let toast_anchor_rect = ui.available_rect_before_wrap();
         self.poll_scan(ui.ctx());
         if ui.is_enabled() && shortcuts_enabled {
             crate::context_menu::lock_focus_if_open(ui.ctx(), self.list.open_context_menu_id);
@@ -1666,7 +1688,7 @@ impl GitVcsTab {
         if keys_active && ui.input_mut(crate::escape_shortcut_pressed) {
             if let Some(handle) = self.scan.take() {
                 handle.cancel();
-                self.status_message = Some("Cancelled git scan.".into());
+                self.set_status_message("Cancelled git scan.");
                 self.maybe_restart_delta_scan(ui.ctx());
             } else {
                 self.status_message = None;
@@ -1696,6 +1718,7 @@ impl GitVcsTab {
             crate::context_menu::clear_open_context_menu(ui.ctx(), &mut self.list.open_context_menu_id);
             self.cached_multi_menu = None;
             ui.colored_label(palette.status_error, err);
+            self.show_toast(ui, toast_anchor_rect, palette);
             return None;
         }
         if self.action_rx.is_none() && self.scan.is_none() && self.entries.is_empty() {
@@ -1713,6 +1736,7 @@ impl GitVcsTab {
                 }
             };
             ui.label(RichText::new(empty_msg).color(palette.muted));
+            self.show_toast(ui, toast_anchor_rect, palette);
             return None;
         }
 
@@ -1856,7 +1880,9 @@ impl GitVcsTab {
             }
         }
 
-        self.apply_row_action(ui.ctx(), row_action, external_editor)
+        let batch = self.apply_row_action(ui.ctx(), row_action, external_editor);
+        self.show_toast(ui, toast_anchor_rect, palette);
+        batch
     }
 }
 
@@ -3388,6 +3414,88 @@ mod tests {
         assert_eq!(
             tab.list.selected_files().iter().copied().collect::<Vec<_>>(),
             vec![1]
+        );
+    }
+
+    #[test]
+    fn vcs_toolbar_summary_wraps_and_toast_never_overlaps_controls() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let req = GitDiffRequest::status(dir.path().to_path_buf());
+        let mut tab = GitVcsTab::new(&ctx, 19, req, &GitVcsSettings::default());
+        tab.cancel_in_flight_scan();
+        tab.entries = vec![
+            make_entry(dir.path(), "alpha.rs", GitStatusKind::Modified),
+            make_entry(dir.path(), "beta.rs", GitStatusKind::Modified),
+        ];
+        tab.tree = crate::git_vcs::build_git_tree(&tab.entries);
+        tab.rebuild_flat();
+        tab.elapsed_ms = 1.8;
+        tab.set_selected_row(Some(0));
+        let rows = &tab.flat_rows;
+        tab.list.handle_click_tagged(
+            TreeRowClick {
+                row: 1,
+                secondary: false,
+                modifiers: Modifiers::COMMAND,
+            },
+            rows.len(),
+            |i| row_selection_info(&rows[i]),
+        );
+        tab.set_status_message("Opened 2 tabs in background.");
+        let palette = Palette::for_theme(crate::theme::ThemeId::Light);
+
+        let mut saw_inline = false;
+        let mut saw_wrapped = false;
+        for width_i in (360..=1500).step_by(40) {
+            let width = width_i as f32;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width, 500.0),
+                )),
+                time: Some(1.0),
+                ..Default::default()
+            };
+            let out = crate::status_ui::run_with_toast_pass(
+                &ctx,
+                input,
+                || true,
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let anchor = ui.available_rect_before_wrap();
+                        let _ = tab.show_toolbar(ui, &palette, false);
+                        tab.show_toast(ui, anchor, &palette);
+                    });
+                },
+            );
+            let texts = crate::status_ui::collect_rendered_text_rects(&out.shapes);
+            crate::status_ui::assert_no_text_overlap_or_overflow(&texts, width, "vcs_toolbar");
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _)| t.contains("Opened 2 tabs in background.")),
+                "width={width}: expected background-open toast text"
+            );
+            let collapse_rect = texts
+                .iter()
+                .find(|(t, _)| t == "Collapse all")
+                .map(|(_, r)| *r)
+                .unwrap();
+            let summary_rect = texts
+                .iter()
+                .find(|(t, _)| t.contains("changed (1.8 ms)"))
+                .map(|(_, r)| *r)
+                .unwrap();
+            if (summary_rect.center().y - collapse_rect.center().y).abs() < 4.0 {
+                saw_inline = true;
+            } else {
+                saw_wrapped = true;
+            }
+        }
+        assert!(
+            saw_inline && saw_wrapped,
+            "expected both inline and wrapped layouts: inline={saw_inline}, wrapped={saw_wrapped}"
         );
     }
 }

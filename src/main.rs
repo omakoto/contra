@@ -22,6 +22,7 @@ mod repo_view;
 mod self_update;
 mod settings;
 mod settings_view;
+mod status_ui;
 mod syntax;
 mod text_buf;
 mod theme;

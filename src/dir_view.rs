@@ -201,6 +201,7 @@ pub struct DirDiffTab {
     pending_rescan: bool,
     scan_error: Option<String>,
     status_message: Option<String>,
+    status_toast: crate::status_ui::StatusToastTracker,
     pending_confirm: Option<DirConfirmAction>,
     pending_open_markdown: Option<PathBuf>,
     cancelled: bool,
@@ -271,6 +272,7 @@ impl DirDiffTab {
             pending_rescan: false,
             scan_error: None,
             status_message: None,
+            status_toast: crate::status_ui::StatusToastTracker::default(),
             pending_confirm: None,
             pending_open_markdown: None,
             cancelled: false,
@@ -317,8 +319,8 @@ impl DirDiffTab {
     }
 
     pub fn notify_close_blocked_by_mutation(&mut self) {
-        self.status_message = Some(
-            "Wait for the running directory copy/delete operation to finish before closing.".into(),
+        self.set_status_message(
+            "Wait for the running directory copy/delete operation to finish before closing.",
         );
     }
 
@@ -327,7 +329,7 @@ impl DirDiffTab {
             match rx.try_recv() {
                 Ok(outcome) => {
                     self.action_rx = None;
-                    self.status_message = Some(outcome.status_message);
+                    self.set_status_message(outcome.status_message);
                     if outcome.rescan || std::mem::take(&mut self.pending_rescan) {
                         self.restart_scan(ctx);
                     } else {
@@ -342,8 +344,7 @@ impl DirDiffTab {
                 Err(TryRecvError::Disconnected) => {
                     self.action_rx = None;
                     self.pending_rescan = false;
-                    self.status_message =
-                        Some("Directory action thread terminated unexpectedly.".into());
+                    self.set_status_message("Directory action thread terminated unexpectedly.");
                     self.restart_scan(ctx);
                     ctx.request_repaint();
                 }
@@ -375,7 +376,7 @@ impl DirDiffTab {
         self.reset_line_deltas();
         self.list.clear_selection();
         self.pending_confirm = None;
-        self.status_message = Some("Swapped left and right directories.".into());
+        self.set_status_message("Swapped left and right directories.");
         self.restart_scan(ctx);
     }
 
@@ -505,7 +506,7 @@ impl DirDiffTab {
             });
         }
         if items.is_empty() {
-            self.status_message = Some(path_error.unwrap_or_else(|| {
+            self.set_status_message(path_error.unwrap_or_else(|| {
                 if skipped_identical > 0 {
                     "Selected files are already identical.".into()
                 } else if to_right {
@@ -615,7 +616,7 @@ impl DirDiffTab {
                 self.action_rx = Some(("Copying...", rx));
             }
             Err(err) => {
-                self.status_message = Some(format!("Failed to start copy thread: {err}"));
+                self.set_status_message(format!("Failed to start copy thread: {err}"));
             }
         }
     }
@@ -656,10 +657,10 @@ impl DirDiffTab {
             });
         }
         if items.is_empty() {
-            self.status_message = Some(if row_indices.len() > 1 {
-                "None of the selected files exist on disk.".into()
+            self.set_status_message(if row_indices.len() > 1 {
+                "None of the selected files exist on disk."
             } else {
-                "Selected entry does not exist on disk.".into()
+                "Selected entry does not exist on disk."
             });
             return;
         }
@@ -711,15 +712,15 @@ impl DirDiffTab {
             }
         }
         if row_targets.is_empty() {
-            self.status_message = Some(if row_indices.len() > 1 {
-                "None of the selected files are regular files on disk.".into()
+            self.set_status_message(if row_indices.len() > 1 {
+                "None of the selected files are regular files on disk."
             } else {
-                "Selected entry is not an existing regular file on disk.".into()
+                "Selected entry is not an existing regular file on disk."
             });
             return;
         }
         if total_targets > crate::tree_list::MAX_BATCH_EXTERNAL_LAUNCHES {
-            self.status_message = Some(format!(
+            self.set_status_message(format!(
                 "Refusing to open {total_targets} files in external editor at once (limit: {}); narrow your selection.",
                 crate::tree_list::MAX_BATCH_EXTERNAL_LAUNCHES
             ));
@@ -744,7 +745,7 @@ impl DirDiffTab {
             }
         }
         if !errors.is_empty() {
-            self.status_message = Some(if opened_sides > 0 {
+            self.set_status_message(if opened_sides > 0 {
                 format!(
                     "Opened {opened_files} file(s) ({opened_sides} side(s)); errors: {}",
                     errors.join("; ")
@@ -754,20 +755,37 @@ impl DirDiffTab {
             });
         } else if row_indices.len() == 1 {
             if let Some(row) = self.flat_rows.get(row_indices[0]) {
-                self.status_message = Some(format!(
+                self.set_status_message(format!(
                     "Opened {} ({opened_sides} side(s)) in external editor.",
                     row.rel_path.display()
                 ));
             }
         } else if missing_rows > 0 {
-            self.status_message = Some(format!(
+            self.set_status_message(format!(
                 "Opened {opened_files} file(s) ({opened_sides} side(s)) in external editor (skipped {missing_rows} missing from disk)."
             ));
         } else {
-            self.status_message = Some(format!(
+            self.set_status_message(format!(
                 "Opened {opened_files} file(s) ({opened_sides} side(s)) in external editor."
             ));
         }
+    }
+
+    fn set_status_message(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+        self.status_toast.bump();
+    }
+
+    fn show_toast(&mut self, ui: &Ui, anchor_rect: egui::Rect, palette: &Palette) {
+        crate::status_ui::show_status_toast(
+            ui,
+            self.id,
+            anchor_rect,
+            &mut self.status_message,
+            &mut self.status_toast,
+            palette,
+            false,
+        );
     }
 
     fn open_rows_background(
@@ -777,7 +795,7 @@ impl DirDiffTab {
         if row_indices.len() == 1 {
             let row = self.flat_rows.get(row_indices[0]).cloned()?;
             let action = self.action_for_row(&row)?;
-            self.status_message = Some(format!("Opened {} in background.", action.rel_path.display()));
+            self.set_status_message(format!("Opened {} in background.", action.rel_path.display()));
             return Some(TreeOpenBatch {
                 items: vec![action],
                 background: true,
@@ -803,12 +821,12 @@ impl DirDiffTab {
             });
         }
         if items.is_empty() {
-            self.status_message = Some(
-                "Cannot open selected files: only regular files can be opened in file diff.".into(),
+            self.set_status_message(
+                "Cannot open selected files: only regular files can be opened in file diff.",
             );
             return None;
         }
-        self.status_message = Some(if skipped > 0 {
+        self.set_status_message(if skipped > 0 {
             format!(
                 "Opened {} tab(s) in background (skipped {skipped} non-regular/error entry).",
                 items.len()
@@ -1168,7 +1186,7 @@ impl DirDiffTab {
                 self.action_rx = Some(("Deleting...", rx));
             }
             Err(err) => {
-                self.status_message = Some(format!("Failed to start delete thread: {err}"));
+                self.set_status_message(format!("Failed to start delete thread: {err}"));
             }
         }
     }
@@ -1289,7 +1307,7 @@ impl DirDiffTab {
         }
         let Some(pool) = shared_dir_expand_pool() else {
             self.pending_expands.remove(&rel);
-            self.status_message = Some("Failed to initialize directory expand thread pool.".into());
+            self.set_status_message("Failed to initialize directory expand thread pool.");
             return;
         };
         let (tx, rx) = mpsc::channel();
@@ -1355,7 +1373,7 @@ impl DirDiffTab {
         let mut any_disconnected = false;
         for rel in disconnected {
             self.expanded.remove(&rel);
-            self.status_message = Some(format!(
+            self.set_status_message(format!(
                 "Folder expand worker terminated unexpectedly for {}.",
                 rel.display()
             ));
@@ -1512,6 +1530,42 @@ impl DirDiffTab {
             self.selected_action_capabilities()
         };
 
+        let selected_text = self
+            .list
+            .has_multi_selection()
+            .then(|| format!("{} selected", self.list.selected_files().len()));
+        let summary_text = (self.action_rx.is_none() && self.scan.is_none()).then(|| {
+            let prefix = if self.cancelled { "Cancelled: " } else { "" };
+            let err_part = if self.counts.errors > 0 {
+                format!(", {} err", self.counts.errors)
+            } else {
+                String::new()
+            };
+            format!(
+                "{prefix}{} mod, {} left, {} right, {} same{err_part} ({:.1} ms)",
+                self.counts.modified,
+                self.counts.left_only,
+                self.counts.right_only,
+                self.counts.same,
+                self.elapsed_ms
+            )
+        });
+        let mut trailing_items = Vec::with_capacity(2);
+        if let Some(text) = selected_text.as_deref() {
+            trailing_items.push(crate::status_ui::ToolbarStatusItem {
+                text,
+                color: palette.muted,
+            });
+        }
+        if let Some(text) = summary_text.as_deref() {
+            trailing_items.push(crate::status_ui::ToolbarStatusItem {
+                text,
+                color: palette.muted,
+            });
+        }
+        let trailing = crate::status_ui::ToolbarTrailing::body(&trailing_items);
+        let mut trailing_drawn_inline = false;
+
         ui.horizontal_wrapped(|ui| {
             if let Some((label, _)) = &self.action_rx {
                 // Use a non-animated status label so software-GL sessions repaint
@@ -1648,44 +1702,11 @@ impl DirDiffTab {
                 out.refilter = true;
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut drew_right = false;
-                if self.action_rx.is_none() && self.scan.is_none() {
-                    let prefix = if self.cancelled { "Cancelled: " } else { "" };
-                    let err_part = if self.counts.errors > 0 {
-                        format!(", {} err", self.counts.errors)
-                    } else {
-                        String::new()
-                    };
-                    let summary = format!(
-                        "{prefix}{} mod, {} left, {} right, {} same{err_part} ({:.1} ms)",
-                        self.counts.modified,
-                        self.counts.left_only,
-                        self.counts.right_only,
-                        self.counts.same,
-                        self.elapsed_ms
-                    );
-                    ui.label(RichText::new(summary).color(palette.muted));
-                    drew_right = true;
-                }
-                if self.list.has_multi_selection() {
-                    if drew_right {
-                        ui.separator();
-                    }
-                    ui.label(
-                        RichText::new(format!("{} selected", self.list.selected_files().len()))
-                            .color(palette.muted),
-                    );
-                    drew_right = true;
-                }
-                if let Some(msg) = &self.status_message {
-                    if drew_right {
-                        ui.separator();
-                    }
-                    ui.label(RichText::new(msg).color(palette.status_modified));
-                }
-            });
+            trailing_drawn_inline = trailing.try_show_inline(ui);
         });
+        if !trailing_drawn_inline {
+            trailing.show_wrapped_row(ui);
+        }
         out
     }
 
@@ -2445,12 +2466,12 @@ impl DirDiffTab {
                 None
             }
             Some(DirRowAction::OpenDirectories { dirs, missing_msg }) => {
-                self.status_message = Some(open_directories_with_system_default(&dirs, missing_msg));
+                self.set_status_message(open_directories_with_system_default(&dirs, missing_msg));
                 None
             }
             Some(DirRowAction::CopyText { label, text }) => {
                 ctx.copy_text(text.clone());
-                self.status_message = Some(if text.contains('\n') {
+                self.set_status_message(if text.contains('\n') {
                     format!("Copied {label}.")
                 } else {
                     format!("Copied {label}: {text}")
@@ -2491,6 +2512,7 @@ impl DirDiffTab {
         external_editor: &ExternalEditorConfig,
         shortcuts_enabled: bool,
     ) -> Option<TreeOpenBatch<DirOpenAction>> {
+        let toast_anchor_rect = ui.available_rect_before_wrap();
         self.poll_scan(ui.ctx());
         if ui.is_enabled() && shortcuts_enabled {
             crate::context_menu::lock_focus_if_open(ui.ctx(), self.list.open_context_menu_id);
@@ -2707,7 +2729,9 @@ impl DirDiffTab {
             }
         }
 
-        self.apply_row_action(ui.ctx(), row_action, external_editor)
+        let batch = self.apply_row_action(ui.ctx(), row_action, external_editor);
+        self.show_toast(ui, toast_anchor_rect, palette);
+        batch
     }
 
     fn action_for_row(&mut self, row: &FlatDirRow) -> Option<DirOpenAction> {
@@ -2715,11 +2739,11 @@ impl DirDiffTab {
             return None;
         }
         if let EntryStatus::Error(err) = &row.status {
-            self.status_message = Some(format!("Cannot open '{}': {err}", row.name));
+            self.set_status_message(format!("Cannot open '{}': {err}", row.name));
             return None;
         }
         if row.status == EntryStatus::TypeMismatch {
-            self.status_message = Some(format!(
+            self.set_status_message(format!(
                 "Cannot open '{}': left and right entry types do not match.",
                 row.name
             ));
@@ -2728,7 +2752,7 @@ impl DirDiffTab {
         let (left, right) = self.row_open_paths(row);
         for path in left.iter().chain(right.iter()) {
             if !is_openable_regular_file(path) {
-                self.status_message = Some(format!(
+                self.set_status_message(format!(
                     "Cannot open '{}': only regular files can be opened in file diff.",
                     row.name
                 ));
@@ -5752,5 +5776,100 @@ mod tests {
             .expand_rxs
             .iter()
             .any(|p| p.rel_path == Path::new("a") && !p.cancel.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn dir_toolbar_summary_wraps_and_toast_never_overlaps_controls() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::write(left.path().join("a.txt"), "one\n").unwrap();
+        fs::write(right.path().join("a.txt"), "two\n").unwrap();
+        fs::write(left.path().join("b.txt"), "three\n").unwrap();
+        fs::write(right.path().join("b.txt"), "four\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let prefs = DirDiffSettings::default();
+        let mut filters = Vec::new();
+        let palette = Palette::for_theme(crate::theme::ThemeId::Light);
+        let mut tab = DirDiffTab::new(
+            &ctx,
+            112,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            &prefs,
+            &filters,
+        );
+        wait_for_scan(&ctx, &mut tab);
+        tab.elapsed_ms = 2.4;
+        let _ = tab.open_rows_background(&[0, 1]);
+        assert_eq!(
+            tab.status_message.as_deref(),
+            Some("Opened 2 tabs in background.")
+        );
+        // Select both files so the trailing strip also shows "2 selected".
+        tab.set_selected_row(Some(0));
+        let rows = &tab.flat_rows;
+        tab.list.handle_click(
+            TreeRowClick {
+                row: 1,
+                secondary: false,
+                modifiers: Modifiers::COMMAND,
+            },
+            rows.len(),
+            |i| (rows[i].rel_path.as_path(), rows[i].is_dir),
+        );
+
+        let mut saw_inline = false;
+        let mut saw_wrapped = false;
+        for width_i in (360..=1700).step_by(40) {
+            let width = width_i as f32;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width, 500.0),
+                )),
+                time: Some(1.0),
+                ..Default::default()
+            };
+            let out = crate::status_ui::run_with_toast_pass(
+                &ctx,
+                input,
+                || true,
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let anchor = ui.available_rect_before_wrap();
+                        let _ = tab.show_toolbar(ui, &palette, &mut filters, false);
+                        tab.show_toast(ui, anchor, &palette);
+                    });
+                },
+            );
+            let texts = crate::status_ui::collect_rendered_text_rects(&out.shapes);
+            crate::status_ui::assert_no_text_overlap_or_overflow(&texts, width, "dir_toolbar");
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _)| t.contains("Opened 2 tabs in background.")),
+                "width={width}: expected background-open toast text"
+            );
+            let collapse_rect = texts
+                .iter()
+                .find(|(t, _)| t == "Collapse all")
+                .map(|(_, r)| *r)
+                .unwrap();
+            let summary_rect = texts
+                .iter()
+                .find(|(t, _)| t.contains("mod,") && t.contains("same"))
+                .map(|(_, r)| *r)
+                .unwrap();
+            if (summary_rect.center().y - collapse_rect.center().y).abs() < 4.0 {
+                saw_inline = true;
+            } else {
+                saw_wrapped = true;
+            }
+        }
+        assert!(
+            saw_inline && saw_wrapped,
+            "expected both inline and wrapped layouts: inline={saw_inline}, wrapped={saw_wrapped}"
+        );
     }
 }

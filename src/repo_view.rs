@@ -3,8 +3,8 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, text::LayoutJob, vec2, Align, Button, CentralPanel, Color32, EventFilter, FontId, Id,
-    Key, Label, Layout, Modifiers, RichText, ScrollArea, TextFormat, TopBottomPanel, Ui,
+    self, text::LayoutJob, vec2, Button, CentralPanel, Color32, EventFilter, FontId, Id, Key,
+    Label, Modifiers, RichText, ScrollArea, TextFormat, TopBottomPanel, Ui,
 };
 
 use crate::fonts::{tree_font_metrics, TreeFontMetrics};
@@ -89,6 +89,7 @@ pub struct RepoTopTab {
     cancelled: bool,
     error: Option<String>,
     status_message: Option<String>,
+    status_toast: crate::status_ui::StatusToastTracker,
     preview_generation: u64,
     preview_loaded_key: Option<PreviewKey>,
     preview_debounce: Option<(PreviewKey, Instant)>,
@@ -145,6 +146,7 @@ impl RepoTopTab {
             cancelled: false,
             error: None,
             status_message: None,
+            status_toast: crate::status_ui::StatusToastTracker::default(),
             preview_generation: 0,
             preview_loaded_key: None,
             preview_debounce: None,
@@ -217,7 +219,7 @@ impl RepoTopTab {
             handle.cancel();
             self.cancelled = true;
             self.pending_restore_path = None;
-            self.status_message = Some("Cancelled repo scan.".into());
+            self.set_status_message("Cancelled repo scan.");
         }
     }
 
@@ -564,6 +566,7 @@ impl RepoTopTab {
         frequently_modified_dirs: &[String],
         shortcuts_enabled: bool,
     ) -> Option<RepoTopOpenAction> {
+        let toast_anchor_rect = ui.available_rect_before_wrap();
         self.poll_background();
 
         if ui.is_enabled() && shortcuts_enabled {
@@ -598,6 +601,7 @@ impl RepoTopTab {
             self.pending_keyboard_menu.clear();
             crate::context_menu::clear_open_context_menu(ui.ctx(), &mut self.open_context_menu_id);
             ui.colored_label(palette.status_error, err);
+            self.show_toast(ui, toast_anchor_rect, palette);
             return None;
         }
 
@@ -694,7 +698,25 @@ impl RepoTopTab {
         if self.ensure_preview_for_selection(ui.ctx()) {
             ui.ctx().request_repaint();
         }
+        self.show_toast(ui, toast_anchor_rect, palette);
         action
+    }
+
+    fn set_status_message(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+        self.status_toast.bump();
+    }
+
+    fn show_toast(&mut self, ui: &Ui, anchor_rect: egui::Rect, palette: &Palette) {
+        crate::status_ui::show_status_toast(
+            ui,
+            self.id,
+            anchor_rect,
+            &mut self.status_message,
+            &mut self.status_toast,
+            palette,
+            false,
+        );
     }
 
     fn show_toolbar(
@@ -704,6 +726,23 @@ impl RepoTopTab {
         focus_filter: bool,
     ) -> ToolbarOutcome {
         let mut out = ToolbarOutcome::default();
+        let summary_text = self.error.is_none().then(|| self.format_summary_text());
+        let summary_color = if self.scan.is_some() {
+            palette.status_modified
+        } else {
+            palette.muted
+        };
+        let trailing_items: Vec<_> = summary_text
+            .as_deref()
+            .into_iter()
+            .map(|text| crate::status_ui::ToolbarStatusItem {
+                text,
+                color: summary_color,
+            })
+            .collect();
+        let trailing = crate::status_ui::ToolbarTrailing::small(&trailing_items);
+        let mut trailing_drawn_inline = false;
+
         ui.horizontal_wrapped(|ui| {
             if self.scan.is_some() {
                 let cancel_resp = ui
@@ -754,26 +793,11 @@ impl RepoTopTab {
             out.filter_focused = filter.focused;
             out.refilter |= filter.changed;
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut drew_right = false;
-                if self.error.is_none() {
-                    let summary = self.format_summary_text();
-                    let summary_color = if self.scan.is_some() {
-                        palette.status_modified
-                    } else {
-                        palette.muted
-                    };
-                    ui.label(RichText::new(summary).small().color(summary_color));
-                    drew_right = true;
-                }
-                if let Some(msg) = &self.status_message {
-                    if drew_right {
-                        ui.separator();
-                    }
-                    ui.label(RichText::new(msg).small().color(palette.status_modified));
-                }
-            });
+            trailing_drawn_inline = trailing.try_show_inline(ui);
         });
+        if !trailing_drawn_inline {
+            trailing.show_wrapped_row(ui);
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -1092,7 +1116,7 @@ impl RepoTopTab {
                 self.set_selected_row(Some(idx));
                 let project = self.project_at_visible(idx)?;
                 if !project.abs_path.is_dir() {
-                    self.status_message = Some(format!(
+                    self.set_status_message(format!(
                         "Project directory does not exist: {}",
                         project.abs_path.display()
                     ));
@@ -1120,7 +1144,7 @@ impl RepoTopTab {
                 if let Some(project) = self.project_at_visible(idx) {
                     let rel = project.rel_path.display().to_string();
                     ctx.copy_text(rel.clone());
-                    self.status_message = Some(format!("Copied project path: {rel}"));
+                    self.set_status_message(format!("Copied project path: {rel}"));
                 }
                 None
             }
@@ -1130,7 +1154,7 @@ impl RepoTopTab {
                     let full =
                         crate::tree_list::full_path_for_copy(&self.repo_top, &project.rel_path);
                     ctx.copy_text(full.clone());
-                    self.status_message = Some(format!("Copied full path: {full}"));
+                    self.set_status_message(format!("Copied full path: {full}"));
                 }
                 None
             }
@@ -2205,5 +2229,78 @@ mod tests {
         assert_eq!(run_with_external(vec![key_evt(Key::ArrowUp)]), None);
         assert_eq!(run_with_external(vec![key_evt(Key::Enter)]), None);
         assert_eq!(tab.selected_row, Some(1));
+    }
+
+    #[test]
+    fn repo_toolbar_summary_wraps_and_toast_never_overlaps_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        let (tx, rx) = mpsc::channel();
+        tx.send(RepoScanEvent::ProjectsListed {
+            paths: vec![PathBuf::from("frameworks/base"), PathBuf::from("art")],
+        })
+        .unwrap();
+        tx.send(RepoScanEvent::Finished { elapsed_ms: 4.5 })
+            .unwrap();
+        drop(tx);
+
+        let ctx = test_ctx();
+        let mut tab = RepoTopTab::new_with_scan(12, top.to_path_buf(), RepoScanHandle::from_rx(rx));
+        tab.poll_background();
+        tab.set_status_message("Copied project path: frameworks/base");
+        let palette = Palette::for_theme(crate::theme::ThemeId::Light);
+
+        let mut saw_inline = false;
+        let mut saw_wrapped = false;
+        for width_i in (320..=1100).step_by(30) {
+            let width = width_i as f32;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width, 500.0),
+                )),
+                time: Some(1.0),
+                ..Default::default()
+            };
+            let out = crate::status_ui::run_with_toast_pass(
+                &ctx,
+                input,
+                || true,
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let anchor = ui.available_rect_before_wrap();
+                        let _ = tab.show_toolbar(ui, &palette, false);
+                        tab.show_toast(ui, anchor, &palette);
+                    });
+                },
+            );
+            let texts = crate::status_ui::collect_rendered_text_rects(&out.shapes);
+            crate::status_ui::assert_no_text_overlap_or_overflow(&texts, width, "repo_toolbar");
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _)| t.contains("Copied project path: frameworks/base")),
+                "width={width}: expected toast text"
+            );
+            let show_all_rect = texts
+                .iter()
+                .find(|(t, _)| t == "Show all projects")
+                .map(|(_, r)| *r)
+                .unwrap();
+            let summary_rect = texts
+                .iter()
+                .find(|(t, _)| t.contains("4.5 ms"))
+                .map(|(_, r)| *r)
+                .unwrap();
+            if (summary_rect.center().y - show_all_rect.center().y).abs() < 4.0 {
+                saw_inline = true;
+            } else {
+                saw_wrapped = true;
+            }
+        }
+        assert!(
+            saw_inline && saw_wrapped,
+            "expected both inline and wrapped layouts: inline={saw_inline}, wrapped={saw_wrapped}"
+        );
     }
 }

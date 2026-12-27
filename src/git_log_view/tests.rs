@@ -2595,3 +2595,72 @@ fn inject_modal_virtualizes_debounces_and_respects_list_focus_with_submodule_pic
         "Enter on a focused button must not activate the submodule picker list"
     );
 }
+
+#[test]
+fn git_log_toolbar_wraps_and_toast_never_overlaps_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let palette = Palette::for_theme(crate::theme::ThemeId::Light);
+    let mut tab = GitLogTab::new(&ctx, 206, dir.path().to_path_buf(), None);
+    tab.load_handle = None;
+    tab.commit_count = 42;
+    tab.elapsed_ms = 3.2;
+    tab.base_target = Some(DiffTarget::Commit {
+        full_hash: "1234567890abcdef".into(),
+        short_hash: "1234567".into(),
+    });
+    tab.set_status_message("Copied commit hash: 1234567890abcdef");
+
+    let mut saw_inline = false;
+    let mut saw_wrapped = false;
+    for width_i in (360..=1500).step_by(40) {
+        let width = width_i as f32;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 500.0),
+            )),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let out = crate::status_ui::run_with_toast_pass(
+            &ctx,
+            input,
+            || true,
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let anchor = ui.available_rect_before_wrap();
+                    tab.show_toolbar(ui, &palette);
+                    tab.show_toast(ui, anchor, &palette);
+                });
+            },
+        );
+        let texts = crate::status_ui::collect_rendered_text_rects(&out.shapes);
+        crate::status_ui::assert_no_text_overlap_or_overflow(&texts, width, "git_log_toolbar");
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _)| t.contains("Copied commit hash: 1234567890abcdef")),
+            "width={width}: expected toast text"
+        );
+        let refresh_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Refresh (F5)")
+            .map(|(_, r)| *r)
+            .unwrap();
+        let count_rect = texts
+            .iter()
+            .find(|(t, _)| t.contains("42 commits (3.2 ms)"))
+            .map(|(_, r)| *r)
+            .unwrap();
+        if (count_rect.center().y - refresh_rect.center().y).abs() < 4.0 {
+            saw_inline = true;
+        } else {
+            saw_wrapped = true;
+        }
+    }
+    assert!(
+        saw_inline && saw_wrapped,
+        "expected both inline and wrapped layouts: inline={saw_inline}, wrapped={saw_wrapped}"
+    );
+}

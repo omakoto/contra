@@ -45,7 +45,7 @@ use bars::{
     compute_diff_layout, drag_pane_split, effective_pane_splits, pane_area_width,
     pane_header_height, format_size_with_bytes, pane_side_name, parse_goto_line_spec,
     poll_tab_shortcut, show_appearance_controls, show_pane_header, show_toolbar_combo,
-    show_wrap_toolbar_combo, ToolbarStatus, ToolbarStatusPrimary,
+    show_wrap_toolbar_combo, ToolbarStatusPrimary,
 };
 use link_map::{
     chunk_y_span, clamp_offscreen_move_span, draw_bezier_ribbon, for_each_visible_chunk,
@@ -198,6 +198,7 @@ pub struct FileDiffTab {
     goto_input: String,
     goto_invalid: bool,
     status_message: Option<String>,
+    status_toast: crate::status_ui::StatusToastTracker,
     text_filter_warning_shown: bool,
     pending_modal: Option<FileDiffModal>,
     pending_jump_first: bool,
@@ -406,6 +407,7 @@ impl FileDiffTab {
             goto_input: String::new(),
             goto_invalid: false,
             status_message: None,
+            status_toast: crate::status_ui::StatusToastTracker::default(),
             text_filter_warning_shown: false,
             pending_modal: None,
             pending_jump_first: false,
@@ -539,7 +541,7 @@ impl FileDiffTab {
 
     fn request_reload(&mut self, ctx: &egui::Context) {
         if self.save_as_rx.is_some() {
-            self.status_message = Some("Close the Save As dialog before reloading.".into());
+            self.set_status_message("Close the Save As dialog before reloading.");
             return;
         }
         if !self.sources.iter().any(Option::is_some) {
@@ -613,7 +615,7 @@ impl FileDiffTab {
 
     fn toggle_pane_lfs_content(&mut self, ctx: &egui::Context, pane_idx: usize, show_content: bool) {
         if self.save_as_rx.is_some() {
-            self.status_message = Some("Close the Save As dialog before toggling LFS content.".into());
+            self.set_status_message("Close the Save As dialog before toggling LFS content.");
             return;
         }
         if self.loader_fetching_lfs {
@@ -651,7 +653,7 @@ impl FileDiffTab {
 
     fn start_fetch_lfs(&mut self, ctx: &egui::Context, pane_idx: usize, pointer: LfsPointer) {
         if self.save_as_rx.is_some() {
-            self.status_message = Some("Close the Save As dialog before fetching LFS content.".into());
+            self.set_status_message("Close the Save As dialog before fetching LFS content.");
             return;
         }
         let Some(pane) = self.panes.get(pane_idx) else {
@@ -699,7 +701,7 @@ impl FileDiffTab {
 
     fn reload_jobs(&mut self, ctx: &egui::Context, mut jobs: Vec<LoadJob>, status: &str) {
         if self.save_as_rx.is_some() {
-            self.status_message = Some("Close the Save As dialog before reloading.".into());
+            self.set_status_message("Close the Save As dialog before reloading.");
             return;
         }
         // If another load is already in flight, include any other loading panes in the
@@ -750,7 +752,7 @@ impl FileDiffTab {
         let (rx, cancel) = spawn_file_loader(ctx.clone(), jobs);
         self.loader_rx = Some(rx);
         self.loader_cancel = Some(cancel);
-        self.status_message = Some(match active_fetch_size {
+        self.set_status_message(match active_fetch_size {
             Some(size) => format!(
                 "Fetching LFS object ({})... (Esc to cancel)",
                 format_byte_size(size)
@@ -921,7 +923,7 @@ impl FileDiffTab {
                 self.refresh_pane_lfs_after_save(idx);
             }
             let saved = saved_indices.len();
-            self.status_message = Some(if !errors.is_empty() {
+            self.set_status_message(if !errors.is_empty() {
                 errors.join("; ")
             } else if saved == 1 {
                 format!("Saved {}", self.panes[saved_indices[0]].label)
@@ -1145,7 +1147,7 @@ impl FileDiffTab {
                             );
                         }
                     }
-                    self.status_message = Some("Background file loader terminated unexpectedly.".into());
+                    self.set_status_message("Background file loader terminated unexpectedly.");
                 }
             }
         }
@@ -1185,7 +1187,7 @@ impl FileDiffTab {
                     self.diff_revisions != expected_revs || self.diff_options_applied != self.options;
                 if result.text_filter_warning && !self.text_filter_warning_shown {
                     self.text_filter_warning_shown = true;
-                    self.status_message = Some(TEXT_FILTER_WARNING_MSG.into());
+                    self.set_status_message(TEXT_FILTER_WARNING_MSG);
                 }
                 if self.pending_jump_first && !self.diff_pending && self.layout_initialized {
                     self.pending_jump_first = false;
@@ -1199,7 +1201,7 @@ impl FileDiffTab {
             {
                 self.diff_pending = false;
                 self.pending_jump_first = false;
-                self.status_message = Some(message);
+                self.set_status_message(message);
             }
             Some(DiffWorkerEvent::Failed { .. }) | None => {}
         }
@@ -1301,7 +1303,7 @@ impl FileDiffTab {
         }
         let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
         if !self.panes[idx].is_editable() {
-            self.status_message = Some(if self.panes[idx].loading {
+            self.set_status_message(if self.panes[idx].loading {
                 format!("{} is still loading.", self.panes[idx].label)
             } else {
                 format!("{} is read-only.", self.panes[idx].label)
@@ -1327,7 +1329,7 @@ impl FileDiffTab {
         }
         let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
         if !self.panes[idx].is_editable() {
-            self.status_message = Some(if self.panes[idx].loading {
+            self.set_status_message(if self.panes[idx].loading {
                 format!("{} is still loading.", self.panes[idx].label)
             } else {
                 format!("{} is read-only.", self.panes[idx].label)
@@ -1344,12 +1346,12 @@ impl FileDiffTab {
         if count > 0 {
             self.record_pane_edit(idx, prev_seq);
             self.schedule_diff(EDIT_DIFF_DEBOUNCE);
-            self.status_message = Some(format!(
+            self.set_status_message(format!(
                 "Replaced {count} occurrence(s) in {}",
                 self.panes[idx].label
             ));
         } else {
-            self.status_message = Some("No matches to replace.".into());
+            self.set_status_message("No matches to replace.");
         }
     }
 
@@ -1373,16 +1375,13 @@ impl FileDiffTab {
                 pane.notice = Some("File load cancelled; press Reload (Ctrl+R) to load.".into());
             }
         }
-        self.status_message = Some(
-            if was_fetching {
-                "Cancelled Git LFS fetch."
-            } else if any_unloaded {
-                "Cancelled file load."
-            } else {
-                "Cancelled file reload."
-            }
-            .into(),
-        );
+        self.set_status_message(if was_fetching {
+            "Cancelled Git LFS fetch."
+        } else if any_unloaded {
+            "Cancelled file load."
+        } else {
+            "Cancelled file reload."
+        });
         // Recompute diffs for the existing buffers because `reload_files`
         // cleared diff state before spawning the loader.
         self.schedule_diff(Duration::ZERO);
@@ -1404,6 +1403,7 @@ impl FileDiffTab {
         for pane in &mut self.panes {
             pane.search_match = None;
         }
+        self.status_message = None;
     }
 
     fn step_conflict(&mut self, delta: i32) {
@@ -1728,16 +1728,17 @@ impl FileDiffTab {
     fn save_focused(&mut self) {
         let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
         if self.panes[idx].loading {
-            self.status_message = Some("Pane is still loading.".into());
+            self.set_status_message("Pane is still loading.");
             return;
         }
         if !self.has_loaded[idx] {
-            self.status_message =
-                Some("Pane has not finished loading; press Reload (Ctrl+R) first.".into());
+            self.set_status_message(
+                "Pane has not finished loading; press Reload (Ctrl+R) first.",
+            );
             return;
         }
         if !self.panes[idx].can_save() {
-            self.status_message = Some("Focused pane is read-only or has no file path.".into());
+            self.set_status_message("Focused pane is read-only or has no file path.");
             return;
         }
         if self.panes[idx].has_external_disk_change() {
@@ -1748,10 +1749,10 @@ impl FileDiffTab {
         match self.panes[idx].save() {
             Ok(()) => {
                 self.refresh_pane_lfs_after_save(idx);
-                self.status_message = Some(format!("Saved {}", self.panes[idx].label));
+                self.set_status_message(format!("Saved {}", self.panes[idx].label));
             }
             Err(err) => {
-                self.status_message = Some(err);
+                self.set_status_message(err);
             }
         }
     }
@@ -1762,12 +1763,13 @@ impl FileDiffTab {
         }
         let idx = self.focused_pane.min(self.panes.len().saturating_sub(1));
         if self.panes[idx].loading {
-            self.status_message = Some("Pane is still loading.".into());
+            self.set_status_message("Pane is still loading.");
             return;
         }
         if !self.has_loaded[idx] {
-            self.status_message =
-                Some("Pane has not finished loading; press Reload (Ctrl+R) first.".into());
+            self.set_status_message(
+                "Pane has not finished loading; press Reload (Ctrl+R) first.",
+            );
             return;
         }
         let title = format!("Save {} As", self.panes[idx].label);
@@ -1808,7 +1810,7 @@ impl FileDiffTab {
                     ctx_clone.request_repaint();
                 })
             {
-                self.status_message = Some(format!("Failed to open Save As dialog: {err}"));
+                self.set_status_message(format!("Failed to open Save As dialog: {err}"));
                 return;
             }
             self.save_as_rx = Some((idx, rx));
@@ -1820,12 +1822,11 @@ impl FileDiffTab {
             return;
         };
         if pane.loading {
-            self.status_message = Some("Skipped Save As because the pane is reloading.".into());
+            self.set_status_message("Skipped Save As because the pane is reloading.");
             return;
         }
         if !self.has_loaded[pane_idx] {
-            self.status_message =
-                Some("Skipped Save As because the pane has not loaded.".into());
+            self.set_status_message("Skipped Save As because the pane has not loaded.");
             return;
         }
         match pane.save_as(target.clone(), &self.filetype_mappings) {
@@ -1835,16 +1836,16 @@ impl FileDiffTab {
                     self.refresh_pane_lfs_after_save(pane_idx);
                     self.paths_rebound = true;
                     self.rebuild_title();
-                    self.status_message = Some(format!("Saved {}", self.panes[pane_idx].label));
+                    self.set_status_message(format!("Saved {}", self.panes[pane_idx].label));
                 } else {
-                    self.status_message = Some(format!(
+                    self.set_status_message(format!(
                         "Saved copy to {}",
                         crate::path_display_name(&target)
                     ));
                 }
             }
             Err(err) => {
-                self.status_message = Some(err);
+                self.set_status_message(err);
             }
         }
     }
@@ -1884,7 +1885,7 @@ impl FileDiffTab {
         if !conflicted.is_empty() {
             let entries = self.build_save_conflict_entries(&conflicted);
             self.pending_modal = Some(FileDiffModal::SaveConflict { entries });
-            self.status_message = Some(if !errors.is_empty() {
+            self.set_status_message(if !errors.is_empty() {
                 format!("{}; external disk change detected", errors.join("; "))
             } else {
                 "External disk change detected; confirm overwrite or reload.".into()
@@ -1892,10 +1893,10 @@ impl FileDiffTab {
             return false;
         }
         if !errors.is_empty() {
-            self.status_message = Some(errors.join("; "));
+            self.set_status_message(errors.join("; "));
             return false;
         }
-        self.status_message = Some(if saved == 0 {
+        self.set_status_message(if saved == 0 {
             "No modified writable panes to save.".into()
         } else {
             format!("Saved {saved} file(s).")
@@ -2089,7 +2090,7 @@ impl FileDiffTab {
         }
         if any_filter_error && !self.text_filter_warning_shown {
             self.text_filter_warning_shown = true;
-            self.status_message = Some(TEXT_FILTER_WARNING_MSG.into());
+            self.set_status_message(TEXT_FILTER_WARNING_MSG);
         }
     }
 
@@ -2109,7 +2110,7 @@ impl FileDiffTab {
             return;
         };
         let Some(path) = pane.path.clone() else {
-            self.status_message = Some(format!("{} has no file on disk to open externally.", pane.label));
+            self.set_status_message(format!("{} has no file on disk to open externally.", pane.label));
             return;
         };
         let line = pane.cursor.line + 1;
@@ -2117,14 +2118,14 @@ impl FileDiffTab {
         let dirty = pane.buf.is_dirty();
         match external_editor.open_file(&path, line) {
             Ok(()) => {
-                self.status_message = Some(if dirty {
+                self.set_status_message(if dirty {
                     format!("Opened {label} in external editor (note: unsaved edits in contra)")
                 } else {
                     format!("Opened {label} in external editor")
                 });
             }
             Err(err) => {
-                self.status_message = Some(err);
+                self.set_status_message(err);
             }
         }
     }
@@ -2136,7 +2137,7 @@ impl FileDiffTab {
             .filter_map(|p| p.path.clone().map(|path| (p.label.clone(), path, p.cursor.line + 1)))
             .collect();
         if targets.is_empty() {
-            self.status_message = Some("No on-disk files to open externally.".into());
+            self.set_status_message("No on-disk files to open externally.");
             return;
         }
         let mut opened = 0usize;
@@ -2148,9 +2149,9 @@ impl FileDiffTab {
             }
         }
         if !errors.is_empty() {
-            self.status_message = Some(errors.join("; "));
+            self.set_status_message(errors.join("; "));
         } else {
-            self.status_message = Some(format!("Opened {opened} file(s) in external editor"));
+            self.set_status_message(format!("Opened {opened} file(s) in external editor"));
         }
     }
 
@@ -2227,6 +2228,19 @@ impl FileDiffTab {
 
     pub fn set_status_message(&mut self, msg: impl Into<String>) {
         self.status_message = Some(msg.into());
+        self.status_toast.bump();
+    }
+
+    fn show_toast(&mut self, ui: &Ui, anchor_rect: Rect, palette: &Palette) {
+        crate::status_ui::show_status_toast(
+            ui,
+            self.id,
+            anchor_rect,
+            &mut self.status_message,
+            &mut self.status_toast,
+            palette,
+            self.loader_rx.is_some(),
+        );
     }
 
     pub fn clear_status_message_if(&mut self, expected: &str) {
@@ -2307,6 +2321,7 @@ impl FileDiffTab {
         if pane_count < 2 {
             return;
         }
+        let toast_anchor_rect = ui.available_rect_before_wrap();
         // Snapshot popup/context-menu state before toolbar/header ComboBoxes run so dismissing
         // a popup or context menu with Escape or selection never leaks into tab shortcuts or editors.
         let popup_was_open =
@@ -2741,12 +2756,12 @@ impl FileDiffTab {
                     }
                 }
                 EditorContextAction::CopiedFileName(name) => {
-                    self.status_message = Some(format!("Copied file name: {name}"));
+                    self.set_status_message(format!("Copied file name: {name}"));
                     self.focused_pane = pane_idx;
                     self.needs_focus = true;
                 }
                 EditorContextAction::CopiedFullPath(path) => {
-                    self.status_message = Some(format!("Copied full path: {path}"));
+                    self.set_status_message(format!("Copied full path: {path}"));
                     self.focused_pane = pane_idx;
                     self.needs_focus = true;
                 }
@@ -2757,6 +2772,7 @@ impl FileDiffTab {
         } else if any_edited {
             self.schedule_diff(EDIT_DIFF_DEBOUNCE);
         }
+        self.show_toast(ui, toast_anchor_rect, palette);
     }
 
     fn pane_text_metrics(&self, ui: &Ui, font_id: &FontId, show_line_numbers: bool) -> PaneTextMetrics {
@@ -3164,19 +3180,11 @@ impl FileDiffTab {
                 self.ui_toolbar_open = !self.ui_toolbar_open;
             }
 
-            let status = ToolbarStatus {
-                primary: &status_primary,
-                message: self.status_message.as_deref(),
-            };
-            status_drawn_inline = status.try_show_inline(ui, palette, &mut cancel_load);
+            status_drawn_inline = status_primary.try_show_inline(ui, palette, &mut cancel_load);
         });
 
         if !status_drawn_inline {
-            let status = ToolbarStatus {
-                primary: &status_primary,
-                message: self.status_message.as_deref(),
-            };
-            status.show_wrapped_row(ui, palette, &mut cancel_load);
+            status_primary.show_wrapped_row(ui, palette, &mut cancel_load);
         }
 
         if cancel_load && self.cancel_active_load() {

@@ -904,42 +904,49 @@ fn ui_toolbar_starts_collapsed_and_wraps_within_viewport_when_expanded() {
     );
 }
 
-fn collect_rendered_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
-    fn visit(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
-        match shape {
-            egui::epaint::Shape::Text(ts) => {
-                // Emit per-row bounding boxes (excluding row 0's leading indentation in
-                // wrapped inline labels) so wrapped status text is checked accurately.
-                for (row_idx, placed) in ts.galley.rows.iter().enumerate() {
-                    let local = if row_idx == 0 {
-                        placed
-                            .rect_without_leading_space()
-                            .translate(placed.pos.to_vec2())
-                    } else {
-                        placed.rect()
-                    };
-                    if local.width() <= 0.0 || local.height() <= 0.0 {
-                        continue;
-                    }
-                    out.push((
-                        placed.text().to_owned(),
-                        local.translate(ts.pos.to_vec2()),
-                    ));
-                }
-            }
-            egui::epaint::Shape::Vec(list) => {
-                for item in list {
-                    visit(item, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for cs in shapes {
-        visit(&cs.shape, &mut out);
-    }
-    out
+#[test]
+fn diff_toast_escape_dismisses_and_repeated_action_resets_timer() {
+    let ctx = egui::Context::default();
+    let mut tab = make_two_way_tab(&ctx, "a\n", "b\n");
+    let palette = Palette::for_theme(ThemeId::Light);
+    let run_toast_at = |tab: &mut FileDiffTab, time: f64| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let anchor_rect = ui.available_rect_before_wrap();
+                    tab.show_toast(ui, anchor_rect, &palette);
+                });
+            },
+        );
+    };
+
+    // First save_focused on a pathless pane sets "Focused pane is read-only or has no file path.".
+    tab.save_focused();
+    let first_msg = tab.status_message.clone();
+    assert!(first_msg.is_some());
+    run_toast_at(&mut tab, 1.0);
+
+    // Repeating the identical action at t=4.5 bumps the toast deadline to t=9.5.
+    tab.save_focused();
+    assert_eq!(tab.status_message, first_msg);
+    run_toast_at(&mut tab, 4.5);
+    run_toast_at(&mut tab, 7.0);
+    assert_eq!(
+        tab.status_message, first_msg,
+        "repeating the same action within timeout should reset toast expiry"
+    );
+
+    // Escape dismisses the visible status toast.
+    tab.stop_current_action();
+    assert!(
+        tab.status_message.is_none(),
+        "Escape (stop_current_action) should dismiss visible status toast"
+    );
 }
 
 #[test]
@@ -968,35 +975,25 @@ fn diff_toolbar_status_wraps_instead_of_overlapping_controls() {
          label: &str| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0))),
+                time: Some(1.0),
                 ..Default::default()
             };
-            let output = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let mut diff_appearance = appearance.borrow();
-                    tab.show_toolbar(ui, &mut diff_appearance, &palette, &ext);
-                });
-            });
-            let texts = collect_rendered_text_rects(&output.shapes);
-            assert!(
-                !texts.is_empty(),
-                "{label} (width={width}): expected rendered toolbar labels"
+            let has_toast = tab.status_message.is_some();
+            let output = crate::status_ui::run_with_toast_pass(
+                ctx,
+                input,
+                || has_toast,
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let anchor_rect = ui.available_rect_before_wrap();
+                        let mut diff_appearance = appearance.borrow();
+                        tab.show_toolbar(ui, &mut diff_appearance, &palette, &ext);
+                        tab.show_toast(ui, anchor_rect, &palette);
+                    });
+                },
             );
-            for (text, rect) in &texts {
-                assert!(
-                    rect.left() >= -0.5 && rect.right() <= width + 1.0,
-                    "{label} (width={width}): text {text:?} rect {rect:?} overflowed viewport"
-                );
-            }
-            for i in 0..texts.len() {
-                for j in (i + 1)..texts.len() {
-                    let (a_text, a_rect) = &texts[i];
-                    let (b_text, b_rect) = &texts[j];
-                    assert!(
-                        !a_rect.intersect(*b_rect).is_positive(),
-                        "{label} (width={width}): toolbar texts {a_text:?} ({a_rect:?}) and {b_text:?} ({b_rect:?}) overlapped"
-                    );
-                }
-            }
+            let texts = crate::status_ui::collect_rendered_text_rects(&output.shapes);
+            crate::status_ui::assert_no_text_overlap_or_overflow(&texts, width, label);
             texts
         };
 
