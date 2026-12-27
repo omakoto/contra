@@ -7,8 +7,8 @@ use std::thread;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, vec2, Align, Button, ComboBox, CursorIcon, FontId, Id, Key, Layout, Pos2, Rect,
-    RichText, Sense, Stroke, TextEdit, Ui, Window,
+    self, vec2, Button, ComboBox, CursorIcon, FontId, Id, Key, Pos2, Rect, RichText, Sense,
+    Stroke, TextEdit, Ui, Window,
 };
 
 use crate::diff_engine::{
@@ -42,7 +42,7 @@ use bars::{
     compute_diff_layout, drag_pane_split, effective_pane_splits, pane_area_width,
     pane_header_height, format_size_with_bytes, pane_side_name, parse_goto_line_spec,
     poll_tab_shortcut, show_appearance_controls, show_pane_header, show_toolbar_combo,
-    show_wrap_toolbar_combo,
+    show_wrap_toolbar_combo, ToolbarStatus, ToolbarStatusPrimary,
 };
 use link_map::{
     chunk_y_span, clamp_offscreen_move_span, draw_bezier_ribbon, for_each_visible_chunk,
@@ -2718,6 +2718,42 @@ impl FileDiffTab {
             .collect()
     }
 
+    fn toolbar_status_primary(&self) -> ToolbarStatusPrimary {
+        if self.is_loading() {
+            if self.loader_fetching_lfs {
+                ToolbarStatusPrimary::FetchingLfs
+            } else {
+                ToolbarStatusPrimary::Loading
+            }
+        } else if self.diff_pending {
+            ToolbarStatusPrimary::Diffing
+        } else {
+            let count = self.view.nav_items.len();
+            let moved = self.view.moved_pair_count();
+            let text = if count == 0 {
+                format!("Identical ({:.1} ms)", self.diff_elapsed_ms)
+            } else {
+                let pos = self
+                    .view
+                    .active_nav
+                    .map_or_else(String::new, |i| format!("{}/", i + 1));
+                if moved > 0 {
+                    format!(
+                        "{pos}{count} diffs, {moved} moved ({:.1} ms)",
+                        self.diff_elapsed_ms
+                    )
+                } else {
+                    format!("{pos}{count} diffs ({:.1} ms)", self.diff_elapsed_ms)
+                }
+            };
+            let conflicts = self.conflict_count();
+            ToolbarStatusPrimary::Summary {
+                text,
+                conflicts: (conflicts > 0).then(|| format!("{conflicts} conflict(s)")),
+            }
+        }
+    }
+
     fn show_toolbar(
         &mut self,
         ui: &mut Ui,
@@ -2755,6 +2791,8 @@ impl FileDiffTab {
         let has_files = self.sources.iter().any(Option::is_some);
         let any_on_disk = self.panes.iter().any(|p| p.path.is_some());
         let pane_count = self.panes.len();
+        let status_primary = self.toolbar_status_primary();
+        let mut status_drawn_inline = false;
 
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -2948,60 +2986,20 @@ impl FileDiffTab {
                 self.ui_toolbar_open = !self.ui_toolbar_open;
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.is_loading() {
-                    if self.loader_fetching_lfs {
-                        if ui
-                            .small_button("Cancel")
-                            .on_hover_text("Cancel Git LFS fetch (Escape)")
-                            .clicked()
-                        {
-                            cancel_load = true;
-                        }
-                        ui.label(RichText::new("Fetching LFS...").color(palette.muted));
-                        ui.spinner();
-                    } else {
-                        ui.label(RichText::new("Loading...").color(palette.muted));
-                        ui.spinner();
-                    }
-                } else if self.diff_pending {
-                    ui.label(RichText::new("Diffing...").color(palette.muted));
-                    ui.spinner();
-                } else {
-                    let count = self.view.nav_items.len();
-                    let moved = self.view.moved_pair_count();
-                    let summary = if count == 0 {
-                        format!("Identical ({:.1} ms)", self.diff_elapsed_ms)
-                    } else {
-                        let pos = self
-                            .view
-                            .active_nav
-                            .map_or_else(String::new, |i| format!("{}/", i + 1));
-                        if moved > 0 {
-                            format!(
-                                "{pos}{count} diffs, {moved} moved ({:.1} ms)",
-                                self.diff_elapsed_ms
-                            )
-                        } else {
-                            format!("{pos}{count} diffs ({:.1} ms)", self.diff_elapsed_ms)
-                        }
-                    };
-                    ui.label(RichText::new(summary).color(palette.muted));
-                    let conflicts = self.conflict_count();
-                    if conflicts > 0 {
-                        ui.label(
-                            RichText::new(format!("{conflicts} conflict(s)"))
-                                .strong()
-                                .color(palette.status_conflict),
-                        );
-                    }
-                }
-                if let Some(msg) = &self.status_message {
-                    ui.separator();
-                    ui.label(RichText::new(msg).color(palette.status_modified));
-                }
-            });
+            let status = ToolbarStatus {
+                primary: &status_primary,
+                message: self.status_message.as_deref(),
+            };
+            status_drawn_inline = status.try_show_inline(ui, palette, &mut cancel_load);
         });
+
+        if !status_drawn_inline {
+            let status = ToolbarStatus {
+                primary: &status_primary,
+                message: self.status_message.as_deref(),
+            };
+            status.show_wrapped_row(ui, palette, &mut cancel_load);
+        }
 
         if cancel_load && self.cancel_active_load() {
             self.needs_focus = true;

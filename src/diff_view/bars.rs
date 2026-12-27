@@ -813,3 +813,230 @@ pub(super) fn show_appearance_controls(
         .on_hover_text("Enable or disable language syntax highlighting in diff panes");
 }
 
+/// Width reserved for `egui::Separator::default()` in a horizontal row.
+const TOOLBAR_SEPARATOR_WIDTH: f32 = 6.0;
+
+/// Extra horizontal allowance for the `Cancel` small button's stroke and hover expansion.
+const TOOLBAR_BUTTON_STROKE_ALLOWANCE: f32 = 4.0;
+
+const LFS_CANCEL_LABEL: &str = "Cancel";
+
+/// Primary status indicator displayed at the trailing edge of the diff view toolbar.
+pub(super) enum ToolbarStatusPrimary {
+    FetchingLfs,
+    Loading,
+    Diffing,
+    Summary {
+        text: String,
+        conflicts: Option<String>,
+    },
+}
+
+impl ToolbarStatusPrimary {
+    fn spinner_label(&self) -> Option<&'static str> {
+        match self {
+            Self::FetchingLfs => Some("Fetching LFS..."),
+            Self::Loading => Some("Loading..."),
+            Self::Diffing => Some("Diffing..."),
+            Self::Summary { .. } => None,
+        }
+    }
+}
+
+/// Diff toolbar status content that right-aligns inline when space remains on the
+/// current toolbar row and wraps onto its own row otherwise so it never overlaps
+/// preceding toolbar controls.
+pub(super) struct ToolbarStatus<'a> {
+    pub(super) primary: &'a ToolbarStatusPrimary,
+    pub(super) message: Option<&'a str>,
+}
+
+fn muted_status_text(text: &str, palette: &Palette) -> RichText {
+    RichText::new(text).color(palette.muted)
+}
+
+fn conflict_status_text(text: &str, palette: &Palette) -> RichText {
+    RichText::new(text).strong().color(palette.status_conflict)
+}
+
+fn transient_status_text(text: &str, palette: &Palette) -> RichText {
+    RichText::new(text).color(palette.status_modified)
+}
+
+fn show_lfs_cancel_button(ui: &mut Ui, cancel_load: &mut bool) {
+    if ui
+        .small_button(LFS_CANCEL_LABEL)
+        .on_hover_text("Cancel Git LFS fetch (Escape)")
+        .clicked()
+    {
+        *cancel_load = true;
+    }
+}
+
+fn measure_widget_text_width(
+    ui: &Ui,
+    text: impl Into<egui::WidgetText>,
+    style: egui::TextStyle,
+) -> f32 {
+    text.into()
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
+        .size()
+        .x
+        .ceil()
+}
+
+impl ToolbarStatus<'_> {
+    fn primary_width(&self, ui: &Ui, palette: &Palette) -> f32 {
+        let spacing = ui.spacing().item_spacing.x;
+        let spinner_w = ui.spacing().interact_size.y;
+        if let Some(label) = self.primary.spinner_label() {
+            let label_w = measure_widget_text_width(
+                ui,
+                muted_status_text(label, palette),
+                egui::TextStyle::Body,
+            );
+            let mut width = spinner_w + spacing + label_w;
+            if matches!(self.primary, ToolbarStatusPrimary::FetchingLfs) {
+                let cancel_w =
+                    measure_widget_text_width(ui, LFS_CANCEL_LABEL, egui::TextStyle::Button)
+                        + ui.spacing().button_padding.x * 2.0
+                        + TOOLBAR_BUTTON_STROKE_ALLOWANCE;
+                width += spacing + cancel_w;
+            }
+            return width;
+        }
+        match self.primary {
+            ToolbarStatusPrimary::Summary { text, conflicts } => {
+                let summary_w = measure_widget_text_width(
+                    ui,
+                    muted_status_text(text, palette),
+                    egui::TextStyle::Body,
+                );
+                if let Some(conflicts) = conflicts {
+                    let conflicts_w = measure_widget_text_width(
+                        ui,
+                        conflict_status_text(conflicts, palette),
+                        egui::TextStyle::Body,
+                    );
+                    conflicts_w + spacing + summary_w
+                } else {
+                    summary_w
+                }
+            }
+            ToolbarStatusPrimary::FetchingLfs
+            | ToolbarStatusPrimary::Loading
+            | ToolbarStatusPrimary::Diffing => unreachable!(),
+        }
+    }
+
+    fn total_width(&self, ui: &Ui, palette: &Palette) -> f32 {
+        let primary_w = self.primary_width(ui, palette);
+        if let Some(msg) = self.message {
+            let spacing = ui.spacing().item_spacing.x;
+            let msg_w = measure_widget_text_width(
+                ui,
+                transient_status_text(msg, palette),
+                egui::TextStyle::Body,
+            );
+            primary_w + spacing + TOOLBAR_SEPARATOR_WIDTH + spacing + msg_w
+        } else {
+            primary_w
+        }
+    }
+
+    fn show_primary_rtl(&self, ui: &mut Ui, palette: &Palette, cancel_load: &mut bool) {
+        if let Some(label) = self.primary.spinner_label() {
+            if matches!(self.primary, ToolbarStatusPrimary::FetchingLfs) {
+                show_lfs_cancel_button(ui, cancel_load);
+            }
+            ui.label(muted_status_text(label, palette));
+            ui.spinner();
+            return;
+        }
+        if let ToolbarStatusPrimary::Summary { text, conflicts } = self.primary {
+            ui.label(muted_status_text(text, palette));
+            if let Some(conflicts) = conflicts {
+                ui.label(conflict_status_text(conflicts, palette));
+            }
+        }
+    }
+
+    fn show_primary_wrapped(&self, ui: &mut Ui, palette: &Palette, cancel_load: &mut bool) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(label) = self.primary.spinner_label() {
+                ui.spinner();
+                ui.add(egui::Label::new(muted_status_text(label, palette)).wrap());
+                if matches!(self.primary, ToolbarStatusPrimary::FetchingLfs) {
+                    show_lfs_cancel_button(ui, cancel_load);
+                }
+                return;
+            }
+            if let ToolbarStatusPrimary::Summary { text, conflicts } = self.primary {
+                if let Some(conflicts) = conflicts {
+                    ui.add(egui::Label::new(conflict_status_text(conflicts, palette)).wrap());
+                }
+                ui.add(egui::Label::new(muted_status_text(text, palette)).wrap());
+            }
+        });
+    }
+
+    fn show_rtl(&self, ui: &mut Ui, palette: &Palette, cancel_load: &mut bool) {
+        self.show_primary_rtl(ui, palette, cancel_load);
+        if let Some(msg) = self.message {
+            ui.separator();
+            ui.label(transient_status_text(msg, palette));
+        }
+    }
+
+    /// Renders the status strip right-aligned on the current toolbar row when the
+    /// remaining width is wide enough to avoid overlapping earlier controls.
+    /// Returns `true` if rendered inline, or `false` when the caller must render
+    /// it on a dedicated row below via [`Self::show_wrapped_row`].
+    pub(super) fn try_show_inline(
+        &self,
+        ui: &mut Ui,
+        palette: &Palette,
+        cancel_load: &mut bool,
+    ) -> bool {
+        let remaining_w = ui.available_rect_before_wrap().width().max(0.0);
+        if self.total_width(ui, palette) > remaining_w {
+            return false;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            self.show_rtl(ui, palette, cancel_load);
+        });
+        true
+    }
+
+    /// Renders the status strip on its own row below wrapped toolbar controls.
+    /// Right-aligns on a single row when it fits, or splits/wraps cleanly within
+    /// narrow viewports so text never overflows past either edge.
+    pub(super) fn show_wrapped_row(
+        &self,
+        ui: &mut Ui,
+        palette: &Palette,
+        cancel_load: &mut bool,
+    ) {
+        let row_w = ui.available_width();
+        if self.total_width(ui, palette) <= row_w {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.show_rtl(ui, palette, cancel_load);
+                });
+            });
+            return;
+        }
+        if self.primary_width(ui, palette) <= row_w {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.show_primary_rtl(ui, palette, cancel_load);
+                });
+            });
+        } else {
+            self.show_primary_wrapped(ui, palette, cancel_load);
+        }
+        if let Some(msg) = self.message {
+            ui.add(egui::Label::new(transient_status_text(msg, palette)).wrap());
+        }
+    }
+}

@@ -244,9 +244,10 @@ fn conflict_nav_clusters_spans_merged_entries() {
 fn sync_diff_for_test(tab: &mut FileDiffTab) {
     tab.next_generation += 1;
     tab.min_generation = tab.next_generation;
+    let ropes: Vec<_> = tab.panes.iter().map(|p| p.buf.rope().clone()).collect();
     let res = crate::diff_engine::compute_diff(
         tab.next_generation,
-        &[tab.panes[0].buf.rope().clone(), tab.panes[1].buf.rope().clone()],
+        &ropes,
         tab.current_revisions(),
         tab.options.clone(),
     );
@@ -254,8 +255,9 @@ fn sync_diff_for_test(tab: &mut FileDiffTab) {
     tab.diff_revisions = res.revisions;
     tab.diff_options_applied = res.options;
     tab.view.pairs = res.pairs;
+    tab.view.conflict_count = res.three_way_conflict_count;
     tab.diff_pending = false;
-    tab.view.rebuild_nav_items(false);
+    tab.view.rebuild_nav_items(tab.panes.len() == 3);
 }
 
 fn make_two_way_tab(ctx: &egui::Context, left: &str, right: &str) -> FileDiffTab {
@@ -897,6 +899,323 @@ fn ui_toolbar_starts_collapsed_and_wraps_within_viewport_when_expanded() {
         expanded_narrow.height() > expanded_wide.height() + 10.0,
         "expected narrow viewport to wrap toolbar controls: wide={expanded_wide:?}, narrow={expanded_narrow:?}"
     );
+}
+
+fn collect_rendered_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
+    fn visit(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(ts) => {
+                // Emit per-row bounding boxes (excluding row 0's leading indentation in
+                // wrapped inline labels) so wrapped status text is checked accurately.
+                for (row_idx, placed) in ts.galley.rows.iter().enumerate() {
+                    let local = if row_idx == 0 {
+                        placed
+                            .rect_without_leading_space()
+                            .translate(placed.pos.to_vec2())
+                    } else {
+                        placed.rect()
+                    };
+                    if local.width() <= 0.0 || local.height() <= 0.0 {
+                        continue;
+                    }
+                    out.push((
+                        placed.text().to_owned(),
+                        local.translate(ts.pos.to_vec2()),
+                    ));
+                }
+            }
+            egui::epaint::Shape::Vec(list) => {
+                for item in list {
+                    visit(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for cs in shapes {
+        visit(&cs.shape, &mut out);
+    }
+    out
+}
+
+#[test]
+fn diff_toolbar_status_wraps_instead_of_overlapping_controls() {
+    let ctx = egui::Context::default();
+    let mut tab = make_two_way_tab(
+        &ctx,
+        "a\n1\nb\n2\nc\n3\nd\n4\n",
+        "a\nX\nb\nY\nc\nZ\nd\nW\n",
+    );
+    tab.view.active_nav = Some(0);
+    tab.diff_elapsed_ms = 0.9;
+
+    let palette = Palette::for_theme(ThemeId::Light);
+    let ext = ExternalEditorConfig {
+        use_default_system_editor: true,
+        command: String::new(),
+    };
+    let mut appearance = TestAppearance::default();
+
+    let render_and_assert_no_overlap =
+        |ctx: &egui::Context,
+         tab: &mut FileDiffTab,
+         appearance: &mut TestAppearance,
+         width: f32,
+         label: &str| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut diff_appearance = appearance.borrow();
+                    tab.show_toolbar(ui, &mut diff_appearance, &palette, &ext);
+                });
+            });
+            let texts = collect_rendered_text_rects(&output.shapes);
+            assert!(
+                !texts.is_empty(),
+                "{label} (width={width}): expected rendered toolbar labels"
+            );
+            for (text, rect) in &texts {
+                assert!(
+                    rect.left() >= -0.5 && rect.right() <= width + 1.0,
+                    "{label} (width={width}): text {text:?} rect {rect:?} overflowed viewport"
+                );
+            }
+            for i in 0..texts.len() {
+                for j in (i + 1)..texts.len() {
+                    let (a_text, a_rect) = &texts[i];
+                    let (b_text, b_rect) = &texts[j];
+                    assert!(
+                        !a_rect.intersect(*b_rect).is_positive(),
+                        "{label} (width={width}): toolbar texts {a_text:?} ({a_rect:?}) and {b_text:?} ({b_rect:?}) overlapped"
+                    );
+                }
+            }
+            texts
+        };
+
+    // Sweep across narrow, boundary (1px steps), and wide widths for both collapsed ("UI >")
+    // and expanded ("UI v") toolbar states: controls and diff summary must never overlap.
+    for ui_open in [false, true] {
+        tab.ui_toolbar_open = ui_open;
+        let toggle_label = if ui_open { "UI v" } else { "UI >" };
+        let mut saw_inline = false;
+        let mut saw_wrapped = false;
+        let sweep_widths = (360..=1800).step_by(8).chain(1240..=1420);
+        for width_i in sweep_widths {
+            let width = width_i as f32;
+            let texts =
+                render_and_assert_no_overlap(&ctx, &mut tab, &mut appearance, width, toggle_label);
+            let ui_rect = texts
+                .iter()
+                .find(|(t, _)| t == toggle_label)
+                .map(|(_, r)| *r)
+                .expect("expected UI toggle label");
+            let summary_rect = texts
+                .iter()
+                .find(|(t, _)| t.contains("diffs (0.9 ms)"))
+                .map(|(_, r)| *r)
+                .expect("expected diff summary label");
+            if (summary_rect.center().y - ui_rect.center().y).abs() < 4.0 {
+                saw_inline = true;
+                assert!(
+                    summary_rect.left() > ui_rect.right(),
+                    "width={width}: inline summary {summary_rect:?} must sit right of {toggle_label} {ui_rect:?}"
+                );
+            } else {
+                saw_wrapped = true;
+                assert!(
+                    summary_rect.top() >= ui_rect.bottom() - 1.0,
+                    "width={width}: wrapped summary {summary_rect:?} must sit below {toggle_label} {ui_rect:?}"
+                );
+            }
+        }
+        assert!(
+            saw_inline && saw_wrapped,
+            "{toggle_label}: sweep should cover both inline and wrapped layouts: inline={saw_inline}, wrapped={saw_wrapped}"
+        );
+    }
+    tab.ui_toolbar_open = false;
+
+    // Long status messages and narrow viewports must also avoid overlapping controls or overflowing.
+    tab.status_message =
+        Some("Copied full path: /home/example/workspace/project/src/diff_view/mod.rs".into());
+    for width in [260.0, 360.0, 520.0, 960.0, 1360.0, 1800.0] {
+        let texts = render_and_assert_no_overlap(
+            &ctx,
+            &mut tab,
+            &mut appearance,
+            width,
+            "long status_message",
+        );
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("Copied")),
+            "width={width}: expected status_message text to render"
+        );
+    }
+    tab.status_message = None;
+
+    // LFS fetching state (spinner + label + Cancel button, both alone and with status_message)
+    // must never overlap controls and must cover inline, single-row wrapped, and primary-wrapped modes.
+    let (_hold_tx, hold_rx) = mpsc::channel();
+    tab.panes[0].loading = true;
+    tab.loader_rx = Some(hold_rx);
+    tab.loader_fetching_lfs = true;
+    let mut lfs_inline = false;
+    let mut lfs_wrapped = false;
+    let spinner_w = ctx.style().spacing.interact_size.y;
+    for width in [165.0, 220.0, 360.0, 640.0, 1280.0, 1400.0, 1500.0, 1800.0] {
+        let texts = render_and_assert_no_overlap(&ctx, &mut tab, &mut appearance, width, "lfs");
+        assert!(
+            texts.iter().any(|(t, _)| t == "Cancel"),
+            "width={width}: expected Cancel button label"
+        );
+        let fetching_rect = texts
+            .iter()
+            .find(|(t, _)| t.contains("Fetching"))
+            .map(|(_, r)| *r)
+            .expect("expected Fetching LFS... label");
+        let ui_rect = texts
+            .iter()
+            .find(|(t, _)| t == "UI >")
+            .map(|(_, r)| *r)
+            .expect("expected UI > label");
+        if (fetching_rect.center().y - ui_rect.center().y).abs() < 4.0 {
+            lfs_inline = true;
+            // Spinner sits immediately to the left of "Fetching LFS..." when rendered inline.
+            assert!(
+                fetching_rect.left() - ui_rect.right() >= spinner_w,
+                "width={width}: inline spinner must clear UI > ({ui_rect:?}) before {fetching_rect:?}"
+            );
+        } else {
+            lfs_wrapped = true;
+        }
+    }
+    assert!(
+        lfs_inline && lfs_wrapped,
+        "LFS sweep should cover both inline and wrapped layouts: inline={lfs_inline}, wrapped={lfs_wrapped}"
+    );
+    tab.status_message = Some("Fetching LFS object (4.2 MB)... (Esc to cancel)".into());
+    for width in [165.0, 360.0, 960.0, 1500.0, 1900.0] {
+        let _ = render_and_assert_no_overlap(
+            &ctx,
+            &mut tab,
+            &mut appearance,
+            width,
+            "lfs + status_message",
+        );
+    }
+    tab.status_message = None;
+
+    // Non-LFS loading and diff-pending states across narrow and wide widths.
+    tab.loader_fetching_lfs = false;
+    for width in [150.0, 360.0, 1340.0, 1800.0] {
+        let texts =
+            render_and_assert_no_overlap(&ctx, &mut tab, &mut appearance, width, "loading");
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("Loading")),
+            "width={width}: expected Loading... label"
+        );
+    }
+    tab.panes[0].loading = false;
+    tab.loader_rx = None;
+    tab.diff_pending = true;
+    for width in [150.0, 360.0, 1340.0, 1800.0] {
+        let texts =
+            render_and_assert_no_overlap(&ctx, &mut tab, &mut appearance, width, "diffing");
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("Diffing")),
+            "width={width}: expected Diffing... label"
+        );
+    }
+    tab.diff_pending = false;
+
+    // 3-way conflict summary (including ultra-narrow primary-wrapped width).
+    let specs3 = vec![
+        PaneSpec {
+            label: "L".into(),
+            path: None,
+            save_path: None,
+            source: PaneSource::Empty {
+                notice: None,
+                read_only: false,
+            },
+            reload_source: None,
+        },
+        PaneSpec {
+            label: "M".into(),
+            path: None,
+            save_path: None,
+            source: PaneSource::Empty {
+                notice: None,
+                read_only: false,
+            },
+            reload_source: None,
+        },
+        PaneSpec {
+            label: "R".into(),
+            path: None,
+            save_path: None,
+            source: PaneSource::Empty {
+                notice: None,
+                read_only: false,
+            },
+            reload_source: None,
+        },
+    ];
+    let mut tab3 = FileDiffTab::new(
+        &ctx,
+        2,
+        "L | M | R".into(),
+        specs3,
+        &FileDiffSettings::default(),
+        false,
+        Vec::new(),
+        &[],
+        ThemeId::Light,
+    );
+    let empty_mappings = CompiledFiletypeMappings::default();
+    tab3.panes[0].set_buffer(
+        TextBuffer::from_str_content("left1\ncommon\nleft2\n"),
+        None,
+        &empty_mappings,
+    );
+    tab3.panes[1].set_buffer(
+        TextBuffer::from_str_content("base1\ncommon\nbase2\n"),
+        None,
+        &empty_mappings,
+    );
+    tab3.panes[2].set_buffer(
+        TextBuffer::from_str_content("right1\ncommon\nright2\n"),
+        None,
+        &empty_mappings,
+    );
+    sync_diff_for_test(&mut tab3);
+    assert!(tab3.conflict_count() > 0, "expected 3-way conflicts");
+    for width in [170.0, 360.0, 1280.0, 1450.0, 1800.0] {
+        let texts =
+            render_and_assert_no_overlap(&ctx, &mut tab3, &mut appearance, width, "conflicts");
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("conflict(s)")),
+            "width={width}: expected conflict count label"
+        );
+    }
+
+    // Real production UI font scaling path must also wrap cleanly with no overlap.
+    let scaled_ctx = egui::Context::default();
+    crate::fonts::apply_ui_font_size(&scaled_ctx, 20.0);
+    for width_i in (500..=2100).step_by(24) {
+        let _ = render_and_assert_no_overlap(
+            &scaled_ctx,
+            &mut tab,
+            &mut appearance,
+            width_i as f32,
+            "scaled UI font",
+        );
+    }
 }
 
 #[test]
