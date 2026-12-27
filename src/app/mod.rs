@@ -16,6 +16,7 @@ use crate::fonts::{
 };
 use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
 use crate::git_vcs::{spawn_deferred_git_diff_scan, GitDiffCliSpec, GitDiffRequest};
+use crate::markdown_view::{MarkdownCache, MarkdownViewTab};
 use crate::repo_view::{RepoTopOpenAction, RepoTopTab};
 use crate::self_update::UpdateManager;
 use crate::settings::{
@@ -102,6 +103,9 @@ enum ClosedTabKind {
     RepoTop {
         repo_top: PathBuf,
     },
+    MarkdownView {
+        path: PathBuf,
+    },
 }
 
 struct ClosedTab {
@@ -143,6 +147,9 @@ impl ClosedTab {
             Tab::RepoTop(tab) => ClosedTabKind::RepoTop {
                 repo_top: tab.repo_top().to_path_buf(),
             },
+            Tab::MarkdownView(tab) => ClosedTabKind::MarkdownView {
+                path: tab.path().to_path_buf(),
+            },
         };
         Some(Self {
             id: entry.id,
@@ -177,6 +184,7 @@ enum Tab {
     GitLog(Box<GitLogTab>),
     DeferredGitLog(DeferredGitLog),
     RepoTop(Box<RepoTopTab>),
+    MarkdownView(Box<MarkdownViewTab>),
 }
 
 impl Tab {
@@ -190,6 +198,7 @@ impl Tab {
             Self::GitLog(tab) => tab.title().to_owned(),
             Self::DeferredGitLog(tab) => tab.title.clone(),
             Self::RepoTop(tab) => tab.title().to_owned(),
+            Self::MarkdownView(tab) => tab.title().to_owned(),
         }
     }
 
@@ -214,7 +223,8 @@ impl Tab {
             Self::Launcher(_)
             | Self::DeferredFileDiff(_)
             | Self::DeferredGitLog(_)
-            | Self::RepoTop(_) => false,
+            | Self::RepoTop(_)
+            | Self::MarkdownView(_) => false,
         }
     }
 
@@ -252,6 +262,7 @@ struct TabFrameActions {
     git_action: Option<TreeOpenBatch<GitOpenAction>>,
     git_log_action: Option<GitLogOpenDiff>,
     repo_top_action: Option<RepoTopOpenAction>,
+    open_markdown: Option<PathBuf>,
 }
 
 impl TabFrameActions {
@@ -261,6 +272,7 @@ impl TabFrameActions {
             || self.git_action.is_some()
             || self.git_log_action.is_some()
             || self.repo_top_action.is_some()
+            || self.open_markdown.is_some()
     }
 }
 
@@ -277,6 +289,7 @@ fn render_tab_entry(
     ui: &mut egui::Ui,
     entry: &mut TabEntry,
     render: &mut TabRenderContext<'_>,
+    markdown_cache: &mut MarkdownCache,
     shortcuts_enabled: bool,
 ) -> TabFrameActions {
     let mut actions = TabFrameActions::default();
@@ -302,6 +315,7 @@ fn render_tab_entry(
                 syntax_highlight: &mut render.settings.syntax_highlight,
                 pane_splits: &mut render.settings.diff_pane_splits,
                 font_catalog: render.font_catalog,
+                markdown_cache,
             };
             file_tab.show(
                 ui,
@@ -327,6 +341,7 @@ fn render_tab_entry(
                 render.external_editor,
                 shortcuts_enabled,
             );
+            actions.open_markdown = dir_tab.take_open_markdown();
         }
         Tab::GitVcs(vcs_tab) => {
             let was_pending = vcs_tab.has_pending_cli();
@@ -342,6 +357,7 @@ fn render_tab_entry(
                 entry.window_title = window_title_for_dir(vcs_tab.repo_root());
                 render.settings.record_recent_git_repo_dir(vcs_tab.repo_root());
             }
+            actions.open_markdown = vcs_tab.take_open_markdown();
         }
         Tab::GitLog(log_tab) => {
             actions.git_log_action = log_tab.show(
@@ -364,6 +380,15 @@ fn render_tab_entry(
                 render.font_generation,
                 &mut render.settings.git_log_preview_height,
                 &render.settings.repo_frequently_modified_dirs,
+                shortcuts_enabled,
+            );
+        }
+        Tab::MarkdownView(md_tab) => {
+            md_tab.show(
+                ui,
+                markdown_cache,
+                render.palette,
+                render.external_editor,
                 shortcuts_enabled,
             );
         }
@@ -401,7 +426,8 @@ fn render_tab_entry_modal(
         Tab::Launcher(_)
         | Tab::DeferredFileDiff(_)
         | Tab::DeferredGitLog(_)
-        | Tab::RepoTop(_) => {}
+        | Tab::RepoTop(_)
+        | Tab::MarkdownView(_) => {}
     }
 }
 
@@ -487,6 +513,7 @@ pub struct ContraApp {
     update_manager: UpdateManager,
     font_catalog: FontCatalogState,
     font_state: FontState,
+    markdown_cache: MarkdownCache,
     startup_fonts_rx: Option<Receiver<StartupFontEvent>>,
     awaiting_startup_fonts: bool,
     startup_font_wait_started: Instant,
@@ -607,6 +634,7 @@ impl ContraApp {
             update_manager: UpdateManager::from_startup(prefetch.update_check),
             font_catalog: FontCatalogState::default(),
             font_state,
+            markdown_cache: MarkdownCache::default(),
             startup_fonts_rx: prefetch.fonts,
             awaiting_startup_fonts,
             startup_font_wait_started: Instant::now(),
@@ -1104,6 +1132,9 @@ impl ContraApp {
                 repo_top,
                 self.settings.repo_frequently_modified_dirs.clone(),
             ))),
+            ClosedTabKind::MarkdownView { path } => {
+                Tab::MarkdownView(Box::new(MarkdownViewTab::new(ctx, id, path)))
+            }
         }
     }
 
@@ -1443,6 +1474,19 @@ impl ContraApp {
                     activate,
                 );
             }
+            (
+                _,
+                PrefetchedTargetWork::MarkdownLoad { path, handle },
+            ) => {
+                let tab = MarkdownViewTab::new_with_load(id, path, handle);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::MarkdownView(Box::new(tab)),
+                    window_title,
+                    false,
+                    activate,
+                );
+            }
             (LaunchTarget::Empty, _) => self.push_tab_with_activation(
                 id,
                 Tab::Launcher(LauncherState::default()),
@@ -1568,6 +1612,16 @@ impl ContraApp {
                     Tab::FileDiff(Box::new(tab)),
                     window_title,
                     true,
+                    activate,
+                );
+            }
+            (LaunchTarget::Markdown { path }, _) => {
+                let tab = MarkdownViewTab::new(ctx, id, path);
+                self.push_tab_with_activation(
+                    id,
+                    Tab::MarkdownView(Box::new(tab)),
+                    window_title,
+                    false,
                     activate,
                 );
             }
@@ -2384,6 +2438,9 @@ impl ContraApp {
             Tab::RepoTop(repo_tab) => {
                 repo_tab.show_loading_chrome(ui, palette, self.settings.git_log_preview_height);
             }
+            Tab::MarkdownView(md_tab) => {
+                md_tab.show_loading_chrome(ui);
+            }
         }
         if let Some(root) = resolved_vcs_root {
             self.record_recent_git_repo_dir(&root);
@@ -2662,6 +2719,15 @@ impl ContraApp {
             }
             self.open_repo_top_action(ctx, action, allow_activate);
         }
+        if let Some(path) = actions.open_markdown {
+            self.open_target_with_activation(
+                ctx,
+                LaunchTarget::Markdown { path },
+                PrefetchedTargetWork::None,
+                allow_activate,
+            );
+            focus_main = true;
+        }
         if self.active != active_before {
             surrender_focus_and_popups(ctx);
         }
@@ -2810,8 +2876,13 @@ impl ContraApp {
                         editor_view_opts,
                         external_editor: &external_editor,
                     };
-                    main_tab_actions =
-                        render_tab_entry(ui, entry, &mut render_ctx, tab_shortcuts_enabled);
+                    main_tab_actions = render_tab_entry(
+                        ui,
+                        entry,
+                        &mut render_ctx,
+                        &mut self.markdown_cache,
+                        tab_shortcuts_enabled,
+                    );
                 }
             });
         });

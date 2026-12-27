@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, vec2, Button, ComboBox, CursorIcon, FontId, Id, Key, Pos2, Rect, RichText, Sense,
-    Stroke, TextEdit, Ui, Window,
+    self, vec2, Align, Button, ComboBox, CursorIcon, FontId, Id, Key, Layout, Pos2, Rect,
+    RichText, Sense, Stroke, TextEdit, Ui, Window,
 };
 
 use crate::diff_engine::{
@@ -24,6 +24,9 @@ use crate::editor_pane::{
 use crate::external_editor::ExternalEditorConfig;
 use crate::filters::{CompiledTextFilters, TextFilterRule};
 use crate::git_vcs::{format_byte_size, LfsCancelToken, LfsPointer};
+use crate::markdown_view::{
+    is_markdown_path, is_markdown_syntax_name, show_markdown, MarkdownCache,
+};
 use crate::settings::{DiffPaneSplits, FileDiffSettings, DEFAULT_DIFF_PANE_SPLITS};
 use crate::syntax::{CompiledFiletypeMappings, FiletypeMappingRule, SyntaxSelection};
 use crate::text_buf::{DiskStamp, TextBuffer};
@@ -119,6 +122,7 @@ enum TabShortcut {
     Chunk(ChunkShortcut),
     ToggleOverviewMap,
     SwapPanes,
+    ToggleMarkdownPreview,
 }
 
 /// Minimum number of text columns each editor pane keeps visible when the bars
@@ -200,6 +204,11 @@ pub struct FileDiffTab {
     paths_rebound: bool,
     editor_context_menu_open: bool,
     split_drag: Option<SplitDrag>,
+    pane_markdown_preview: Vec<bool>,
+    /// Stable per-pane ScrollArea salt IDs carried across `Alt+\` pane swaps.
+    pane_markdown_scroll_ids: Vec<usize>,
+    /// Cached full-buffer strings for Markdown preview panes, keyed by `buf.revision()`.
+    pane_markdown_text_cache: Vec<(u64, String)>,
 }
 
 impl Drop for FileDiffTab {
@@ -401,6 +410,9 @@ impl FileDiffTab {
             paths_rebound: false,
             editor_context_menu_open: false,
             split_drag: None,
+            pane_markdown_preview: vec![false; pane_count],
+            pane_markdown_scroll_ids: (0..pane_count).collect(),
+            pane_markdown_text_cache: vec![(u64::MAX, String::new()); pane_count],
         };
         if !tab.is_loading() {
             tab.schedule_diff(Duration::ZERO);
@@ -537,6 +549,9 @@ impl FileDiffTab {
     }
 
     fn reload_files(&mut self, ctx: &egui::Context) {
+        if self.has_any_markdown_pane() || self.any_markdown_preview() {
+            ctx.forget_all_images();
+        }
         let jobs: Vec<LoadJob> = self
             .sources
             .iter()
@@ -1066,6 +1081,8 @@ impl FileDiffTab {
                                     &self.filetype_mappings,
                                 );
                                 pane.set_syntax_selection(self.syntax_selection);
+                                self.pane_markdown_text_cache[item.index] =
+                                    (u64::MAX, String::new());
                             }
                             Err(err) => {
                                 pane.read_only = true;
@@ -1077,6 +1094,8 @@ impl FileDiffTab {
                                     &self.filetype_mappings,
                                 );
                                 pane.set_syntax_selection(self.syntax_selection);
+                                self.pane_markdown_text_cache[item.index] =
+                                    (u64::MAX, String::new());
                             }
                         }
                     }
@@ -1440,6 +1459,9 @@ impl FileDiffTab {
         self.lfs_states.swap(0, right);
         self.last_scroll_y.swap(0, right);
         self.last_scroll_x.swap(0, right);
+        self.pane_markdown_preview.swap(0, right);
+        self.pane_markdown_scroll_ids.swap(0, right);
+        self.pane_markdown_text_cache.swap(0, right);
         if self.last_wrap_width.len() > right {
             self.last_wrap_width.swap(0, right);
         }
@@ -1568,11 +1590,15 @@ impl FileDiffTab {
         };
         match shortcut {
             TabShortcut::Find => {
+                let focused = self.focused_pane.min(self.panes.len().saturating_sub(1));
+                self.pane_markdown_preview[focused] = false;
                 self.find_open = true;
                 self.find_focus_pending = true;
                 ui.ctx().request_repaint();
             }
             TabShortcut::Replace => {
+                let focused = self.focused_pane.min(self.panes.len().saturating_sub(1));
+                self.pane_markdown_preview[focused] = false;
                 self.find_open = true;
                 self.find_replace_mode = true;
                 if self.find_query.is_empty() {
@@ -1584,6 +1610,8 @@ impl FileDiffTab {
             }
             TabShortcut::FindNext(backwards) => self.run_find(backwards),
             TabShortcut::GotoLine => {
+                let focused = self.focused_pane.min(self.panes.len().saturating_sub(1));
+                self.pane_markdown_preview[focused] = false;
                 self.open_goto_line_bar();
                 ui.ctx().request_repaint();
             }
@@ -1619,9 +1647,28 @@ impl FileDiffTab {
                 ui.ctx().request_repaint();
             }
             TabShortcut::Chunk(chunk_shortcut) => {
-                if let Some(action) = self.resolve_chunk_shortcut(chunk_shortcut) {
-                    if self.apply_action(action) {
-                        ui.ctx().request_repaint();
+                let focused = self.focused_pane.min(self.panes.len().saturating_sub(1));
+                // Do not mutate hidden raw buffers with chunk shortcuts while a
+                // rendered Markdown preview hides the cursor and diff lines.
+                if !self.pane_markdown_preview[focused] {
+                    if let Some(action) = self.resolve_chunk_shortcut(chunk_shortcut) {
+                        let involves_preview = match action {
+                            HunkAction::Replace { pair, .. }
+                            | HunkAction::CopyUp { pair, .. }
+                            | HunkAction::CopyDown { pair, .. } => {
+                                self.pane_markdown_preview[pair]
+                                    || self.pane_markdown_preview[pair + 1]
+                            }
+                            HunkAction::Delete {
+                                pair, left_side, ..
+                            } => {
+                                let target = if left_side { pair } else { pair + 1 };
+                                self.pane_markdown_preview[target]
+                            }
+                        };
+                        if !involves_preview && self.apply_action(action) {
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
             }
@@ -1629,6 +1676,12 @@ impl FileDiffTab {
                 self.show_overview_map = !self.show_overview_map;
             }
             TabShortcut::SwapPanes => self.swap_left_and_right_panes(),
+            TabShortcut::ToggleMarkdownPreview => {
+                if self.has_any_markdown_pane() || self.any_markdown_preview() {
+                    self.toggle_all_markdown_preview();
+                    ui.ctx().request_repaint();
+                }
+            }
         }
     }
 
@@ -2408,7 +2461,7 @@ impl FileDiffTab {
         ui.allocate_rect(full, Sense::hover());
 
         let stale = self.diff_stale();
-        let mut outputs: Vec<PaneRenderOutput> = Vec::with_capacity(pane_count);
+        let mut outputs: Vec<Option<PaneRenderOutput>> = Vec::with_capacity(pane_count);
         let mut any_edited = false;
 
         let focus_target = (self.needs_focus
@@ -2424,6 +2477,7 @@ impl FileDiffTab {
         }
         let header_focused = focus_target.unwrap_or(self.focused_pane);
         let mut open_external_pane: Option<usize> = None;
+        let mut markdown_toggle_pane: Option<usize> = None;
         let mut picked_syntax: Option<SyntaxSelection> = None;
         let mut lfs_toggle: Option<(usize, bool)> = None;
         let save_as_open = self.save_as_rx.is_some();
@@ -2432,6 +2486,9 @@ impl FileDiffTab {
         for (pane_idx, &area) in pane_rects.iter().enumerate() {
             let defer_syntax =
                 *appearance.syntax_highlight && !pane_view_opts[pane_idx].syntax_highlight;
+            let md_state = (self.is_pane_markdown(pane_idx)
+                || self.pane_markdown_preview[pane_idx])
+                .then_some(self.pane_markdown_preview[pane_idx]);
             let header = show_pane_header(
                 ui,
                 self.id,
@@ -2443,6 +2500,7 @@ impl FileDiffTab {
                 pane_idx == header_focused,
                 *appearance.syntax_highlight,
                 defer_syntax,
+                md_state,
                 area,
                 palette,
             );
@@ -2450,12 +2508,23 @@ impl FileDiffTab {
             if header.ext_clicked {
                 open_external_pane = Some(pane_idx);
             }
+            if header.markdown_toggled {
+                markdown_toggle_pane = Some(pane_idx);
+            }
             if let Some(sel) = header.picked_syntax {
                 picked_syntax = Some(sel);
             }
             if let Some(show_content) = header.toggled_lfs {
                 lfs_toggle = Some((pane_idx, show_content));
             }
+        }
+        if let Some(pane_idx) = markdown_toggle_pane {
+            self.pane_markdown_preview[pane_idx] = !self.pane_markdown_preview[pane_idx];
+            if !self.pane_markdown_preview[pane_idx] {
+                self.focused_pane = pane_idx;
+                self.needs_focus = true;
+            }
+            ui.ctx().request_repaint();
         }
         let mut pane_view_opts = pane_view_opts;
         if let Some(sel) = picked_syntax {
@@ -2476,7 +2545,18 @@ impl FileDiffTab {
         };
         let mut any_context_menu_open = false;
         let mut context_action: Option<(usize, EditorContextAction)> = None;
-        for (pane_idx, editor_rect) in editor_rects.into_iter().enumerate() {
+        for (pane_idx, &editor_rect) in editor_rects.iter().enumerate() {
+            if self.pane_markdown_preview[pane_idx] {
+                self.show_markdown_preview_pane(
+                    ui,
+                    pane_idx,
+                    editor_rect,
+                    appearance.markdown_cache,
+                    palette,
+                );
+                outputs.push(None);
+                continue;
+            }
             let pane_id = self.id.with(("pane", pane_idx));
             if self.undo_history.last() != Some(&pane_idx) {
                 self.panes[pane_idx].buf.break_undo_coalescing();
@@ -2511,7 +2591,7 @@ impl FileDiffTab {
             any_edited |= out.edited;
             self.last_viewport_h = out.viewport_rect.height().max(est_row_h);
             self.last_row_height = out.row_height;
-            outputs.push(out);
+            outputs.push(Some(out));
         }
         self.editor_context_menu_open = any_context_menu_open;
 
@@ -2524,25 +2604,47 @@ impl FileDiffTab {
             self.hovered_move_from_editors(ui.ctx(), &outputs)
         };
         for (pair_idx, raw_rect) in link_rects.iter().enumerate() {
-            let top = outputs[pair_idx].viewport_rect.top().max(outputs[pair_idx + 1].viewport_rect.top());
-            let bottom = outputs[pair_idx]
-                .viewport_rect
-                .bottom()
-                .min(outputs[pair_idx + 1].viewport_rect.bottom());
-            let rect = Rect::from_min_max(Pos2::new(raw_rect.left(), top), Pos2::new(raw_rect.right(), bottom));
-            self.paint_link_map(
-                ui,
-                pair_idx,
-                rect,
-                &outputs[pair_idx],
-                &outputs[pair_idx + 1],
-                palette,
-                stale,
-                &mut pending_action,
-                &mut clicked_nav,
-                &mut jump_to_move_nav,
-                &mut next_hovered_move,
-            );
+            if let (Some(left_out), Some(right_out)) = (&outputs[pair_idx], &outputs[pair_idx + 1])
+            {
+                let top = left_out.viewport_rect.top().max(right_out.viewport_rect.top());
+                let bottom = left_out
+                    .viewport_rect
+                    .bottom()
+                    .min(right_out.viewport_rect.bottom());
+                let rect = Rect::from_min_max(
+                    Pos2::new(raw_rect.left(), top),
+                    Pos2::new(raw_rect.right(), bottom),
+                );
+                self.paint_link_map(
+                    ui,
+                    pair_idx,
+                    rect,
+                    left_out,
+                    right_out,
+                    palette,
+                    stale,
+                    &mut pending_action,
+                    &mut clicked_nav,
+                    &mut jump_to_move_nav,
+                    &mut next_hovered_move,
+                );
+            } else {
+                // Keep the draggable split divider visually distinct while either
+                // adjacent pane displays rendered Markdown instead of editor lines.
+                let top = editor_rects[pair_idx].top().max(editor_rects[pair_idx + 1].top());
+                let bottom = editor_rects[pair_idx]
+                    .bottom()
+                    .min(editor_rects[pair_idx + 1].bottom());
+                let rect = Rect::from_min_max(
+                    Pos2::new(raw_rect.left(), top),
+                    Pos2::new(raw_rect.right(), bottom),
+                );
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 0.0, palette.gutter_bg);
+                let border = Stroke::new(1.0_f32, palette.gutter_border);
+                painter.line_segment([rect.left_top(), rect.left_bottom()], border);
+                painter.line_segment([rect.right_top(), rect.right_bottom()], border);
+            }
         }
         if next_hovered_move != self.view.hovered_move {
             self.view.hovered_move = next_hovered_move;
@@ -2550,31 +2652,47 @@ impl FileDiffTab {
         }
 
         if self.show_overview_map {
-            let left_strip = Rect::from_min_max(
-                Pos2::new(left_map_rect.left(), outputs[0].viewport_rect.top()),
-                Pos2::new(left_map_rect.right(), outputs[0].viewport_rect.bottom()),
-            );
-            let left_tab_w = pane_view_opts[0].effective_tab_width();
-            self.paint_diffmap(ui, 0, 0, 0, true, left_tab_w, left_strip, &outputs[0], palette);
+            if let Some(left_out) = &outputs[0] {
+                let left_strip = Rect::from_min_max(
+                    Pos2::new(left_map_rect.left(), left_out.viewport_rect.top()),
+                    Pos2::new(left_map_rect.right(), left_out.viewport_rect.bottom()),
+                );
+                let left_tab_w = pane_view_opts[0].effective_tab_width();
+                self.paint_diffmap(ui, 0, 0, 0, true, left_tab_w, left_strip, left_out, palette);
+            } else {
+                let left_strip = Rect::from_min_max(
+                    Pos2::new(left_map_rect.left(), editor_rects[0].top()),
+                    Pos2::new(left_map_rect.right(), editor_rects[0].bottom()),
+                );
+                ui.painter().rect_filled(left_strip, 0.0, palette.gutter_bg);
+            }
 
             let last_pane = pane_count - 1;
             let last_pair = self.view.pairs.len() - 1;
-            let right_strip = Rect::from_min_max(
-                Pos2::new(right_map_rect.left(), outputs[last_pane].viewport_rect.top()),
-                Pos2::new(right_map_rect.right(), outputs[last_pane].viewport_rect.bottom()),
-            );
-            let right_tab_w = pane_view_opts[last_pane].effective_tab_width();
-            self.paint_diffmap(
-                ui,
-                1,
-                last_pane,
-                last_pair,
-                false,
-                right_tab_w,
-                right_strip,
-                &outputs[last_pane],
-                palette,
-            );
+            if let Some(right_out) = &outputs[last_pane] {
+                let right_strip = Rect::from_min_max(
+                    Pos2::new(right_map_rect.left(), right_out.viewport_rect.top()),
+                    Pos2::new(right_map_rect.right(), right_out.viewport_rect.bottom()),
+                );
+                let right_tab_w = pane_view_opts[last_pane].effective_tab_width();
+                self.paint_diffmap(
+                    ui,
+                    1,
+                    last_pane,
+                    last_pair,
+                    false,
+                    right_tab_w,
+                    right_strip,
+                    right_out,
+                    palette,
+                );
+            } else {
+                let right_strip = Rect::from_min_max(
+                    Pos2::new(right_map_rect.left(), editor_rects[last_pane].top()),
+                    Pos2::new(right_map_rect.right(), editor_rects[last_pane].bottom()),
+                );
+                ui.painter().rect_filled(right_strip, 0.0, palette.gutter_bg);
+            }
         }
 
         self.sync_scrolls(ui.ctx(), &outputs);
@@ -2936,6 +3054,7 @@ impl FileDiffTab {
                 if self.find_open {
                     self.close_find_bar();
                 } else {
+                    self.pane_markdown_preview[focused] = false;
                     self.find_open = true;
                     self.find_focus_pending = true;
                 }
@@ -3012,6 +3131,14 @@ impl FileDiffTab {
                 .on_hover_text("Highlight changed words and tokens within modified lines");
             ui.checkbox(&mut self.lock_scroll, "Lock scroll")
                 .on_hover_text("Keep panes scrolled in sync across matching lines");
+            if (self.has_any_markdown_pane() || self.any_markdown_preview())
+                && ui
+                    .selectable_label(self.any_markdown_preview(), "Markdown")
+                    .on_hover_text("Toggle rendered Markdown preview for all panes (Alt+M)")
+                    .clicked()
+            {
+                self.toggle_all_markdown_preview();
+            }
             ui.separator();
             let ui_toggle_label = if self.ui_toolbar_open { "UI v" } else { "UI >" };
             if ui
@@ -3324,10 +3451,13 @@ impl FileDiffTab {
     fn hovered_move_from_editors(
         &self,
         ctx: &egui::Context,
-        outputs: &[PaneRenderOutput],
+        outputs: &[Option<PaneRenderOutput>],
     ) -> Option<(usize, usize)> {
         let pos = ctx.pointer_hover_pos()?;
-        for (pane_idx, out) in outputs.iter().enumerate() {
+        for (pane_idx, out_opt) in outputs.iter().enumerate() {
+            let Some(out) = out_opt else {
+                continue;
+            };
             if !out.viewport_rect.contains(pos) {
                 continue;
             }
@@ -3852,17 +3982,19 @@ impl FileDiffTab {
         }
     }
 
-    fn sync_scrolls(&mut self, ctx: &egui::Context, outputs: &[PaneRenderOutput]) {
+    fn sync_scrolls(&mut self, ctx: &egui::Context, outputs: &[Option<PaneRenderOutput>]) {
         if !self.lock_scroll {
             self.snapshot_scrolls();
             return;
         }
         let moved_y = (0..self.panes.len())
+            .filter(|&i| outputs[i].is_some())
             .map(|i| (i, (self.panes[i].scroll_y - self.last_scroll_y[i]).abs()))
             .filter(|&(_, d)| d > 0.05)
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i);
         let moved_x = (0..self.panes.len())
+            .filter(|&i| outputs[i].is_some())
             .map(|i| (i, (self.panes[i].scroll_x - self.last_scroll_x[i]).abs()))
             .filter(|&(_, d)| d > 0.05)
             .max_by(|a, b| a.1.total_cmp(&b.1))
@@ -3870,47 +4002,57 @@ impl FileDiffTab {
 
         let mut adjusted = false;
         if let Some(src) = moved_y {
-            let row_h = outputs[src].row_height;
-            let src_scroll = self.panes[src].scroll_y;
-            let src_max = outputs[src].max_scroll_y;
-            let src_vh = outputs[src].viewport_rect.height();
-            let bias_frac = scroll_anchor_bias(src_scroll, src_max, src_vh);
-            let at_bottom = src_max > 0.0 && src_scroll >= src_max - 0.5;
-            let src_anchor = self.panes[src]
-                .visual_row_to_fractional_line((src_scroll + src_vh * bias_frac) / row_h);
-            let mut anchor_line = src_anchor;
-            for (i, out) in outputs.iter().enumerate().skip(src + 1) {
-                anchor_line =
-                    map_scroll_anchor(&self.view.pairs[i - 1], anchor_line, true, at_bottom);
-                let vis_row = self.panes[i].fractional_line_to_visual_row(anchor_line);
-                let target = (vis_row * out.row_height - out.viewport_rect.height() * bias_frac)
-                    .clamp(0.0, out.max_scroll_y);
-                if (self.panes[i].scroll_y - target).abs() > 0.5 {
-                    self.panes[i].set_scroll_y(target);
-                    adjusted = true;
+            if let Some(src_out) = &outputs[src] {
+                let row_h = src_out.row_height;
+                let src_scroll = self.panes[src].scroll_y;
+                let src_max = src_out.max_scroll_y;
+                let src_vh = src_out.viewport_rect.height();
+                let bias_frac = scroll_anchor_bias(src_scroll, src_max, src_vh);
+                let at_bottom = src_max > 0.0 && src_scroll >= src_max - 0.5;
+                let src_anchor = self.panes[src]
+                    .visual_row_to_fractional_line((src_scroll + src_vh * bias_frac) / row_h);
+                let mut anchor_line = src_anchor;
+                for (i, out_opt) in outputs.iter().enumerate().skip(src + 1) {
+                    anchor_line =
+                        map_scroll_anchor(&self.view.pairs[i - 1], anchor_line, true, at_bottom);
+                    let Some(out) = out_opt else {
+                        continue;
+                    };
+                    let vis_row = self.panes[i].fractional_line_to_visual_row(anchor_line);
+                    let target = (vis_row * out.row_height - out.viewport_rect.height() * bias_frac)
+                        .clamp(0.0, out.max_scroll_y);
+                    if (self.panes[i].scroll_y - target).abs() > 0.5 {
+                        self.panes[i].set_scroll_y(target);
+                        adjusted = true;
+                    }
                 }
-            }
-            anchor_line = src_anchor;
-            for (i, out) in outputs.iter().enumerate().take(src).rev() {
-                anchor_line =
-                    map_scroll_anchor(&self.view.pairs[i], anchor_line, false, at_bottom);
-                let vis_row = self.panes[i].fractional_line_to_visual_row(anchor_line);
-                let target = (vis_row * out.row_height - out.viewport_rect.height() * bias_frac)
-                    .clamp(0.0, out.max_scroll_y);
-                if (self.panes[i].scroll_y - target).abs() > 0.5 {
-                    self.panes[i].set_scroll_y(target);
-                    adjusted = true;
+                anchor_line = src_anchor;
+                for (i, out_opt) in outputs.iter().enumerate().take(src).rev() {
+                    anchor_line =
+                        map_scroll_anchor(&self.view.pairs[i], anchor_line, false, at_bottom);
+                    let Some(out) = out_opt else {
+                        continue;
+                    };
+                    let vis_row = self.panes[i].fractional_line_to_visual_row(anchor_line);
+                    let target = (vis_row * out.row_height - out.viewport_rect.height() * bias_frac)
+                        .clamp(0.0, out.max_scroll_y);
+                    if (self.panes[i].scroll_y - target).abs() > 0.5 {
+                        self.panes[i].set_scroll_y(target);
+                        adjusted = true;
+                    }
                 }
             }
         }
         if let Some(src) = moved_x {
             let target_x = self.panes[src].scroll_x;
-            for (i, (pane, out)) in self.panes.iter_mut().zip(outputs).enumerate() {
+            for (i, (pane, out_opt)) in self.panes.iter_mut().zip(outputs).enumerate() {
                 if i != src {
-                    let clamped = target_x.clamp(0.0, out.max_scroll_x);
-                    if (pane.scroll_x - clamped).abs() > 0.5 {
-                        pane.set_scroll_x(clamped);
-                        adjusted = true;
+                    if let Some(out) = out_opt {
+                        let clamped = target_x.clamp(0.0, out.max_scroll_x);
+                        if (pane.scroll_x - clamped).abs() > 0.5 {
+                            pane.set_scroll_x(clamped);
+                            adjusted = true;
+                        }
                     }
                 }
             }
@@ -3919,6 +4061,152 @@ impl FileDiffTab {
         if adjusted {
             ctx.request_repaint();
         }
+    }
+
+    pub fn any_markdown_preview(&self) -> bool {
+        self.pane_markdown_preview.iter().any(|&on| on)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pane_markdown_preview(&self, pane_idx: usize) -> bool {
+        self.pane_markdown_preview
+            .get(pane_idx)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn is_pane_markdown(&self, pane_idx: usize) -> bool {
+        let pane = &self.panes[pane_idx];
+        if (pane.syntax.has_resolved_target()
+            || matches!(pane.syntax.selection(), SyntaxSelection::Syntax(_)))
+            && is_markdown_syntax_name(pane.syntax.syntax_name())
+        {
+            return true;
+        }
+        if pane.path.as_deref().is_some_and(is_markdown_path) {
+            return true;
+        }
+        self.sources
+            .get(pane_idx)
+            .and_then(|s| s.as_ref())
+            .is_some_and(pane_source_is_markdown)
+    }
+
+    fn has_any_markdown_pane(&self) -> bool {
+        (0..self.panes.len()).any(|i| self.is_pane_markdown(i))
+    }
+
+    fn toggle_all_markdown_preview(&mut self) {
+        let next = !self.any_markdown_preview();
+        self.pane_markdown_preview.fill(next);
+        if !next {
+            self.needs_focus = true;
+        }
+    }
+
+    fn pane_base_dir(&self, pane_idx: usize) -> Option<&Path> {
+        if let Some(parent) = self.panes[pane_idx].path.as_deref().and_then(Path::parent) {
+            return Some(parent);
+        }
+        match self.sources.get(pane_idx).and_then(|s| s.as_ref()) {
+            Some(PaneSource::File(p)) => p.parent(),
+            Some(PaneSource::GitBlob { syntax_hint, .. }) => syntax_hint.parent(),
+            _ => None,
+        }
+    }
+
+    fn show_markdown_preview_pane(
+        &mut self,
+        ui: &mut Ui,
+        pane_idx: usize,
+        editor_rect: Rect,
+        markdown_cache: &mut MarkdownCache,
+        palette: &Palette,
+    ) {
+        ui.painter().rect_filled(editor_rect, 0.0, palette.editor_bg);
+        if ui.is_enabled()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.rect_contains_pointer(editor_rect)
+            && ui.input(|i| i.pointer.primary_pressed())
+        {
+            self.focused_pane = pane_idx;
+        }
+
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(editor_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        child.set_clip_rect(editor_rect.intersect(ui.clip_rect()));
+
+        let loading = self.panes[pane_idx].loading;
+        let is_empty_with_notice =
+            self.panes[pane_idx].buf.rope().len_chars() == 0 && self.panes[pane_idx].notice.is_some();
+        if loading {
+            child.add_space(16.0);
+            child.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.spinner();
+                ui.label("Loading...");
+            });
+            return;
+        }
+        if is_empty_with_notice {
+            if let Some(notice) = self.panes[pane_idx].notice.as_deref() {
+                child.add_space(16.0);
+                child.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(notice).color(palette.muted));
+                });
+            }
+            return;
+        }
+
+        let rev = self.panes[pane_idx].buf.revision();
+        if self.pane_markdown_text_cache[pane_idx].0 != rev {
+            let text = self.panes[pane_idx].buf.rope().to_string();
+            self.pane_markdown_text_cache[pane_idx] = (rev, text);
+        }
+        let base_dir = self.pane_base_dir(pane_idx).map(Path::to_path_buf);
+        let text = &self.pane_markdown_text_cache[pane_idx].1;
+
+        egui::ScrollArea::vertical()
+            .id_salt(
+                self.id
+                    .with(("md_preview_scroll", self.pane_markdown_scroll_ids[pane_idx])),
+            )
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                let avail_w = ui.available_width();
+                let pad_x = 14.0_f32.min((avail_w * 0.05).max(6.0));
+                let content_w = (avail_w - pad_x * 2.0).max(40.0);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(pad_x);
+                    ui.allocate_ui_with_layout(
+                        vec2(content_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            show_markdown(
+                                ui,
+                                markdown_cache,
+                                text,
+                                base_dir.as_deref(),
+                                Some(content_w),
+                            );
+                        },
+                    );
+                });
+                ui.add_space(14.0);
+            });
+    }
+}
+
+fn pane_source_is_markdown(source: &PaneSource) -> bool {
+    match source {
+        PaneSource::File(p) => is_markdown_path(p),
+        PaneSource::GitBlob { syntax_hint, .. } => is_markdown_path(syntax_hint),
+        PaneSource::Empty { .. } => false,
     }
 }
 

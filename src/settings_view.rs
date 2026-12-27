@@ -214,6 +214,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Open focused pane in external editor",
             },
             ShortcutEntry {
+                keys: "Alt+M",
+                action: "Toggle rendered Markdown preview",
+            },
+            ShortcutEntry {
                 keys: "F9",
                 action: "Toggle outer diffmap overview strips",
             },

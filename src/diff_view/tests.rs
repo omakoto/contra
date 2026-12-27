@@ -27,6 +27,7 @@ struct TestAppearance {
     syntax_highlight: bool,
     pane_splits: crate::settings::DiffPaneSplits,
     font_catalog: FontCatalogState,
+    markdown_cache: crate::markdown_view::MarkdownCache,
 }
 
 impl Default for TestAppearance {
@@ -42,6 +43,7 @@ impl Default for TestAppearance {
             syntax_highlight: true,
             pane_splits: crate::settings::DiffPaneSplits::default(),
             font_catalog: FontCatalogState::default(),
+            markdown_cache: crate::markdown_view::MarkdownCache::default(),
         }
     }
 }
@@ -59,6 +61,7 @@ impl TestAppearance {
             syntax_highlight: &mut self.syntax_highlight,
             pane_splits: &mut self.pane_splits,
             font_catalog: &self.font_catalog,
+            markdown_cache: &mut self.markdown_cache,
         }
     }
 }
@@ -1832,6 +1835,7 @@ fn open_popup_blocks_editor_keyboard_and_escape_shortcut_and_header_scales_with_
                     true,
                     true,
                     false,
+                    None,
                     narrow_area,
                     &palette,
                 );
@@ -2784,6 +2788,7 @@ fn pane_header_lfs_checkbox_renders_only_for_lfs_panes_clicks_and_cancels_cleanl
                     false,
                     true,
                     false,
+                    None,
                     area,
                     &palette,
                 );
@@ -2813,6 +2818,7 @@ fn pane_header_lfs_checkbox_renders_only_for_lfs_panes_clicks_and_cancels_cleanl
                     true,
                     true,
                     false,
+                    None,
                     area,
                     &palette,
                 );
@@ -2843,6 +2849,7 @@ fn pane_header_lfs_checkbox_renders_only_for_lfs_panes_clicks_and_cancels_cleanl
                     true,
                     true,
                     false,
+                    None,
                     area,
                     &palette,
                 );
@@ -2940,6 +2947,7 @@ fn pane_header_lfs_checkbox_renders_only_for_lfs_panes_clicks_and_cancels_cleanl
                     true,
                     true,
                     false,
+                    None,
                     narrow,
                     &palette,
                 );
@@ -4677,4 +4685,223 @@ fn find_and_replace_enter_require_shortcuts_enabled_and_diffmap_tracks_tab_width
     assert_eq!(map_tab.panes[0].total_visual_rows(), rows_4);
     assert_eq!(map_tab.diffmap_cache[0].tab_width, 6);
     assert_ne!(map_tab.diffmap_cache[0].runs, runs_4);
+}
+
+#[test]
+fn markdown_diff_supports_toolbar_and_per_pane_preview_toggle_and_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_md = dir.path().join("left.md");
+    let right_md = dir.path().join("right.md");
+    fs::write(&left_md, "# Left Heading\n\nOld text.\n").unwrap();
+    fs::write(&right_md, "# Right Heading\n\n**New** text.\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let specs = vec![
+        PaneSpec {
+            label: "left.md".into(),
+            path: Some(left_md.clone()),
+            save_path: Some(left_md.clone()),
+            source: PaneSource::File(left_md),
+            reload_source: None,
+        },
+        PaneSpec {
+            label: "right.md".into(),
+            path: Some(right_md.clone()),
+            save_path: Some(right_md.clone()),
+            source: PaneSource::File(right_md),
+            reload_source: None,
+        },
+    ];
+    let mut tab = FileDiffTab::new(
+        &ctx,
+        901,
+        "left.md | right.md".into(),
+        specs,
+        &FileDiffSettings::default(),
+        false,
+        Vec::new(),
+        &[],
+        ThemeId::Dark,
+    );
+    let mut prefs = FileDiffSettings::default();
+    let mut appearance = TestAppearance::default();
+    let palette = Palette::dark();
+    let ext = ExternalEditorConfig {
+        use_default_system_editor: true,
+        command: String::new(),
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 600.0));
+    let mut run = |tab: &mut FileDiffTab, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut app_ref = appearance.borrow();
+                    tab.show(
+                        ui,
+                        &mut prefs,
+                        &mut app_ref,
+                        &palette,
+                        0,
+                        EditorViewOptions::default(),
+                        &ext,
+                        true,
+                    );
+                });
+            },
+        )
+    };
+
+    for _ in 0..200 {
+        let _ = run(&mut tab, Vec::new());
+        if !tab.is_loading() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!tab.is_loading());
+    assert!(!tab.any_markdown_preview());
+
+    // Alt+M toggles all panes into rendered Markdown preview.
+    let alt_m = egui::Event::Key {
+        key: Key::M,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::ALT,
+    };
+    let _ = run(&mut tab, vec![alt_m.clone()]);
+    assert!(tab.is_pane_markdown_preview(0));
+    assert!(tab.is_pane_markdown_preview(1));
+
+    // Render one full frame with both panes in Markdown preview mode.
+    let _ = run(&mut tab, Vec::new());
+
+    // Toggle only pane 0 back to raw editor and verify swap carries per-pane state.
+    tab.pane_markdown_preview[0] = false;
+    let _ = run(&mut tab, Vec::new());
+    assert!(!tab.is_pane_markdown_preview(0));
+    assert!(tab.is_pane_markdown_preview(1));
+
+    tab.swap_left_and_right_panes();
+    assert!(tab.is_pane_markdown_preview(0));
+    assert!(!tab.is_pane_markdown_preview(1));
+
+    // Alt+M again turns off all active previews.
+    let _ = run(&mut tab, vec![alt_m.clone()]);
+    assert!(!tab.any_markdown_preview());
+
+    // Reloading while in Markdown preview refreshes the cached preview text even
+    // though `set_buffer` resets `TextBuffer::revision` back to 1.
+    let _ = run(&mut tab, vec![alt_m]);
+    assert!(tab.is_pane_markdown_preview(0));
+    let _ = run(&mut tab, Vec::new());
+    fs::write(dir.path().join("left.md"), "# Reloaded Heading\n\nFresh content.\n").unwrap();
+    tab.reload_files(&ctx);
+    for _ in 0..200 {
+        let _ = run(&mut tab, Vec::new());
+        if !tab.is_loading() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let has_text = |shapes: &[egui::epaint::ClippedShape], needle: &str| {
+        fn visit(shape: &egui::epaint::Shape, needle: &str) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(ts) => ts.galley.text().contains(needle),
+                egui::epaint::Shape::Vec(list) => list.iter().any(|s| visit(s, needle)),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|cs| visit(&cs.shape, needle))
+    };
+
+    let out_reloaded = run(&mut tab, Vec::new());
+    assert!(
+        has_text(&out_reloaded.shapes, "Reloaded Heading"),
+        "reloaded Markdown preview should render updated text rather than stale cache"
+    );
+
+    // Chunk shortcuts (e.g. Alt+Delete) must not mutate hidden buffers while in preview.
+    let before_left = tab.panes[0].buf.rope().to_string();
+    let before_right = tab.panes[1].buf.rope().to_string();
+    tab.focused_pane = 0;
+    let alt_del = egui::Event::Key {
+        key: Key::Delete,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::ALT,
+    };
+    let _ = run(&mut tab, vec![alt_del]);
+    assert_eq!(tab.panes[0].buf.rope().to_string(), before_left);
+    assert_eq!(tab.panes[1].buf.rope().to_string(), before_right);
+
+    // Clicking inside rendered preview pane 1 updates focused_pane reliably.
+    let click_right = Pos2::new(screen.width() * 0.75, screen.height() * 0.5);
+    let _ = run(
+        &mut tab,
+        vec![
+            egui::Event::PointerMoved(click_right),
+            egui::Event::PointerButton {
+                pos: click_right,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: click_right,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(tab.focused_pane, 1);
+
+    // Ctrl+F switches the focused pane back to raw editor mode so matches are visible.
+    let ctrl_f = egui::Event::Key {
+        key: Key::F,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    let _ = run(&mut tab, vec![ctrl_f]);
+    assert!(!tab.is_pane_markdown_preview(1));
+    assert!(tab.is_pane_markdown_preview(0));
+
+    // Pane header hides `Ln X, Col Y` when `markdown_preview == Some(true)` and shows `MD`.
+    let narrow = Rect::from_min_size(Pos2::ZERO, vec2(260.0, 120.0));
+    let hdr_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(narrow),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_pane_header(
+                    ui,
+                    tab.id,
+                    0,
+                    &tab.panes[0],
+                    &tab.lfs_states[0],
+                    false,
+                    false,
+                    true,
+                    true,
+                    false,
+                    Some(true),
+                    narrow,
+                    &palette,
+                );
+            });
+        },
+    );
+    assert!(has_text(&hdr_out.shapes, "MD"));
+    assert!(!has_text(&hdr_out.shapes, "Ln 1, Col 1"));
 }

@@ -14,6 +14,7 @@ pub(super) enum LauncherMode {
     ThreeWayFile,
     TwoWayDir,
     GitRepo,
+    Markdown,
 }
 
 pub(super) struct LauncherState {
@@ -79,6 +80,9 @@ pub(super) fn show_launcher(
                     mode_clicked |= ui
                         .selectable_value(&mut state.mode, LauncherMode::GitRepo, "Git / Repo")
                         .clicked();
+                    mode_clicked |= ui
+                        .selectable_value(&mut state.mode, LauncherMode::Markdown, "Markdown")
+                        .clicked();
                 });
                 ui.add_space(12.0);
 
@@ -101,6 +105,9 @@ pub(super) fn show_launcher(
                     LauncherMode::GitRepo => {
                         input_ids.push(path_row(ui, "Repo path:", &mut state.path_a));
                     }
+                    LauncherMode::Markdown => {
+                        input_ids.push(path_row(ui, "Markdown file:", &mut state.path_a));
+                    }
                 }
 
                 ui.add_space(12.0);
@@ -112,7 +119,12 @@ pub(super) fn show_launcher(
                     .is_none_or(|id| input_ids.contains(&id));
                 const ENTER: &[(egui::Modifiers, Key, ())] =
                     &[(egui::Modifiers::NONE, Key::Enter, ())];
-                let submit = ui.button("Compare").clicked()
+                let submit_label = if state.mode == LauncherMode::Markdown {
+                    "Open"
+                } else {
+                    "Compare"
+                };
+                let submit = ui.button(submit_label).clicked()
                     || (allow_enter
                         && !mode_clicked
                         && focus_allows_enter
@@ -153,6 +165,9 @@ pub(super) fn show_launcher(
                             } else {
                                 LaunchTarget::git_or_repo_for_dir(&trimmed(&state.path_a), true)
                             }
+                        }
+                        LauncherMode::Markdown => {
+                            LaunchTarget::markdown_for_file(trimmed(&state.path_a))
                         }
                     };
                     match result {

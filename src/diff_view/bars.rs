@@ -6,6 +6,7 @@ use eframe::egui::{
 use crate::editor_pane::EditorPane;
 use crate::fonts::{FontCatalogState, FontSlot};
 use crate::git_vcs::format_byte_size;
+use crate::markdown_view::MarkdownCache;
 use crate::settings::{DiffPaneSplits, DEFAULT_UI_FONT_SIZE};
 use crate::syntax::{selectable_syntaxes, SyntaxSelection, PLAIN_TEXT_SYNTAX_NAME};
 use crate::theme::{DiffColorStrength, Palette, ThemeId};
@@ -32,6 +33,7 @@ pub struct DiffAppearance<'a> {
     /// Persisted positions of the draggable bars between panes.
     pub pane_splits: &'a mut DiffPaneSplits,
     pub font_catalog: &'a FontCatalogState,
+    pub markdown_cache: &'a mut MarkdownCache,
 }
 
 /// Width shared by all editor panes once the overview maps and link maps are subtracted.
@@ -160,9 +162,9 @@ pub(super) fn pane_side_name(pane_count: usize, idx: usize) -> &'static str {
 }
 
 pub(super) struct PaneHeaderOutput {
-
     pub(super) editor_rect: Rect,
     pub(super) ext_clicked: bool,
+    pub(super) markdown_toggled: bool,
     pub(super) picked_syntax: Option<SyntaxSelection>,
     pub(super) toggled_lfs: Option<bool>,
 }
@@ -348,6 +350,7 @@ pub(super) fn show_pane_header(
     focused: bool,
     syntax_highlight: bool,
     defer_syntax: bool,
+    markdown_preview: Option<bool>,
     area: Rect,
     palette: &Palette,
 ) -> PaneHeaderOutput {
@@ -367,6 +370,7 @@ pub(super) fn show_pane_header(
     );
     header_ui.set_clip_rect(header_rect.intersect(ui.clip_rect()));
     let mut ext_clicked = false;
+    let mut markdown_toggled = false;
 
     let has_path = pane.path.is_some();
     let ext_resp = header_ui
@@ -377,6 +381,19 @@ pub(super) fn show_pane_header(
         ext_clicked = true;
     }
 
+    if let Some(preview_on) = markdown_preview {
+        let md_resp = header_ui
+            .add(Button::selectable(preview_on, RichText::new("MD").small()).small())
+            .on_hover_text(if preview_on {
+                "Switch this pane back to raw diff editor"
+            } else {
+                "Preview rendered Markdown in this pane"
+            });
+        if md_resp.clicked() {
+            markdown_toggled = true;
+        }
+    }
+
     let picked_syntax = show_pane_syntax_combo(
         &mut header_ui,
         tab_id,
@@ -385,7 +402,7 @@ pub(super) fn show_pane_header(
         syntax_highlight,
         defer_syntax,
         area.width(),
-        lfs_state.info.is_some(),
+        lfs_state.info.is_some() || markdown_preview.is_some(),
         palette,
     );
 
@@ -400,15 +417,17 @@ pub(super) fn show_pane_header(
         area.width(),
     );
 
-    header_ui.label(
-        RichText::new(format!(
-            "Ln {}, Col {}",
-            pane.cursor.line + 1,
-            pane.cursor.col + 1,
-        ))
-        .small()
-        .color(palette.muted),
-    );
+    if markdown_preview != Some(true) {
+        header_ui.label(
+            RichText::new(format!(
+                "Ln {}, Col {}",
+                pane.cursor.line + 1,
+                pane.cursor.col + 1,
+            ))
+            .small()
+            .color(palette.muted),
+        );
+    }
 
     header_ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
         if pane.read_only {
@@ -456,6 +475,7 @@ pub(super) fn show_pane_header(
     PaneHeaderOutput {
         editor_rect: Rect::from_min_max(Pos2::new(area.min.x, top), area.max),
         ext_clicked,
+        markdown_toggled,
         picked_syntax,
         toggled_lfs,
     }
@@ -534,6 +554,7 @@ pub(super) fn poll_tab_shortcut(ui: &Ui, bar_input_focused: bool) -> Option<TabS
         (ALT, Key::Quote, TabShortcut::Chunk(ChunkShortcut::CopyRightDown)),
         (ALT, Key::Delete, TabShortcut::Chunk(ChunkShortcut::Delete)),
         (ALT, Key::Backslash, TabShortcut::SwapPanes),
+        (ALT, Key::M, TabShortcut::ToggleMarkdownPreview),
     ];
 
     ui.input_mut(|i| {

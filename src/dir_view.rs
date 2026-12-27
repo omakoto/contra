@@ -137,6 +137,7 @@ enum DirRowAction {
     OpenDiff(usize),
     OpenBackground(Vec<usize>),
     OpenExternal(Vec<usize>),
+    OpenMarkdown(PathBuf),
     OpenDirectories {
         dirs: Vec<PathBuf>,
         missing_msg: &'static str,
@@ -201,6 +202,7 @@ pub struct DirDiffTab {
     scan_error: Option<String>,
     status_message: Option<String>,
     pending_confirm: Option<DirConfirmAction>,
+    pending_open_markdown: Option<PathBuf>,
     cancelled: bool,
 }
 
@@ -270,8 +272,13 @@ impl DirDiffTab {
             scan_error: None,
             status_message: None,
             pending_confirm: None,
+            pending_open_markdown: None,
             cancelled: false,
         }
+    }
+
+    pub fn take_open_markdown(&mut self) -> Option<PathBuf> {
+        self.pending_open_markdown.take()
     }
 
     pub fn title(&self) -> &str {
@@ -2219,12 +2226,52 @@ impl DirDiffTab {
                 DirRowAction::OpenBackground(vec![row_pos]),
                 row_action,
             );
-            let any_exists = checked_child_path(&self.left_root, &row.rel_path)
+            let left_file = checked_child_path(&self.left_root, &row.rel_path)
                 .ok()
-                .is_some_and(|p| is_openable_regular_file(&p))
-                || checked_child_path(&self.right_root, &row.rel_path)
-                    .ok()
-                    .is_some_and(|p| is_openable_regular_file(&p));
+                .filter(|p| is_openable_regular_file(p));
+            let right_file = checked_child_path(&self.right_root, &row.rel_path)
+                .ok()
+                .filter(|p| is_openable_regular_file(p));
+            let any_exists = left_file.is_some() || right_file.is_some();
+            if crate::markdown_view::is_markdown_path(&row.rel_path) && any_exists {
+                match (left_file, right_file) {
+                    (Some(left), Some(right)) => {
+                        add_dir_menu_item(
+                            menu,
+                            true,
+                            "Preview Left Markdown",
+                            None,
+                            None,
+                            None,
+                            DirRowAction::OpenMarkdown(left),
+                            row_action,
+                        );
+                        add_dir_menu_item(
+                            menu,
+                            true,
+                            "Preview Right Markdown",
+                            None,
+                            None,
+                            None,
+                            DirRowAction::OpenMarkdown(right),
+                            row_action,
+                        );
+                    }
+                    (Some(path), None) | (None, Some(path)) => {
+                        add_dir_menu_item(
+                            menu,
+                            true,
+                            "Preview Markdown",
+                            None,
+                            None,
+                            None,
+                            DirRowAction::OpenMarkdown(path),
+                            row_action,
+                        );
+                    }
+                    (None, None) => {}
+                }
+            }
             add_dir_menu_item(
                 menu,
                 any_exists,
@@ -2391,6 +2438,10 @@ impl DirDiffTab {
             Some(DirRowAction::OpenBackground(indices)) => self.open_rows_background(&indices),
             Some(DirRowAction::OpenExternal(indices)) => {
                 self.open_rows_external(&indices, external_editor);
+                None
+            }
+            Some(DirRowAction::OpenMarkdown(path)) => {
+                self.pending_open_markdown = Some(path);
                 None
             }
             Some(DirRowAction::OpenDirectories { dirs, missing_msg }) => {

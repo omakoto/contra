@@ -15,6 +15,7 @@ mod git_log;
 mod git_log_view;
 mod git_vcs;
 mod icon;
+mod markdown_view;
 mod move_detect;
 mod repo_top;
 mod repo_view;
@@ -628,6 +629,10 @@ struct Cli {
     #[arg(long = "repo-top", value_name = "DIR")]
     repo_top: Option<PathBuf>,
 
+    /// Open a Markdown file in the standalone rendered Markdown viewer tab.
+    #[arg(long = "markdown", alias = "md")]
+    markdown: bool,
+
     /// Stay attached to the terminal until the window closes (default detaches after startup).
     #[arg(long = "wait")]
     wait: bool,
@@ -640,7 +645,7 @@ struct Cli {
     #[arg(long = "check-update", exclusive = true)]
     check_update: bool,
 
-    /// Zero paths (Git log or Android repo in cwd, else launcher), 1 dir (Git log or Android repo), 1 file (Git diff vs. HEAD), 2 files/folders, or 3 files.
+    /// Zero paths (Git log or Android repo in cwd, else launcher), 1 dir (Git log or Android repo), 1 file (Git diff vs. HEAD, or Markdown viewer for `.md` outside Git), 2 files/folders, or 3 files.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
 }
@@ -765,6 +770,13 @@ fn parse_git_diff_cli_args(args: &[OsString]) -> Result<ParsedGitDiffCli, String
                 "--repo and --repo-top cannot be used with --git-diff (use -C/--git-repo to specify the Git repository)."
                     .into(),
             );
+        }
+        if arg == "--markdown"
+            || strip_os_prefix(arg, "--markdown=").is_some()
+            || arg == "--md"
+            || strip_os_prefix(arg, "--md=").is_some()
+        {
+            return Err("--markdown/--md cannot be used with --git-diff.".into());
         }
         if arg == "--git-diff" {
             saw_git_diff = true;
@@ -1215,6 +1227,12 @@ fn parse_cli_with_env(
             };
         }
         if cli.repo || cli.repo_top.is_some() {
+            if cli.markdown {
+                return CliOutcome::Error {
+                    code: 2,
+                    message: "--markdown cannot be combined with --repo/--repo-top.".into(),
+                };
+            }
             if !cli.paths.is_empty() || !cli.labels.is_empty() || cli.output.is_some() {
                 return CliOutcome::Error {
                     code: 2,
@@ -1228,6 +1246,28 @@ fn parse_cli_with_env(
             ) {
                 Ok(repo_top) => CliOutcome::Launch {
                     target: LaunchTarget::RepoTop { repo_top },
+                    wait: cli.wait,
+                },
+                Err(message) => CliOutcome::Error { code: 2, message },
+            };
+        }
+        if cli.markdown {
+            if !cli.labels.is_empty() || cli.output.is_some() {
+                return CliOutcome::Error {
+                    code: 2,
+                    message: "--markdown cannot be combined with -L/--label or -o/--output.".into(),
+                };
+            }
+            if cli.paths.len() != 1 {
+                return CliOutcome::Error {
+                    code: 2,
+                    message: "--markdown expects exactly 1 Markdown file path.".into(),
+                };
+            }
+            let path = cli.paths.into_iter().next().unwrap();
+            return match LaunchTarget::markdown_for_file(path) {
+                Ok(target) => CliOutcome::Launch {
+                    target,
                     wait: cli.wait,
                 },
                 Err(message) => CliOutcome::Error { code: 2, message },
@@ -2556,6 +2596,88 @@ mod tests {
             assert_eq!(
                 pathspec.spec.raw_diff_args,
                 vec![OsString::from("--"), OsString::from(flag)]
+            );
+        }
+    }
+
+    #[test]
+    fn cli_markdown_flag_opens_viewer_and_rejects_invalid_combinations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let md_file = tmp.path().join("README.md");
+        std::fs::write(&md_file, "# Hello\n").unwrap();
+
+        for flag in ["--markdown", "--md"] {
+            let outcome = parse_cli_with_env(
+                &[
+                    OsString::from("contra"),
+                    OsString::from(flag),
+                    md_file.as_os_str().to_os_string(),
+                ],
+                false,
+                None,
+                Some(tmp.path()),
+            );
+            match outcome {
+                CliOutcome::Launch {
+                    target: LaunchTarget::Markdown { path },
+                    wait: false,
+                } => assert_eq!(path, md_file),
+                _ => panic!("expected LaunchTarget::Markdown for {flag}"),
+            }
+        }
+
+        // Reject missing path, directory, extra paths, and incompatible flags.
+        for bad in [
+            vec![OsString::from("contra"), OsString::from("--markdown")],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--markdown"),
+                tmp.path().as_os_str().to_os_string(),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--markdown"),
+                md_file.as_os_str().to_os_string(),
+                md_file.as_os_str().to_os_string(),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--markdown"),
+                OsString::from("--repo"),
+                md_file.as_os_str().to_os_string(),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--markdown"),
+                OsString::from("-L"),
+                OsString::from("lbl"),
+                md_file.as_os_str().to_os_string(),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--markdown"),
+                OsString::from("-o"),
+                md_file.as_os_str().to_os_string(),
+                md_file.as_os_str().to_os_string(),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--markdown"),
+                OsString::from("--git-diff"),
+                md_file.as_os_str().to_os_string(),
+            ],
+            vec![
+                OsString::from("contra"),
+                OsString::from("--git-diff"),
+                OsString::from("--md"),
+            ],
+        ] {
+            assert!(
+                matches!(
+                    parse_cli_with_env(&bad, false, None, Some(tmp.path())),
+                    CliOutcome::Error { code: 2, .. }
+                ),
+                "expected CLI error for {bad:?}"
             );
         }
     }

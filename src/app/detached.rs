@@ -745,6 +745,7 @@ impl ContraApp {
                     ui,
                     &mut detached.entry,
                     &mut render_ctx,
+                    &mut self.markdown_cache,
                     tab_shortcuts_enabled,
                 );
             });
@@ -827,6 +828,7 @@ impl ContraApp {
                         ui,
                         &mut detached.entry,
                         &mut render_ctx,
+                        &mut self.markdown_cache,
                         !modal_open && !self.allow_close,
                     );
                 });

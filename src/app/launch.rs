@@ -14,6 +14,7 @@ use crate::git_vcs::{
 };
 #[cfg(test)]
 use crate::git_vcs::spawn_git_scan_with_notifier;
+use crate::markdown_view::{is_markdown_path, spawn_markdown_load, MarkdownLoadHandle};
 use crate::normalize_path;
 use crate::repo_top::find_android_repo_top;
 #[cfg(test)]
@@ -51,6 +52,9 @@ pub enum LaunchTarget {
         abs_path: PathBuf,
         left_label: Option<String>,
         right_label: Option<String>,
+    },
+    Markdown {
+        path: PathBuf,
     },
 }
 
@@ -91,6 +95,10 @@ pub(super) enum PrefetchedTargetWork {
     RepoTop {
         repo_top: PathBuf,
         handle: RepoScanHandle,
+    },
+    MarkdownLoad {
+        path: PathBuf,
+        handle: MarkdownLoadHandle,
     },
 }
 
@@ -203,6 +211,13 @@ impl StartupPrefetch {
                     handle,
                 }
             }
+            LaunchTarget::Markdown { path } => {
+                let handle = spawn_markdown_load(notifier.clone(), path.clone());
+                PrefetchedTargetWork::MarkdownLoad {
+                    path: path.clone(),
+                    handle,
+                }
+            }
         };
         Self {
             notifier,
@@ -215,6 +230,22 @@ impl StartupPrefetch {
 }
 
 impl LaunchTarget {
+    pub fn markdown_for_file(path: PathBuf) -> Result<Self, String> {
+        if path.as_os_str().is_empty() {
+            return Err("Markdown file path must not be empty.".into());
+        }
+        if !path.exists() {
+            return Err(format!("Path does not exist: {}", path.display()));
+        }
+        if path.is_dir() {
+            return Err(format!(
+                "Expected a Markdown file, got a directory: {}",
+                path.display()
+            ));
+        }
+        Ok(Self::Markdown { path })
+    }
+
     pub fn from_cli(
         paths: Vec<PathBuf>,
         labels: Vec<String>,
@@ -399,15 +430,28 @@ impl LaunchTarget {
                         (Some(left), Some(right)) => (Some(left), Some(right)),
                         (None, Some(_)) => unreachable!(),
                     };
-                    let repo_root = find_repo_root(&p)?;
-                    let rel_path = repo_relative_path(&repo_root, &p)?;
-                    Ok(Self::GitFile {
-                        repo_root,
-                        rel_path,
-                        abs_path: p,
-                        left_label,
-                        right_label,
-                    })
+                    match find_repo_root(&p) {
+                        Ok(repo_root) => {
+                            let rel_path = repo_relative_path(&repo_root, &p)?;
+                            Ok(Self::GitFile {
+                                repo_root,
+                                rel_path,
+                                abs_path: p,
+                                left_label,
+                                right_label,
+                            })
+                        }
+                        Err(err) => {
+                            if left_label.is_none()
+                                && right_label.is_none()
+                                && is_markdown_path(&p)
+                            {
+                                Ok(Self::Markdown { path: p })
+                            } else {
+                                Err(err)
+                            }
+                        }
+                    }
                 }
             }
             2 => {
@@ -471,6 +515,7 @@ impl LaunchTarget {
             #[cfg(test)]
             Self::GitDiff(req) => Some(normalize_path(&req.repo_root, cwd)),
             Self::GitDiffDeferred(spec) => Some(normalize_path(&spec.initial_repo_root(), cwd)),
+            Self::Markdown { path } => common_parent_of_files(std::slice::from_ref(path), cwd),
         };
         format_window_title(dir.as_deref(), home)
     }

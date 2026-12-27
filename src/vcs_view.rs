@@ -73,6 +73,7 @@ enum RowAction {
     OpenDiff(usize),
     OpenBackground(Vec<usize>),
     OpenExternal(Vec<usize>),
+    OpenMarkdown(PathBuf),
     OpenDirectories(Vec<PathBuf>),
     CopyText { label: String, text: String },
     RevertRows(Vec<usize>),
@@ -129,6 +130,7 @@ pub struct GitVcsTab {
     show_conflicted: bool,
     query: String,
     pending_confirm: Option<GitConfirmDialog>,
+    pending_open_markdown: Option<PathBuf>,
 }
 
 impl GitVcsTab {
@@ -185,7 +187,12 @@ impl GitVcsTab {
             show_conflicted: prefs.show_conflicted,
             query: String::new(),
             pending_confirm: None,
+            pending_open_markdown: None,
         }
+    }
+
+    pub fn take_open_markdown(&mut self) -> Option<PathBuf> {
+        self.pending_open_markdown.take()
     }
 
     pub fn title(&self) -> &str {
@@ -1443,8 +1450,18 @@ impl GitVcsTab {
             ) {
                 *row_action = Some(RowAction::OpenBackground(vec![entry_idx]));
             }
-            let worktree_exists =
-                entry.is_some_and(|e| is_openable_regular_file(&e.abs_worktree_path()));
+            let worktree_path = entry
+                .map(GitEntry::abs_worktree_path)
+                .filter(|p| is_openable_regular_file(p));
+            let worktree_exists = worktree_path.is_some();
+            if let Some(md_path) = worktree_path
+                .as_ref()
+                .filter(|p| crate::markdown_view::is_markdown_path(p))
+            {
+                if menu.button("Preview Markdown") {
+                    *row_action = Some(RowAction::OpenMarkdown(md_path.clone()));
+                }
+            }
             if menu.add_button(
                 worktree_exists,
                 Button::new("Open in External Editor").shortcut_text("Shift+Ctrl+O"),
@@ -1542,6 +1559,10 @@ impl GitVcsTab {
             }
             Some(RowAction::OpenExternal(entry_indices)) => {
                 self.open_entries_external(&entry_indices, external_editor);
+                None
+            }
+            Some(RowAction::OpenMarkdown(path)) => {
+                self.pending_open_markdown = Some(path);
                 None
             }
             Some(RowAction::OpenDirectories(dirs)) => {

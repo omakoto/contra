@@ -471,6 +471,7 @@ fn alt_x_maximize_does_not_insert_x_into_focused_editable_pane() {
                     wrap_width: &mut app.settings.wrap_width,
                     pane_splits: &mut app.settings.diff_pane_splits,
                     font_catalog: &app.font_catalog,
+                    markdown_cache: &mut app.markdown_cache,
                 };
                 if let Tab::FileDiff(tab) = &mut app.tabs[0].kind {
                     tab.show(
@@ -8326,8 +8327,8 @@ fn launcher_enter_respects_focus_and_modifiers() {
         submitted
     };
     assert!(run_plain(&mut state, vec![]).is_none());
-    // Tab past the four mode buttons into the first path TextEdit.
-    for _ in 0..5 {
+    // Tab past the five mode buttons into the first path TextEdit.
+    for _ in 0..6 {
         assert!(run_plain(&mut state, vec![key_press_event(Key::Tab, Modifiers::NONE)]).is_none());
     }
     let focused_input = input_ctx.memory(|m| m.focused());
@@ -9110,9 +9111,9 @@ fn launcher_recent_entry_keyboard_tab_opens_before_remove_and_does_not_submit_co
 
     // Initial layout frame.
     assert!(run(&mut state, &mut recent, Vec::new()).is_none());
-    // Tab past 4 mode buttons + 2 path inputs + Compare button (7 tabs) to land
+    // Tab past 5 mode buttons + 2 path inputs + Compare button (8 tabs) to land
     // on the first recent directory's open button (not its remove button).
-    for _ in 0..8 {
+    for _ in 0..9 {
         assert!(
             run(
                 &mut state,
@@ -9236,6 +9237,147 @@ fn abbreviate_home_path_and_recent_label_edge_cases() {
     );
     assert!(!nl_job.text.contains('\n') && !nl_job.text.contains('\r'));
     assert!(nl_job.text.starts_with("my repo dir  "));
+}
+
+#[test]
+fn markdown_cli_fallback_launcher_and_tab_restore_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let md_path = dir.path().join("notes.md");
+    std::fs::write(&md_path, "# Title\n\n- item 1\n- item 2\n").unwrap();
+    let txt_path = dir.path().join("plain.txt");
+    std::fs::write(&txt_path, "plain\n").unwrap();
+
+    // Outside a Git repo, a single `.md` file falls back to standalone Markdown viewer,
+    // while a non-Markdown file still reports the Git repo error.
+    let target = LaunchTarget::from_cli_with_cwd(
+        vec![md_path.clone()],
+        Vec::new(),
+        None,
+        Some(dir.path()),
+    )
+    .expect("standalone .md outside git repo should open Markdown viewer");
+    assert!(matches!(target, LaunchTarget::Markdown { ref path } if path == &md_path));
+    assert!(
+        LaunchTarget::from_cli_with_cwd(vec![txt_path], Vec::new(), None, Some(dir.path()))
+            .is_err()
+    );
+
+    // Explicit `markdown_for_file` validates missing paths and directories.
+    assert!(LaunchTarget::markdown_for_file(dir.path().to_path_buf()).is_err());
+    assert!(LaunchTarget::markdown_for_file(dir.path().join("missing.md")).is_err());
+
+    // Launcher Markdown mode opens a `Tab::MarkdownView` replacing the blank tab.
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    if let Tab::Launcher(state) = &mut app.tabs[0].kind {
+        state.mode = LauncherMode::Markdown;
+        state.path_a = md_path.display().to_string();
+    }
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Enter, Modifiers::NONE)],
+        false,
+    );
+    assert_eq!(app.tabs.len(), 1);
+    assert!(matches!(&app.tabs[0].kind, Tab::MarkdownView(tab) if tab.path() == md_path));
+
+    // Close the Markdown tab (with another launcher tab present) and restore via Shift+Ctrl+T.
+    app.push_launcher_tab();
+    assert_eq!(app.tabs.len(), 2);
+    app.force_close_tab(&ctx, 0);
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.restore_closed_tab(&ctx, true));
+    assert_eq!(app.tabs.len(), 2);
+    assert!(matches!(&app.tabs[0].kind, Tab::MarkdownView(tab) if tab.path() == md_path));
+
+    // Detach and reattach the Markdown viewer tab.
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Markdown { path: md_path.clone() }, 2, false);
+    h.app.detach_tab(&h.ctx, 0);
+    assert_eq!(h.app.detached.len(), 1);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+    h.queue_child_events(vp_id, vec![key_press_event(Key::Enter, Modifiers::ALT)]);
+    h.frame(vec![]);
+    assert!(h.app.detached.is_empty());
+    assert!(matches!(&h.app.tabs[0].kind, Tab::MarkdownView(tab) if tab.path() == md_path));
+
+    // DirDiff context menu "Preview Markdown" opens a MarkdownViewTab via ContraApp.
+    let left_dir = dir.path().join("left_dir");
+    let right_dir = dir.path().join("right_dir");
+    std::fs::create_dir_all(&left_dir).unwrap();
+    std::fs::create_dir_all(&right_dir).unwrap();
+    let left_md = left_dir.join("doc.md");
+    std::fs::write(&left_md, "# Doc\n").unwrap();
+
+    let ctx_dir = egui::Context::default();
+    let mut dir_app = ContraApp::new(
+        &ctx_dir,
+        LaunchTarget::Dirs {
+            left: left_dir,
+            right: right_dir,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    let mut opened = false;
+    for _ in 0..200 {
+        let out = run_app_frame(&ctx_dir, &mut dir_app, Vec::new(), false);
+        if let Some(row_pos) = find_label_center(&out.shapes, "doc.md") {
+            let _ = run_app_frame(
+                &ctx_dir,
+                &mut dir_app,
+                vec![
+                    egui::Event::PointerMoved(row_pos),
+                    egui::Event::PointerButton {
+                        pos: row_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: row_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+            let menu_out = run_app_frame(&ctx_dir, &mut dir_app, Vec::new(), false);
+            let menu_pos = find_label_center(&menu_out.shapes, "Preview Markdown")
+                .expect("DirDiff context menu should offer Preview Markdown");
+            let _ = run_app_frame(
+                &ctx_dir,
+                &mut dir_app,
+                vec![
+                    egui::Event::PointerMoved(menu_pos),
+                    egui::Event::PointerButton {
+                        pos: menu_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: menu_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+            opened = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(opened);
+    assert_eq!(dir_app.tabs.len(), 2);
+    assert!(matches!(
+        &dir_app.tabs[dir_app.active].kind,
+        Tab::MarkdownView(tab) if tab.path() == left_md
+    ));
 }
 
 
