@@ -83,8 +83,28 @@ pub fn show_markdown(
     base_dir: Option<&Path>,
     max_width: Option<f32>,
 ) {
+    let md_prop = crate::fonts::markdown_proportional_font_family();
+    let md_mono = crate::fonts::markdown_monospace_font_family();
+    let (has_md_prop, has_md_mono) = ui.fonts(|f| {
+        let families = &f.definitions().families;
+        (
+            families.get(&md_prop).is_some_and(|v| !v.is_empty()),
+            families.get(&md_mono).is_some_and(|v| !v.is_empty()),
+        )
+    });
     ui.scope(|ui| {
         ui.style_mut().url_in_tooltip = true;
+        for font_id in ui.style_mut().text_styles.values_mut() {
+            match font_id.family {
+                egui::FontFamily::Proportional if has_md_prop => {
+                    font_id.family = md_prop.clone();
+                }
+                egui::FontFamily::Monospace if has_md_mono => {
+                    font_id.family = md_mono.clone();
+                }
+                _ => {}
+            }
+        }
         let mut viewer = CommonMarkViewer::new()
             .default_implicit_uri_scheme(base_dir_uri_prefix(base_dir));
         if let Some(width) = max_width {
@@ -908,5 +928,43 @@ mod tests {
         assert!(tab.raw_scroll.scroll_y() > 400.0);
         run(&mut tab, vec![key_evt(Key::Home, Modifiers::NONE)]);
         assert_eq!(tab.raw_scroll.scroll_y(), 0.0);
+    }
+
+    #[test]
+    fn rendered_markdown_uses_1_2x_line_height_for_wrapped_paragraphs() {
+        let paragraph = "Word ".repeat(80);
+        let measure = |install_fonts: bool| -> f32 {
+            let ctx = egui::Context::default();
+            if install_fonts {
+                crate::fonts::FontState::default().install(&ctx);
+            }
+            let mut cache = MarkdownCache::default();
+            let mut rendered_h = 0.0;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 800.0));
+            for _ in 0..2 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let start_y = ui.cursor().top();
+                            show_markdown(ui, &mut cache, &paragraph, None, Some(280.0));
+                            rendered_h = ui.cursor().top() - start_y;
+                        });
+                    },
+                );
+            }
+            rendered_h
+        };
+
+        let base_h = measure(false);
+        let scaled_h = measure(true);
+        let ratio = scaled_h / base_h;
+        assert!(
+            ratio > 1.12 && ratio < 1.30,
+            "expected ~1.2x vertical height for wrapped Markdown paragraph, got base={base_h}, scaled={scaled_h} (ratio={ratio})"
+        );
     }
 }

@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ab_glyph::{Font as _, FontRef};
-use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, Ui};
+use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Ui};
 
 #[cfg(unix)]
 use crate::git_vcs::{
@@ -33,6 +33,13 @@ const CUSTOM_TREE_FONT_KEY: &str = "contra_user_tree";
 const CUSTOM_UI_FONT_KEY: &str = "contra_user_ui";
 const SYSTEM_FALLBACK_FONT_KEY: &str = "contra_system_fallback";
 const TREE_FONT_FAMILY: &str = "contra_tree";
+const MARKDOWN_PROP_FONT_FAMILY: &str = "contra_md_prop";
+const MARKDOWN_MONO_FONT_FAMILY: &str = "contra_md_mono";
+const MARKDOWN_PROP_METRICS_KEY: &str = "contra_md_prop_metrics";
+const MARKDOWN_MONO_METRICS_KEY: &str = "contra_md_mono_metrics";
+/// Line-height multiplier applied to rendered Markdown views via a zero-glyph
+/// metric-spacer font prepended to the Markdown font families.
+pub const MARKDOWN_LINE_HEIGHT_SCALE: f32 = 1.2;
 const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_FONTCONFIG_STDOUT_BYTES: u64 = 32 * 1024 * 1024;
@@ -287,8 +294,239 @@ impl FontState {
             }
         }
         defs.families.insert(tree_font_family(), tree_chain);
+        register_markdown_line_height_family(
+            &mut defs,
+            FontFamily::Proportional,
+            markdown_proportional_font_family(),
+            MARKDOWN_PROP_METRICS_KEY,
+        );
+        register_markdown_line_height_family(
+            &mut defs,
+            FontFamily::Monospace,
+            markdown_monospace_font_family(),
+            MARKDOWN_MONO_METRICS_KEY,
+        );
         defs
     }
+}
+
+pub fn markdown_proportional_font_family() -> FontFamily {
+    FontFamily::Name(Arc::from(MARKDOWN_PROP_FONT_FAMILY))
+}
+
+pub fn markdown_monospace_font_family() -> FontFamily {
+    FontFamily::Name(Arc::from(MARKDOWN_MONO_FONT_FAMILY))
+}
+
+/// Registers a Markdown-specific font family that mirrors `base_family` while
+/// prepending a zero-glyph metric-spacer font scaled by [`MARKDOWN_LINE_HEIGHT_SCALE`].
+/// `epaint` reads row height from the family's first font and falls through to
+/// the real font for every glyph, yielding 1.2x line height at 1.0x glyph size.
+fn register_markdown_line_height_family(
+    defs: &mut FontDefinitions,
+    base_family: FontFamily,
+    target_family: FontFamily,
+    metrics_key: &str,
+) {
+    let mut chain = defs.families.get(&base_family).cloned().unwrap_or_default();
+    if let Some(primary_data) = chain.first().and_then(|key| defs.font_data.get(key)) {
+        if let Some(spacer) = build_scaled_metrics_font(primary_data, MARKDOWN_LINE_HEIGHT_SCALE) {
+            defs.font_data
+                .insert(metrics_key.to_owned(), Arc::new(spacer));
+            chain.insert(0, metrics_key.to_owned());
+        }
+    }
+    defs.families.insert(target_family, chain);
+}
+
+fn build_scaled_metrics_font(primary: &FontData, line_height_scale: f32) -> Option<FontData> {
+    if !primary.tweak.scale.is_finite()
+        || primary.tweak.scale <= 0.0
+        || !line_height_scale.is_finite()
+        || line_height_scale <= 0.0
+    {
+        return None;
+    }
+    let font = FontRef::try_from_slice_and_index(&primary.font, primary.index).ok()?;
+    let raw_ascent = font.ascent_unscaled();
+    let raw_descent = font.descent_unscaled();
+    let raw_line_gap = font.line_gap_unscaled();
+    let raw_height = raw_ascent - raw_descent;
+    let raw_row_height = raw_height + raw_line_gap;
+    if !raw_height.is_finite()
+        || raw_height <= 0.0
+        || !raw_row_height.is_finite()
+        || raw_row_height <= 0.0
+    {
+        return None;
+    }
+    let units_per_em = font.units_per_em()?.round().clamp(16.0, 16384.0) as u16;
+    // Shift `ascent` down by half the extra leading while keeping
+    // `spacer_ascent - spacer_descent == raw_height` so total row height equals
+    // `line_height_scale * raw_row_height` and `Glyph::logical_rect()` stays
+    // centered in the scaled row (aligning strikethrough and inline-code fills).
+    let extra_leading = (line_height_scale - 1.0) * raw_row_height;
+    let mut spacer_ascent = raw_ascent + 0.5 * extra_leading;
+    let mut spacer_descent = spacer_ascent - raw_height;
+    let mut spacer_line_gap = raw_line_gap + extra_leading;
+    let mut tweak_scale = primary.tweak.scale;
+    let max_abs = spacer_ascent
+        .abs()
+        .max(spacer_descent.abs())
+        .max(spacer_line_gap.abs());
+    if max_abs > 16384.0 {
+        let shrink = 16384.0 / max_abs;
+        spacer_ascent *= shrink;
+        spacer_descent *= shrink;
+        spacer_line_gap *= shrink;
+        // Compensate `tweak.scale` because `epaint` scales metrics by
+        // `font_size * tweak.scale / units_per_em`.
+        tweak_scale /= shrink;
+    }
+    let ascent = spacer_ascent.round() as i16;
+    let descent = spacer_descent.round() as i16;
+    let line_gap = spacer_line_gap.round() as i16;
+    if ascent <= descent {
+        return None;
+    }
+    let bytes = build_metric_spacer_ttf(units_per_em, ascent, descent, line_gap);
+    // Validate the generated bytes so `epaint` can never panic when parsing them.
+    FontRef::try_from_slice(&bytes).ok()?;
+    Some(FontData::from_owned(bytes).tweak(FontTweak {
+        scale: tweak_scale,
+        ..Default::default()
+    }))
+}
+
+/// Builds a minimal valid TrueType font containing only `.notdef` (no Unicode
+/// mappings in `cmap`) with the given vertical metrics in `head` and `hhea`.
+fn build_metric_spacer_ttf(units_per_em: u16, ascent: i16, descent: i16, line_gap: i16) -> Vec<u8> {
+    // `cmap`: format 4 subtable (24 bytes) with only the 0xFFFF sentinel segment
+    // (0 mapped codepoints), preceded by the 12-byte cmap header + encoding record.
+    let mut cmap = Vec::with_capacity(36);
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+    cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+    cmap.extend_from_slice(&12u32.to_be_bytes()); // subtable offset
+    cmap.extend_from_slice(&4u16.to_be_bytes()); // format 4
+    cmap.extend_from_slice(&24u16.to_be_bytes()); // length
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // language
+    cmap.extend_from_slice(&2u16.to_be_bytes()); // segCountX2 (1 segment)
+    cmap.extend_from_slice(&2u16.to_be_bytes()); // searchRange
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // entrySelector
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+    cmap.extend_from_slice(&0xFFFFu16.to_be_bytes()); // endCode[0]
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+    cmap.extend_from_slice(&0xFFFFu16.to_be_bytes()); // startCode[0]
+    cmap.extend_from_slice(&1i16.to_be_bytes()); // idDelta[0]
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[0]
+
+    // `glyf`: empty glyph data for `.notdef`.
+    let glyf = vec![0u8; 4];
+
+    // `head`: 54-byte header table carrying `unitsPerEm` and bounds.
+    let mut head = Vec::with_capacity(54);
+    head.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // version 1.0
+    head.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // fontRevision 1.0
+    head.extend_from_slice(&0u32.to_be_bytes()); // checksumAdjustment (patched below)
+    head.extend_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
+    head.extend_from_slice(&0u16.to_be_bytes()); // flags
+    head.extend_from_slice(&units_per_em.to_be_bytes());
+    head.extend_from_slice(&0u64.to_be_bytes()); // created
+    head.extend_from_slice(&0u64.to_be_bytes()); // modified
+    head.extend_from_slice(&0i16.to_be_bytes()); // xMin
+    head.extend_from_slice(&descent.min(ascent).to_be_bytes()); // yMin
+    head.extend_from_slice(&0i16.to_be_bytes()); // xMax
+    head.extend_from_slice(&ascent.max(descent).to_be_bytes()); // yMax
+    head.extend_from_slice(&0u16.to_be_bytes()); // macStyle
+    head.extend_from_slice(&8u16.to_be_bytes()); // lowestRecPPEM
+    head.extend_from_slice(&2i16.to_be_bytes()); // fontDirectionHint
+    head.extend_from_slice(&0i16.to_be_bytes()); // indexToLocFormat (short)
+    head.extend_from_slice(&0i16.to_be_bytes()); // glyphDataFormat
+
+    // `hhea`: 36-byte horizontal header carrying ascender, descender, and lineGap.
+    let mut hhea = Vec::with_capacity(36);
+    hhea.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // version 1.0
+    hhea.extend_from_slice(&ascent.to_be_bytes());
+    hhea.extend_from_slice(&descent.to_be_bytes());
+    hhea.extend_from_slice(&line_gap.to_be_bytes());
+    hhea.extend_from_slice(&0u16.to_be_bytes()); // advanceWidthMax
+    hhea.extend_from_slice(&0i16.to_be_bytes()); // minLeftSideBearing
+    hhea.extend_from_slice(&0i16.to_be_bytes()); // minRightSideBearing
+    hhea.extend_from_slice(&0i16.to_be_bytes()); // xMaxExtent
+    hhea.extend_from_slice(&1i16.to_be_bytes()); // caretSlopeRise
+    hhea.extend_from_slice(&0i16.to_be_bytes()); // caretSlopeRun
+    hhea.extend_from_slice(&0i16.to_be_bytes()); // caretOffset
+    hhea.extend_from_slice(&[0u8; 8]); // reserved
+    hhea.extend_from_slice(&0i16.to_be_bytes()); // metricDataFormat
+    hhea.extend_from_slice(&1u16.to_be_bytes()); // numberOfHMetrics
+
+    // `hmtx`: 1 horizontal metric record for `.notdef`.
+    let hmtx = vec![0u8; 4];
+
+    // `loca`: short format with 2 offsets for 1 glyph (both 0 -> empty outline).
+    let loca = vec![0u8; 4];
+
+    // `maxp`: TrueType v1.0 (32 bytes) with `numGlyphs = 1`.
+    let mut maxp = vec![0u8; 32];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+
+    let tables: [([u8; 4], &[u8]); 7] = [
+        (*b"cmap", &cmap),
+        (*b"glyf", &glyf),
+        (*b"head", &head),
+        (*b"hhea", &hhea),
+        (*b"hmtx", &hmtx),
+        (*b"loca", &loca),
+        (*b"maxp", &maxp),
+    ];
+
+    let num_tables = tables.len() as u16;
+    let search_range = 4u16 * 16; // max power-of-2 <= 7 is 4
+    let entry_selector = 2u16; // log2(4)
+    let range_shift = num_tables * 16 - search_range;
+
+    let mut out = Vec::with_capacity(320);
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // sfntVersion
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut offset = 12usize + tables.len() * 16;
+    let mut head_offset = 0usize;
+    for (tag, data) in tables {
+        if tag == *b"head" {
+            head_offset = offset;
+        }
+        let checksum = ttf_table_checksum(data);
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    let checksum_adjustment = 0xB1B0_AFBAu32.wrapping_sub(ttf_table_checksum(&out));
+    out[head_offset + 8..head_offset + 12].copy_from_slice(&checksum_adjustment.to_be_bytes());
+    out
+}
+
+fn ttf_table_checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    for chunk in data.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        sum = sum.wrapping_add(u32::from_be_bytes(word));
+    }
+    sum
 }
 
 /// Applies `body_size` as the body text size across both dark and light themes and
@@ -1321,5 +1559,102 @@ mod tests {
             .expect("large stdout should drain without deadlocking");
         assert!(output.status.success());
         assert_eq!(output.stdout.len(), 256 * 1024);
+    }
+
+    #[test]
+    fn markdown_font_families_scale_line_height_by_1_2x_while_preserving_glyph_width() {
+        let ctx = egui::Context::default();
+        FontState::default().install(&ctx);
+        // Run one pass so `ctx.set_fonts` activates the installed definitions.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.fonts_mut(|fonts| {
+                for (base_fam, md_fam) in [
+                    (FontFamily::Proportional, markdown_proportional_font_family()),
+                    (FontFamily::Monospace, markdown_monospace_font_family()),
+                ] {
+                    let base_id = FontId::new(14.0, base_fam);
+                    let md_id = FontId::new(14.0, md_fam);
+                    let base_h = fonts.row_height(&base_id);
+                    let md_h = fonts.row_height(&md_id);
+                    let ratio = md_h / base_h;
+                    assert!(
+                        (ratio - MARKDOWN_LINE_HEIGHT_SCALE).abs() < 0.08,
+                        "expected ~{MARKDOWN_LINE_HEIGHT_SCALE}x row height for {md_id:?}, got base={base_h}, md={md_h} (ratio={ratio})"
+                    );
+                    // Glyphs must come from the real font at exact 1.0x width.
+                    assert_eq!(fonts.glyph_width(&base_id, 'M'), fonts.glyph_width(&md_id, 'M'));
+                    assert_eq!(fonts.glyph_width(&base_id, ' '), fonts.glyph_width(&md_id, ' '));
+
+                    // `font_ascent` must match the vertically centered glyph baseline
+                    // so `logical_rect` (used by strikethrough and inline-code
+                    // backgrounds) aligns with the 1.2x row within pixel rounding.
+                    let galley = fonts.layout_no_wrap(
+                        "Hello".into(),
+                        md_id.clone(),
+                        egui::Color32::WHITE,
+                    );
+                    let row = &galley.rows[0];
+                    let g = &row.glyphs[0];
+                    let expected_ascent =
+                        g.font_impl_ascent + 0.5 * (g.font_height - g.font_impl_height);
+                    assert!(
+                        (g.font_ascent - expected_ascent).abs() < 0.1,
+                        "expected font_ascent ~{expected_ascent} for {md_id:?}, got {}",
+                        g.font_ascent
+                    );
+                    let logical = g.logical_rect();
+                    assert!(
+                        logical.top().abs() <= 1.0,
+                        "expected logical_rect.top() within 1px of 0.0 for {md_id:?}, got {}",
+                        logical.top()
+                    );
+                    assert!(
+                        (logical.bottom() - row.height()).abs() <= 1.0,
+                        "expected logical_rect.bottom() within 1px of row height {} for {md_id:?}, got {}",
+                        row.height(),
+                        logical.bottom()
+                    );
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn metric_spacer_ttf_handles_empty_cmap_checksum_and_unusual_metrics() {
+        // Basic validity: 0 mapped codepoints (including U+FFFF), valid full-file
+        // checksum, and exact cmap format 4 subtable length (24 bytes).
+        let bytes = build_metric_spacer_ttf(1000, 800, -200, 100);
+        assert_eq!(ttf_table_checksum(&bytes), 0xB1B0_AFBA);
+        let font = FontRef::try_from_slice(&bytes).unwrap();
+        assert_eq!(font.codepoint_ids().count(), 0);
+        assert_eq!(font.glyph_id('A').0, 0);
+        assert_eq!(font.glyph_id('\u{FFFF}').0, 0);
+
+        // Negative line_gap and zero descent produce exact scaled row heights.
+        let neg_gap_font = FontData::from_owned(build_metric_spacer_ttf(1000, 900, -100, -50))
+            .tweak(FontTweak {
+                scale: 1.5,
+                ..Default::default()
+            });
+        let scaled = build_scaled_metrics_font(&neg_gap_font, 1.2).unwrap();
+        assert_eq!(scaled.tweak.scale, 1.5);
+        let parsed = FontRef::try_from_slice(&scaled.font).unwrap();
+        let orig_row = 900.0 - (-100.0) + (-50.0);
+        let new_row = parsed.ascent_unscaled() - parsed.descent_unscaled() + parsed.line_gap_unscaled();
+        assert!((new_row / orig_row - 1.2).abs() < 0.01);
+
+        let zero_descent = FontData::from_owned(build_metric_spacer_ttf(1000, 1000, 0, 0));
+        let scaled_zd = build_scaled_metrics_font(&zero_descent, 1.2).unwrap();
+        let parsed_zd = FontRef::try_from_slice(&scaled_zd.font).unwrap();
+        let zd_row =
+            parsed_zd.ascent_unscaled() - parsed_zd.descent_unscaled() + parsed_zd.line_gap_unscaled();
+        assert!((zd_row / 1000.0 - 1.2).abs() < 0.01);
+
+        // Invalid tweak scale is rejected cleanly instead of panicking later.
+        let bad_scale = FontData::from_owned(bytes).tweak(FontTweak {
+            scale: 0.0,
+            ..Default::default()
+        });
+        assert!(build_scaled_metrics_font(&bad_scale, 1.2).is_none());
     }
 }
