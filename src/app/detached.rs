@@ -322,19 +322,24 @@ impl ContraApp {
             display: WindowDisplayState::default(),
             pending_close: false,
         });
+        self.debug_assert_tab_order_invariant();
         ctx.request_repaint();
     }
 
-    /// Moves a detached tab back into the main window. Activates it unless a
-    /// main-window modal is currently open (so an active confirmation or Save
-    /// As dialog in the main window is never hidden or reassigned).
+    /// Moves a detached tab back into the main window at its remembered
+    /// position in the tab strip. Activates it unless a main-window modal is
+    /// currently open (so an active confirmation or Save As dialog in the main
+    /// window is never hidden or reassigned).
     pub(super) fn reattach_tab(&mut self, ctx: &egui::Context, entry: TabEntry) {
         let activate = !self.has_modal_open();
-        self.tabs.push(entry);
+        let insert_idx = self.reattach_insert_index(entry.id);
+        self.tabs.insert(insert_idx, entry);
         if activate {
             surrender_focus_and_popups(ctx);
-            self.active = self.tabs.len() - 1;
+            self.active = insert_idx;
             self.activate_current_tab(ctx);
+        } else if insert_idx <= self.active && self.tabs.len() > 1 {
+            self.active += 1;
         }
         focus_main_window(ctx);
         ctx.request_repaint();
@@ -423,6 +428,7 @@ impl ContraApp {
                     summary.state_changed = true;
                 }
                 DetachedDisposition::Close => {
+                    self.remove_from_tab_order(tab_id);
                     summary.state_changed = true;
                 }
             }
@@ -440,6 +446,7 @@ impl ContraApp {
         for entry in to_reattach {
             self.reattach_tab(ctx, entry);
         }
+        self.debug_assert_tab_order_invariant();
         if summary.state_changed
             || summary.new_tab_count > 0
             || summary.open_settings

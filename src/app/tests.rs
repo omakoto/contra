@@ -6526,7 +6526,7 @@ fn detached_window_actions_respect_main_window_modal_and_pending_quit() {
         "Settings must not open while a main-window modal is active"
     );
 
-    // Reattaching while a main modal is open appends in the background without
+    // Reattaching while a main modal is open inserts in the background without
     // displacing the modal tab.
     h.state.borrow_mut().pending_close.insert(vp_id);
     h.frame(vec![]);
@@ -7358,6 +7358,249 @@ fn detached_custom_titlebar_system_menu_opens_settings_and_reattaches() {
         "detached system menu Close item must reattach tab to main window"
     );
     assert_eq!(h.app.tabs.len(), 2);
+}
+
+#[test]
+fn reattach_restores_original_index_and_adjusts_for_removals_and_insertions() {
+    let reattach_viewport = |h: &mut ImmediateViewportHarness, vp_id: egui::ViewportId| {
+        h.state.borrow_mut().pending_close.insert(vp_id);
+        h.frame(vec![]);
+    };
+    let tab_ids = |h: &ImmediateViewportHarness| -> Vec<u64> {
+        h.app.tabs.iter().map(|t| t.id).collect()
+    };
+
+    // 1. Detaching from first, middle, or last slot returns the tab to that exact index.
+    for detach_idx in [0usize, 1, 2] {
+        let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 3, false);
+        let original = tab_ids(&h);
+        h.app.detach_tab(&h.ctx, detach_idx);
+        let vp_id = h.app.detached[0].viewport_id;
+        h.frame(vec![]);
+        reattach_viewport(&mut h, vp_id);
+        assert_eq!(tab_ids(&h), original);
+        assert_eq!(h.app.active, detach_idx);
+    }
+
+    // 2. Removing an attached tab shifts subsequent detached tabs left by 1
+    // while leaving earlier detached tabs unchanged, regardless of reattach order.
+    for reattach_later_first in [false, true] {
+        let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 5, false);
+        let ids = tab_ids(&h); // [t0, t1, t2, t3, t4]
+        h.app.detach_tab(&h.ctx, 3); // detach t3 (original index 3)
+        h.app.detach_tab(&h.ctx, 1); // detach t1 (original index 1)
+        let vp_t3 = h.app.detached[0].viewport_id;
+        let vp_t1 = h.app.detached[1].viewport_id;
+        assert_eq!(tab_ids(&h), vec![ids[0], ids[2], ids[4]]);
+
+        // Remove t2 (between t1 and t3).
+        h.app.force_close_tab(&h.ctx, 1);
+        assert_eq!(tab_ids(&h), vec![ids[0], ids[4]]);
+        assert_eq!(h.app.reattach_insert_index(ids[1]), 1);
+        assert_eq!(h.app.reattach_insert_index(ids[3]), 1);
+        h.frame(vec![]);
+
+        if reattach_later_first {
+            reattach_viewport(&mut h, vp_t3);
+            assert_eq!(tab_ids(&h), vec![ids[0], ids[3], ids[4]]);
+            assert_eq!(h.app.active, 1);
+            reattach_viewport(&mut h, vp_t1);
+            assert_eq!(tab_ids(&h), vec![ids[0], ids[1], ids[3], ids[4]]);
+            assert_eq!(h.app.active, 1);
+        } else {
+            reattach_viewport(&mut h, vp_t1);
+            assert_eq!(tab_ids(&h), vec![ids[0], ids[1], ids[4]]);
+            assert_eq!(h.app.active, 1);
+            reattach_viewport(&mut h, vp_t3);
+            assert_eq!(tab_ids(&h), vec![ids[0], ids[1], ids[3], ids[4]]);
+            assert_eq!(h.app.active, 2);
+        }
+    }
+
+    // 3. Opening a new tab at the end keeps detached tabs (including one detached
+    // from the former end) at their original indices before the newly added tab.
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 3, false);
+    let ids = tab_ids(&h); // [t0, t1, t2]
+    h.app.detach_tab(&h.ctx, 2); // detach t2 (former last tab)
+    h.app.detach_tab(&h.ctx, 0); // detach t0 (first tab)
+    let vp_t2 = h.app.detached[0].viewport_id;
+    let vp_t0 = h.app.detached[1].viewport_id;
+    h.app.push_launcher_tab();
+    let new_id = h.app.tabs.last().unwrap().id;
+    assert_eq!(tab_ids(&h), vec![ids[1], new_id]);
+    h.frame(vec![]);
+
+    reattach_viewport(&mut h, vp_t2);
+    assert_eq!(tab_ids(&h), vec![ids[1], ids[2], new_id]);
+    assert_eq!(h.app.active, 1);
+    reattach_viewport(&mut h, vp_t0);
+    assert_eq!(tab_ids(&h), vec![ids[0], ids[1], ids[2], new_id]);
+    assert_eq!(h.app.active, 0);
+
+    // 4. Closing a detached tab via Ctrl+W cleans up its slot without affecting others.
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 4, false);
+    let ids = tab_ids(&h); // [t0, t1, t2, t3]
+    h.app.detach_tab(&h.ctx, 1); // t1
+    h.app.detach_tab(&h.ctx, 1); // t2
+    let vp_t1 = h.app.detached[0].viewport_id;
+    let vp_t2 = h.app.detached[1].viewport_id;
+    h.frame(vec![]);
+    h.queue_child_events(vp_t1, vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.detached.len(), 1);
+    reattach_viewport(&mut h, vp_t2);
+    assert_eq!(tab_ids(&h), vec![ids[0], ids[2], ids[3]]);
+    assert_eq!(h.app.active, 1);
+}
+
+#[test]
+fn reattach_preserves_relative_order_for_adjacent_detached_tabs_in_any_order() {
+    for detach_right_first in [false, true] {
+        for mode in [0u8, 1, 2] {
+            let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 4, false);
+            let ids: Vec<u64> = h.app.tabs.iter().map(|t| t.id).collect();
+            let (vp_t1, vp_t2) = if detach_right_first {
+                h.app.detach_tab(&h.ctx, 2); // t2
+                h.app.detach_tab(&h.ctx, 1); // t1
+                (h.app.detached[1].viewport_id, h.app.detached[0].viewport_id)
+            } else {
+                h.app.detach_tab(&h.ctx, 1); // t1
+                h.app.detach_tab(&h.ctx, 1); // t2
+                (h.app.detached[0].viewport_id, h.app.detached[1].viewport_id)
+            };
+            h.frame(vec![]);
+
+            match mode {
+                0 => {
+                    h.state.borrow_mut().pending_close.insert(vp_t1);
+                    h.frame(vec![]);
+                    h.state.borrow_mut().pending_close.insert(vp_t2);
+                    h.frame(vec![]);
+                }
+                1 => {
+                    h.state.borrow_mut().pending_close.insert(vp_t2);
+                    h.frame(vec![]);
+                    h.state.borrow_mut().pending_close.insert(vp_t1);
+                    h.frame(vec![]);
+                }
+                _ => {
+                    // Simultaneous reattach in the same frame.
+                    let mut st = h.state.borrow_mut();
+                    st.pending_close.insert(vp_t1);
+                    st.pending_close.insert(vp_t2);
+                    drop(st);
+                    h.frame(vec![]);
+                }
+            }
+            let actual: Vec<u64> = h.app.tabs.iter().map(|t| t.id).collect();
+            assert_eq!(
+                actual, ids,
+                "adjacent detached tabs must restore original order (detach_right_first={detach_right_first}, mode={mode})"
+            );
+        }
+    }
+}
+
+#[test]
+fn reattach_adjusts_for_tab_reordering_by_move_and_keyboard() {
+    let tab_ids = |h: &ImmediateViewportHarness| -> Vec<u64> {
+        h.app.tabs.iter().map(|t| t.id).collect()
+    };
+
+    // Moving a later tab before a detached tab's slot shifts the detached tab right.
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 4, false);
+    let ids = tab_ids(&h); // [t0, t1, t2, t3]
+    h.app.detach_tab(&h.ctx, 1); // detach t1 -> attached [t0, t2, t3]
+    let vp_t1 = h.app.detached[0].viewport_id;
+    h.app.move_tab(2, 0); // [t3, t0, t2]
+    assert_eq!(tab_ids(&h), vec![ids[3], ids[0], ids[2]]);
+    h.frame(vec![]);
+    h.state.borrow_mut().pending_close.insert(vp_t1);
+    h.frame(vec![]);
+    assert_eq!(tab_ids(&h), vec![ids[3], ids[0], ids[1], ids[2]]);
+    assert_eq!(h.app.active, 2);
+
+    // Moving an earlier tab past a detached tab's slot shifts the detached tab left.
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 4, false);
+    let ids = tab_ids(&h); // [t0, t1, t2, t3]
+    h.app.detach_tab(&h.ctx, 1); // detach t1 -> attached [t0, t2, t3]
+    let vp_t1 = h.app.detached[0].viewport_id;
+    h.app.move_tab(0, 2); // [t2, t3, t0]
+    assert_eq!(tab_ids(&h), vec![ids[2], ids[3], ids[0]]);
+    h.frame(vec![]);
+    h.state.borrow_mut().pending_close.insert(vp_t1);
+    h.frame(vec![]);
+    assert_eq!(tab_ids(&h), vec![ids[1], ids[2], ids[3], ids[0]]);
+    assert_eq!(h.app.active, 0);
+
+    // Keyboard tab move (Shift+Ctrl+PageUp) also updates detached tab ordering.
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 4, false);
+    let ids = tab_ids(&h); // [t0, t1, t2, t3]
+    h.app.detach_tab(&h.ctx, 1); // detach t1 -> attached [t0, t2, t3]
+    let vp_t1 = h.app.detached[0].viewport_id;
+    h.app.active = 1; // focus t2
+    assert_eq!(h.app.tabs[h.app.active].id, ids[2]);
+    h.frame(vec![key_press_event(
+        Key::PageUp,
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+    )]);
+    assert_eq!(tab_ids(&h), vec![ids[2], ids[0], ids[3]]);
+    h.state.borrow_mut().pending_close.insert(vp_t1);
+    h.frame(vec![]);
+    assert_eq!(tab_ids(&h), vec![ids[2], ids[0], ids[1], ids[3]]);
+    assert_eq!(h.app.active, 2);
+}
+
+#[test]
+fn reattach_before_active_modal_tab_keeps_modal_tab_active() {
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 2, false);
+    let ids: Vec<u64> = h.app.tabs.iter().map(|t| t.id).collect(); // [t0, t1]
+    h.app.detach_tab(&h.ctx, 0); // detach t0 -> attached [t1], active = 0
+    let vp_t0 = h.app.detached[0].viewport_id;
+    h.app.pending_close_id = Some(ids[1]);
+    h.frame(vec![]);
+
+    // Reattaching t0 inserts it at index 0, so active must shift to 1 to keep t1 active.
+    h.state.borrow_mut().pending_close.insert(vp_t0);
+    h.frame(vec![]);
+    assert!(h.app.detached.is_empty());
+    assert_eq!(
+        h.app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![ids[0], ids[1]]
+    );
+    assert_eq!(h.app.active, 1);
+    assert_eq!(h.app.tabs[h.app.active].id, ids[1]);
+}
+
+#[test]
+fn reattach_after_closing_last_non_launcher_tab_places_tab_at_adjusted_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "one\n").unwrap();
+    std::fs::write(&b, "two\n").unwrap();
+    let target = LaunchTarget::Files {
+        paths: vec![a, b],
+        labels: Vec::new(),
+        output: None,
+    };
+    let mut h = ImmediateViewportHarness::new(target, 2, false);
+    let detached_id = h.app.tabs[1].id;
+    h.app.detach_tab(&h.ctx, 1);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+
+    // Closing the sole non-launcher tab removes index 0 and appends a blank launcher,
+    // shifting the detached tab from index 1 up to index 0.
+    h.frame(vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    let replacement_launcher_id = h.app.tabs[0].id;
+    h.state.borrow_mut().pending_close.insert(vp_id);
+    h.frame(vec![]);
+    assert_eq!(
+        h.app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![detached_id, replacement_launcher_id]
+    );
+    assert_eq!(h.app.active, 0);
 }
 
 #[test]

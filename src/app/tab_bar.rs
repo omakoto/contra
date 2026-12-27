@@ -639,16 +639,20 @@ impl ContraApp {
 
     /// Moves the tab at `from` so that it ends up at index `to`, keeping the same
     /// tab active.
-    fn move_tab(&mut self, from: usize, to: usize) {
-        if from >= self.tabs.len() || to >= self.tabs.len() {
+    pub(super) fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
             return;
         }
+        let moved_id = self.tabs[from].id;
+        let anchor_id = self.tabs[to].id;
         let active_id = self.tabs.get(self.active).map(|t| t.id);
         let entry = self.tabs.remove(from);
         self.tabs.insert(to, entry);
         if let Some(idx) = self.tabs.iter().position(|t| Some(t.id) == active_id) {
             self.active = idx;
         }
+        self.move_tab_in_order(moved_id, anchor_id, from < to);
+        self.debug_assert_tab_order_invariant();
     }
 }
 

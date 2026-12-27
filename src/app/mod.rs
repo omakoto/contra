@@ -374,6 +374,10 @@ pub struct ContraApp {
     tabs: Vec<TabEntry>,
     active: usize,
     detached: Vec<DetachedTab>,
+    /// Unified left-to-right ordering of every open tab (both attached in
+    /// `tabs` and detached in `detached`), used to reinsert reattached tabs at
+    /// their remembered position after insertions, removals, and reorders.
+    tab_order: Vec<u64>,
     next_detached_viewport_seq: u64,
     /// Active tab id, index, and orientation the tab bar last rendered, used to
     /// scroll the active tab into view when any of them changes (including
@@ -495,6 +499,7 @@ impl ContraApp {
             tabs: Vec::new(),
             active: 0,
             detached: Vec::new(),
+            tab_order: Vec::new(),
             next_detached_viewport_seq: 1,
             last_tab_bar_state: None,
             tab_drag: None,
@@ -921,10 +926,91 @@ impl ContraApp {
             window_title,
             fixed_window_title,
         });
+        self.tab_order.push(id);
         if activate {
             self.active = self.tabs.len() - 1;
         }
+        self.debug_assert_tab_order_invariant();
     }
+
+    fn remove_closed_tab(&mut self, index: usize) {
+        let removed = self.tabs.remove(index);
+        self.remove_from_tab_order(removed.id);
+        self.debug_assert_tab_order_invariant();
+    }
+
+    pub(super) fn remove_from_tab_order(&mut self, tab_id: u64) {
+        self.tab_order.retain(|&id| id != tab_id);
+    }
+
+    /// Computes the index in `self.tabs` where a detached tab should be
+    /// reinserted so it returns to its remembered position relative to the
+    /// currently attached tabs.
+    pub(super) fn reattach_insert_index(&self, tab_id: u64) -> usize {
+        let mut insert_idx = 0;
+        for &id in &self.tab_order {
+            if id == tab_id {
+                return insert_idx;
+            }
+            if self.tabs.get(insert_idx).is_some_and(|t| t.id == id) {
+                insert_idx += 1;
+            }
+        }
+        self.tabs.len()
+    }
+
+    /// Updates `tab_order` when an attached tab is moved before or after
+    /// `anchor_id`, preserving the relative positions of detached tabs.
+    pub(super) fn move_tab_in_order(&mut self, moved_id: u64, anchor_id: u64, insert_after: bool) {
+        let Some(from_pos) = self.tab_order.iter().position(|&id| id == moved_id) else {
+            return;
+        };
+        self.tab_order.remove(from_pos);
+        if let Some(anchor_pos) = self.tab_order.iter().position(|&id| id == anchor_id) {
+            let insert_pos = if insert_after {
+                anchor_pos + 1
+            } else {
+                anchor_pos
+            };
+            self.tab_order.insert(insert_pos, moved_id);
+        } else {
+            self.tab_order.push(moved_id);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn debug_assert_tab_order_invariant(&self) {
+        debug_assert_eq!(
+            self.tab_order.len(),
+            self.tabs.len() + self.detached.len(),
+            "tab_order length must match attached + detached tabs"
+        );
+        let mut attached_idx = 0;
+        for &id in &self.tab_order {
+            if self.tabs.get(attached_idx).is_some_and(|t| t.id == id) {
+                attached_idx += 1;
+            } else {
+                debug_assert!(
+                    self.detached.iter().any(|d| d.entry.id == id),
+                    "every non-attached tab_order id must be a live detached tab"
+                );
+            }
+        }
+        debug_assert_eq!(
+            attached_idx,
+            self.tabs.len(),
+            "attached tabs must appear in tab_order in the same order as self.tabs"
+        );
+        debug_assert!(
+            self.detached
+                .iter()
+                .all(|d| self.tab_order.contains(&d.entry.id)),
+            "every detached tab must appear in tab_order"
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    pub(super) fn debug_assert_tab_order_invariant(&self) {}
 
     /// Converts a deferred background tab (`FileDiff` or `GitLog`) into its live
     /// tab, deferring all file/Git I/O and worker thread creation until needed.
@@ -1667,8 +1753,7 @@ impl ContraApp {
                                 let target =
                                     (self.active as isize + delta).clamp(0, max_idx) as usize;
                                 if target != self.active {
-                                    self.tabs.swap(self.active, target);
-                                    self.active = target;
+                                    self.move_tab(self.active, target);
                                     self.focus_active_file_tab();
                                 }
                             }
@@ -1755,7 +1840,7 @@ impl ContraApp {
                     // Replace a non-launcher last tab with a blank launcher so
                     // closing a diff in the main window does not kill open
                     // detached windows.
-                    self.tabs.remove(0);
+                    self.remove_closed_tab(0);
                     self.push_launcher_tab();
                     ctx.request_repaint();
                 }
@@ -1771,7 +1856,7 @@ impl ContraApp {
             self.close_window(ctx);
             return;
         }
-        self.tabs.remove(index);
+        self.remove_closed_tab(index);
         if index < self.active {
             self.active -= 1;
         } else if self.active >= self.tabs.len() {
@@ -2313,7 +2398,7 @@ impl ContraApp {
                     Some(Tab::Launcher(_))
                 )
             {
-                self.tabs.remove(replace_idx);
+                self.remove_closed_tab(replace_idx);
                 self.active = self.tabs.len() - 1;
             }
             focus_main = true;
