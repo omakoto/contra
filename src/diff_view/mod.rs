@@ -2128,6 +2128,44 @@ impl FileDiffTab {
             .collect()
     }
 
+    /// Captures the clean tab title (without any unsaved `*` prefix) and pane
+    /// specifications needed to reopen this comparison after closing the tab.
+    pub(crate) fn restore_spec(&self) -> (String, Vec<PaneSpec>) {
+        let specs = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(idx, pane)| {
+                let saved_source = self.sources.get(idx).and_then(Option::clone);
+                let (source, reload_source) = match saved_source {
+                    Some(PaneSource::File(path)) if pane.path.is_none() => (
+                        PaneSource::Empty {
+                            notice: pane.notice.clone(),
+                            read_only: pane.read_only,
+                        },
+                        Some(PaneSource::File(path)),
+                    ),
+                    Some(src) => (src, None),
+                    None => (
+                        PaneSource::Empty {
+                            notice: pane.notice.clone(),
+                            read_only: pane.read_only,
+                        },
+                        None,
+                    ),
+                };
+                PaneSpec {
+                    label: pane.label.clone(),
+                    path: pane.path.clone(),
+                    save_path: pane.save_path.clone(),
+                    source,
+                    reload_source,
+                }
+            })
+            .collect();
+        (self.title.clone(), specs)
+    }
+
     pub fn set_status_message(&mut self, msg: impl Into<String>) {
         self.status_message = Some(msg.into());
     }

@@ -278,6 +278,10 @@ impl DirDiffTab {
         &self.title
     }
 
+    pub fn roots(&self) -> (&Path, &Path) {
+        (&self.left_root, &self.right_root)
+    }
+
     pub fn has_modal_open(&self) -> bool {
         self.pending_confirm.is_some()
     }

@@ -226,6 +226,10 @@ impl GitLogTab {
         &self.repo_root
     }
 
+    pub fn subdir(&self) -> Option<&Path> {
+        self.subdir.as_deref()
+    }
+
     pub fn has_modal_open(&self) -> bool {
         self.submodule_picker.is_some()
             || self.inject_modal.is_some()

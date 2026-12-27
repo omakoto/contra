@@ -7604,6 +7604,499 @@ fn reattach_after_closing_last_non_launcher_tab_places_tab_at_adjusted_index() {
 }
 
 #[test]
+fn restore_closed_tab_shortcut_and_context_menu_reopen_file_diff_at_original_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let make_pair = |name: &str| {
+        let l = dir.path().join(format!("{name}_l.txt"));
+        let r = dir.path().join(format!("{name}_r.txt"));
+        std::fs::write(&l, format!("{name} left\n")).unwrap();
+        std::fs::write(&r, format!("{name} right\n")).unwrap();
+        (l, r)
+    };
+    let (a_l, a_r) = make_pair("alpha");
+    let (b_l, b_r) = make_pair("beta");
+
+    let mut h = TabBarHarness::with_first_tab(
+        LaunchTarget::Files {
+            paths: vec![a_l.clone(), a_r.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        1,
+        TabBarPosition::Top,
+    );
+    h.app.open_target_with_activation(
+        &h.ctx,
+        LaunchTarget::Files {
+            paths: vec![b_l.clone(), b_r.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+        false,
+    );
+    h.app.push_launcher_tab_with_activation(false); // index 2 (blank launcher)
+    h.app.push_launcher_tab_with_activation(false); // index 3 (blank launcher)
+
+    // Wait for alpha FileDiff to load, then type an unsaved edit so we verify
+    // discarding & closing still restores a clean title without a leading `*`.
+    for _ in 0..200 {
+        h.frame(vec![]);
+        if matches!(&h.app.tabs[0].kind, Tab::FileDiff(t) if !t.is_loading()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.frame(vec![egui::Event::Text("unsaved ".into())]);
+    assert!(h.app.tabs[0].kind.has_unsaved());
+
+    // Initially there are no closed tabs: context menu item is disabled and Shift+Ctrl+T is a no-op.
+    let ids_before = h.ids();
+    let out = h.right_click(h.tab_rect(ids_before[0]).center());
+    let restore_pos = find_label_center(&out.shapes, "Restore closed tab")
+        .expect("tab context menu should include Restore closed tab");
+    h.click(restore_pos);
+    assert_eq!(h.ids(), ids_before);
+    h.frame(vec![key_press_event(
+        Key::T,
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+    )]);
+    assert_eq!(h.ids(), ids_before);
+
+    // Close a blank launcher tab (index 3): must not be added to closed-tab history.
+    h.app.force_close_tab(&h.ctx, 3);
+    assert!(h.app.closed_tabs.is_empty());
+
+    // Close beta (index 1), then force-close dirty alpha (index 0).
+    let beta_title = h.app.tabs[1].kind.title();
+    let alpha_clean_title = h.app.tabs[0].kind.title().trim_start_matches('*').to_owned();
+    let launcher_id = h.app.tabs[2].id;
+    h.app.force_close_tab(&h.ctx, 1);
+    h.app.force_close_tab(&h.ctx, 0);
+    assert_eq!(h.ids(), vec![launcher_id]);
+    assert_eq!(h.app.closed_tabs.len(), 2);
+
+    // 1. Shift+Ctrl+T restores the most recently closed tab (alpha) at index 0.
+    h.frame(vec![key_press_event(
+        Key::T,
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+    )]);
+    assert_eq!(h.app.tabs.len(), 2);
+    assert_eq!(h.app.active, 0);
+    assert_eq!(h.app.tabs[0].kind.title(), alpha_clean_title);
+    assert!(!h.app.tabs[0].kind.has_unsaved());
+    assert_eq!(h.app.tabs[1].id, launcher_id);
+    if let Tab::FileDiff(tab) = &h.app.tabs[0].kind {
+        assert_eq!(tab.pane_paths(), vec![a_l, a_r]);
+    } else {
+        panic!("expected restored FileDiff tab");
+    }
+
+    // 2. Context menu "Restore closed tab" restores beta at index 1 (between alpha and launcher).
+    let out = h.right_click(h.tab_rect(h.app.tabs[0].id).center());
+    let restore_pos = find_label_center(&out.shapes, "Restore closed tab")
+        .expect("context menu should show enabled Restore closed tab");
+    h.click(restore_pos);
+    assert_eq!(h.app.tabs.len(), 3);
+    assert_eq!(h.app.active, 1);
+    assert_eq!(h.app.tabs[0].kind.title(), alpha_clean_title);
+    assert_eq!(h.app.tabs[1].kind.title(), beta_title);
+    assert_eq!(h.app.tabs[2].id, launcher_id);
+    if let Tab::FileDiff(tab) = &h.app.tabs[1].kind {
+        assert_eq!(tab.pane_paths(), vec![b_l, b_r]);
+    } else {
+        panic!("expected restored FileDiff tab");
+    }
+    assert!(h.app.closed_tabs.is_empty());
+}
+
+#[test]
+fn restore_closed_tab_adjusts_for_removals_insertions_reorders_and_detached_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let make_target = |name: &str| {
+        let l = dir.path().join(format!("{name}_l.txt"));
+        let r = dir.path().join(format!("{name}_r.txt"));
+        std::fs::write(&l, format!("{name} l\n")).unwrap();
+        std::fs::write(&r, format!("{name} r\n")).unwrap();
+        LaunchTarget::Files {
+            paths: vec![l, r],
+            labels: vec![name.into(), format!("{name}2")],
+            output: None,
+        }
+    };
+
+    let mut h = ImmediateViewportHarness::new(make_target("t0"), 1, false);
+    for name in ["t1", "t2", "t3", "t4"] {
+        h.app
+            .open_target_with_activation(&h.ctx, make_target(name), PrefetchedTargetWork::None, false);
+    }
+    let titles = |h: &ImmediateViewportHarness| -> Vec<String> {
+        h.app.tabs.iter().map(|t| t.kind.title()).collect()
+    };
+
+    // Initial: [t0, t1, t2, t3, t4]
+    h.app.force_close_tab(&h.ctx, 1); // close t1 -> [t0, t2, t3, t4]
+    h.app.detach_tab(&h.ctx, 1); // detach t2 -> [t0, t3, t4]
+    let vp_t2 = h.app.detached[0].viewport_id;
+    h.app.force_close_tab(&h.ctx, 1); // close t3 -> [t0, t4]
+    h.app.open_target_with_activation(
+        &h.ctx,
+        make_target("t5"),
+        PrefetchedTargetWork::None,
+        false,
+    ); // [t0, t4, t5]
+    // Move t5 before t0 -> order becomes [t5, t0, (t1), (t2), (t3), t4]
+    h.app.move_tab(2, 0);
+    assert_eq!(titles(&h), vec!["t5 | t52", "t0 | t02", "t4 | t42"]);
+
+    // Restore t3 (LIFO) -> between t0 and t4
+    assert!(h.app.restore_closed_tab(&h.ctx, true));
+    assert_eq!(
+        titles(&h),
+        vec!["t5 | t52", "t0 | t02", "t3 | t32", "t4 | t42"]
+    );
+    assert_eq!(h.app.active, 2);
+
+    // Reattach t2 -> between t0 and t3
+    h.frame(vec![]);
+    h.state.borrow_mut().pending_close.insert(vp_t2);
+    h.frame(vec![]);
+    assert_eq!(
+        titles(&h),
+        vec!["t5 | t52", "t0 | t02", "t2 | t22", "t3 | t32", "t4 | t42"]
+    );
+    assert_eq!(h.app.active, 2);
+
+    // Restore t1 -> between t0 and t2
+    assert!(h.app.restore_closed_tab(&h.ctx, true));
+    assert_eq!(
+        titles(&h),
+        vec![
+            "t5 | t52",
+            "t0 | t02",
+            "t1 | t12",
+            "t2 | t22",
+            "t3 | t32",
+            "t4 | t42",
+        ]
+    );
+    assert_eq!(h.app.active, 2);
+
+    // Detach t2 and close it inside the detached window via Ctrl+W; Shift+Ctrl+T
+    // must restore it back to index 3 in the main window.
+    h.app.detach_tab(&h.ctx, 3);
+    let vp_t2_close = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+    h.queue_child_events(vp_t2_close, vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    h.frame(vec![]);
+    assert!(h.app.detached.is_empty());
+    assert_eq!(h.app.tabs.len(), 5);
+    assert_eq!(h.app.closed_tabs.len(), 1);
+
+    h.frame(vec![key_press_event(
+        Key::T,
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+    )]);
+    assert_eq!(
+        titles(&h),
+        vec![
+            "t5 | t52",
+            "t0 | t02",
+            "t1 | t12",
+            "t2 | t22",
+            "t3 | t32",
+            "t4 | t42",
+        ]
+    );
+    assert_eq!(h.app.active, 3);
+}
+
+#[test]
+fn restore_closed_tab_supports_dir_git_vcs_git_log_deferred_and_repo_top_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_dir = dir.path().join("left");
+    let right_dir = dir.path().join("right");
+    std::fs::create_dir_all(&left_dir).unwrap();
+    std::fs::create_dir_all(&right_dir).unwrap();
+    let left_file = left_dir.join("x.txt");
+    let right_file = right_dir.join("x.txt");
+    std::fs::write(&left_file, "a\n").unwrap();
+    std::fs::write(&right_file, "b\n").unwrap();
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo_ws = dir.path().join("ws");
+    std::fs::create_dir_all(&repo_ws).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+
+    // 1. DirDiff
+    app.open_target_with_activation(
+        &ctx,
+        LaunchTarget::Dirs {
+            left: left_dir.clone(),
+            right: right_dir.clone(),
+        },
+        PrefetchedTargetWork::None,
+        false,
+    );
+    // 2. DeferredFileDiff
+    app.open_dir_action_with_activation(
+        &ctx,
+        DirOpenAction {
+            rel_path: std::path::PathBuf::from("x.txt"),
+            left: Some(left_file.clone()),
+            right: Some(right_file.clone()),
+            left_root: Some(left_dir.clone()),
+            right_root: Some(right_dir.clone()),
+        },
+        false,
+    );
+    // 3. GitVcs (custom title via RepoTopOpenAction::LocalDiff)
+    app.open_repo_top_action(
+        &ctx,
+        RepoTopOpenAction::LocalDiff {
+            rel_path: std::path::PathBuf::from("frameworks/base"),
+            repo_root: repo.clone(),
+        },
+        false,
+    );
+    // 4. GitLog (with subdir)
+    app.open_target_with_activation(
+        &ctx,
+        LaunchTarget::GitLog {
+            repo_root: repo.clone(),
+            subdir: Some(std::path::PathBuf::from("sub")),
+        },
+        PrefetchedTargetWork::None,
+        false,
+    );
+    // 5. DeferredGitLog
+    app.open_repo_top_action(
+        &ctx,
+        RepoTopOpenAction::GitLog {
+            rel_path: std::path::PathBuf::from("packages/apps"),
+            repo_root: repo.clone(),
+            background: true,
+        },
+        true,
+    );
+    // 6. RepoTop
+    app.open_target_with_activation(
+        &ctx,
+        LaunchTarget::RepoTop {
+            repo_top: repo_ws.clone(),
+        },
+        PrefetchedTargetWork::None,
+        false,
+    );
+    assert_eq!(app.tabs.len(), 7);
+
+    // Close indices 1..=6 in forward order (always index 1).
+    for _ in 0..6 {
+        app.force_close_tab(&ctx, 1);
+    }
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.closed_tabs.len(), 6);
+
+    // Restore in LIFO order: RepoTop, DeferredGitLog (materialized), GitLog, GitVcs,
+    // DeferredFileDiff (materialized), DirDiff.
+    assert!(app.restore_closed_tab(&ctx, true));
+    assert!(matches!(&app.tabs[1].kind, Tab::RepoTop(t) if t.repo_top() == repo_ws));
+
+    assert!(app.restore_closed_tab(&ctx, true));
+    assert!(
+        matches!(&app.tabs[1].kind, Tab::GitLog(t) if t.title() == "log: packages/apps" && t.repo_root() == repo)
+    );
+
+    assert!(app.restore_closed_tab(&ctx, true));
+    assert!(
+        matches!(&app.tabs[1].kind, Tab::GitLog(t) if t.repo_root() == repo && t.subdir() == Some(std::path::Path::new("sub")))
+    );
+
+    assert!(app.restore_closed_tab(&ctx, true));
+    assert!(
+        matches!(&app.tabs[1].kind, Tab::GitVcs(t) if t.title() == "git: frameworks/base" && t.repo_root() == repo)
+    );
+
+    assert!(app.restore_closed_tab(&ctx, true));
+    assert!(matches!(&app.tabs[1].kind, Tab::FileDiff(t) if t.pane_paths() == vec![left_file.clone(), right_file.clone()]));
+
+    assert!(app.restore_closed_tab(&ctx, true));
+    assert!(matches!(&app.tabs[1].kind, Tab::DirDiff(t) if t.roots() == (left_dir.as_path(), right_dir.as_path())));
+
+    assert_eq!(app.tabs.len(), 7);
+    assert!(app.closed_tabs.is_empty());
+}
+
+#[test]
+fn restore_closed_tab_caps_history_and_evicts_oldest_from_tab_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    let total = MAX_CLOSED_TABS + 5;
+    for i in 0..total {
+        app.open_target_with_activation(
+            &ctx,
+            LaunchTarget::Files {
+                paths: vec![a.clone(), b.clone()],
+                labels: vec![format!("tab_{i}"), "r".into()],
+                output: None,
+            },
+            PrefetchedTargetWork::None,
+            false,
+        );
+        app.force_close_tab(&ctx, 1);
+    }
+
+    assert_eq!(app.closed_tabs.len(), MAX_CLOSED_TABS);
+    app.debug_assert_tab_order_invariant();
+
+    // The most recent MAX_CLOSED_TABS tabs are restored; the oldest 5 were evicted.
+    for expected in (5..total).rev() {
+        assert!(app.restore_closed_tab(&ctx, true));
+        assert_eq!(app.tabs[app.active].kind.title(), format!("tab_{expected} | r"));
+    }
+    assert!(!app.restore_closed_tab(&ctx, true));
+    assert_eq!(app.tabs.len(), 1 + MAX_CLOSED_TABS);
+}
+
+#[test]
+fn restore_closed_tab_from_detached_window_respects_main_modal_and_noop_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "left\n").unwrap();
+    std::fs::write(&b, "right\n").unwrap();
+    let file_target = LaunchTarget::Files {
+        paths: vec![a, b],
+        labels: vec!["restored".into(), "r".into()],
+        output: None,
+    };
+
+    let mut h = ImmediateViewportHarness::new(file_target, 3, false);
+    // Tabs: [FileDiff(0), Launcher1(1), Launcher2(2)]
+    h.app.detach_tab(&h.ctx, 2);
+    let vp_detached = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+
+    // Shift+Ctrl+T in detached window when no closed tabs exist must not steal focus.
+    h.queue_child_events(
+        vp_detached,
+        vec![key_press_event(
+            Key::T,
+            Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        )],
+    );
+    let noop_out = h.frame(vec![]);
+    assert!(
+        !noop_out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Focus),
+        "no-op Shift+Ctrl+T in detached window must not focus main window"
+    );
+
+    // Close FileDiff at index 0, open a modal on the remaining Launcher1 (now index 0),
+    // and press Shift+Ctrl+T in the detached window: restores at index 0 while shifting
+    // active to 1 so the modal tab stays active.
+    let modal_tab_id = h.app.tabs[1].id;
+    h.app.force_close_tab(&h.ctx, 0);
+    h.app.pending_close_id = Some(modal_tab_id);
+    assert_eq!(h.app.active, 0);
+    h.frame(vec![]);
+
+    h.queue_child_events(
+        vp_detached,
+        vec![key_press_event(
+            Key::T,
+            Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        )],
+    );
+    let restore_out = h.frame(vec![]);
+    assert!(
+        restore_out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Focus),
+        "restoring a tab from a detached window should focus the main window"
+    );
+    assert_eq!(h.app.tabs.len(), 2);
+    assert_eq!(h.app.tabs[0].kind.title(), "restored | r");
+    assert_eq!(h.app.tabs[1].id, modal_tab_id);
+    assert_eq!(h.app.active, 1, "active modal tab must not be displaced");
+}
+
+#[test]
+fn restore_closed_tab_preserves_absent_dir_pane_and_restores_replaced_last_main_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_dir = dir.path().join("left");
+    let right_dir = dir.path().join("right");
+    std::fs::create_dir_all(&left_dir).unwrap();
+    std::fs::create_dir_all(&right_dir).unwrap();
+    let right_only = right_dir.join("only_right.txt");
+    std::fs::write(&right_only, "hello\n").unwrap();
+
+    // 1. Closing a DirDiff file tab with an absent left side and restoring it keeps
+    // the left pane absent (unbound) and reloads the right file.
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    app.open_dir_action(
+        &ctx,
+        DirOpenAction {
+            rel_path: std::path::PathBuf::from("only_right.txt"),
+            left: None,
+            right: Some(right_only.clone()),
+            left_root: Some(left_dir),
+            right_root: Some(right_dir),
+        },
+    );
+    app.force_close_tab(&ctx, 1);
+    assert!(app.restore_closed_tab(&ctx, true));
+    if let Tab::FileDiff(tab) = &app.tabs[1].kind {
+        assert_eq!(tab.pane_paths(), vec![right_only.clone()]);
+        assert_eq!(tab.title(), "only_right.txt");
+    } else {
+        panic!("expected restored FileDiff tab");
+    }
+
+    // 2. Closing the last non-launcher tab in the main window while a detached window
+    // is open replaces it with a blank launcher; restoring places the closed diff back
+    // at index 0 ahead of the blank launcher.
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "one\n").unwrap();
+    std::fs::write(&b, "two\n").unwrap();
+    let mut h = ImmediateViewportHarness::new(
+        LaunchTarget::Files {
+            paths: vec![a, b],
+            labels: vec!["main_diff".into(), "r".into()],
+            output: None,
+        },
+        2,
+        false,
+    );
+    h.app.detach_tab(&h.ctx, 1);
+    h.frame(vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    assert_eq!(h.app.tabs.len(), 1);
+    assert!(matches!(h.app.tabs[0].kind, Tab::Launcher(_)));
+    let replacement_launcher_id = h.app.tabs[0].id;
+
+    h.frame(vec![key_press_event(
+        Key::T,
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+    )]);
+    assert_eq!(h.app.tabs.len(), 2);
+    assert_eq!(h.app.active, 0);
+    assert_eq!(h.app.tabs[0].kind.title(), "main_diff | r");
+    assert_eq!(h.app.tabs[1].id, replacement_launcher_id);
+}
+
+#[test]
 fn repeat_sensitive_shortcuts_drain_multiple_presses_per_frame() {
     let ctx = egui::Context::default();
     let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);

@@ -161,6 +161,10 @@ impl RepoTopTab {
         &self.title
     }
 
+    pub fn repo_top(&self) -> &Path {
+        &self.repo_top
+    }
+
     fn list_focus_id(&self) -> Id {
         self.id.with("repo_list_focus")
     }

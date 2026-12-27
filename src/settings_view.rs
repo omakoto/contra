@@ -127,6 +127,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
         entries: &[
             ShortcutEntry { keys: "Ctrl+N", action: "Open new comparison tab" },
             ShortcutEntry { keys: "Ctrl+W", action: "Close active tab" },
+            ShortcutEntry { keys: "Shift+Ctrl+T", action: "Restore last closed tab" },
             ShortcutEntry {
                 keys: "Alt+Enter",
                 action: "Detach active tab to new window / move detached tab back",
@@ -168,7 +169,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             },
             ShortcutEntry {
                 keys: "Right-click tab",
-                action: "Open tab menu (close tab, switch vertical / horizontal tabs)",
+                action: "Open tab menu (detach, close, restore closed tab, vertical / horizontal tabs)",
             },
             ShortcutEntry {
                 keys: "Alt+1..Alt+9, Alt+0",

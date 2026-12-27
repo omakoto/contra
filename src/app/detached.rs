@@ -187,6 +187,7 @@ struct DetachedWindowActions {
     disposition: Option<DetachedDisposition>,
     tab_actions: TabFrameActions,
     new_tab: bool,
+    restore_tab: bool,
     open_settings: bool,
     toggle_settings: bool,
     open_shortcuts: bool,
@@ -200,6 +201,7 @@ pub(super) struct DetachedFrameSummary {
     pub(super) tab_actions: Vec<TabFrameActions>,
     pub(super) file_filters_changed_by: Option<u64>,
     pub(super) new_tab_count: usize,
+    pub(super) restore_tab_count: usize,
     pub(super) open_settings: bool,
     pub(super) toggle_settings: bool,
     pub(super) open_shortcuts: bool,
@@ -212,6 +214,7 @@ enum DetachedShortcut {
     Quit,
     NewTab,
     CloseTab,
+    RestoreTab,
     ReattachTab,
     ToggleFullscreen,
     ToggleMaximize,
@@ -234,6 +237,7 @@ fn consume_detached_shortcut(ctx: &egui::Context) -> Option<DetachedShortcut> {
         (CMD, Key::Q, DetachedShortcut::Quit),
         (CMD, Key::N, DetachedShortcut::NewTab),
         (CMD, Key::W, DetachedShortcut::CloseTab),
+        (CMD_SHIFT, Key::T, DetachedShortcut::RestoreTab),
         (ALT, Key::Enter, DetachedShortcut::ReattachTab),
         (NONE, Key::F11, DetachedShortcut::ToggleFullscreen),
         (ALT, Key::X, DetachedShortcut::ToggleMaximize),
@@ -402,6 +406,9 @@ impl ContraApp {
             if actions.new_tab {
                 summary.new_tab_count += 1;
             }
+            if actions.restore_tab {
+                summary.restore_tab_count += 1;
+            }
             summary.open_settings |= actions.open_settings;
             summary.toggle_settings |= actions.toggle_settings;
             summary.open_shortcuts |= actions.open_shortcuts;
@@ -428,7 +435,7 @@ impl ContraApp {
                     summary.state_changed = true;
                 }
                 DetachedDisposition::Close => {
-                    self.remove_from_tab_order(tab_id);
+                    self.record_closed_tab(detached.entry);
                     summary.state_changed = true;
                 }
             }
@@ -449,6 +456,7 @@ impl ContraApp {
         self.debug_assert_tab_order_invariant();
         if summary.state_changed
             || summary.new_tab_count > 0
+            || summary.restore_tab_count > 0
             || summary.open_settings
             || summary.toggle_settings
             || summary.open_shortcuts
@@ -523,6 +531,7 @@ impl ContraApp {
                 }
                 suppress_resize = actions.disposition.is_some() || detached.pending_close;
             }
+            DetachedShortcut::RestoreTab => actions.restore_tab = true,
             DetachedShortcut::ReattachTab => {
                 surrender_focus_and_popups(ctx);
                 actions.disposition = Some(DetachedDisposition::Reattach);

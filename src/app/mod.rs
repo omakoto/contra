@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use crate::fonts::{
     apply_ui_font_size, FontCatalogState, FontSlot, FontSlotLoadResult, FontState, StartupFontEvent,
 };
 use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
-use crate::git_vcs::{spawn_deferred_git_diff_scan, GitDiffRequest};
+use crate::git_vcs::{spawn_deferred_git_diff_scan, GitDiffCliSpec, GitDiffRequest};
 use crate::repo_view::{RepoTopOpenAction, RepoTopTab};
 use crate::self_update::UpdateManager;
 use crate::settings::{
@@ -62,6 +62,12 @@ const MAIN_TITLEBAR_SCOPE_ID: &str = "custom_title_bar";
 pub(super) const SETTINGS_SHORTCUT_LABEL: &str = "Cmd+,";
 #[cfg(not(target_os = "macos"))]
 pub(super) const SETTINGS_SHORTCUT_LABEL: &str = "Alt+S";
+#[cfg(target_os = "macos")]
+pub(super) const RESTORE_TAB_SHORTCUT_LABEL: &str = "Shift+Cmd+T";
+#[cfg(not(target_os = "macos"))]
+pub(super) const RESTORE_TAB_SHORTCUT_LABEL: &str = "Shift+Ctrl+T";
+
+const MAX_CLOSED_TABS: usize = 50;
 
 struct TabEntry {
     id: u64,
@@ -70,6 +76,81 @@ struct TabEntry {
     /// When `true`, `window_title` is pinned to a Git repository root and is not
     /// recomputed from individual pane paths after Save As.
     fixed_window_title: bool,
+}
+
+enum ClosedTabKind {
+    FileDiff {
+        title: String,
+        specs: Vec<PaneSpec>,
+    },
+    DeferredFileDiff(DeferredFileDiff),
+    DirDiff {
+        left: PathBuf,
+        right: PathBuf,
+    },
+    GitVcs {
+        request: GitDiffRequest,
+        title: String,
+    },
+    GitVcsDeferred(GitDiffCliSpec),
+    GitLog {
+        repo_root: PathBuf,
+        subdir: Option<PathBuf>,
+        title: String,
+    },
+    DeferredGitLog(DeferredGitLog),
+    RepoTop {
+        repo_top: PathBuf,
+    },
+}
+
+struct ClosedTab {
+    id: u64,
+    window_title: String,
+    fixed_window_title: bool,
+    kind: ClosedTabKind,
+}
+
+impl ClosedTab {
+    fn from_entry(entry: TabEntry) -> Option<Self> {
+        let kind = match entry.kind {
+            Tab::Launcher(_) => return None,
+            Tab::FileDiff(tab) => {
+                let (title, specs) = tab.restore_spec();
+                ClosedTabKind::FileDiff { title, specs }
+            }
+            Tab::DeferredFileDiff(deferred) => ClosedTabKind::DeferredFileDiff(deferred),
+            Tab::DirDiff(tab) => {
+                let (left, right) = tab.roots();
+                ClosedTabKind::DirDiff {
+                    left: left.to_path_buf(),
+                    right: right.to_path_buf(),
+                }
+            }
+            Tab::GitVcs(tab) => match tab.pending_cli() {
+                Some(spec) => ClosedTabKind::GitVcsDeferred(spec.clone()),
+                None => ClosedTabKind::GitVcs {
+                    request: tab.request().clone(),
+                    title: tab.title().to_owned(),
+                },
+            },
+            Tab::GitLog(tab) => ClosedTabKind::GitLog {
+                repo_root: tab.repo_root().to_path_buf(),
+                subdir: tab.subdir().map(Path::to_path_buf),
+                title: tab.title().to_owned(),
+            },
+            Tab::DeferredGitLog(deferred) => ClosedTabKind::DeferredGitLog(deferred),
+            Tab::RepoTop(tab) => ClosedTabKind::RepoTop {
+                repo_top: tab.repo_top().to_path_buf(),
+            },
+        };
+        Some(Self {
+            id: entry.id,
+            window_title: entry.window_title,
+            fixed_window_title: entry.fixed_window_title,
+            kind,
+        })
+    }
 }
 
 enum DeferredFileSource {
@@ -374,9 +455,12 @@ pub struct ContraApp {
     tabs: Vec<TabEntry>,
     active: usize,
     detached: Vec<DetachedTab>,
-    /// Unified left-to-right ordering of every open tab (both attached in
-    /// `tabs` and detached in `detached`), used to reinsert reattached tabs at
-    /// their remembered position after insertions, removals, and reorders.
+    /// LIFO stack of recently closed non-launcher tabs for "Restore closed tab".
+    closed_tabs: Vec<ClosedTab>,
+    /// Unified left-to-right ordering of every tracked tab (attached in `tabs`,
+    /// detached in `detached`, and restorable in `closed_tabs`), used to insert
+    /// reattached and restored tabs at their remembered position after
+    /// insertions, removals, and reorders.
     tab_order: Vec<u64>,
     next_detached_viewport_seq: u64,
     /// Active tab id, index, and orientation the tab bar last rendered, used to
@@ -499,6 +583,7 @@ impl ContraApp {
             tabs: Vec::new(),
             active: 0,
             detached: Vec::new(),
+            closed_tabs: Vec::new(),
             tab_order: Vec::new(),
             next_detached_viewport_seq: 1,
             last_tab_bar_state: None,
@@ -935,16 +1020,122 @@ impl ContraApp {
 
     fn remove_closed_tab(&mut self, index: usize) {
         let removed = self.tabs.remove(index);
-        self.remove_from_tab_order(removed.id);
+        self.record_closed_tab(removed);
         self.debug_assert_tab_order_invariant();
+    }
+
+    fn record_closed_tab(&mut self, entry: TabEntry) {
+        let tab_id = entry.id;
+        let Some(closed) = ClosedTab::from_entry(entry) else {
+            self.remove_from_tab_order(tab_id);
+            return;
+        };
+        self.closed_tabs.push(closed);
+        while self.closed_tabs.len() > MAX_CLOSED_TABS {
+            let evicted = self.closed_tabs.remove(0);
+            self.remove_from_tab_order(evicted.id);
+        }
+    }
+
+    fn replace_in_tab_order(&mut self, old_id: u64, new_id: u64) {
+        if let Some(slot) = self.tab_order.iter_mut().find(|id| **id == old_id) {
+            *slot = new_id;
+        } else {
+            self.tab_order.push(new_id);
+        }
+    }
+
+    fn rebuild_closed_tab(&self, ctx: &egui::Context, id: u64, kind: ClosedTabKind) -> Tab {
+        match kind {
+            ClosedTabKind::FileDiff { title, specs } => {
+                Tab::FileDiff(Box::new(self.new_file_diff_tab(ctx, id, title, specs)))
+            }
+            ClosedTabKind::DeferredFileDiff(deferred) => Tab::DeferredFileDiff(deferred),
+            ClosedTabKind::DirDiff { left, right } => Tab::DirDiff(Box::new(DirDiffTab::new(
+                ctx,
+                id,
+                left,
+                right,
+                &self.settings.dir_diff,
+                &self.settings.file_filters,
+            ))),
+            ClosedTabKind::GitVcs { request, title } => Tab::GitVcs(Box::new(
+                GitVcsTab::new(ctx, id, request, &self.settings.git_vcs).with_custom_title(title),
+            )),
+            ClosedTabKind::GitVcsDeferred(spec) => {
+                let placeholder = spec.placeholder_request();
+                let handle = spawn_deferred_git_diff_scan(
+                    crate::RepaintNotifier::from_ctx(ctx.clone()),
+                    spec.clone(),
+                );
+                Tab::GitVcs(Box::new(GitVcsTab::new_with_scan(
+                    id,
+                    placeholder,
+                    Some(spec),
+                    handle,
+                    &self.settings.git_vcs,
+                )))
+            }
+            ClosedTabKind::GitLog {
+                repo_root,
+                subdir,
+                title,
+            } => Tab::GitLog(Box::new(
+                GitLogTab::new(ctx, id, repo_root, subdir).with_custom_title(title),
+            )),
+            ClosedTabKind::DeferredGitLog(deferred) => Tab::DeferredGitLog(deferred),
+            ClosedTabKind::RepoTop { repo_top } => Tab::RepoTop(Box::new(RepoTopTab::new(
+                ctx,
+                id,
+                repo_top,
+                self.settings.repo_frequently_modified_dirs.clone(),
+            ))),
+        }
+    }
+
+    /// Reopens the most recently closed non-launcher tab at its remembered
+    /// position in the tab strip. Returns `true` when a tab was restored.
+    pub(super) fn restore_closed_tab(&mut self, ctx: &egui::Context, activate: bool) -> bool {
+        let Some(closed) = self.closed_tabs.pop() else {
+            return false;
+        };
+        if activate {
+            surrender_focus_and_popups(ctx);
+            if self.tab_drag.take().is_some() {
+                ctx.stop_dragging();
+            }
+        }
+        let old_id = closed.id;
+        let new_id = self.alloc_id();
+        let insert_idx = self.reattach_insert_index(old_id);
+        let kind = self.rebuild_closed_tab(ctx, new_id, closed.kind);
+        self.tabs.insert(
+            insert_idx,
+            TabEntry {
+                id: new_id,
+                kind,
+                window_title: closed.window_title,
+                fixed_window_title: closed.fixed_window_title,
+            },
+        );
+        self.replace_in_tab_order(old_id, new_id);
+        if activate {
+            self.active = insert_idx;
+            self.activate_current_tab(ctx);
+        } else if insert_idx <= self.active && self.tabs.len() > 1 {
+            self.active += 1;
+        }
+        self.debug_assert_tab_order_invariant();
+        ctx.request_repaint();
+        true
     }
 
     pub(super) fn remove_from_tab_order(&mut self, tab_id: u64) {
         self.tab_order.retain(|&id| id != tab_id);
     }
 
-    /// Computes the index in `self.tabs` where a detached tab should be
-    /// reinserted so it returns to its remembered position relative to the
+    /// Computes the index in `self.tabs` where a detached or closed tab should
+    /// be reinserted so it returns to its remembered position relative to the
     /// currently attached tabs.
     pub(super) fn reattach_insert_index(&self, tab_id: u64) -> usize {
         let mut insert_idx = 0;
@@ -960,7 +1151,7 @@ impl ContraApp {
     }
 
     /// Updates `tab_order` when an attached tab is moved before or after
-    /// `anchor_id`, preserving the relative positions of detached tabs.
+    /// `anchor_id`, preserving the relative positions of detached and closed tabs.
     pub(super) fn move_tab_in_order(&mut self, moved_id: u64, anchor_id: u64, insert_after: bool) {
         let Some(from_pos) = self.tab_order.iter().position(|&id| id == moved_id) else {
             return;
@@ -982,8 +1173,8 @@ impl ContraApp {
     pub(super) fn debug_assert_tab_order_invariant(&self) {
         debug_assert_eq!(
             self.tab_order.len(),
-            self.tabs.len() + self.detached.len(),
-            "tab_order length must match attached + detached tabs"
+            self.tabs.len() + self.detached.len() + self.closed_tabs.len(),
+            "tab_order length must match attached + detached + closed tabs"
         );
         let mut attached_idx = 0;
         for &id in &self.tab_order {
@@ -991,8 +1182,9 @@ impl ContraApp {
                 attached_idx += 1;
             } else {
                 debug_assert!(
-                    self.detached.iter().any(|d| d.entry.id == id),
-                    "every non-attached tab_order id must be a live detached tab"
+                    self.detached.iter().any(|d| d.entry.id == id)
+                        || self.closed_tabs.iter().any(|c| c.id == id),
+                    "every non-attached tab_order id must belong to a detached or closed tab"
                 );
             }
         }
@@ -1006,6 +1198,12 @@ impl ContraApp {
                 .iter()
                 .all(|d| self.tab_order.contains(&d.entry.id)),
             "every detached tab must appear in tab_order"
+        );
+        debug_assert!(
+            self.closed_tabs
+                .iter()
+                .all(|c| self.tab_order.contains(&c.id)),
+            "every closed tab must appear in tab_order"
         );
     }
 
@@ -1623,6 +1821,7 @@ impl ContraApp {
             Quit,
             NewTab,
             CloseTab,
+            RestoreTab,
             DetachTab,
             ToggleFullscreen,
             ToggleMaximize,
@@ -1653,6 +1852,7 @@ impl ContraApp {
             (CMD, Key::Q, WinAction::Quit),
             (CMD, Key::N, WinAction::NewTab),
             (CMD, Key::W, WinAction::CloseTab),
+            (CMD_SHIFT, Key::T, WinAction::RestoreTab),
             (ALT, Key::Enter, WinAction::DetachTab),
             (NONE, Key::F11, WinAction::ToggleFullscreen),
             (ALT, Key::X, WinAction::ToggleMaximize),
@@ -1710,6 +1910,9 @@ impl ContraApp {
                 surrender_focus_and_popups(ctx);
                 self.request_close_tab(ctx, self.active);
                 suppress_resize = closing_last || self.pending_close_id.is_some();
+            }
+            Some(WinAction::RestoreTab) => {
+                self.restore_closed_tab(ctx, true);
             }
             Some(WinAction::DetachTab) => {
                 self.detach_tab(ctx, self.active);
@@ -2753,6 +2956,16 @@ impl ContraApp {
                 self.push_launcher_tab_with_activation(allow_main_activate);
             }
             if detached_summary.new_tab_count > 0 {
+                focus_main_window(ctx);
+            }
+            let mut restored_any = false;
+            for _ in 0..detached_summary.restore_tab_count {
+                if !self.restore_closed_tab(ctx, allow_main_activate) {
+                    break;
+                }
+                restored_any = true;
+            }
+            if restored_any {
                 focus_main_window(ctx);
             }
             if allow_main_activate {

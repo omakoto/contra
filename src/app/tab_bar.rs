@@ -17,7 +17,9 @@ use crate::self_update::TabBarUpdateBadge;
 use crate::settings::{TabBarPosition, MAX_VERTICAL_TAB_BAR_WIDTH, MIN_VERTICAL_TAB_BAR_WIDTH};
 use crate::theme::Palette;
 
-use super::{surrender_focus_and_popups, ContraApp, SETTINGS_SHORTCUT_LABEL};
+use super::{
+    surrender_focus_and_popups, ContraApp, RESTORE_TAB_SHORTCUT_LABEL, SETTINGS_SHORTCUT_LABEL,
+};
 
 /// The panel ids must differ between orientations because egui remembers each
 /// panel's size by id, and a full-width strip's size is meaningless for a sidebar.
@@ -63,6 +65,7 @@ struct TabBarActions {
     reorder: Option<(u64, usize)>,
     set_position: Option<TabBarPosition>,
     new_tab: bool,
+    restore_tab: bool,
     open_settings: bool,
     toggle_settings: bool,
     open_about: bool,
@@ -457,6 +460,7 @@ impl ContraApp {
                 .then(|| row_menu_anchor(ui, tab.rect, 8.0));
                 let menu_owner = tab.union(close.clone());
                 let can_detach = self.tabs.len() > 1;
+                let can_restore = !self.closed_tabs.is_empty();
                 let outcome = show_context_menu(ui, &menu_owner, open_menu_at, |menu| {
                     if menu.add_button(
                         can_detach,
@@ -468,6 +472,14 @@ impl ContraApp {
                     }
                     if menu.button("Close tab") {
                         actions.close = Some(entry.id);
+                    }
+                    if menu.add_button(
+                        can_restore,
+                        Button::new("Restore closed tab").shortcut_text(RESTORE_TAB_SHORTCUT_LABEL),
+                        None,
+                        (!can_restore).then_some("No recently closed tabs"),
+                    ) {
+                        actions.restore_tab = true;
                     }
                     menu.separator();
                     let (label, target) = if vertical {
@@ -634,6 +646,9 @@ impl ContraApp {
         if actions.new_tab && !self.allow_close {
             surrender_focus_and_popups(ctx);
             self.push_launcher_tab();
+        }
+        if actions.restore_tab && !self.allow_close {
+            self.restore_closed_tab(ctx, !self.has_modal_open());
         }
     }
 

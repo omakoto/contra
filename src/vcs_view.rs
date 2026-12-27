@@ -201,6 +201,14 @@ impl GitVcsTab {
         &self.request.repo_root
     }
 
+    pub fn request(&self) -> &GitDiffRequest {
+        &self.request
+    }
+
+    pub fn pending_cli(&self) -> Option<&GitDiffCliSpec> {
+        self.pending_cli.as_ref()
+    }
+
     pub fn has_pending_cli(&self) -> bool {
         self.pending_cli.is_some()
     }
