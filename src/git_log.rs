@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,11 +23,23 @@ const FIRST_STREAM_BATCH: usize = 64;
 const STREAM_BATCH_SIZE: usize = 128;
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
+const LOCAL_BRANCHES_LOG_FORMAT: &str =
+    "--format=%m%x1f%S%x1f%P%x1f%H%x1f%h%x1f%ad%x1f%aE%x1f%D%x1f%s";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GitLogMode {
     #[default]
     Standard,
+    LocalBranches,
     Graph,
+}
+
+impl GitLogMode {
+    /// Returns `true` for modes that surface commits across all local branches
+    /// rather than only `HEAD` (affecting unborn-HEAD loading and editability).
+    pub const fn shows_all_local_branches(self) -> bool {
+        matches!(self, Self::LocalBranches | Self::Graph)
+    }
 }
 
 /// Pre-styled ANSI fragments emitted by `git log --graph` for a commit line.
@@ -57,6 +69,10 @@ pub struct GitLogCommit {
     pub is_upstream_base: bool,
     pub subject: String,
     pub graph_display: Option<Box<GitLogGraphDisplay>>,
+    /// Zero-based occurrence counter for commits repeated across multiple
+    /// branch groups (e.g. a shared remote base in `LocalBranches` mode) so
+    /// selection keys and egui widget IDs remain unique per displayed row.
+    pub occurrence: usize,
 }
 
 /// A single output line from `git log --graph`: either a commit entry or a
@@ -65,6 +81,15 @@ pub struct GitLogCommit {
 pub enum GitLogGraphLine {
     Commit(GitLogCommit),
     Connector(String),
+}
+
+/// A single row entry emitted in `GitLogMode::LocalBranches`: either a commit
+/// (an unpushed local commit or its nearest remote boundary) or a blank
+/// separator dividing distinct branch groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitLogLocalBranchesItem {
+    Commit(GitLogCommit),
+    Separator,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +110,9 @@ pub enum GitLogRow {
     GraphConnector {
         line_index: usize,
         ansi_text: String,
+    },
+    Separator {
+        line_index: usize,
     },
 }
 
@@ -109,10 +137,10 @@ impl DiffTarget {
 }
 
 impl GitLogRow {
-    /// Returns `false` for non-interactive graph connector rows so keyboard and
-    /// pointer selection always stays on actionable entries.
+    /// Returns `false` for non-interactive graph connector and separator rows so
+    /// keyboard and pointer selection always stays on actionable entries.
     pub fn is_selectable(&self) -> bool {
-        !matches!(self, Self::GraphConnector { .. })
+        !matches!(self, Self::GraphConnector { .. } | Self::Separator { .. })
     }
 
     pub fn diff_target(&self) -> Option<DiffTarget> {
@@ -134,8 +162,15 @@ impl GitLogRow {
             Self::ParentRepo(p) => format!("parent:{}", p.display()),
             Self::DirtySubmodule(s) => format!("dirty_sub:{}", s.rel_path.display()),
             Self::SubmodulesMenu => "submodules_menu".into(),
-            Self::Commit(c) => format!("commit:{}", c.full_hash),
+            Self::Commit(c) => {
+                if c.occurrence == 0 {
+                    format!("commit:{}", c.full_hash)
+                } else {
+                    format!("commit:{}#{}", c.full_hash, c.occurrence)
+                }
+            }
             Self::GraphConnector { line_index, .. } => format!("graph_connector:{line_index}"),
+            Self::Separator { line_index } => format!("separator:{line_index}"),
         }
     }
 }
@@ -253,6 +288,13 @@ pub enum GitLogEvent {
     },
     CommitsBatch(Vec<GitLogCommit>),
     GraphBatch(Vec<GitLogGraphLine>),
+    /// Replaces all rows after the header section in `GitLogMode::LocalBranches`.
+    /// A fast `HEAD`-only preview (`is_final == false`) may arrive first and is
+    /// later superseded atomically by the full multi-branch result (`is_final == true`).
+    LocalBranchesReplace {
+        items: Vec<GitLogLocalBranchesItem>,
+        is_final: bool,
+    },
     Error(String),
     Done {
         elapsed_ms: f32,
@@ -690,9 +732,9 @@ pub fn spawn_git_log_stream_with_mode(
                 return;
             }
             if !has_head {
-                if mode == GitLogMode::Graph {
+                if mode.shows_all_local_branches() {
                     // On an unborn orphan branch, commits on other local branches are
-                    // still visible in Graph mode but none can be rewritten on HEAD.
+                    // still visible in multi-branch modes, but none can be rewritten on HEAD.
                     let _ = edit_tx.send(GitLogEvent::Editability(CommitEditability::Partitioned {
                         editable: HashSet::new(),
                         other_reason: CommitEditBlockReason::NotOnHead,
@@ -753,7 +795,7 @@ pub fn spawn_git_log_stream_with_mode(
             });
         });
 
-        if has_head || mode == GitLogMode::Graph {
+        if has_head || mode.shows_all_local_branches() {
             if let Err(err) = stream_commits(
                 &repo_root,
                 subdir.as_deref(),
@@ -838,6 +880,491 @@ fn build_git_log_graph_command(
         cmd.arg(sub);
     }
     cmd
+}
+
+fn build_local_branches_log_command(
+    repo_root: &Path,
+    subdir: Option<&Path>,
+    max_commits: usize,
+    all_branches: bool,
+    has_head: bool,
+) -> Command {
+    let mut cmd = git_literal_command(repo_root);
+    cmd.arg("log");
+    // List `HEAD` before `--branches` so `--source` prefers `HEAD` on tip and
+    // equal-date ties when a pathspec simplifies a branch tip away (in Git's
+    // date-ordered walk, a strictly newer diverged branch may still claim a
+    // shared ancestor commit first).
+    if has_head {
+        cmd.arg("HEAD");
+    }
+    if all_branches {
+        cmd.arg("--branches");
+    }
+    cmd.args([
+        "--not",
+        "--remotes",
+        "--boundary",
+        "--parents",
+        "--source",
+        "-z",
+        "--encoding=UTF-8",
+        "--no-show-signature",
+        "--decorate=full",
+        SHORT_HASH_ABBREV_ARG,
+        "-n",
+        &max_commits.to_string(),
+        "--date=format:%Y-%m-%d %H:%M:%S",
+        LOCAL_BRANCHES_LOG_FORMAT,
+        "--",
+    ]);
+    if let Some(sub) = non_trivial_subdir(subdir) {
+        cmd.arg(sub);
+    }
+    cmd
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalBranchTip {
+    sha: String,
+    short_name: String,
+    is_head: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedLocalBranchCommit {
+    is_boundary: bool,
+    source: String,
+    parents: Vec<String>,
+    commit: GitLogCommit,
+}
+
+fn parse_local_branch_record(record: &[u8]) -> Option<ParsedLocalBranchCommit> {
+    if record.is_empty() {
+        return None;
+    }
+    // Strip the `%m`, `%S`, and `%P` prefix fields on ASCII `\x1f` so the
+    // remainder delegates directly to `parse_git_log_record`.
+    let first_sep = record.iter().position(|&b| b == 0x1f)?;
+    let mark = record[..first_sep].trim_ascii();
+    let rest = &record[first_sep + 1..];
+    let second_sep = rest.iter().position(|&b| b == 0x1f)?;
+    let source = String::from_utf8_lossy(rest[..second_sep].trim_ascii()).into_owned();
+    let rest = &rest[second_sep + 1..];
+    let third_sep = rest.iter().position(|&b| b == 0x1f)?;
+    let parents_bytes = &rest[..third_sep];
+    let commit_bytes = &rest[third_sep + 1..];
+    let commit = parse_git_log_record(commit_bytes, &HashSet::new())?;
+    let parents = String::from_utf8_lossy(parents_bytes)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    Some(ParsedLocalBranchCommit {
+        is_boundary: mark == b"-",
+        source,
+        parents,
+        commit,
+    })
+}
+
+fn collect_local_branch_records(
+    repo_root: &Path,
+    subdir: Option<&Path>,
+    max_commits: usize,
+    all_branches: bool,
+    has_head: bool,
+    cancel: &LfsCancelToken,
+) -> Result<Option<Vec<ParsedLocalBranchCommit>>, String> {
+    let mut cmd =
+        build_local_branches_log_command(repo_root, subdir, max_commits, all_branches, has_head);
+    let Some(output) = run_cmd_output(&mut cmd, Some(cancel))
+        .map_err(|err| format!("Failed to invoke git log: {err}"))?
+    else {
+        return Ok(None);
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git log failed: {}", stderr.trim()));
+    }
+    let records = output
+        .stdout
+        .split(|&b| b == 0)
+        .filter_map(parse_local_branch_record)
+        .collect();
+    Ok(Some(records))
+}
+
+/// Lists `HEAD` first (attached or detached) followed by all remaining local
+/// branches ordered by descending committer date. Uses `%(HEAD)` in a single
+/// `for-each-ref` call to detect the checked-out branch, falling back to
+/// `rev-parse HEAD` only when `HEAD` is detached or outside `refs/heads/`.
+/// Keeping `HEAD` first ensures the authoritative multi-branch replacement
+/// appends cleanly beneath the fast `HEAD` preview without shifting rows.
+fn list_local_branch_tips(
+    repo_root: &Path,
+    has_head: bool,
+    cancel: &LfsCancelToken,
+) -> Result<Option<Vec<LocalBranchTip>>, String> {
+    let mut cmd = git_command(repo_root);
+    cmd.args([
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(HEAD)%00%(objectname)%00%(refname)",
+        "refs/heads",
+    ]);
+    let Some(output) = run_cmd_output(&mut cmd, Some(cancel))
+        .map_err(|err| format!("Failed to list local branches: {err}"))?
+    else {
+        return Ok(None);
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git for-each-ref failed: {}", stderr.trim()));
+    }
+
+    let mut head_tip = None;
+    let mut other_tips = Vec::new();
+    for line in output.stdout.split(|&b| b == b'\n') {
+        let line = strip_trailing_line_endings(line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.splitn(3, |&b| b == 0);
+        let (Some(head_mark), Some(sha_bytes), Some(ref_bytes)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let is_head = has_head && head_mark == b"*";
+        let sha = String::from_utf8_lossy(sha_bytes).into_owned();
+        let full_ref = String::from_utf8_lossy(ref_bytes);
+        let short_name = full_ref
+            .strip_prefix("refs/heads/")
+            .unwrap_or(full_ref.as_ref())
+            .to_owned();
+        let tip = LocalBranchTip {
+            sha,
+            short_name,
+            is_head,
+        };
+        if is_head && head_tip.is_none() {
+            head_tip = Some(tip);
+        } else {
+            other_tips.push(tip);
+        }
+    }
+    if has_head && head_tip.is_none() {
+        if let Some(sha) = resolve_head_hash(repo_root, Some(cancel)) {
+            head_tip = Some(LocalBranchTip {
+                sha,
+                short_name: "HEAD".to_owned(),
+                is_head: true,
+            });
+        } else if cancel.is_cancelled() {
+            return Ok(None);
+        }
+    }
+    let mut tips = Vec::with_capacity(other_tips.len() + usize::from(head_tip.is_some()));
+    if let Some(tip) = head_tip {
+        tips.push(tip);
+    }
+    tips.extend(other_tips);
+    Ok(Some(tips))
+}
+
+fn collect_reachable_group(
+    nodes: &[ParsedLocalBranchCommit],
+    index_by_sha: &HashMap<&str, usize>,
+    start_indices: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut visited = HashSet::new();
+    let mut stack: Vec<usize> = start_indices.to_vec();
+    let mut local_indices = Vec::new();
+    let mut boundary_indices = Vec::new();
+    while let Some(idx) = stack.pop() {
+        if !visited.insert(idx) {
+            continue;
+        }
+        let node = &nodes[idx];
+        if node.is_boundary {
+            boundary_indices.push(idx);
+            continue;
+        }
+        local_indices.push(idx);
+        for parent in &node.parents {
+            if let Some(&parent_idx) = index_by_sha.get(parent.as_str()) {
+                if !visited.contains(&parent_idx) {
+                    stack.push(parent_idx);
+                }
+            }
+        }
+    }
+    // Preserve `git log`'s reverse-chronological emission order within each group.
+    local_indices.sort_unstable();
+    boundary_indices.sort_unstable();
+    (local_indices, boundary_indices)
+}
+
+fn append_local_branch_group(
+    items: &mut Vec<GitLogLocalBranchesItem>,
+    nodes: &[ParsedLocalBranchCommit],
+    local_indices: &[usize],
+    boundary_indices: &[usize],
+    mark_boundaries: bool,
+    occurrences: &mut HashMap<String, usize>,
+) {
+    if local_indices.is_empty() {
+        return;
+    }
+    if !items.is_empty() {
+        items.push(GitLogLocalBranchesItem::Separator);
+    }
+    for &idx in local_indices.iter().chain(boundary_indices.iter()) {
+        let node = &nodes[idx];
+        let mut commit = node.commit.clone();
+        if node.is_boundary && mark_boundaries {
+            commit.is_upstream_base = true;
+        }
+        let count = occurrences.entry(commit.full_hash.clone()).or_insert(0);
+        commit.occurrence = *count;
+        *count += 1;
+        items.push(GitLogLocalBranchesItem::Commit(commit));
+    }
+}
+
+fn build_local_branches_head_preview(
+    nodes: &[ParsedLocalBranchCommit],
+    max_commits: usize,
+) -> Vec<GitLogLocalBranchesItem> {
+    let mut local_indices = Vec::new();
+    let mut boundary_indices = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.is_boundary {
+            boundary_indices.push(idx);
+        } else {
+            local_indices.push(idx);
+        }
+    }
+    // Only tag boundary commits as upstream bases when the `-n` safety cap was
+    // not reached, so a cutoff in a huge repo without remotes is not mislabeled.
+    let mark_boundaries = local_indices.len() < max_commits;
+    let mut items = Vec::new();
+    let mut occurrences = HashMap::new();
+    append_local_branch_group(
+        &mut items,
+        nodes,
+        &local_indices,
+        &boundary_indices,
+        mark_boundaries,
+        &mut occurrences,
+    );
+    items
+}
+
+struct LocalBranchGroupEmitter<'a> {
+    nodes: &'a [ParsedLocalBranchCommit],
+    index_by_sha: &'a HashMap<&'a str, usize>,
+    mark_boundaries: bool,
+    items: Vec<GitLogLocalBranchesItem>,
+    occurrences: HashMap<String, usize>,
+    emitted_local: HashSet<usize>,
+}
+
+impl<'a> LocalBranchGroupEmitter<'a> {
+    fn emit_from(&mut self, starts: &[usize]) {
+        if starts.is_empty() {
+            return;
+        }
+        let (local_indices, boundary_indices) =
+            collect_reachable_group(self.nodes, self.index_by_sha, starts);
+        self.emitted_local.extend(local_indices.iter().copied());
+        append_local_branch_group(
+            &mut self.items,
+            self.nodes,
+            &local_indices,
+            &boundary_indices,
+            self.mark_boundaries,
+            &mut self.occurrences,
+        );
+    }
+}
+
+fn group_local_branch_commits(
+    tips: &[LocalBranchTip],
+    nodes: &[ParsedLocalBranchCommit],
+    max_commits: usize,
+    has_subdir: bool,
+) -> Vec<GitLogLocalBranchesItem> {
+    let mut index_by_sha: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    let mut local_by_source: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut local_count = 0usize;
+    for (idx, node) in nodes.iter().enumerate() {
+        index_by_sha
+            .entry(node.commit.full_hash.as_str())
+            .or_insert(idx);
+        if !node.is_boundary {
+            local_count += 1;
+            if has_subdir {
+                local_by_source
+                    .entry(node.source.as_str())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+    let mut emitter = LocalBranchGroupEmitter {
+        nodes,
+        index_by_sha: &index_by_sha,
+        mark_boundaries: local_count < max_commits,
+        items: Vec::new(),
+        occurrences: HashMap::new(),
+        emitted_local: HashSet::new(),
+    };
+
+    for tip in tips {
+        if let Some(&tip_idx) = index_by_sha.get(tip.sha.as_str()) {
+            // Skip clean branches and lower branches whose tip is already shown
+            // inside an earlier stacked branch or equal-tip ref.
+            if !nodes[tip_idx].is_boundary && !emitter.emitted_local.contains(&tip_idx) {
+                emitter.emit_from(&[tip_idx]);
+            }
+        } else if has_subdir {
+            // When a pathspec simplifies a branch's tip away, pick up any
+            // remaining local commits attributed to this tip via `--source`.
+            let mut starts = Vec::new();
+            let source_keys: &[&str] = if tip.is_head && tip.short_name != "HEAD" {
+                &["HEAD", tip.short_name.as_str()]
+            } else {
+                &[tip.short_name.as_str()]
+            };
+            for key in source_keys {
+                if let Some(indices) = local_by_source.get(key) {
+                    starts.extend(
+                        indices
+                            .iter()
+                            .copied()
+                            .filter(|i| !emitter.emitted_local.contains(i)),
+                    );
+                }
+            }
+            emitter.emit_from(&starts);
+        }
+    }
+
+    // Ensure no local commit returned by git is silently dropped if its tip was
+    // absent (e.g. a branch moved mid-query or pathspec history simplified it).
+    let mut orphan_by_source: Vec<Vec<usize>> = Vec::new();
+    let mut orphan_pos: HashMap<&str, usize> = HashMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.is_boundary || emitter.emitted_local.contains(&idx) {
+            continue;
+        }
+        if let Some(&pos) = orphan_pos.get(node.source.as_str()) {
+            orphan_by_source[pos].push(idx);
+        } else {
+            orphan_pos.insert(node.source.as_str(), orphan_by_source.len());
+            orphan_by_source.push(vec![idx]);
+        }
+    }
+    for starts in orphan_by_source {
+        let remaining: Vec<usize> = starts
+            .into_iter()
+            .filter(|idx| !emitter.emitted_local.contains(idx))
+            .collect();
+        emitter.emit_from(&remaining);
+    }
+
+    emitter.items
+}
+
+/// Runs the parallel-hybrid `LocalBranches` loader: a fast `HEAD`-only
+/// `--not --remotes` preview runs concurrently with `for-each-ref` and the
+/// single-walk multi-branch query so the current branch paints immediately
+/// without repeating the deep remote walk per older branch.
+#[allow(clippy::too_many_arguments)]
+fn stream_local_branches(
+    repo_root: &Path,
+    subdir: Option<&Path>,
+    max_commits: usize,
+    has_head: bool,
+    cancel: &LfsCancelToken,
+    tx: &mpsc::Sender<GitLogEvent>,
+    notifier: &crate::RepaintNotifier,
+) -> Result<(), String> {
+    let final_sent = Mutex::new(false);
+    let preview_cancel = cancel.child_token();
+    let has_subdir = non_trivial_subdir(subdir).is_some();
+
+    thread::scope(|scope| {
+        let preview_handle = has_head.then(|| {
+            scope.spawn(|| {
+                let Ok(Some(nodes)) = collect_local_branch_records(
+                    repo_root,
+                    subdir,
+                    max_commits,
+                    false,
+                    true,
+                    &preview_cancel,
+                ) else {
+                    return;
+                };
+                if preview_cancel.is_cancelled() {
+                    return;
+                }
+                let items = build_local_branches_head_preview(&nodes, max_commits);
+                if items.is_empty() {
+                    return;
+                }
+                let guard = final_sent.lock().unwrap_or_else(|e| e.into_inner());
+                if !*guard && !preview_cancel.is_cancelled() {
+                    let _ = tx.send(GitLogEvent::LocalBranchesReplace {
+                        items,
+                        is_final: false,
+                    });
+                    notifier.request_repaint();
+                }
+            })
+        });
+
+        let refs_handle = scope.spawn(|| list_local_branch_tips(repo_root, has_head, cancel));
+        let all_res =
+            collect_local_branch_records(repo_root, subdir, max_commits, true, has_head, cancel);
+        let refs_res = refs_handle
+            .join()
+            .unwrap_or_else(|_| Err("local-branches ref worker panicked".into()));
+
+        let final_res = match (all_res, refs_res) {
+            (Ok(Some(nodes)), Ok(Some(tips))) => {
+                if !cancel.is_cancelled() {
+                    let items = group_local_branch_commits(&tips, &nodes, max_commits, has_subdir);
+                    let mut guard = final_sent.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = true;
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(GitLogEvent::LocalBranchesReplace {
+                            items,
+                            is_final: true,
+                        });
+                        notifier.request_repaint();
+                    }
+                }
+                Ok(())
+            }
+            (Ok(None), _) | (_, Ok(None)) => Ok(()),
+            (Err(err), _) | (_, Err(err)) => {
+                let mut guard = final_sent.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = true;
+                Err(err)
+            }
+        };
+
+        // Terminate any still-running preview before joining so a slower preview
+        // never wastes CPU or delays `Done`/`Error` once the final walk completes.
+        preview_cancel.cancel();
+        if let Some(handle) = preview_handle {
+            let _ = handle.join();
+        }
+        final_res
+    })
 }
 
 fn stream_git_log_items<T>(
@@ -985,6 +1512,15 @@ fn stream_commits(
                 |batch| tx.send(GitLogEvent::CommitsBatch(batch)).is_ok(),
             )
         }
+        GitLogMode::LocalBranches => stream_local_branches(
+            repo_root,
+            subdir,
+            max_commits,
+            has_head,
+            cancel,
+            tx,
+            notifier,
+        ),
         GitLogMode::Graph => {
             let cmd = build_git_log_graph_command(repo_root, subdir, max_commits, has_head);
             stream_git_log_items(
@@ -1251,6 +1787,7 @@ fn parse_git_log_record(record: &[u8], merge_bases: &HashSet<String>) -> Option<
         is_upstream_base,
         subject,
         graph_display: None,
+        occurrence: 0,
     })
 }
 
@@ -1294,6 +1831,7 @@ pub(crate) fn parse_git_log_graph_line(
             graph_prefix: graph_prefix.to_owned(),
             styled_decorations,
         })),
+        occurrence: 0,
     }))
 }
 
@@ -2064,10 +2602,10 @@ fn try_compute_commit_editability(
     if cancel.is_cancelled() {
         return Err("Cancelled.".into());
     }
-    // In Graph mode, collect non-HEAD local-branch commits concurrently with
+    // In multi-branch modes, collect non-HEAD local-branch commits concurrently with
     // HEAD's remote/merge editability walk so large repos don't pay both latencies sequentially.
     let (head_ed, not_on_head_res) = thread::scope(|scope| {
-        let not_on_head_handle = (mode == GitLogMode::Graph).then(|| {
+        let not_on_head_handle = mode.shows_all_local_branches().then(|| {
             scope.spawn(|| collect_bounded_not_on_head(repo_root, subdir, max_commits, cancel))
         });
         let head_ed = (|| {
@@ -4658,7 +5196,7 @@ fn load_row_preview(
             }
             truncate_preview_string(out, MAX_PREVIEW_BYTES)
         }
-        GitLogRow::GraphConnector { .. } => String::new(),
+        GitLogRow::GraphConnector { .. } | GitLogRow::Separator { .. } => String::new(),
     }
 }
 
@@ -4863,6 +5401,9 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
                 }
                 GitLogEvent::Error(err) => panic!("unexpected stream error: {err}"),
                 GitLogEvent::GraphBatch(_) => panic!("unexpected GraphBatch in standard mode"),
+                GitLogEvent::LocalBranchesReplace { .. } => {
+                    panic!("unexpected LocalBranchesReplace in standard mode")
+                }
                 GitLogEvent::UpstreamBases(_) | GitLogEvent::Editability(_) => {}
             }
         }
@@ -5933,6 +6474,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
             is_upstream_base: false,
             subject: "initial".into(),
             graph_display: None,
+            occurrence: 0,
         };
         let rx = spawn_prepare_inject(
             crate::RepaintNotifier::new(),
@@ -6030,6 +6572,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
             is_upstream_base: false,
             subject: "merge side".into(),
             graph_display: None,
+            occurrence: 0,
         };
         let prep_err = spawn_prepare_inject(
             crate::RepaintNotifier::new(),
@@ -6499,6 +7042,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
             is_upstream_base: false,
             subject: "subject line".into(),
             graph_display: None,
+            occurrence: 0,
         };
         let handle = spawn_prepare_amend(
             crate::RepaintNotifier::new(),
@@ -6966,5 +7510,287 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
         run_git(root, &["commit", "-q", "-m", "café 日本語"]);
         let utf8_commits = load_commits(root, None, &HashSet::new(), 5).unwrap();
         assert_eq!(utf8_commits[0].subject, "café 日本語");
+    }
+
+    fn run_git_at(dir: &Path, args: &[&str], unix_ts: &str) -> String {
+        let out = Command::new("git")
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_AUTHOR_DATE", unix_ts)
+            .env("GIT_COMMITTER_DATE", unix_ts)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git should spawn");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn collect_local_branches_stream(
+        root: &Path,
+        subdir: Option<&Path>,
+    ) -> (Vec<GitLogLocalBranchesItem>, Option<CommitEditability>) {
+        let handle = spawn_git_log_stream_with_mode(
+            crate::RepaintNotifier::new(),
+            root.to_path_buf(),
+            subdir.map(Path::to_path_buf),
+            GitLogMode::LocalBranches,
+        );
+        let mut final_items = None;
+        let mut saw_final = false;
+        let mut editability = None;
+        loop {
+            match handle.rx.recv_timeout(Duration::from_secs(15)).unwrap() {
+                GitLogEvent::LocalBranchesReplace { items, is_final } => {
+                    assert!(
+                        !(saw_final && !is_final),
+                        "non-final preview must never arrive after final replacement"
+                    );
+                    if is_final {
+                        saw_final = true;
+                        final_items = Some(items);
+                    }
+                }
+                GitLogEvent::Editability(ed) => editability = Some(ed),
+                GitLogEvent::Done { .. } => break,
+                GitLogEvent::Error(err) => panic!("local branches stream failed: {err}"),
+                _ => {}
+            }
+        }
+        (
+            final_items.expect("final LocalBranchesReplace should be emitted"),
+            editability,
+        )
+    }
+
+    #[test]
+    fn local_branches_groups_newest_first_with_head_first_boundaries_and_occurrences() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git_at(root, &["init", "-q", "-b", "main"], "1700000000 +0000");
+        fs::write(root.join("f.txt"), "r1\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000001 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "r1"], "1700000001 +0000");
+        let r1 = run_git(root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("f.txt"), "r2\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000010 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "r2"], "1700000010 +0000");
+        let r2 = run_git(root, &["rev-parse", "HEAD"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", &r2]);
+
+        // Clean branch pointing directly at origin/main should be omitted.
+        run_git(root, &["branch", "clean", &r2]);
+
+        // Two branches sharing older boundary r1.
+        run_git(root, &["checkout", "-q", "-b", "old-a", &r1]);
+        fs::write(root.join("a.txt"), "a1\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000020 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "a1"], "1700000020 +0000");
+        let a1 = run_git(root, &["rev-parse", "HEAD"]);
+
+        run_git(root, &["checkout", "-q", "-b", "old-b", &r1]);
+        fs::write(root.join("b.txt"), "b1\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000040 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "b1"], "1700000040 +0000");
+        let b1 = run_git(root, &["rev-parse", "HEAD"]);
+
+        // Stacked branches on r2: stack-base is already contained in stack-top.
+        run_git(root, &["checkout", "-q", "-b", "stack-base", &r2]);
+        fs::write(root.join("s.txt"), "s1\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000050 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "s1"], "1700000050 +0000");
+        let s1 = run_git(root, &["rev-parse", "HEAD"]);
+
+        run_git(root, &["checkout", "-q", "-b", "stack-top", &s1]);
+        fs::write(root.join("s.txt"), "s2\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000060 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "s2"], "1700000060 +0000");
+        let s2 = run_git(root, &["rev-parse", "HEAD"]);
+
+        // HEAD branch with an older timestamp than stack-top still renders first.
+        run_git(root, &["checkout", "-q", "main"]);
+        fs::write(root.join("h.txt"), "h1\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000030 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "h1"], "1700000030 +0000");
+        let h1 = run_git(root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("h.txt"), "h2\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000031 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "h2"], "1700000031 +0000");
+        let h2 = run_git(root, &["rev-parse", "HEAD"]);
+
+        let (items, editability) = collect_local_branches_stream(root, None);
+        let summary: Vec<String> = items
+            .iter()
+            .map(|item| match item {
+                GitLogLocalBranchesItem::Separator => "---".to_owned(),
+                GitLogLocalBranchesItem::Commit(c) => {
+                    format!("{}#{}:{}", c.full_hash, c.occurrence, c.is_upstream_base)
+                }
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                format!("{h2}#0:false"),
+                format!("{h1}#0:false"),
+                format!("{r2}#0:true"),
+                "---".to_owned(),
+                format!("{s2}#0:false"),
+                format!("{s1}#0:false"),
+                format!("{r2}#1:true"),
+                "---".to_owned(),
+                format!("{b1}#0:false"),
+                format!("{r1}#0:true"),
+                "---".to_owned(),
+                format!("{a1}#0:false"),
+                format!("{r1}#1:true"),
+            ]
+        );
+
+        let keys: HashSet<String> = items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| match item {
+                GitLogLocalBranchesItem::Commit(c) => GitLogRow::Commit(Box::new(c.clone())).stable_key(),
+                GitLogLocalBranchesItem::Separator => GitLogRow::Separator { line_index: idx }.stable_key(),
+            })
+            .collect();
+        assert_eq!(keys.len(), items.len(), "every row must have a unique stable_key");
+        assert!(keys.contains(&format!("commit:{r2}")));
+        assert!(keys.contains(&format!("commit:{r2}#1")));
+
+        let ed = editability.expect("editability should be emitted");
+        assert_eq!(ed.block_reason(&h2), None);
+        assert_eq!(ed.block_reason(&h1), None);
+        assert_eq!(ed.block_reason(&r2), Some(CommitEditBlockReason::OnRemote));
+        assert_eq!(ed.block_reason(&r1), Some(CommitEditBlockReason::OnRemote));
+        assert_eq!(ed.block_reason(&s2), Some(CommitEditBlockReason::NotOnHead));
+        assert_eq!(ed.block_reason(&b1), Some(CommitEditBlockReason::NotOnHead));
+        assert_eq!(ed.block_reason(&a1), Some(CommitEditBlockReason::NotOnHead));
+    }
+
+    #[test]
+    fn local_branches_handles_detached_head_orphan_no_remotes_and_subdir_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git_at(root, &["init", "-q", "-b", "main"], "1700000000 +0000");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/a.txt"), "base\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000001 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "base"], "1700000001 +0000");
+        let base = run_git(root, &["rev-parse", "HEAD"]);
+
+        // Without remotes, local commits are returned without upstream-base markers.
+        let (no_remote_items, _) = collect_local_branches_stream(root, None);
+        assert_eq!(no_remote_items.len(), 1);
+        match &no_remote_items[0] {
+            GitLogLocalBranchesItem::Commit(c) => {
+                assert_eq!(c.full_hash, base);
+                assert!(!c.is_upstream_base);
+            }
+            _ => panic!("expected commit"),
+        }
+
+        // With `base` on remote, a clean repo yields zero items.
+        run_git(root, &["update-ref", "refs/remotes/origin/main", &base]);
+        let (clean_items, _) = collect_local_branches_stream(root, None);
+        assert!(clean_items.is_empty());
+
+        // Branch whose tip does not touch `sub/`, while its parent does.
+        run_git(root, &["checkout", "-q", "-b", "feat"]);
+        fs::write(root.join("sub/a.txt"), "feat-sub\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000010 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "feat-sub"], "1700000010 +0000");
+        let feat_sub = run_git(root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("root.txt"), "tip-outside-sub\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000020 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "feat-tip"], "1700000020 +0000");
+
+        // Detached HEAD commit should render first even with a newer timestamp.
+        run_git(root, &["checkout", "-q", "--detach", &base]);
+        fs::write(root.join("sub/d.txt"), "det\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000030 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "detached"], "1700000030 +0000");
+        let detached = run_git(root, &["rev-parse", "HEAD"]);
+        // A branch sharing detached HEAD's exact SHA must not duplicate the group.
+        run_git(root, &["branch", "same-as-detached", &detached]);
+
+        let (sub_items, _) = collect_local_branches_stream(root, Some(Path::new("sub")));
+        let hashes: Vec<&str> = sub_items
+            .iter()
+            .map(|item| match item {
+                GitLogLocalBranchesItem::Separator => "---",
+                GitLogLocalBranchesItem::Commit(c) => c.full_hash.as_str(),
+            })
+            .collect();
+        assert_eq!(
+            hashes,
+            vec![detached.as_str(), base.as_str(), "---", feat_sub.as_str(), base.as_str()]
+        );
+
+        // Unborn orphan HEAD still shows unpushed commits on other branches as NotOnHead.
+        run_git(root, &["checkout", "-q", "--orphan", "empty-orphan"]);
+        run_git(root, &["rm", "-rf", "-q", "."]);
+        let (orphan_items, orphan_ed) = collect_local_branches_stream(root, None);
+        assert!(orphan_items
+            .iter()
+            .any(|i| matches!(i, GitLogLocalBranchesItem::Commit(c) if c.full_hash == feat_sub)));
+        assert_eq!(
+            orphan_ed.unwrap().block_reason(&feat_sub),
+            Some(CommitEditBlockReason::NotOnHead)
+        );
+    }
+
+    #[test]
+    fn local_branches_cap_does_not_mark_cutoff_as_upstream_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git_at(root, &["init", "-q", "-b", "main"], "1700000000 +0000");
+        for i in 0..4 {
+            fs::write(root.join("f.txt"), format!("{i}\n")).unwrap();
+            let ts = format!("{} +0000", 1700000001 + i * 10);
+            run_git_at(root, &["add", "."], &ts);
+            run_git_at(root, &["commit", "-q", "-m", &format!("c{i}")], &ts);
+        }
+        let cancel = LfsCancelToken::new();
+        let nodes = collect_local_branch_records(root, None, 2, false, true, &cancel)
+            .unwrap()
+            .unwrap();
+        let preview = build_local_branches_head_preview(&nodes, 2);
+        assert!(
+            preview
+                .iter()
+                .all(|i| !matches!(i, GitLogLocalBranchesItem::Commit(c) if c.is_upstream_base)),
+            "hitting the -n safety cap must not label the cutoff commit as upstream-base"
+        );
+    }
+
+    #[test]
+    fn cancel_child_token_cancels_independently_and_with_parent() {
+        let parent = LfsCancelToken::new();
+        let child_a = parent.child_token();
+        let child_b = parent.child_token();
+
+        child_a.cancel();
+        assert!(child_a.is_cancelled());
+        assert!(!parent.is_cancelled());
+        assert!(!child_b.is_cancelled());
+
+        parent.cancel();
+        assert!(child_b.is_cancelled());
+        assert!(
+            parent.child_token().is_cancelled(),
+            "child tokens created after parent cancellation start cancelled"
+        );
     }
 }

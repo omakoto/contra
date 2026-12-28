@@ -15,7 +15,8 @@ use crate::git_log::{
     build_all_submodules_diff_request, build_header_rows, spawn_build_diff_request,
     spawn_git_log_preview, spawn_git_log_stream_with_mode, spawn_prepare_amend,
     spawn_prepare_inject, CommitEditBlockReason, CommitEditability, DiffTarget, GitLogCommit,
-    GitLogEvent, GitLogGraphLine, GitLogMode, GitLogMutationHandle, GitLogMutationOutcome,
+    GitLogEvent, GitLogGraphLine, GitLogLocalBranchesItem, GitLogMode, GitLogMutationHandle,
+    GitLogMutationOutcome,
     GitLogPreviewResult, GitLogRow, GitLogStreamHandle, GitLogTaskHandle, PreparedAmendData,
     PreparedInjectData, SubmoduleInfo,
 };
@@ -80,9 +81,11 @@ pub struct GitLogTab {
     repo_root: PathBuf,
     subdir: Option<PathBuf>,
     mode: GitLogMode,
+    show_local_branches: bool,
     rows: Vec<GitLogRow>,
     header_count: usize,
     graph_connector_seq: usize,
+    separator_seq: usize,
     upstream_bases: HashSet<String>,
     commit_editability: CommitEditability,
     submodules: Vec<SubmoduleInfo>,
@@ -93,6 +96,7 @@ pub struct GitLogTab {
     user_selected: bool,
     pending_restore_key: Option<String>,
     base_target: Option<DiffTarget>,
+    base_row_key: Option<String>,
     error: Option<String>,
     status_message: Option<String>,
     status_toast: crate::status_ui::StatusToastTracker,
@@ -168,9 +172,11 @@ impl GitLogTab {
             repo_root,
             subdir,
             mode: GitLogMode::Standard,
+            show_local_branches: false,
             rows: Vec::new(),
             header_count: 0,
             graph_connector_seq: 0,
+            separator_seq: 0,
             upstream_bases: HashSet::new(),
             commit_editability: CommitEditability::Loading,
             submodules: Vec::new(),
@@ -181,6 +187,7 @@ impl GitLogTab {
             user_selected: false,
             pending_restore_key: None,
             base_target: None,
+            base_row_key: None,
             error: None,
             status_message: None,
             status_toast: crate::status_ui::StatusToastTracker::default(),
@@ -284,6 +291,7 @@ impl GitLogTab {
             is_upstream_base: false,
             subject: "Initial commit".into(),
             graph_display: None,
+            occurrence: 0,
         };
         let mut modal = AmendModalState::new(commit, "Initial commit\n", ThemeId::Dark);
         if make_dirty {
@@ -384,21 +392,60 @@ impl GitLogTab {
         std::mem::take(&mut self.repo_changed)
     }
 
-    fn toggle_mode(&mut self, ctx: &egui::Context) {
-        if self.is_mutating() {
-            return;
-        }
-        self.mode = match self.mode {
-            GitLogMode::Standard => GitLogMode::Graph,
-            GitLogMode::Graph => GitLogMode::Standard,
-        };
+    fn clear_base_target(&mut self) {
+        self.base_target = None;
+        self.base_row_key = None;
+    }
+
+    fn switch_mode(&mut self, ctx: &egui::Context, next_mode: GitLogMode) {
+        let prev_mode = self.mode;
+        self.mode = next_mode;
+        // Clear per-row occurrence pinning when changing modes so `[BASE]`
+        // still highlights the matching commit in views without duplicates.
+        self.base_row_key = None;
         // Reset vertical scroll (and queue an explicit ScrollArea offset of 0)
         // so switching away from a commit absent in the target mode lands at the
         // top even when the first batch arrives before an empty frame renders; if
         // the selected commit is present, `pending_scroll_to_selected` overrides it.
         self.scroll_y = 0.0;
         self.refresh(ctx);
+        if prev_mode == GitLogMode::LocalBranches && next_mode != GitLogMode::LocalBranches {
+            if let Some(key) = &mut self.pending_restore_key {
+                if let Some(base) = strip_commit_occurrence_suffix(key) {
+                    *key = base.to_owned();
+                }
+            }
+        }
         self.pending_scroll_to = Some(0.0);
+    }
+
+    fn toggle_mode(&mut self, ctx: &egui::Context) {
+        if self.is_mutating() {
+            return;
+        }
+        let next = if self.mode == GitLogMode::Graph {
+            if self.show_local_branches {
+                GitLogMode::LocalBranches
+            } else {
+                GitLogMode::Standard
+            }
+        } else {
+            GitLogMode::Graph
+        };
+        self.switch_mode(ctx, next);
+    }
+
+    fn toggle_local_branches(&mut self, ctx: &egui::Context) {
+        if self.is_mutating() || self.mode == GitLogMode::Graph {
+            return;
+        }
+        self.show_local_branches = !self.show_local_branches;
+        let next = if self.show_local_branches {
+            GitLogMode::LocalBranches
+        } else {
+            GitLogMode::Standard
+        };
+        self.switch_mode(ctx, next);
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
@@ -408,6 +455,7 @@ impl GitLogTab {
         self.rows.clear();
         self.header_count = 0;
         self.graph_connector_seq = 0;
+        self.separator_seq = 0;
         // Strip the outgoing header height before clearing `header_count` so
         // `GitLogEvent::Meta` re-adding the same headers does not shift `scroll_y` down.
         if old_header_count > 0 && self.scroll_y > 0.0 {
@@ -451,6 +499,7 @@ impl GitLogTab {
         self.rows.clear();
         self.header_count = 0;
         self.graph_connector_seq = 0;
+        self.separator_seq = 0;
         self.upstream_bases.clear();
         self.commit_editability = CommitEditability::Loading;
         self.submodules.clear();
@@ -459,7 +508,7 @@ impl GitLogTab {
         self.selected_key = None;
         self.user_selected = false;
         self.pending_restore_key = None;
-        self.base_target = None;
+        self.clear_base_target();
         self.error = None;
         self.status_message = None;
         self.preview_loaded_key = None;
@@ -485,6 +534,89 @@ impl GitLogTab {
             None,
             self.mode,
         ));
+    }
+
+    fn apply_local_branches_replace(
+        &mut self,
+        items: Vec<GitLogLocalBranchesItem>,
+        is_final: bool,
+    ) {
+        let prev_selected_row = self.selected_row;
+        let prev_selected_key = self.selected_key.clone();
+        let prev_in_headers = prev_selected_row.is_some_and(|i| i < self.header_count);
+
+        self.rows.truncate(self.header_count);
+        self.separator_seq = 0;
+        let mut new_commit_count = 0usize;
+        for item in items {
+            match item {
+                GitLogLocalBranchesItem::Commit(mut commit) => {
+                    if self.upstream_bases.contains(&commit.full_hash) {
+                        commit.is_upstream_base = true;
+                    }
+                    self.rows.push(GitLogRow::Commit(Box::new(commit)));
+                    new_commit_count += 1;
+                }
+                GitLogLocalBranchesItem::Separator => {
+                    let line_index = self.separator_seq;
+                    self.separator_seq += 1;
+                    self.rows.push(GitLogRow::Separator { line_index });
+                }
+            }
+        }
+        self.commit_count = new_commit_count;
+
+        if let Some(restore_key) = self.pending_restore_key.clone() {
+            let tail = &self.rows[self.header_count..];
+            let matched = tail
+                .iter()
+                .position(|r| r.is_selectable() && r.stable_key() == restore_key)
+                .or_else(|| {
+                    // Only fall back from `commit:<hash>#<occ>` to occurrence 0 on
+                    // the final replacement so a `HEAD`-only preview cannot
+                    // prematurely pin a different duplicate occurrence.
+                    is_final
+                        .then(|| strip_commit_occurrence_suffix(&restore_key))
+                        .flatten()
+                        .and_then(|base| {
+                            tail.iter()
+                                .position(|r| r.is_selectable() && r.stable_key() == base)
+                        })
+                });
+            if let Some(rel) = matched {
+                self.pending_restore_key = None;
+                self.user_selected = true;
+                self.set_selected_row(Some(self.header_count + rel));
+                self.pending_scroll_to_selected = true;
+                return;
+            }
+        }
+
+        if prev_in_headers {
+            return;
+        }
+
+        if self.user_selected {
+            if let Some(key) = prev_selected_key {
+                if let Some(pos) = self
+                    .rows
+                    .iter()
+                    .position(|r| r.is_selectable() && r.stable_key() == key)
+                {
+                    if prev_selected_row != Some(pos) {
+                        self.set_selected_row(Some(pos));
+                        self.pending_scroll_to_selected = true;
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Before an explicit user selection, keep focus synced with the first
+        // selectable row so replacing a `HEAD` preview never leaves a stale index
+        // or key pointing at a different row.
+        let first = self.first_selectable_row();
+        self.set_selected_row(first);
     }
 
     fn first_selectable_row(&self) -> Option<usize> {
@@ -756,6 +888,9 @@ impl GitLogTab {
                     }
                     self.apply_post_batch_selection(start_idx);
                 }
+                GitLogEvent::LocalBranchesReplace { items, is_final } => {
+                    self.apply_local_branches_replace(items, is_final);
+                }
                 GitLogEvent::Error(err) => {
                     self.error = Some(err);
                     self.pending_restore_key = None;
@@ -773,7 +908,12 @@ impl GitLogTab {
                             .iter()
                             .any(|r| r.diff_target().as_ref() == Some(base));
                         if !still_exists {
-                            self.base_target = None;
+                            self.clear_base_target();
+                        } else if let Some(key) = &self.base_row_key {
+                            let key_exists = self.rows.iter().any(|r| r.stable_key() == *key);
+                            if !key_exists {
+                                self.base_row_key = None;
+                            }
                         }
                     }
                 }
@@ -968,12 +1108,14 @@ impl GitLogTab {
             );
             return;
         };
+        let row_key = row.stable_key();
         if self.base_target.as_ref() == Some(&target) {
-            self.base_target = None;
+            self.clear_base_target();
             self.set_status_message("Cleared base commit.");
         } else {
             let label = target.short_label().to_owned();
             self.base_target = Some(target);
+            self.base_row_key = Some(row_key);
             self.set_status_message(format!(
                 "Base set to {label}. Select another commit and press Enter for inclusive diff."
             ));
@@ -1004,13 +1146,14 @@ impl GitLogTab {
             GitLogRow::AllSubmodules => {
                 self.clear_pending_tasks();
                 let request = build_all_submodules_diff_request(&self.repo_root);
-                self.base_target = None;
+                self.clear_base_target();
                 Some(GitLogOpenDiff { request })
             }
-            GitLogRow::GraphConnector { .. } => None,
+            GitLogRow::GraphConnector { .. } | GitLogRow::Separator { .. } => None,
             GitLogRow::LocalChanges | GitLogRow::Commit(_) => {
                 let target = row.diff_target()?;
                 let base = self.base_target.take();
+                self.base_row_key = None;
                 self.diff_open_generation = self.diff_open_generation.wrapping_add(1);
                 self.clear_pending_tasks();
                 self.pending_diff_open = Some(PendingDiffOpen {
@@ -1245,6 +1388,13 @@ impl GitLogTab {
             if crate::refresh_shortcut_pressed(ui) {
                 self.refresh(ui.ctx());
             } else if ui.is_enabled()
+                && self.mode != GitLogMode::Graph
+                && ui.input_mut(|i| {
+                    crate::consume_exact_binding(i, &[(Modifiers::COMMAND, Key::B, ())]).is_some()
+                })
+            {
+                self.toggle_local_branches(ui.ctx());
+            } else if ui.is_enabled()
                 && ui.input_mut(|i| {
                     crate::consume_exact_binding(i, &[(Modifiers::COMMAND, Key::G, ())]).is_some()
                 })
@@ -1401,6 +1551,22 @@ impl GitLogTab {
                 }
             }
             let mut graph_mode = self.mode == GitLogMode::Graph;
+            let mut show_local_branches = self.show_local_branches;
+            let mut local_resp = ui
+                .add_enabled(
+                    !is_mutating && !graph_mode,
+                    egui::Checkbox::new(&mut show_local_branches, "Show local branches (Ctrl+B)"),
+                )
+                .on_hover_text(
+                    "Show unpushed commits grouped by local branch with their nearest remote base (Ctrl+B)",
+                );
+            if graph_mode && !is_mutating {
+                local_resp = local_resp
+                    .on_disabled_hover_text("Disable Graph mode to show grouped local branches");
+            }
+            if local_resp.changed() {
+                self.toggle_local_branches(ui.ctx());
+            }
             if ui
                 .add_enabled(
                     !is_mutating,
@@ -1449,7 +1615,7 @@ impl GitLogTab {
                     .on_hover_text("Clear base selection (Esc)")
                     .clicked()
                 {
-                    self.base_target = None;
+                    self.clear_base_target();
                 }
             }
 
@@ -1606,7 +1772,7 @@ impl GitLogTab {
                             LogKey::Escape => {
                                 if !blurred_other_widget {
                                     if self.base_target.is_some() {
-                                        self.base_target = None;
+                                        self.clear_base_target();
                                         self.set_status_message("Cleared base commit.");
                                     } else {
                                         self.status_message = None;
@@ -1669,8 +1835,13 @@ impl GitLogTab {
                     for idx in range {
                         let row = &self.rows[idx];
                         let is_selected = self.selected_row == Some(idx);
-                        let is_base = self.base_target.is_some()
-                            && row.diff_target().as_ref() == self.base_target.as_ref();
+                        let is_base = self.base_target.as_ref().is_some_and(|base| {
+                            row.diff_target().as_ref() == Some(base)
+                                && self
+                                    .base_row_key
+                                    .as_deref()
+                                    .is_none_or(|key| row.stable_key() == key)
+                        });
                         let edit_state = match row {
                             GitLogRow::Commit(commit) => {
                                 Some(self.commit_edit_action_state(Some(commit)))
@@ -1794,9 +1965,19 @@ enum LogListNav {
     End,
 }
 
+/// Returns `"commit:<hash>"` when `key` carries a duplicate-occurrence suffix
+/// (`"commit:<hash>#<occ>"`), leaving non-commit keys such as `parent:<path>`
+/// or `dirty_sub:<rel_path>` untouched because file paths may contain `#`.
+fn strip_commit_occurrence_suffix(key: &str) -> Option<&str> {
+    if !key.starts_with("commit:") {
+        return None;
+    }
+    key.split_once('#').map(|(base, _)| base)
+}
+
 /// Computes the next selectable row index for `nav`, skipping non-interactive
-/// graph connector lines while guaranteeing forward/backward progress when
-/// selectable rows exist in the requested direction.
+/// graph connector and separator rows while guaranteeing forward/backward
+/// progress when selectable rows exist in the requested direction.
 fn step_selectable_row(
     rows: &[GitLogRow],
     selected: Option<usize>,

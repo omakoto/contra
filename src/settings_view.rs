@@ -440,6 +440,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Open commit message in external editor",
             },
             ShortcutEntry {
+                keys: "Ctrl+B",
+                action: "Toggle unpushed commits grouped by local branch",
+            },
+            ShortcutEntry {
                 keys: "Ctrl+G",
                 action: "Toggle commit graph view (all local branches)",
             },

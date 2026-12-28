@@ -36,6 +36,7 @@ fn sample_commit() -> GitLogCommit {
         subject: "Initial subject".into(),
         is_upstream_base: false,
         graph_display: None,
+        occurrence: 0,
     }
 }
 
@@ -1203,6 +1204,7 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
         is_upstream_base: false,
         subject: subject.to_owned(),
         graph_display: None,
+        occurrence: 0,
     };
     let local_commit = make_commit(&local_hash, "local commit");
     let pushed_commit = make_commit(&pushed_hash, "pushed commit");
@@ -1620,6 +1622,7 @@ fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() 
         is_upstream_base: false,
         subject: "First commit".into(),
         graph_display: None,
+        occurrence: 0,
     };
     let commit_b = GitLogCommit {
         full_hash: full_b.into(),
@@ -1630,6 +1633,7 @@ fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() 
         is_upstream_base: false,
         subject: "Second pushed commit".into(),
         graph_display: None,
+        occurrence: 0,
     };
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1764,6 +1768,7 @@ fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() 
         is_upstream_base: false,
         subject: "Inserted commit".into(),
         graph_display: None,
+        occurrence: 0,
     };
     tab.rows.insert(1, GitLogRow::Commit(Box::new(inserted)));
     let shifted_menu = pump(&mut tab, &mut preview_h, egui::RawInput::default());
@@ -3082,4 +3087,326 @@ fn graph_connector_clicks_are_ignored_and_ctrl_g_is_blocked_during_modals() {
         GitLogMode::Graph,
         "Ctrl+G must not toggle mode while a modal is open"
     );
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .env("LC_ALL", "C")
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("git should spawn");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn local_branches_checkbox_order_shortcut_and_graph_disable_behavior() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run_git(root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("base.txt"), "base\n").unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-q", "-m", "base"]);
+    let base_hash = run_git(root, &["rev-parse", "HEAD"]);
+    run_git(root, &["update-ref", "refs/remotes/origin/main", &base_hash]);
+
+    std::fs::write(root.join("main.txt"), "m1\n").unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-q", "-m", "main local"]);
+    let main_hash = run_git(root, &["rev-parse", "HEAD"]);
+
+    run_git(root, &["checkout", "-q", "-b", "topic", &base_hash]);
+    std::fs::write(root.join("topic.txt"), "t1\n").unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-q", "-m", "topic local"]);
+    let topic_hash = run_git(root, &["rev-parse", "HEAD"]);
+    run_git(root, &["checkout", "-q", "main"]);
+
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+    let mut tab = GitLogTab::new(&ctx, 601, root.to_path_buf(), None);
+    let mut preview_h = 200.0;
+    let wait_loaded = |tab: &mut GitLogTab| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while tab.load_handle.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            tab.poll_background(&ctx);
+        }
+        assert!(tab.load_handle.is_none(), "git log load timed out");
+    };
+    let pump = |tab: &mut GitLogTab, preview_h: &mut f32, input: egui::RawInput| {
+        ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let _ = tab.show(ui, &palette, 13.0, 0, preview_h, true);
+            });
+        })
+    };
+    let click_at = |tab: &mut GitLogTab, preview_h: &mut f32, pos: egui::Pos2| {
+        for pressed in [true, false] {
+            let mut ev = egui::RawInput::default();
+            ev.events.push(egui::Event::PointerMoved(pos));
+            ev.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            let _ = pump(tab, preview_h, ev);
+        }
+    };
+    let cmd_key = |key: Key| {
+        let mut ev = egui::RawInput::default();
+        ev.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        ev
+    };
+
+    wait_loaded(&mut tab);
+    let out = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let rects = crate::status_ui::collect_rendered_text_rects(&out.shapes);
+    let local_rect = rects
+        .iter()
+        .find(|(t, _)| t == "Show local branches (Ctrl+B)")
+        .map(|(_, r)| *r)
+        .expect("Show local branches (Ctrl+B) checkbox should render");
+    let graph_rect = rects
+        .iter()
+        .find(|(t, _)| t == "Graph (Ctrl+G)")
+        .map(|(_, r)| *r)
+        .expect("Graph (Ctrl+G) checkbox should render");
+    assert!(
+        local_rect.min.x < graph_rect.min.x,
+        "local branches checkbox must appear before Graph checkbox"
+    );
+
+    // Ctrl+B switches to LocalBranches mode and groups HEAD + topic with a separator.
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::B));
+    assert_eq!(tab.mode, GitLogMode::LocalBranches);
+    assert!(tab.show_local_branches);
+    wait_loaded(&mut tab);
+    assert_eq!(tab.commit_count, 4);
+    assert!(matches!(tab.rows[2], GitLogRow::Separator { .. }));
+    assert!(matches!(&tab.rows[0], GitLogRow::Commit(c) if c.full_hash == main_hash));
+    assert!(matches!(&tab.rows[3], GitLogRow::Commit(c) if c.full_hash == topic_hash));
+
+    // Enabling Graph mode grays out the local-branches checkbox while preserving its checked state.
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::G));
+    assert_eq!(tab.mode, GitLogMode::Graph);
+    assert!(tab.show_local_branches);
+    wait_loaded(&mut tab);
+
+    let out_graph = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let disabled_local_pos = crate::status_ui::collect_rendered_text_rects(&out_graph.shapes)
+        .into_iter()
+        .find(|(t, _)| t == "Show local branches (Ctrl+B)")
+        .map(|(_, r)| r.center())
+        .unwrap();
+    click_at(&mut tab, &mut preview_h, disabled_local_pos);
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::B));
+    assert_eq!(tab.mode, GitLogMode::Graph);
+    assert!(
+        tab.show_local_branches,
+        "clicking or pressing Ctrl+B while Graph is active must not toggle Show local branches"
+    );
+
+    // Disabling Graph restores LocalBranches because the checkbox stayed checked.
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::G));
+    assert_eq!(tab.mode, GitLogMode::LocalBranches);
+    wait_loaded(&mut tab);
+
+    // Ctrl+B is ignored while a modal is open.
+    tab.open_test_amend_modal(false);
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::B));
+    assert_eq!(tab.mode, GitLogMode::LocalBranches);
+    tab.amend_modal = None;
+
+    // Clicking the checkbox toggles back to Standard mode.
+    click_at(&mut tab, &mut preview_h, local_rect.center());
+    assert_eq!(tab.mode, GitLogMode::Standard);
+    assert!(!tab.show_local_branches);
+}
+
+#[test]
+fn local_branches_replace_preserves_selection_and_disambiguates_duplicate_bases() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut tab = GitLogTab::new_with_stream(
+        602,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx),
+    );
+    tab.mode = GitLogMode::LocalBranches;
+    tab.show_local_branches = true;
+
+    let head = GitLogCommit {
+        full_hash: "1111111111111111111111111111111111111111".into(),
+        short_hash: "11111111".into(),
+        subject: "head local".into(),
+        ..sample_commit()
+    };
+    let base0 = GitLogCommit {
+        full_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        short_hash: "aaaaaaaa".into(),
+        subject: "shared base".into(),
+        is_upstream_base: true,
+        occurrence: 0,
+        ..sample_commit()
+    };
+    let base1 = GitLogCommit {
+        occurrence: 1,
+        ..base0.clone()
+    };
+    let other = GitLogCommit {
+        full_hash: "2222222222222222222222222222222222222222".into(),
+        short_hash: "22222222".into(),
+        subject: "other local".into(),
+        ..sample_commit()
+    };
+
+    tx.send(GitLogEvent::Meta {
+        main_dirty: true,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tx.send(GitLogEvent::LocalBranchesReplace {
+        items: vec![
+            crate::git_log::GitLogLocalBranchesItem::Commit(head.clone()),
+            crate::git_log::GitLogLocalBranchesItem::Commit(base0.clone()),
+        ],
+        is_final: false,
+    })
+    .unwrap();
+    tab.poll_background(&ctx);
+    assert_eq!(tab.header_count, 1);
+    assert_eq!(tab.commit_count, 2);
+
+    // User selects `head` during the fast preview; final replace must keep it selected.
+    tab.user_selected = true;
+    tab.set_selected_row(Some(1));
+
+    tx.send(GitLogEvent::LocalBranchesReplace {
+        items: vec![
+            crate::git_log::GitLogLocalBranchesItem::Commit(head.clone()),
+            crate::git_log::GitLogLocalBranchesItem::Commit(base0),
+            crate::git_log::GitLogLocalBranchesItem::Separator,
+            crate::git_log::GitLogLocalBranchesItem::Commit(other),
+            crate::git_log::GitLogLocalBranchesItem::Commit(base1),
+        ],
+        is_final: true,
+    })
+    .unwrap();
+    tab.poll_background(&ctx);
+    assert_eq!(tab.selected_row, Some(1));
+    assert_eq!(tab.commit_count, 4);
+
+    // Duplicate base rows get distinct stable keys and `[BASE]` tracks the chosen occurrence.
+    assert_ne!(tab.rows[2].stable_key(), tab.rows[5].stable_key());
+    assert!(!tab.rows[3].is_selectable());
+    assert_eq!(
+        step_selectable_row(&tab.rows, Some(2), 5, LogListNav::Down),
+        Some(4)
+    );
+    tab.set_selected_row(Some(5));
+    tab.toggle_base_on_selected();
+    assert_eq!(
+        tab.base_row_key.as_deref(),
+        Some("commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#1")
+    );
+
+    let mut preview_h = 200.0;
+    let out = ctx.run(egui::RawInput::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            let _ = tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+        });
+    });
+    let base_badges = crate::status_ui::collect_rendered_text_rects(&out.shapes)
+        .into_iter()
+        .filter(|(t, _)| t.contains("[BASE]"))
+        .count();
+    assert_eq!(base_badges, 1, "only the chosen duplicate occurrence should render [BASE]");
+
+    // Switching out of LocalBranches clears occurrence pinning on restore key and base row.
+    tab.toggle_local_branches(&ctx);
+    assert_eq!(tab.mode, GitLogMode::Standard);
+    assert_eq!(tab.base_row_key, None);
+    assert_eq!(
+        tab.pending_restore_key.as_deref(),
+        Some("commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+
+    // Non-commit keys containing `#` (e.g. submodule or parent paths) are never stripped.
+    assert_eq!(strip_commit_occurrence_suffix("parent:/tmp/repo#1"), None);
+    assert_eq!(strip_commit_occurrence_suffix("dirty_sub:mods/foo#2"), None);
+    assert_eq!(
+        strip_commit_occurrence_suffix("commit:abcd#3"),
+        Some("commit:abcd")
+    );
+
+    // On refresh inside LocalBranches, `commit:<hash>#1` falls back to occurrence 0
+    // only on the final replacement (not during a `HEAD`-only preview).
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let mut tab2 = GitLogTab::new_with_stream(
+        603,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx2),
+    );
+    tab2.mode = GitLogMode::LocalBranches;
+    tab2.pending_restore_key = Some("commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#1".into());
+    let shared_only = GitLogCommit {
+        full_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        short_hash: "aaaaaaaa".into(),
+        subject: "shared base".into(),
+        is_upstream_base: true,
+        occurrence: 0,
+        ..sample_commit()
+    };
+    tx2.send(GitLogEvent::LocalBranchesReplace {
+        items: vec![
+            crate::git_log::GitLogLocalBranchesItem::Commit(head.clone()),
+            crate::git_log::GitLogLocalBranchesItem::Commit(shared_only.clone()),
+        ],
+        is_final: false,
+    })
+    .unwrap();
+    tab2.poll_background(&ctx);
+    assert_eq!(
+        tab2.pending_restore_key.as_deref(),
+        Some("commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#1"),
+        "preview must not consume a pending #1 restore key via fallback"
+    );
+
+    tx2.send(GitLogEvent::LocalBranchesReplace {
+        items: vec![
+            crate::git_log::GitLogLocalBranchesItem::Commit(head),
+            crate::git_log::GitLogLocalBranchesItem::Commit(shared_only),
+        ],
+        is_final: true,
+    })
+    .unwrap();
+    tab2.poll_background(&ctx);
+    assert_eq!(tab2.pending_restore_key, None);
+    assert_eq!(tab2.selected_row, Some(1));
 }

@@ -358,11 +358,32 @@ fn remove_tracked_process(list: &mut Vec<TrackedProcess>, pid: u32) -> Option<Tr
 pub struct LfsCancelToken {
     cancelled: AtomicBool,
     active_pids: Mutex<Vec<TrackedProcess>>,
+    children: Mutex<Vec<std::sync::Weak<LfsCancelToken>>>,
 }
 
 impl LfsCancelToken {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a child token that cancels whenever this token is cancelled,
+    /// while allowing the caller to cancel the child independently (for example,
+    /// stopping a speculative preview once the authoritative query completes).
+    pub fn child_token(&self) -> Arc<Self> {
+        let mut guard = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        let child = Arc::new(Self::default());
+        if self.is_cancelled() {
+            child.cancelled.store(true, Ordering::SeqCst);
+            return child;
+        }
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Arc::downgrade(&child));
+        child
+    }
+
+    fn take_live_children(&self) -> Vec<Arc<Self>> {
+        let mut guard = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain(..).filter_map(|w| w.upgrade()).collect()
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -371,19 +392,24 @@ impl LfsCancelToken {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in guard.iter_mut() {
-            if !entry.terminated {
-                entry.terminated = true;
-                #[cfg(windows)]
-                {
-                    entry.killer = spawn_terminate_process_tree(entry.pid);
-                }
-                #[cfg(not(windows))]
-                {
-                    terminate_process_tree(entry.pid);
+        {
+            let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in guard.iter_mut() {
+                if !entry.terminated {
+                    entry.terminated = true;
+                    #[cfg(windows)]
+                    {
+                        entry.killer = spawn_terminate_process_tree(entry.pid);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        terminate_process_tree(entry.pid);
+                    }
                 }
             }
+        }
+        for child in self.take_live_children() {
+            child.cancel();
         }
     }
 
@@ -394,30 +420,35 @@ impl LfsCancelToken {
     /// cannot hang on a `SIGTERM`-ignoring or `SIGTTIN`-stopped child.
     pub fn cancel_graceful(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in guard.iter_mut() {
-            if !entry.terminated {
-                #[cfg(unix)]
-                {
-                    if !entry.graceful {
+        {
+            let mut guard = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in guard.iter_mut() {
+                if !entry.terminated {
+                    #[cfg(unix)]
+                    {
+                        if !entry.graceful {
+                            entry.terminated = true;
+                            terminate_process_tree(entry.pid);
+                        } else if entry.soft_signaled_at.is_none() {
+                            entry.soft_signaled_at = Some(Instant::now());
+                            soft_terminate_process_tree(entry.pid);
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        entry.terminated = true;
+                        entry.killer = spawn_terminate_process_tree(entry.pid);
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    {
                         entry.terminated = true;
                         terminate_process_tree(entry.pid);
-                    } else if entry.soft_signaled_at.is_none() {
-                        entry.soft_signaled_at = Some(Instant::now());
-                        soft_terminate_process_tree(entry.pid);
                     }
                 }
-                #[cfg(windows)]
-                {
-                    entry.terminated = true;
-                    entry.killer = spawn_terminate_process_tree(entry.pid);
-                }
-                #[cfg(not(any(unix, windows)))]
-                {
-                    entry.terminated = true;
-                    terminate_process_tree(entry.pid);
-                }
             }
+        }
+        for child in self.take_live_children() {
+            child.cancel_graceful();
         }
     }
 

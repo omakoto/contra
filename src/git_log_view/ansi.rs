@@ -29,10 +29,11 @@ fn row_widget_id(ui: &Ui, row: &GitLogRow) -> egui::Id {
         GitLogRow::ParentRepo(p) => ui.id().with(("parent", p)),
         GitLogRow::DirtySubmodule(s) => ui.id().with(("dirty_sub", &s.rel_path)),
         GitLogRow::SubmodulesMenu => ui.id().with("submodules_menu"),
-        GitLogRow::Commit(c) => ui.id().with(("commit", c.full_hash.as_str())),
+        GitLogRow::Commit(c) => ui.id().with(("commit", c.full_hash.as_str(), c.occurrence)),
         GitLogRow::GraphConnector { line_index, .. } => {
             ui.id().with(("graph_connector", *line_index))
         }
+        GitLogRow::Separator { line_index } => ui.id().with(("separator", *line_index)),
     }
 }
 
@@ -370,6 +371,7 @@ pub(super) fn build_row_layout_job(
         GitLogRow::GraphConnector { ansi_text, .. } => {
             append_ansi_spans(&mut job, ansi_text, &metrics.mono, palette);
         }
+        GitLogRow::Separator { .. } => {}
     }
     job
 }
