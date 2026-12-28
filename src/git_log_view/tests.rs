@@ -35,6 +35,7 @@ fn sample_commit() -> GitLogCommit {
         branches: Vec::new(),
         subject: "Initial subject".into(),
         is_upstream_base: false,
+        graph_display: None,
     }
 }
 
@@ -1201,6 +1202,7 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
         branches: Vec::new(),
         is_upstream_base: false,
         subject: subject.to_owned(),
+        graph_display: None,
     };
     let local_commit = make_commit(&local_hash, "local commit");
     let pushed_commit = make_commit(&pushed_hash, "pushed commit");
@@ -1444,9 +1446,9 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
     );
 
     // Keyboard shortcuts: Ctrl+M opens Amend modal and Ctrl+I starts Inject prep;
-    // unbound Ctrl+G / Ctrl+K do not trigger either action.
+    // unbound Ctrl+J / Ctrl+K do not trigger either action.
     tab.amend_modal = None;
-    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::G));
+    let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::J));
     assert!(tab.amend_modal.is_none());
     assert!(tab.status_message.is_none());
     let _ = pump(&mut tab, &mut preview_h, cmd_key(Key::K));
@@ -1617,6 +1619,7 @@ fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() 
         branches: Vec::new(),
         is_upstream_base: false,
         subject: "First commit".into(),
+        graph_display: None,
     };
     let commit_b = GitLogCommit {
         full_hash: full_b.into(),
@@ -1626,6 +1629,7 @@ fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() 
         branches: Vec::new(),
         is_upstream_base: false,
         subject: "Second pushed commit".into(),
+        graph_display: None,
     };
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1759,6 +1763,7 @@ fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() 
         branches: Vec::new(),
         is_upstream_base: false,
         subject: "Inserted commit".into(),
+        graph_display: None,
     };
     tab.rows.insert(1, GitLogRow::Commit(inserted));
     let shifted_menu = pump(&mut tab, &mut preview_h, egui::RawInput::default());
@@ -2662,5 +2667,317 @@ fn git_log_toolbar_wraps_and_toast_never_overlaps_controls() {
     assert!(
         saw_inline && saw_wrapped,
         "expected both inline and wrapped layouts: inline={saw_inline}, wrapped={saw_wrapped}"
+    );
+}
+
+#[test]
+fn graph_row_layout_preserves_ansi_colors_inserts_base_after_graph_prefix_and_escapes_subject() {
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+    let commit = GitLogCommit {
+        graph_display: Some(crate::git_log::GitLogGraphDisplay {
+            graph_prefix: "\x1b[31m|\x1b[m * ".into(),
+            styled_meta: "\x1b[33m0123456\x1b[m \x1b[34m[2026-12-18 18:00:00]\x1b[m \x1b[2m<dev@example.com>\x1b[m \x1b[32m(main)\x1b[m ".into(),
+        }),
+        subject: "literal \x1b[31mnot-ansi\x1b[m".into(),
+        ..sample_commit()
+    };
+    let row = GitLogRow::Commit(commit);
+    let connector = GitLogRow::GraphConnector {
+        line_index: 0,
+        ansi_text: "\x1b[31m|\x1b[m\x1b[32m\\\x1b[m  ".into(),
+    };
+
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            let metrics = tree_font_metrics(ui, 13.0);
+            let job = ansi::build_row_layout_job(&row, true, &palette, &metrics);
+            assert!(
+                job.text.starts_with("| * [BASE] 0123456 [2026-12-18 18:00:00] <dev@example.com> (main) "),
+                "BASE badge must follow graph prefix to preserve column alignment; got: {:?}",
+                job.text
+            );
+            assert!(
+                job.text.ends_with("literal \x1b[31mnot-ansi\x1b[m"),
+                "subject escape sequences must be rendered literally; got: {:?}",
+                job.text
+            );
+            assert_eq!(job.sections[0].format.color, palette.status_deleted);
+            assert_eq!(job.sections[0].format.font_id, metrics.mono);
+            assert_eq!(job.sections.last().unwrap().format.color, palette.editor_text);
+
+            let conn_job = ansi::build_row_layout_job(&connector, false, &palette, &metrics);
+            assert_eq!(conn_job.text, "|\\  ");
+            assert_eq!(conn_job.sections[0].format.color, palette.status_deleted);
+            assert_eq!(conn_job.sections[1].format.color, palette.status_added);
+            assert_eq!(conn_job.sections[0].format.font_id, metrics.mono);
+        });
+    });
+}
+
+#[test]
+fn step_selectable_row_skips_graph_connectors_for_all_navigation_keys() {
+    let c = |n: usize| {
+        GitLogRow::Commit(GitLogCommit {
+            full_hash: format!("{n:040x}"),
+            short_hash: format!("{n:07x}"),
+            ..sample_commit()
+        })
+    };
+    let conn = |idx: usize| GitLogRow::GraphConnector {
+        line_index: idx,
+        ansi_text: "|\\".into(),
+    };
+    let rows = vec![c(0), conn(0), conn(1), c(1), conn(2), c(2), conn(3)];
+
+    assert_eq!(step_selectable_row(&rows, Some(0), 2, LogListNav::Down), Some(3));
+    assert_eq!(step_selectable_row(&rows, Some(3), 2, LogListNav::Down), Some(5));
+    assert_eq!(step_selectable_row(&rows, Some(5), 2, LogListNav::Down), Some(5));
+    assert_eq!(step_selectable_row(&rows, Some(5), 2, LogListNav::Up), Some(3));
+    assert_eq!(step_selectable_row(&rows, Some(3), 2, LogListNav::Up), Some(0));
+    assert_eq!(step_selectable_row(&rows, Some(0), 2, LogListNav::Up), Some(0));
+    assert_eq!(step_selectable_row(&rows, Some(0), 2, LogListNav::PageDown), Some(3));
+    assert_eq!(step_selectable_row(&rows, Some(5), 2, LogListNav::PageDown), Some(5));
+    assert_eq!(step_selectable_row(&rows, Some(5), 1, LogListNav::PageUp), Some(3));
+    assert_eq!(step_selectable_row(&rows, Some(5), 2, LogListNav::Home), Some(0));
+    assert_eq!(step_selectable_row(&rows, Some(0), 2, LogListNav::End), Some(5));
+}
+
+#[test]
+fn graph_mode_toggle_via_ctrl_g_and_checkbox_reloads_branches_and_blocks_non_head_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .args(args)
+            .output()
+            .expect("git should run");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    run_git(&["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("a.txt"), "1\n").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-q", "-m", "base commit"]);
+    let base = run_git(&["rev-parse", "HEAD"]);
+
+    run_git(&["checkout", "-q", "-b", "side", &base]);
+    std::fs::write(root.join("s.txt"), "s\n").unwrap();
+    run_git(&["add", "s.txt"]);
+    run_git(&["commit", "-q", "-m", "side only commit"]);
+    let side_hash = run_git(&["rev-parse", "HEAD"]);
+
+    run_git(&["checkout", "-q", "main"]);
+    std::fs::write(root.join("m.txt"), "m\n").unwrap();
+    run_git(&["add", "m.txt"]);
+    run_git(&["commit", "-q", "-m", "main head commit"]);
+    let main_hash = run_git(&["rev-parse", "HEAD"]);
+
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+    let mut tab = GitLogTab::new(&ctx, 501, root.to_path_buf(), None);
+    let mut preview_h = 200.0;
+
+    let wait_loaded = |tab: &mut GitLogTab| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while tab.load_handle.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            tab.poll_background(&ctx);
+        }
+        assert!(tab.load_handle.is_none(), "git log load timed out");
+    };
+    let pump = |tab: &mut GitLogTab, preview_h: &mut f32, input: egui::RawInput| {
+        ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let _ = tab.show(ui, &palette, 13.0, 0, preview_h, true);
+            });
+        })
+    };
+
+    wait_loaded(&mut tab);
+    assert_eq!(tab.mode, GitLogMode::Standard);
+    assert_eq!(tab.commit_count, 2, "standard mode shows HEAD commits only");
+    assert!(
+        !tab.rows
+            .iter()
+            .any(|r| matches!(r, GitLogRow::Commit(c) if c.full_hash == side_hash)),
+        "standard mode should not include unrelated local branch"
+    );
+
+    // Press Ctrl+G to switch to Graph mode.
+    let mut ctrl_g = egui::RawInput::default();
+    ctrl_g.events.push(egui::Event::Key {
+        key: Key::G,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    });
+    let _ = pump(&mut tab, &mut preview_h, ctrl_g);
+    assert_eq!(tab.mode, GitLogMode::Graph);
+    wait_loaded(&mut tab);
+
+    assert_eq!(
+        tab.commit_count, 3,
+        "graph mode counts commits (excluding connector lines) across all local branches"
+    );
+    let side_idx = tab
+        .rows
+        .iter()
+        .position(|r| matches!(r, GitLogRow::Commit(c) if c.full_hash == side_hash))
+        .expect("graph mode must include commit from side local branch");
+    let main_idx = tab
+        .rows
+        .iter()
+        .position(|r| matches!(r, GitLogRow::Commit(c) if c.full_hash == main_hash))
+        .expect("graph mode must include HEAD commit");
+
+    // Selecting the side-branch commit disables Inject/Amend with NotOnHead tooltip.
+    tab.set_selected_row(Some(side_idx));
+    let side_state = tab.commit_edit_action_state(tab.selected_commit());
+    assert!(!side_state.can_inject);
+    assert!(!side_state.can_amend);
+    assert!(side_state
+        .amend_disabled_tip
+        .is_some_and(|t| t.contains("HEAD")));
+
+    // Selecting the HEAD commit keeps Inject/Amend enabled.
+    tab.set_selected_row(Some(main_idx));
+    let main_state = tab.commit_edit_action_state(tab.selected_commit());
+    assert!(main_state.can_inject);
+    assert!(main_state.can_amend);
+
+    // Clicking the toolbar "Graph (Ctrl+G)" checkbox toggles back to Standard mode.
+    let out = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    let checkbox_pos = crate::status_ui::collect_rendered_text_rects(&out.shapes)
+        .into_iter()
+        .find(|(t, _)| t == "Graph (Ctrl+G)")
+        .map(|(_, r)| r.center())
+        .expect("Graph (Ctrl+G) checkbox should be rendered in toolbar");
+    for pressed in [true, false] {
+        let mut click = egui::RawInput::default();
+        click.events.push(egui::Event::PointerMoved(checkbox_pos));
+        click.events.push(egui::Event::PointerButton {
+            pos: checkbox_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = pump(&mut tab, &mut preview_h, click);
+    }
+    assert_eq!(tab.mode, GitLogMode::Standard);
+    wait_loaded(&mut tab);
+    assert_eq!(tab.commit_count, 2);
+
+    // Mode is per-tab and not persisted: a newly constructed tab starts in Standard mode.
+    let fresh_tab = GitLogTab::new(&ctx, 502, root.to_path_buf(), None);
+    assert_eq!(fresh_tab.mode, GitLogMode::Standard);
+}
+
+#[test]
+fn graph_connector_clicks_are_ignored_and_ctrl_g_is_blocked_during_modals() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut tab = GitLogTab::new_with_stream(
+        503,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx),
+    );
+    tab.mode = GitLogMode::Graph;
+    let c0 = GitLogCommit {
+        full_hash: "1111111111111111111111111111111111111111".into(),
+        short_hash: "1111111".into(),
+        subject: "top commit".into(),
+        graph_display: Some(crate::git_log::GitLogGraphDisplay {
+            graph_prefix: "*   ".into(),
+            styled_meta: "1111111 [2026-12-27 10:00:00] <dev@example.com> ".into(),
+        }),
+        ..sample_commit()
+    };
+    let c1 = GitLogCommit {
+        full_hash: "2222222222222222222222222222222222222222".into(),
+        short_hash: "2222222".into(),
+        subject: "child commit".into(),
+        graph_display: Some(crate::git_log::GitLogGraphDisplay {
+            graph_prefix: "| * ".into(),
+            styled_meta: "2222222 [2026-12-27 09:00:00] <dev@example.com> ".into(),
+        }),
+        ..sample_commit()
+    };
+    tx.send(GitLogEvent::GraphBatch(vec![
+        crate::git_log::GitLogGraphLine::Commit(c0),
+        crate::git_log::GitLogGraphLine::Connector("|\\  ".into()),
+        crate::git_log::GitLogGraphLine::Commit(c1),
+    ]))
+    .unwrap();
+    tx.send(GitLogEvent::Done { elapsed_ms: 1.0 }).unwrap();
+
+    let mut preview_h = 200.0;
+    let pump = |tab: &mut GitLogTab, preview_h: &mut f32, input: egui::RawInput| {
+        ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let _ = tab.show(ui, &palette, 13.0, 0, preview_h, true);
+            });
+        })
+    };
+
+    let out = pump(&mut tab, &mut preview_h, egui::RawInput::default());
+    assert_eq!(tab.selected_row, Some(0));
+
+    // Left- and right-clicking the connector row leaves selection on row 0 and opens no menu.
+    let conn_pos = crate::status_ui::collect_rendered_text_rects(&out.shapes)
+        .into_iter()
+        .find(|(t, _)| t == "|\\  ")
+        .map(|(_, r)| r.center())
+        .expect("connector row should be rendered");
+    for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+        for pressed in [true, false] {
+            let mut click = egui::RawInput::default();
+            click.events.push(egui::Event::PointerMoved(conn_pos));
+            click.events.push(egui::Event::PointerButton {
+                pos: conn_pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            let _ = pump(&mut tab, &mut preview_h, click);
+        }
+        assert_eq!(tab.selected_row, Some(0));
+        assert!(!tab.is_context_menu_open());
+    }
+
+    // Ctrl+G is ignored while a modal (e.g. Amend) is open.
+    tab.open_test_amend_modal(false);
+    let mut ctrl_g = egui::RawInput::default();
+    ctrl_g.events.push(egui::Event::Key {
+        key: Key::G,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    });
+    let _ = pump(&mut tab, &mut preview_h, ctrl_g);
+    assert_eq!(
+        tab.mode,
+        GitLogMode::Graph,
+        "Ctrl+G must not toggle mode while a modal is open"
     );
 }

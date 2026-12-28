@@ -440,6 +440,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Open commit message in external editor",
             },
             ShortcutEntry {
+                keys: "Ctrl+G",
+                action: "Toggle commit graph view (all local branches)",
+            },
+            ShortcutEntry {
                 keys: "Ctrl+R / F5",
                 action: "Refresh commit log",
             },

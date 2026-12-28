@@ -30,6 +30,9 @@ fn row_widget_id(ui: &Ui, row: &GitLogRow) -> egui::Id {
         GitLogRow::DirtySubmodule(s) => ui.id().with(("dirty_sub", &s.rel_path)),
         GitLogRow::SubmodulesMenu => ui.id().with("submodules_menu"),
         GitLogRow::Commit(c) => ui.id().with(("commit", c.full_hash.as_str())),
+        GitLogRow::GraphConnector { line_index, .. } => {
+            ui.id().with(("graph_connector", *line_index))
+        }
     }
 }
 
@@ -145,6 +148,7 @@ fn apply_sgr_params(params: &str, fg: &mut Color32, dim: &mut bool, palette: &Pa
                 *fg = palette.editor_text;
                 *dim = false;
             }
+            1 => *dim = false,
             2 => *dim = true,
             22 => *dim = false,
             39 => *fg = palette.editor_text,
@@ -191,9 +195,8 @@ fn apply_sgr_params(params: &str, fg: &mut Color32, dim: &mut bool, palette: &Pa
     }
 }
 
-/// Converts text containing ANSI SGR escape sequences into a theme-aware `LayoutJob`.
-pub(super) fn ansi_to_layout_job(input: &str, font: &FontId, palette: &Palette) -> LayoutJob {
-    let mut job = LayoutJob::default();
+/// Appends text containing ANSI SGR escape sequences into `job` using theme-aware colors.
+fn append_ansi_spans(job: &mut LayoutJob, input: &str, font: &FontId, palette: &Palette) {
     let mut fg = palette.editor_text;
     let mut dim = false;
     let bytes = input.as_bytes();
@@ -204,7 +207,7 @@ pub(super) fn ansi_to_layout_job(input: &str, font: &FontId, palette: &Palette) 
         if bytes[pos] == 0x1b && pos + 1 < bytes.len() && bytes[pos + 1] == b'[' {
             if pos > chunk_start {
                 let color = if dim { palette.muted } else { fg };
-                append_span(&mut job, &input[chunk_start..pos], font, color);
+                append_span(job, &input[chunk_start..pos], font, color);
             }
             let seq_start = pos + 2;
             let mut end = seq_start;
@@ -229,8 +232,14 @@ pub(super) fn ansi_to_layout_job(input: &str, font: &FontId, palette: &Palette) 
     }
     if chunk_start < bytes.len() {
         let color = if dim { palette.muted } else { fg };
-        append_span(&mut job, &input[chunk_start..], font, color);
+        append_span(job, &input[chunk_start..], font, color);
     }
+}
+
+/// Converts text containing ANSI SGR escape sequences into a theme-aware `LayoutJob`.
+pub(super) fn ansi_to_layout_job(input: &str, font: &FontId, palette: &Palette) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    append_ansi_spans(&mut job, input, font, palette);
     job
 }
 
@@ -246,25 +255,30 @@ fn append_span(job: &mut LayoutJob, text: &str, font: &FontId, color: Color32) {
     );
 }
 
-fn build_row_layout_job(
+pub(super) fn build_row_layout_job(
     row: &GitLogRow,
     is_base: bool,
     palette: &Palette,
     metrics: &TreeFontMetrics,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
-    if is_base {
-        append_span(&mut job, "[BASE] ", &metrics.mono, palette.status_error);
-    }
+    let emit_leading_base = |job: &mut LayoutJob| {
+        if is_base {
+            append_span(job, "[BASE] ", &metrics.mono, palette.status_error);
+        }
+    };
     match row {
         GitLogRow::AllSubmodules => {
+            emit_leading_base(&mut job);
             append_span(&mut job, "[All submodules]", &metrics.primary, palette.status_modified);
             append_span(&mut job, " (dirty)", &metrics.primary, palette.status_deleted);
         }
         GitLogRow::LocalChanges => {
+            emit_leading_base(&mut job);
             append_span(&mut job, "[Local changes]", &metrics.primary, palette.status_error);
         }
         GitLogRow::ParentRepo(parent) => {
+            emit_leading_base(&mut job);
             append_span(&mut job, "[Parent]", &metrics.primary, palette.status_modified);
             append_span(
                 &mut job,
@@ -274,6 +288,7 @@ fn build_row_layout_job(
             );
         }
         GitLogRow::DirtySubmodule(sub) => {
+            emit_leading_base(&mut job);
             append_span(&mut job, "[Submodule] ", &metrics.primary, palette.status_modified);
             append_span(
                 &mut job,
@@ -284,44 +299,56 @@ fn build_row_layout_job(
             append_span(&mut job, " (dirty)", &metrics.primary, palette.status_deleted);
         }
         GitLogRow::SubmodulesMenu => {
+            emit_leading_base(&mut job);
             append_span(&mut job, "[Submodules]", &metrics.primary, palette.status_modified);
         }
         GitLogRow::Commit(commit) => {
-            append_span(&mut job, &commit.short_hash, &metrics.mono, palette.status_error);
-            append_span(&mut job, " ", &metrics.mono, palette.editor_text);
-            append_span(
-                &mut job,
-                &format!("[{}]", commit.date),
-                &metrics.mono,
-                palette.status_modified,
-            );
-            append_span(&mut job, " ", &metrics.mono, palette.editor_text);
-            append_span(
-                &mut job,
-                &format!("<{}>", commit.author_email),
-                &metrics.primary,
-                palette.muted,
-            );
-            if !commit.branches.is_empty() || commit.is_upstream_base {
-                append_span(&mut job, " [", &metrics.primary, palette.status_added);
-                let mut first = true;
-                for branch in &commit.branches {
-                    if !first {
-                        append_span(&mut job, ", ", &metrics.primary, palette.status_added);
+            if let Some(graph) = &commit.graph_display {
+                append_ansi_spans(&mut job, &graph.graph_prefix, &metrics.mono, palette);
+                emit_leading_base(&mut job);
+                append_ansi_spans(&mut job, &graph.styled_meta, &metrics.mono, palette);
+                append_span(&mut job, &commit.subject, &metrics.mono, palette.editor_text);
+            } else {
+                emit_leading_base(&mut job);
+                append_span(&mut job, &commit.short_hash, &metrics.mono, palette.status_error);
+                append_span(&mut job, " ", &metrics.mono, palette.editor_text);
+                append_span(
+                    &mut job,
+                    &format!("[{}]", commit.date),
+                    &metrics.mono,
+                    palette.status_modified,
+                );
+                append_span(&mut job, " ", &metrics.mono, palette.editor_text);
+                append_span(
+                    &mut job,
+                    &format!("<{}>", commit.author_email),
+                    &metrics.primary,
+                    palette.muted,
+                );
+                if !commit.branches.is_empty() || commit.is_upstream_base {
+                    append_span(&mut job, " [", &metrics.primary, palette.status_added);
+                    let mut first = true;
+                    for branch in &commit.branches {
+                        if !first {
+                            append_span(&mut job, ", ", &metrics.primary, palette.status_added);
+                        }
+                        first = false;
+                        append_span(&mut job, branch, &metrics.primary, palette.status_added);
                     }
-                    first = false;
-                    append_span(&mut job, branch, &metrics.primary, palette.status_added);
-                }
-                if commit.is_upstream_base {
-                    if !first {
-                        append_span(&mut job, ", ", &metrics.primary, palette.status_added);
+                    if commit.is_upstream_base {
+                        if !first {
+                            append_span(&mut job, ", ", &metrics.primary, palette.status_added);
+                        }
+                        append_span(&mut job, "upstream-base", &metrics.primary, palette.status_error);
                     }
-                    append_span(&mut job, "upstream-base", &metrics.primary, palette.status_error);
+                    append_span(&mut job, "]", &metrics.primary, palette.status_added);
                 }
-                append_span(&mut job, "]", &metrics.primary, palette.status_added);
+                append_span(&mut job, " ", &metrics.primary, palette.editor_text);
+                append_span(&mut job, &commit.subject, &metrics.primary, palette.editor_text);
             }
-            append_span(&mut job, " ", &metrics.primary, palette.editor_text);
-            append_span(&mut job, &commit.subject, &metrics.primary, palette.editor_text);
+        }
+        GitLogRow::GraphConnector { ansi_text, .. } => {
+            append_ansi_spans(&mut job, ansi_text, &metrics.mono, palette);
         }
     }
     job
@@ -344,6 +371,22 @@ pub(super) fn paint_log_row(
     let job = build_row_layout_job(row, is_base, palette, metrics);
     let galley = ui.painter().layout_job(job);
     let desired_w = (galley.size().x + 16.0).max(ui.available_width());
+
+    if !row.is_selectable() {
+        let (_, rect) = ui.allocate_space(vec2(desired_w, metrics.row_height));
+        if ui.is_rect_visible(rect) {
+            let text_pos = egui::pos2(
+                rect.min.x + 8.0,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, palette.editor_text);
+        }
+        return RowPaintOutcome {
+            trigger: None,
+            menu_outcome: crate::context_menu::ContextMenuOutcome::Closed,
+        };
+    }
+
     let row_id = row_widget_id(ui, row);
     let (rect, resp) =
         crate::tree_list::allocate_row_with_id(ui, vec2(desired_w, metrics.row_height), row_id);
