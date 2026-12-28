@@ -48,6 +48,7 @@ enum RowTrigger {
     Select(usize),
     Activate(usize),
     ToggleBase(usize),
+    CopyBranchName(usize, String),
     CopyCommitHash(usize),
     CopyShortHash(usize),
     Inject(usize),
@@ -1454,6 +1455,11 @@ impl GitLogTab {
                 RowTrigger::ToggleBase(idx) => {
                     self.set_selected_row(Some(idx));
                     self.toggle_base_on_selected();
+                }
+                RowTrigger::CopyBranchName(idx, branch) => {
+                    self.set_selected_row(Some(idx));
+                    ui.ctx().copy_text(branch.clone());
+                    self.set_status_message(format!("Copied branch name: {branch}"));
                 }
                 RowTrigger::CopyCommitHash(idx) => {
                     self.set_selected_row(Some(idx));

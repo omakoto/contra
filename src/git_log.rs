@@ -52,11 +52,27 @@ pub struct GitLogGraphDisplay {
     pub styled_decorations: String,
 }
 
-/// A branch or ref decoration parsed from `git log --decorate=full`.
+/// Classification of a ref decoration parsed from `git log` `%D`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitLogBranchKind {
+    Local,
+    Remote,
+    Other,
+}
+
+/// A branch or non-tag decoration parsed from `git log` `%D` (with
+/// `--decorate=full`, or with `--decorate=short` followed by caller-side
+/// classification against local `refs/heads/`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitLogBranch {
     pub name: String,
-    pub is_remote: bool,
+    pub kind: GitLogBranchKind,
+}
+
+impl GitLogBranch {
+    pub const fn is_remote(&self) -> bool {
+        matches!(self.kind, GitLogBranchKind::Remote)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +89,30 @@ pub struct GitLogCommit {
     /// branch groups (e.g. a shared remote base in `LocalBranches` mode) so
     /// selection keys and egui widget IDs remain unique per displayed row.
     pub occurrence: usize,
+}
+
+impl GitLogCommit {
+    /// Returns branch names pointing directly at this commit for clipboard
+    /// copy, excluding non-branch decorations (`HEAD`, `grafted`, `refs/stash`,
+    /// pseudorefs) and remote `*/HEAD` symrefs. Prefers local branches when
+    /// any are present so tracked remote refs do not crowd them; otherwise
+    /// returns remote-tracking branches.
+    pub fn copyable_branch_names(&self) -> Vec<&str> {
+        let local: Vec<&str> = self
+            .branches
+            .iter()
+            .filter(|b| b.kind == GitLogBranchKind::Local)
+            .map(|b| b.name.as_str())
+            .collect();
+        if !local.is_empty() {
+            return local;
+        }
+        self.branches
+            .iter()
+            .filter(|b| b.kind == GitLogBranchKind::Remote && !b.name.ends_with("/HEAD"))
+            .map(|b| b.name.as_str())
+            .collect()
+    }
 }
 
 /// A single output line from `git log --graph`: either a commit entry or a
@@ -873,7 +913,7 @@ fn build_git_log_graph_command(
         "-n",
         &max_commits.to_string(),
         "--date=format:%Y-%m-%d %H:%M:%S",
-        "--format=%x00%H%x00%h%x00%ad%x00%aE%x00%C(auto)%d%C(reset)%x00%s",
+        "--format=%x00%H%x00%h%x00%ad%x00%aE%x00%C(auto)%d%C(reset)%x00%D%x00%s",
         "--",
     ]);
     if let Some(sub) = non_trivial_subdir(subdir) {
@@ -1367,6 +1407,47 @@ fn stream_local_branches(
     })
 }
 
+enum LocalBranchRefLookup {
+    Cancelled,
+    Unavailable,
+    Refs(HashMap<String, Vec<String>>),
+}
+
+/// Maps each commit SHA to local branch short names (`refs/heads/` stripped)
+/// without sorting by committer date so git reads only refs, not commit objects.
+fn list_local_branch_refs(repo_root: &Path, cancel: &LfsCancelToken) -> LocalBranchRefLookup {
+    let mut cmd = git_command(repo_root);
+    cmd.args(["for-each-ref", "--format=%(objectname)%00%(refname)", "refs/heads"]);
+    let Ok(Some(output)) = run_cmd_output(&mut cmd, Some(cancel)) else {
+        return if cancel.is_cancelled() {
+            LocalBranchRefLookup::Cancelled
+        } else {
+            LocalBranchRefLookup::Unavailable
+        };
+    };
+    if !output.status.success() {
+        return LocalBranchRefLookup::Unavailable;
+    }
+    let mut by_sha: HashMap<String, Vec<String>> = HashMap::new();
+    for line in output.stdout.split(|&b| b == b'\n') {
+        let line = strip_trailing_line_endings(line);
+        if line.is_empty() {
+            continue;
+        }
+        let Some(sep) = line.iter().position(|&b| b == 0) else {
+            continue;
+        };
+        let sha = String::from_utf8_lossy(&line[..sep]).into_owned();
+        let full = String::from_utf8_lossy(&line[sep + 1..]);
+        let short = full
+            .strip_prefix("refs/heads/")
+            .unwrap_or(full.as_ref())
+            .to_owned();
+        by_sha.entry(sha).or_default().push(short);
+    }
+    LocalBranchRefLookup::Refs(by_sha)
+}
+
 fn stream_git_log_items<T>(
     mut cmd: Command,
     delimiter: u8,
@@ -1522,13 +1603,18 @@ fn stream_commits(
             notifier,
         ),
         GitLogMode::Graph => {
+            let local_refs = match list_local_branch_refs(repo_root, cancel) {
+                LocalBranchRefLookup::Cancelled => return Ok(()),
+                LocalBranchRefLookup::Unavailable => None,
+                LocalBranchRefLookup::Refs(refs) => Some(refs),
+            };
             let cmd = build_git_log_graph_command(repo_root, subdir, max_commits, has_head);
             stream_git_log_items(
                 cmd,
                 b'\n',
                 cancel,
                 notifier,
-                |buf| parse_git_log_graph_line(buf, &empty_bases),
+                |buf| parse_git_log_graph_line(buf, &empty_bases, local_refs.as_ref()),
                 |batch| tx.send(GitLogEvent::GraphBatch(batch)).is_ok(),
             )
         }
@@ -1794,10 +1880,15 @@ fn parse_git_log_record(record: &[u8], merge_bases: &HashSet<String>) -> Option<
 /// Parses a single line emitted by [`build_git_log_graph_command`].
 /// Lines without `\x00` are pure graph connectors (`|\`, `|/`, etc.); commit lines
 /// preserve git's ANSI graph prefix and `%C(auto)%d` ref decorations while populating
-/// full commit fields cleanly from NUL-delimited fields.
+/// full commit fields cleanly from NUL-delimited fields. Short `%D` decorations are
+/// parsed and classified against `local_refs` (keyed by commit SHA) so local branches
+/// containing `/` or sharing a `remote/branch` name on a different commit are
+/// classified accurately, and bare pseudo-decorations (`grafted`, `ORIG_HEAD`) are
+/// kept as [`GitLogBranchKind::Other`].
 pub(crate) fn parse_git_log_graph_line(
     raw: &[u8],
     merge_bases: &HashSet<String>,
+    local_refs: Option<&HashMap<String, Vec<String>>>,
 ) -> Option<GitLogGraphLine> {
     let trimmed = strip_trailing_line_endings(raw);
     if trimmed.is_empty() {
@@ -1807,7 +1898,7 @@ pub(crate) fn parse_git_log_graph_line(
     if !text.contains('\x00') {
         return Some(GitLogGraphLine::Connector(text.into_owned()));
     }
-    let mut fields = text.splitn(7, '\x00');
+    let mut fields = text.splitn(8, '\x00');
     let graph_prefix = fields.next()?;
     let full_hash = fields.next()?.trim().to_owned();
     if full_hash.is_empty() {
@@ -1817,14 +1908,19 @@ pub(crate) fn parse_git_log_graph_line(
     let date = fields.next()?.trim().to_owned();
     let author_email = fields.next()?.trim().to_owned();
     let styled_decorations = fields.next()?.to_owned();
+    let raw_decorations = fields.next()?;
     let subject = fields.next().unwrap_or("").to_owned();
     let is_upstream_base = merge_bases.contains(&full_hash);
+    let mut branches = parse_decorations(raw_decorations);
+    for branch in &mut branches {
+        branch.kind = classify_short_decoration(&full_hash, &branch.name, local_refs);
+    }
     Some(GitLogGraphLine::Commit(GitLogCommit {
         full_hash,
         short_hash,
         date,
         author_email,
-        branches: Vec::new(),
+        branches,
         is_upstream_base,
         subject,
         graph_display: Some(Box::new(GitLogGraphDisplay {
@@ -1833,6 +1929,29 @@ pub(crate) fn parse_git_log_graph_line(
         })),
         occurrence: 0,
     }))
+}
+
+fn classify_short_decoration(
+    commit_hash: &str,
+    name: &str,
+    local_refs: Option<&HashMap<String, Vec<String>>>,
+) -> GitLogBranchKind {
+    if let Some(by_sha) = local_refs {
+        if by_sha
+            .get(commit_hash)
+            .is_some_and(|names| names.iter().any(|n| n == name))
+        {
+            return GitLogBranchKind::Local;
+        }
+        if name == "HEAD" || name == "grafted" || name.starts_with("refs/") || !name.contains('/') {
+            return GitLogBranchKind::Other;
+        }
+        GitLogBranchKind::Remote
+    } else if name == "HEAD" || name == "grafted" || name.starts_with("refs/") {
+        GitLogBranchKind::Other
+    } else {
+        GitLogBranchKind::Local
+    }
 }
 
 /// Parses NUL-delimited `git log` records formatted with `%x1f` field separators.
@@ -1852,26 +1971,28 @@ fn parse_decoration_ref(raw: &str) -> Option<GitLogBranch> {
     if let Some(local) = item.strip_prefix("refs/heads/") {
         return (!local.is_empty()).then(|| GitLogBranch {
             name: local.to_owned(),
-            is_remote: false,
+            kind: GitLogBranchKind::Local,
         });
     }
     if let Some(remote) = item.strip_prefix("refs/remotes/") {
         return (!remote.is_empty()).then(|| GitLogBranch {
             name: remote.to_owned(),
-            is_remote: true,
+            kind: GitLogBranchKind::Remote,
         });
     }
     Some(GitLogBranch {
         name: item.to_owned(),
-        is_remote: false,
+        kind: GitLogBranchKind::Other,
     })
 }
 
-/// Parses `%D` ref decorations emitted with `--decorate=full`: skips tags,
-/// strips `refs/heads/` and `refs/remotes/` (tagging remote-tracking refs so
-/// the UI can color them red even when local branch names contain `/`), splits
-/// `HEAD -> branch` into `branch` (keeping non-HEAD left sides if any), and
-/// deduplicates while preserving order.
+/// Parses `%D` ref decorations emitted by `git log`: skips tags (`tag: ...`),
+/// strips `refs/heads/` and `refs/remotes/` (classifying each entry so the UI
+/// can color remote refs red and exclude pseudo-decorations such as `grafted`
+/// or `refs/stash` from clipboard copy), splits `HEAD -> branch` into `branch`
+/// (keeping non-HEAD left sides if any), and deduplicates while preserving
+/// order. When called on `--decorate=short` output, callers reclassify `kind`
+/// against known local `refs/heads/` entries.
 pub fn parse_decorations(deco: &str) -> Vec<GitLogBranch> {
     let mut branches = Vec::new();
     let mut push_unique = |raw: &str| {
@@ -1883,10 +2004,10 @@ pub fn parse_decorations(deco: &str) -> Vec<GitLogBranch> {
     };
     // Git forbids spaces in ref names and always joins `%D` entries with `", "`
     // and symref arrows with `" -> "`, so matching with spaces preserves valid
-    // ref names containing `,` or `->`.
+    // ref names containing `,`, `->`, or `tag:`.
     for raw_item in deco.split(", ") {
         let item = raw_item.trim();
-        if item.is_empty() || item.starts_with("tag:") {
+        if item.is_empty() || item.starts_with("tag: ") {
             continue;
         }
         if let Some((left, right)) = item.split_once(" -> ") {
@@ -5246,11 +5367,15 @@ mod tests {
     fn parse_decorations_skips_tags_splits_head_and_classifies_remote_refs() {
         let local = |name: &str| GitLogBranch {
             name: name.to_owned(),
-            is_remote: false,
+            kind: GitLogBranchKind::Local,
         };
         let remote = |name: &str| GitLogBranch {
             name: name.to_owned(),
-            is_remote: true,
+            kind: GitLogBranchKind::Remote,
+        };
+        let other = |name: &str| GitLogBranch {
+            name: name.to_owned(),
+            kind: GitLogBranchKind::Other,
         };
         assert_eq!(
             parse_decorations(
@@ -5278,10 +5403,11 @@ mod tests {
             vec![
                 remote("origin/a,b"),
                 local("fix->perf"),
-                local("refs/stash"),
+                other("refs/stash"),
             ]
         );
-        assert_eq!(parse_decorations("HEAD"), vec![local("HEAD")]);
+        assert_eq!(parse_decorations("HEAD"), vec![other("HEAD")]);
+        assert_eq!(parse_decorations("grafted"), vec![other("grafted")]);
         assert_eq!(parse_decorations(""), Vec::<GitLogBranch>::new());
     }
 
@@ -5298,7 +5424,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
             commits[0].branches,
             vec![GitLogBranch {
                 name: "main".into(),
-                is_remote: false,
+                kind: GitLogBranchKind::Local,
             }]
         );
         assert!(!commits[0].is_upstream_base);
@@ -5308,7 +5434,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
             commits[1].branches,
             vec![GitLogBranch {
                 name: "origin/main".into(),
-                is_remote: true,
+                kind: GitLogBranchKind::Remote,
             }]
         );
     }
@@ -6281,7 +6407,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
             commits[0]
                 .branches
                 .iter()
-                .any(|b| b.name == "main" && !b.is_remote),
+                .any(|b| b.name == "main" && !b.is_remote()),
             "expected --decorate=full to preserve local branch decorations even when log.decorate=false: {:?}",
             commits[0].branches
         );
@@ -6289,7 +6415,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
             commits[0]
                 .branches
                 .iter()
-                .any(|b| b.name == "origin/main" && b.is_remote),
+                .any(|b| b.name == "origin/main" && b.is_remote()),
             "expected --decorate=full to classify remote-tracking refs: {:?}",
             commits[0].branches
         );
@@ -7133,9 +7259,24 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
     #[test]
     fn parse_git_log_graph_line_handles_commits_connectors_and_special_subjects() {
         let bases = HashSet::new();
+        let full = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other_full = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let local_refs = HashMap::from([(
+            full.to_owned(),
+            vec![
+                "main".to_owned(),
+                "feat/sub".to_owned(),
+                "tag:foo".to_owned(),
+                "origin/main".to_owned(),
+            ],
+        )]);
 
         // Pure graph connector line (no `\x00`).
-        let conn = parse_git_log_graph_line(b"\x1b[31m|\x1b[m\x1b[32m\\\x1b[m  \r\n", &bases);
+        let conn = parse_git_log_graph_line(
+            b"\x1b[31m|\x1b[m\x1b[32m\\\x1b[m  \r\n",
+            &bases,
+            Some(&local_refs),
+        );
         assert_eq!(
             conn,
             Some(GitLogGraphLine::Connector(
@@ -7144,14 +7285,19 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
         );
 
         // Blank line is ignored.
-        assert_eq!(parse_git_log_graph_line(b"\r\n", &bases), None);
-
-        // Commit line whose author email and subject contain `\x1f` and ANSI escapes.
-        let full = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let raw = format!(
-            "\x1b[31m|\x1b[m * \x00{full}\x00aaaaaaa\x002026-12-27 10:00:00\x00dev\x1f\x1b[31m@example.com\x00 \x1b[32m(main)\x1b[m\x00keep\x1fsubject\n"
+        assert_eq!(
+            parse_git_log_graph_line(b"\r\n", &bases, Some(&local_refs)),
+            None
         );
-        let parsed = parse_git_log_graph_line(raw.as_bytes(), &bases).unwrap();
+
+        // Commit line whose author email and subject contain `\x1f` and ANSI escapes,
+        // mixing local (with `/`, `tag:` prefix, and `origin/main` collision), remote,
+        // tag matching branch name, `grafted`, and stash decorations.
+        let raw = format!(
+            "\x1b[31m|\x1b[m * \x00{full}\x00aaaaaaa\x002026-12-27 10:00:00\x00dev\x1f\x1b[31m@example.com\x00 \x1b[32m(main)\x1b[m\x00HEAD -> main, feat/sub, tag:foo, tag: main, upstream/main, origin/HEAD, grafted, ORIG_HEAD, refs/stash\x00keep\x1fsubject\n"
+        );
+        let parsed =
+            parse_git_log_graph_line(raw.as_bytes(), &bases, Some(&local_refs)).unwrap();
         let GitLogGraphLine::Commit(commit) = parsed else {
             panic!("expected Commit, got {parsed:?}");
         };
@@ -7160,20 +7306,55 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
         assert_eq!(commit.date, "2026-12-27 10:00:00");
         assert_eq!(commit.author_email, "dev\x1f\x1b[31m@example.com");
         assert_eq!(commit.subject, "keep\x1fsubject");
+        assert_eq!(
+            commit.copyable_branch_names(),
+            vec!["main", "feat/sub", "tag:foo"]
+        );
+        assert!(commit
+            .branches
+            .iter()
+            .any(|b| b.name == "upstream/main" && b.is_remote()));
         let graph = commit.graph_display.expect("graph_display should be populated");
         assert_eq!(graph.graph_prefix, "\x1b[31m|\x1b[m * ");
         assert_eq!(graph.styled_decorations, " \x1b[32m(main)\x1b[m");
 
+        // On a different commit SHA, `origin/main` is classified as remote (not
+        // shadowed by local `refs/heads/origin/main` on `full`), `grafted` and
+        // `ORIG_HEAD` are excluded, and `origin/HEAD -> origin/main` drops `origin/HEAD`.
+        let remote_raw = format!(
+            "* \x00{other_full}\x00bbbbbbb\x002026-12-27 10:00:00\x00dev@example.com\x00\x00HEAD, grafted, ORIG_HEAD, origin/HEAD -> origin/main, upstream/main, refs/stash\x00subj\n"
+        );
+        let GitLogGraphLine::Commit(remote_commit) =
+            parse_git_log_graph_line(remote_raw.as_bytes(), &bases, Some(&local_refs)).unwrap()
+        else {
+            panic!("expected Commit");
+        };
+        assert_eq!(
+            remote_commit.copyable_branch_names(),
+            vec!["origin/main", "upstream/main"]
+        );
+
+        // Shallow-clone root decorated only with `grafted` exposes no copyable branch,
+        // including in full-decoration mode.
+        let grafted_raw = b"cccc3333\x1fcccc333\x1f2026-12-27 10:00:00\x1fdev@example.com\x1fgrafted, refs/remotes/origin/main\x1fshallow\0";
+        let grafted_commits = parse_git_log_output(grafted_raw, &bases);
+        assert_eq!(
+            grafted_commits[0].copyable_branch_names(),
+            vec!["origin/main"]
+        );
+
         // Commit with empty decorations and empty subject still parses cleanly.
         let empty_subj = format!(
-            "* \x00{full}\x00aaaaaaa\x002026-12-27 10:00:00\x00dev@example.com\x00\x00\n"
+            "* \x00{full}\x00aaaaaaa\x002026-12-27 10:00:00\x00dev@example.com\x00\x00\x00\n"
         );
-        let parsed_empty = parse_git_log_graph_line(empty_subj.as_bytes(), &bases).unwrap();
+        let parsed_empty =
+            parse_git_log_graph_line(empty_subj.as_bytes(), &bases, Some(&local_refs)).unwrap();
         assert!(matches!(
             parsed_empty,
             GitLogGraphLine::Commit(c)
                 if c.subject.is_empty()
                     && c.full_hash == full
+                    && c.branches.is_empty()
                     && c.graph_display
                         .as_deref()
                         .is_some_and(|g| g.styled_decorations.is_empty())

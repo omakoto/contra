@@ -2738,11 +2738,11 @@ fn graph_row_layout_preserves_ansi_colors_inserts_base_after_graph_prefix_and_es
                 branches: vec![
                     crate::git_log::GitLogBranch {
                         name: "feature/local".into(),
-                        is_remote: false,
+                        kind: crate::git_log::GitLogBranchKind::Local,
                     },
                     crate::git_log::GitLogBranch {
                         name: "origin/main".into(),
-                        is_remote: true,
+                        kind: crate::git_log::GitLogBranchKind::Remote,
                     },
                 ],
                 is_upstream_base: true,
@@ -3409,4 +3409,195 @@ fn local_branches_replace_preserves_selection_and_disambiguates_duplicate_bases(
     tab2.poll_background(&ctx);
     assert_eq!(tab2.pending_restore_key, None);
     assert_eq!(tab2.selected_row, Some(1));
+}
+
+#[test]
+fn context_menu_copy_branch_name_appears_before_hash_in_local_and_graph_modes() {
+    use crate::tree_list::test_support::{
+        copied_texts, find_text_center, key_input, pointer_button_input,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let commit_at = |msg: &str, ts: &str| {
+        let out = std::process::Command::new("git")
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_AUTHOR_DATE", ts)
+            .env("GIT_COMMITTER_DATE", ts)
+            .current_dir(root)
+            .args(["commit", "-q", "-m", msg])
+            .output()
+            .expect("git commit should spawn");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    run_git(root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("a.txt"), "1\n").unwrap();
+    run_git(root, &["add", "."]);
+    commit_at("base", "1700000001 +0000");
+    let base = run_git(root, &["rev-parse", "HEAD"]);
+    run_git(root, &["update-ref", "refs/remotes/origin/main", &base]);
+
+    std::fs::write(root.join("m1.txt"), "m1\n").unwrap();
+    run_git(root, &["add", "."]);
+    commit_at("main parent", "1700000010 +0000");
+    std::fs::write(root.join("m2.txt"), "m2\n").unwrap();
+    run_git(root, &["add", "."]);
+    commit_at("main tip", "1700000020 +0000");
+
+    run_git(root, &["checkout", "-q", "-b", "feat/alpha", &base]);
+    std::fs::write(root.join("f.txt"), "f\n").unwrap();
+    run_git(root, &["add", "."]);
+    commit_at("feat tip", "1700000030 +0000");
+    run_git(root, &["branch", "feat-alias"]);
+    run_git(root, &["checkout", "-q", "main"]);
+
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+    let mut tab = GitLogTab::new(&ctx, 610, root.to_path_buf(), None);
+    let mut preview_h = 200.0;
+    let wait_loaded = |tab: &mut GitLogTab| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while tab.load_handle.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            tab.poll_background(&ctx);
+        }
+        assert!(tab.load_handle.is_none(), "git log load timed out");
+    };
+    let pump = |tab: &mut GitLogTab, preview_h: &mut f32, input: egui::RawInput| {
+        ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let _ = tab.show(ui, &palette, 13.0, 0, preview_h, true);
+            });
+        })
+    };
+    let click = |tab: &mut GitLogTab,
+                 preview_h: &mut f32,
+                 pos: egui::Pos2,
+                 button: egui::PointerButton| {
+        let _ = pump(tab, preview_h, pointer_button_input(pos, button, true));
+        pump(tab, preview_h, pointer_button_input(pos, button, false))
+    };
+    let find_rect = |out: &egui::FullOutput, needle: &str| {
+        crate::status_ui::collect_rendered_text_rects(&out.shapes)
+            .into_iter()
+            .find(|(t, _)| t == needle)
+            .map(|(_, r)| r)
+    };
+    let open_menu_on_row = |tab: &mut GitLogTab, preview_h: &mut f32, subject: &str| {
+        let idx = tab
+            .rows
+            .iter()
+            .position(|r| matches!(r, GitLogRow::Commit(c) if c.subject == subject))
+            .unwrap_or_else(|| panic!("row with subject {subject:?} not found"));
+        tab.set_selected_row(Some(idx));
+        let _ = pump(tab, preview_h, egui::RawInput::default());
+        let _ = pump(tab, preview_h, key_input(Key::F10, Modifiers::NONE));
+        let menu_frame = pump(tab, preview_h, egui::RawInput::default());
+        assert!(
+            tab.is_context_menu_open(),
+            "context menu did not open for {subject:?} in {:?}",
+            tab.mode
+        );
+        menu_frame
+    };
+
+    wait_loaded(&mut tab);
+    for expected_mode in [
+        GitLogMode::Standard,
+        GitLogMode::LocalBranches,
+        GitLogMode::Graph,
+    ] {
+        match expected_mode {
+            GitLogMode::Standard => {}
+            GitLogMode::LocalBranches => tab.toggle_local_branches(&ctx),
+            GitLogMode::Graph => tab.toggle_mode(&ctx),
+        }
+        wait_loaded(&mut tab);
+
+        // Single local branch on `main tip`: "Copy Branch Name" sits above "Copy Commit Hash".
+        let menu_frame = open_menu_on_row(&mut tab, &mut preview_h, "main tip");
+        let copy_branch = find_rect(&menu_frame, "Copy Branch Name")
+            .expect("Copy Branch Name should render");
+        let copy_hash = find_rect(&menu_frame, "Copy Commit Hash")
+            .expect("Copy Commit Hash should render");
+        assert!(
+            copy_branch.min.y < copy_hash.min.y,
+            "Copy Branch Name must appear before Copy Commit Hash in {expected_mode:?}"
+        );
+        let click_out = click(
+            &mut tab,
+            &mut preview_h,
+            copy_branch.center(),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(copied_texts(&click_out), vec!["main"]);
+        assert_eq!(tab.status_message.as_deref(), Some("Copied branch name: main"));
+
+        // Remote-only fallback on `base` (`origin/main`).
+        let menu_frame = open_menu_on_row(&mut tab, &mut preview_h, "base");
+        let copy_remote = find_text_center(&menu_frame.shapes, &|t| t == "Copy Branch Name")
+            .expect("Copy Branch Name should render on remote-only base");
+        let click_out = click(
+            &mut tab,
+            &mut preview_h,
+            copy_remote,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(copied_texts(&click_out), vec!["origin/main"]);
+
+        // Commit with no branch ref renders "Copy Branch Name" disabled.
+        let menu_frame = open_menu_on_row(&mut tab, &mut preview_h, "main parent");
+        let disabled_pos = find_text_center(&menu_frame.shapes, &|t| t == "Copy Branch Name")
+            .expect("disabled Copy Branch Name should still render");
+        let click_out = click(
+            &mut tab,
+            &mut preview_h,
+            disabled_pos,
+            egui::PointerButton::Primary,
+        );
+        assert!(copied_texts(&click_out).is_empty());
+        let _ = pump(&mut tab, &mut preview_h, key_input(Key::Escape, Modifiers::NONE));
+
+        // Multiple local branches on `feat tip` (including one with `/`): each gets its own item.
+        if expected_mode != GitLogMode::Standard {
+            let menu_frame = open_menu_on_row(&mut tab, &mut preview_h, "feat tip");
+            assert!(
+                find_rect(&menu_frame, "Copy Branch Name (feat-alias)").is_some(),
+                "feat-alias copy item should render"
+            );
+            let alpha_pos =
+                find_text_center(&menu_frame.shapes, &|t| t == "Copy Branch Name (feat/alpha)")
+                    .expect("feat/alpha copy item should render");
+            let click_out = click(
+                &mut tab,
+                &mut preview_h,
+                alpha_pos,
+                egui::PointerButton::Primary,
+            );
+            assert_eq!(copied_texts(&click_out), vec!["feat/alpha"]);
+        }
+    }
+
+    // Over 8 local branches on one commit caps menu entries at 8 with an overflow label.
+    for i in 1..=8 {
+        run_git(root, &["branch", &format!("feat-extra-{i}"), "feat/alpha"]);
+    }
+    tab.refresh(&ctx);
+    wait_loaded(&mut tab);
+    let menu_frame = open_menu_on_row(&mut tab, &mut preview_h, "feat tip");
+    let branch_items = crate::status_ui::collect_rendered_text_rects(&menu_frame.shapes)
+        .into_iter()
+        .filter(|(t, _)| t.starts_with("Copy Branch Name ("))
+        .count();
+    assert_eq!(branch_items, 8);
+    assert!(
+        find_rect(&menu_frame, "… (2 more)").is_some(),
+        "overflow indicator should appear when > 8 branches point to one commit"
+    );
 }

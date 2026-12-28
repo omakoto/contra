@@ -10,6 +10,8 @@ use crate::theme::{Palette, ThemeId};
 
 use super::{CommitEditActionState, RowTrigger};
 
+const MAX_COPY_BRANCH_MENU_ITEMS: usize = 8;
+
 pub(super) struct RowPaintState {
     pub(super) is_selected: bool,
     pub(super) is_base: bool,
@@ -349,7 +351,7 @@ pub(super) fn build_row_layout_job(
                             append_span(&mut job, ", ", &metrics.primary, palette.status_added);
                         }
                         first = false;
-                        let color = if branch.is_remote {
+                        let color = if branch.is_remote() {
                             palette.status_deleted
                         } else {
                             palette.status_added
@@ -455,6 +457,7 @@ pub(super) fn paint_log_row(
                 trig = Some(RowTrigger::ToggleBase(idx));
             }
             menu.separator();
+            add_copy_branch_menu_items(menu, idx, row, &mut trig);
             if menu.button("Copy Commit Hash") {
                 trig = Some(RowTrigger::CopyCommitHash(idx));
             }
@@ -486,6 +489,50 @@ pub(super) fn paint_log_row(
     RowPaintOutcome {
         trigger: trig,
         menu_outcome,
+    }
+}
+
+fn add_copy_branch_menu_items(
+    menu: &mut crate::context_menu::ContextMenuUi<'_>,
+    idx: usize,
+    row: &GitLogRow,
+    trig: &mut Option<RowTrigger>,
+) {
+    let copy_branches = match row {
+        GitLogRow::Commit(commit) => commit.copyable_branch_names(),
+        _ => Vec::new(),
+    };
+    match copy_branches.as_slice() {
+        [] => {
+            menu.add_button(
+                false,
+                egui::Button::new("Copy Branch Name"),
+                None,
+                Some("No branch points to this commit"),
+            );
+        }
+        [branch] => {
+            let tip = format!("Copy \"{branch}\"");
+            if menu.add_button(true, egui::Button::new("Copy Branch Name"), Some(&tip), None) {
+                *trig = Some(RowTrigger::CopyBranchName(idx, (*branch).to_owned()));
+            }
+        }
+        branches => {
+            for &branch in branches.iter().take(MAX_COPY_BRANCH_MENU_ITEMS) {
+                if menu.button(format!("Copy Branch Name ({branch})")) {
+                    *trig = Some(RowTrigger::CopyBranchName(idx, branch.to_owned()));
+                }
+            }
+            let extra = branches.len().saturating_sub(MAX_COPY_BRANCH_MENU_ITEMS);
+            if extra > 0 {
+                menu.add_button(
+                    false,
+                    egui::Button::new(format!("… ({extra} more)")),
+                    None,
+                    None,
+                );
+            }
+        }
     }
 }
 
