@@ -303,32 +303,43 @@ pub(super) fn build_row_layout_job(
             append_span(&mut job, "[Submodules]", &metrics.primary, palette.status_modified);
         }
         GitLogRow::Commit(commit) => {
-            if let Some(graph) = &commit.graph_display {
-                // Keep graph markers, `[BASE]`, hash, and timestamp in monospace so
-                // columns stay aligned, while rendering email, refs, and subject in
-                // the tree font to match standard mode.
-                append_ansi_spans(&mut job, &graph.graph_prefix, &metrics.mono, palette);
-                emit_leading_base(&mut job);
-                append_ansi_spans(&mut job, &graph.styled_mono_head, &metrics.mono, palette);
-                append_ansi_spans(&mut job, &graph.styled_primary_meta, &metrics.primary, palette);
-                append_span(&mut job, &commit.subject, &metrics.primary, palette.editor_text);
-            } else {
-                emit_leading_base(&mut job);
-                append_span(&mut job, &commit.short_hash, &metrics.mono, palette.status_error);
-                append_span(&mut job, " ", &metrics.mono, palette.editor_text);
+            let emit_commit_head = |job: &mut LayoutJob| {
+                emit_leading_base(job);
+                append_span(job, &commit.short_hash, &metrics.mono, palette.status_error);
+                append_span(job, " ", &metrics.mono, palette.editor_text);
                 append_span(
-                    &mut job,
+                    job,
                     &format!("[{}]", commit.date),
                     &metrics.mono,
                     palette.status_modified,
                 );
-                append_span(&mut job, " ", &metrics.mono, palette.editor_text);
+                append_span(job, " ", &metrics.mono, palette.editor_text);
                 append_span(
-                    &mut job,
+                    job,
                     &format!("<{}>", commit.author_email),
                     &metrics.primary,
                     palette.muted,
                 );
+            };
+            if let Some(graph) = &commit.graph_display {
+                // Keep graph markers, `[BASE]`, hash, and timestamp in monospace so
+                // columns stay aligned, while rendering email, refs, upstream-base,
+                // and subject in the tree font. Only git's graph prefix and `%d` ref
+                // decorations pass through ANSI parsing; untrusted fields stay literal.
+                append_ansi_spans(&mut job, &graph.graph_prefix, &metrics.mono, palette);
+                emit_commit_head(&mut job);
+                if !graph.styled_decorations.is_empty() {
+                    append_ansi_spans(&mut job, &graph.styled_decorations, &metrics.primary, palette);
+                }
+                if commit.is_upstream_base {
+                    append_span(&mut job, " (", &metrics.primary, palette.status_added);
+                    append_span(&mut job, "upstream-base", &metrics.primary, palette.status_error);
+                    append_span(&mut job, ")", &metrics.primary, palette.status_added);
+                }
+                append_span(&mut job, " ", &metrics.primary, palette.editor_text);
+                append_span(&mut job, &commit.subject, &metrics.primary, palette.editor_text);
+            } else {
+                emit_commit_head(&mut job);
                 if !commit.branches.is_empty() || commit.is_upstream_base {
                     append_span(&mut job, " (", &metrics.primary, palette.status_added);
                     let mut first = true;

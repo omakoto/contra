@@ -31,14 +31,13 @@ pub enum GitLogMode {
 }
 
 /// Pre-styled ANSI fragments emitted by `git log --graph` for a commit line.
-/// Split so `[BASE] ` can be inserted after the graph prefix without shifting
-/// vertical graph columns, and so fixed-width fields (`graph_prefix`, hash,
-/// timestamp) can render in monospace while email/refs/subject use the tree font.
+/// Stores only git's graph prefix and `%C(auto)%d` ref decorations so all other
+/// fields (hash, timestamp, author email, subject) render directly as literal
+/// spans without duplicating data or risking ANSI injection from untrusted text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitLogGraphDisplay {
     pub graph_prefix: String,
-    pub styled_mono_head: String,
-    pub styled_primary_meta: String,
+    pub styled_decorations: String,
 }
 
 /// A branch or ref decoration parsed from `git log --decorate=full`.
@@ -57,7 +56,7 @@ pub struct GitLogCommit {
     pub branches: Vec<GitLogBranch>,
     pub is_upstream_base: bool,
     pub subject: String,
-    pub graph_display: Option<GitLogGraphDisplay>,
+    pub graph_display: Option<Box<GitLogGraphDisplay>>,
 }
 
 /// A single output line from `git log --graph`: either a commit entry or a
@@ -82,7 +81,7 @@ pub enum GitLogRow {
     ParentRepo(PathBuf),
     DirtySubmodule(SubmoduleInfo),
     SubmodulesMenu,
-    Commit(GitLogCommit),
+    Commit(Box<GitLogCommit>),
     GraphConnector {
         line_index: usize,
         ansi_text: String,
@@ -687,7 +686,19 @@ pub fn spawn_git_log_stream_with_mode(
         let edit_subdir = subdir.clone();
         let edit_cancel = Arc::clone(&cancel_worker);
         let edit_handle = thread::spawn(move || {
-            if !has_head || edit_cancel.is_cancelled() {
+            if edit_cancel.is_cancelled() {
+                return;
+            }
+            if !has_head {
+                if mode == GitLogMode::Graph {
+                    // On an unborn orphan branch, commits on other local branches are
+                    // still visible in Graph mode but none can be rewritten on HEAD.
+                    let _ = edit_tx.send(GitLogEvent::Editability(CommitEditability::Partitioned {
+                        editable: HashSet::new(),
+                        other_reason: CommitEditBlockReason::NotOnHead,
+                    }));
+                    edit_notifier.request_repaint();
+                }
                 return;
             }
             let bases = get_upstream_merge_bases(&edit_root, &edit_cancel);
@@ -742,12 +753,13 @@ pub fn spawn_git_log_stream_with_mode(
             });
         });
 
-        if has_head {
+        if has_head || mode == GitLogMode::Graph {
             if let Err(err) = stream_commits(
                 &repo_root,
                 subdir.as_deref(),
                 DEFAULT_MAX_COMMITS,
                 mode,
+                has_head,
                 &cancel_worker,
                 &tx,
                 &notifier,
@@ -777,6 +789,7 @@ fn build_git_log_command(repo_root: &Path, subdir: Option<&Path>, max_commits: u
     cmd.args([
         "log",
         "-z",
+        "--encoding=UTF-8",
         "--no-show-signature",
         "--decorate=full",
         SHORT_HASH_ABBREV_ARG,
@@ -785,39 +798,40 @@ fn build_git_log_command(repo_root: &Path, subdir: Option<&Path>, max_commits: u
         "--date=format:%Y-%m-%d %H:%M:%S",
         "--format=%H%x1f%h%x1f%ad%x1f%aE%x1f%D%x1f%s",
     ]);
-    if let Some(sub) = subdir {
-        if !sub.as_os_str().is_empty() && sub != Path::new(".") {
-            cmd.arg("--").arg(sub);
-        }
+    if let Some(sub) = non_trivial_subdir(subdir) {
+        cmd.arg("--").arg(sub);
     }
     cmd
 }
 
-/// Builds the `git log --graph` command covering all local branches plus `HEAD`
-/// (including detached `HEAD`) with ANSI color enabled.
+/// Builds the `git log --graph` command covering all local branches (plus `HEAD`
+/// when `has_head` is true, supporting detached `HEAD`) with ANSI color enabled.
 ///
-/// The format string embeds `\x1f`-delimited metadata after git's graph prefix
-/// and keeps `%s` as the final field so commit lines remain fully interactive
-/// (diff, base, preview, inject, amend) even if a subject contains `\x1f`.
+/// The format string embeds NUL-delimited (`%x00`) fields after git's graph
+/// prefix inside `\n`-terminated lines; Git commit headers, ref names, and
+/// subjects cannot contain NUL bytes, so field boundaries remain unambiguous
+/// regardless of control characters in emails or commit subjects.
 fn build_git_log_graph_command(
     repo_root: &Path,
     subdir: Option<&Path>,
     max_commits: usize,
+    has_head: bool,
 ) -> Command {
     let mut cmd = git_literal_command(repo_root);
+    cmd.args(["log", "--graph", "--branches"]);
+    if has_head {
+        cmd.arg("HEAD");
+    }
     cmd.args([
-        "log",
-        "--graph",
-        "--branches",
-        "HEAD",
         "--color=always",
+        "--encoding=UTF-8",
         "--no-show-signature",
         "--decorate=short",
         SHORT_HASH_ABBREV_ARG,
         "-n",
         &max_commits.to_string(),
         "--date=format:%Y-%m-%d %H:%M:%S",
-        "--format=%x1f%H%x1f%h%x1f%ad%x1f%aE%x1f%C(auto)%h %C(blue)[%ad]%C(reset) %x1f%C(dim)<%aE>%C(reset)%C(auto)%d%C(reset) %x1f%s",
+        "--format=%x00%H%x00%h%x00%ad%x00%aE%x00%C(auto)%d%C(reset)%x00%s",
         "--",
     ]);
     if let Some(sub) = non_trivial_subdir(subdir) {
@@ -855,30 +869,12 @@ fn stream_git_log_items<T>(
         cancel.terminate_and_clear(&mut child);
         return Err("Failed to capture git log stdout.".to_owned());
     };
-    let stderr = child.stderr.take();
-    // Drain stderr concurrently so git log can never block on a full OS stderr pipe
-    // while we are streaming stdout.
-    let stderr_handle = thread::spawn(move || {
-        const MAX_STDERR_BYTES: usize = 64 * 1024;
-        let mut collected = Vec::new();
-        if let Some(mut se) = stderr {
-            let mut chunk = [0u8; 4096];
-            loop {
-                match se.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let remaining = MAX_STDERR_BYTES.saturating_sub(collected.len());
-                        if remaining > 0 {
-                            collected.extend_from_slice(&chunk[..n.min(remaining)]);
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        }
-        String::from_utf8_lossy(&collected).into_owned()
-    });
+    // Drain stderr concurrently with bounded teardown so git log can never block
+    // on a full stderr pipe or hang if a grandchild inherits the descriptor.
+    let stderr_collector = child
+        .stderr
+        .take()
+        .and_then(|s| spawn_stderr_collector(s, SUBPROCESS_STDERR_CAP));
 
     let mut reader = BufReader::with_capacity(64 * 1024, stdout);
     let mut buf = Vec::with_capacity(512);
@@ -889,7 +885,11 @@ fn stream_git_log_items<T>(
     loop {
         if cancel.is_cancelled() {
             cancel.terminate_and_clear(&mut child);
-            let _ = stderr_handle.join();
+            let _ = finish_stderr(
+                stderr_collector,
+                SUBPROCESS_STDERR_CAP,
+                SUBPROCESS_STDERR_DRAIN_WAIT,
+            );
             return Ok(());
         }
         buf.clear();
@@ -897,7 +897,11 @@ fn stream_git_log_items<T>(
             Ok(n) => n,
             Err(err) => {
                 cancel.terminate_and_clear(&mut child);
-                let _ = stderr_handle.join();
+                let _ = finish_stderr(
+                    stderr_collector,
+                    SUBPROCESS_STDERR_CAP,
+                    SUBPROCESS_STDERR_DRAIN_WAIT,
+                );
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
@@ -921,7 +925,11 @@ fn stream_git_log_items<T>(
                 let to_send = std::mem::replace(&mut batch, Vec::with_capacity(STREAM_BATCH_SIZE));
                 if !emit_batch(to_send) {
                     cancel.terminate_and_clear(&mut child);
-                    let _ = stderr_handle.join();
+                    let _ = finish_stderr(
+                        stderr_collector,
+                        SUBPROCESS_STDERR_CAP,
+                        SUBPROCESS_STDERR_DRAIN_WAIT,
+                    );
                     return Ok(());
                 }
                 sent_first_batch = true;
@@ -936,24 +944,30 @@ fn stream_git_log_items<T>(
         notifier.request_repaint();
     }
 
-    let Some(status) = wait_registered_child(cancel, &mut child)
-        .map_err(|err| format!("Failed waiting for git log: {err}"))?
+    let status_res = wait_registered_child(cancel, &mut child);
+    let err_bytes = finish_stderr(
+        stderr_collector,
+        SUBPROCESS_STDERR_CAP,
+        SUBPROCESS_STDERR_DRAIN_WAIT,
+    );
+    let Some(status) = status_res.map_err(|err| format!("Failed waiting for git log: {err}"))?
     else {
-        let _ = stderr_handle.join();
         return Ok(());
     };
-    let err_text = stderr_handle.join().unwrap_or_default();
     if !status.success() && !cancel.is_cancelled() {
+        let err_text = String::from_utf8_lossy(&err_bytes);
         return Err(format!("git log failed: {}", err_text.trim()));
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_commits(
     repo_root: &Path,
     subdir: Option<&Path>,
     max_commits: usize,
     mode: GitLogMode,
+    has_head: bool,
     cancel: &LfsCancelToken,
     tx: &mpsc::Sender<GitLogEvent>,
     notifier: &crate::RepaintNotifier,
@@ -972,7 +986,7 @@ fn stream_commits(
             )
         }
         GitLogMode::Graph => {
-            let cmd = build_git_log_graph_command(repo_root, subdir, max_commits);
+            let cmd = build_git_log_graph_command(repo_root, subdir, max_commits, has_head);
             stream_git_log_items(
                 cmd,
                 b'\n',
@@ -1041,7 +1055,7 @@ pub fn load_git_log(repo_root: &Path, subdir: Option<&Path>) -> Result<GitLogDat
     let mut rows = build_header_rows(main_dirty, parent_repo, &submodules);
     let commit_count = commits.len();
     for commit in commits {
-        rows.push(GitLogRow::Commit(commit));
+        rows.push(GitLogRow::Commit(Box::new(commit)));
     }
 
     Ok(GitLogData { rows, commit_count })
@@ -1241,8 +1255,9 @@ fn parse_git_log_record(record: &[u8], merge_bases: &HashSet<String>) -> Option<
 }
 
 /// Parses a single line emitted by [`build_git_log_graph_command`].
-/// Lines without `\x1f` are pure graph connectors (`|\`, `|/`, etc.); commit lines
-/// preserve git's ANSI graph prefix and styled metadata while populating full commit fields.
+/// Lines without `\x00` are pure graph connectors (`|\`, `|/`, etc.); commit lines
+/// preserve git's ANSI graph prefix and `%C(auto)%d` ref decorations while populating
+/// full commit fields cleanly from NUL-delimited fields.
 pub(crate) fn parse_git_log_graph_line(
     raw: &[u8],
     merge_bases: &HashSet<String>,
@@ -1252,10 +1267,10 @@ pub(crate) fn parse_git_log_graph_line(
         return None;
     }
     let text = String::from_utf8_lossy(trimmed);
-    if !text.contains('\x1f') {
+    if !text.contains('\x00') {
         return Some(GitLogGraphLine::Connector(text.into_owned()));
     }
-    let mut fields = text.splitn(8, '\x1f');
+    let mut fields = text.splitn(7, '\x00');
     let graph_prefix = fields.next()?;
     let full_hash = fields.next()?.trim().to_owned();
     if full_hash.is_empty() {
@@ -1264,8 +1279,7 @@ pub(crate) fn parse_git_log_graph_line(
     let short_hash = fields.next()?.trim().to_owned();
     let date = fields.next()?.trim().to_owned();
     let author_email = fields.next()?.trim().to_owned();
-    let styled_mono_head = fields.next()?.to_owned();
-    let styled_primary_meta = fields.next()?.to_owned();
+    let styled_decorations = fields.next()?.to_owned();
     let subject = fields.next().unwrap_or("").to_owned();
     let is_upstream_base = merge_bases.contains(&full_hash);
     Some(GitLogGraphLine::Commit(GitLogCommit {
@@ -1276,11 +1290,10 @@ pub(crate) fn parse_git_log_graph_line(
         branches: Vec::new(),
         is_upstream_base,
         subject,
-        graph_display: Some(GitLogGraphDisplay {
+        graph_display: Some(Box::new(GitLogGraphDisplay {
             graph_prefix: graph_prefix.to_owned(),
-            styled_mono_head,
-            styled_primary_meta,
-        }),
+            styled_decorations,
+        })),
     }))
 }
 
@@ -1330,12 +1343,15 @@ pub fn parse_decorations(deco: &str) -> Vec<GitLogBranch> {
             }
         }
     };
-    for raw_item in deco.split(',') {
+    // Git forbids spaces in ref names and always joins `%D` entries with `", "`
+    // and symref arrows with `" -> "`, so matching with spaces preserves valid
+    // ref names containing `,` or `->`.
+    for raw_item in deco.split(", ") {
         let item = raw_item.trim();
         if item.is_empty() || item.starts_with("tag:") {
             continue;
         }
-        if let Some((left, right)) = item.split_once("->") {
+        if let Some((left, right)) = item.split_once(" -> ") {
             let left = left.trim();
             let right = right.trim();
             if left != "HEAD" {
@@ -1807,8 +1823,9 @@ fn non_trivial_subdir(subdir: Option<&Path>) -> Option<&Path> {
 }
 
 /// Collects commits on local branches that are not reachable from `HEAD`
-/// (`--branches --not HEAD`), returning `(hashes, truncated)`. Querying the
-/// complement of `HEAD` stays fast and exact even when `HEAD` has tens of
+/// (`--topo-order --branches --not HEAD`), returning `(hashes, truncated)`.
+/// Using `--topo-order` aligns truncation with `git log --graph`, and querying
+/// the complement of `HEAD` stays fast and exact even when `HEAD` has tens of
 /// thousands of commits.
 fn collect_bounded_not_on_head(
     repo_root: &Path,
@@ -1820,6 +1837,7 @@ fn collect_bounded_not_on_head(
     let mut cmd = git_command(repo_root);
     cmd.args([
         "rev-list",
+        "--topo-order",
         "-n",
         &probe_limit.to_string(),
         "--branches",
@@ -1835,6 +1853,7 @@ fn collect_bounded_not_on_head(
         let mut sub_cmd = git_literal_command(repo_root);
         sub_cmd.args([
             "rev-list",
+            "--topo-order",
             "-n",
             &probe_limit.to_string(),
             "--branches",
@@ -1850,11 +1869,54 @@ fn collect_bounded_not_on_head(
     Ok((hashes, true))
 }
 
+/// Builds an explicit `HEAD` allowlist when a local-only linear repo in Graph
+/// mode has more than `max_commits` non-HEAD commits across other branches, so
+/// untracked non-HEAD commits fail closed instead of appearing editable.
+fn compute_bounded_linear_head_editability(
+    repo_root: &Path,
+    subdir: Option<&Path>,
+    max_commits: usize,
+    not_on_head: HashSet<String>,
+    cancel: &LfsCancelToken,
+) -> Result<CommitEditability, String> {
+    let has_subdir = non_trivial_subdir(subdir).is_some();
+    let limit = if has_subdir {
+        max_commits.max(MAX_SUBDIR_EDITABILITY_COMMITS)
+    } else {
+        max_commits
+    };
+    let query_limit = limit.saturating_add(1);
+    let mut head_cmd = git_command(repo_root);
+    head_cmd.args([
+        "rev-list",
+        "--first-parent",
+        "-n",
+        &query_limit.to_string(),
+        "HEAD",
+        "--",
+    ]);
+    let hashes = collect_rev_list_hashes(&mut head_cmd, cancel)?;
+    if hashes.len() > limit {
+        if has_subdir {
+            return Ok(CommitEditability::Unknown);
+        }
+        return Ok(CommitEditability::Graph {
+            editable: Some(hashes),
+            not_on_head,
+            unpushed_head: None,
+            head_fallback: CommitEditBlockReason::Unknown,
+        });
+    }
+    Ok(CommitEditability::Partitioned {
+        editable: hashes,
+        other_reason: CommitEditBlockReason::NotOnHead,
+    })
+}
+
 fn compute_local_only_editability(
     repo_root: &Path,
     subdir: Option<&Path>,
     max_commits: usize,
-    mode: GitLogMode,
     cancel: &LfsCancelToken,
 ) -> Result<CommitEditability, String> {
     // Any merge reachable from HEAD must lie on or behind the first merge on HEAD's
@@ -1863,56 +1925,7 @@ fn compute_local_only_editability(
     merge_cmd.args(["rev-list", "--first-parent", "--merges", "--max-count=1", "HEAD", "--"]);
     let merges = collect_rev_list_hashes(&mut merge_cmd, cancel)?;
     let Some(first_merge) = merges.into_iter().next() else {
-        if mode == GitLogMode::Standard {
-            return Ok(CommitEditability::AllEditable);
-        }
-        // Graph mode displays commits from other local branches too, so classify
-        // non-HEAD commits as `NotOnHead` while keeping all HEAD commits editable.
-        let (not_on_head, truncated) =
-            collect_bounded_not_on_head(repo_root, subdir, max_commits, cancel)?;
-        if !truncated {
-            return Ok(CommitEditability::Graph {
-                editable: None,
-                not_on_head,
-                unpushed_head: None,
-                head_fallback: CommitEditBlockReason::NotOnHead,
-            });
-        }
-        // When other local branches have more than `max_commits` unique commits,
-        // fall back to an explicit HEAD allowlist so untracked non-HEAD commits
-        // fail closed instead of looking editable.
-        let has_subdir = non_trivial_subdir(subdir).is_some();
-        let limit = if has_subdir {
-            max_commits.max(MAX_SUBDIR_EDITABILITY_COMMITS)
-        } else {
-            max_commits
-        };
-        let query_limit = limit.saturating_add(1);
-        let mut head_cmd = git_command(repo_root);
-        head_cmd.args([
-            "rev-list",
-            "--first-parent",
-            "-n",
-            &query_limit.to_string(),
-            "HEAD",
-            "--",
-        ]);
-        let hashes = collect_rev_list_hashes(&mut head_cmd, cancel)?;
-        if hashes.len() > limit {
-            if has_subdir {
-                return Ok(CommitEditability::Unknown);
-            }
-            return Ok(CommitEditability::Graph {
-                editable: Some(hashes),
-                not_on_head,
-                unpushed_head: None,
-                head_fallback: CommitEditBlockReason::Unknown,
-            });
-        }
-        return Ok(CommitEditability::Partitioned {
-            editable: hashes,
-            other_reason: CommitEditBlockReason::NotOnHead,
-        });
+        return Ok(CommitEditability::AllEditable);
     };
     let head_hash = resolve_head_hash(repo_root, Some(cancel))
         .ok_or_else(|| "Failed to resolve HEAD.".to_owned())?;
@@ -1947,28 +1960,16 @@ fn compute_local_only_editability(
         }
         hashes
     };
-    if mode == GitLogMode::Graph {
-        let (not_on_head, _) =
-            collect_bounded_not_on_head(repo_root, subdir, max_commits, cancel)?;
-        return Ok(CommitEditability::Graph {
-            editable: Some(editable),
-            not_on_head,
-            unpushed_head: None,
-            head_fallback: CommitEditBlockReason::MergeInRebaseRange,
-        });
-    }
     Ok(CommitEditability::Partitioned {
         editable,
         other_reason: CommitEditBlockReason::MergeInRebaseRange,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_remote_aware_editability(
     repo_root: &Path,
     subdir: Option<&Path>,
     max_commits: usize,
-    mode: GitLogMode,
     has_remote_refs: bool,
     has_upstream: bool,
     has_push: bool,
@@ -2026,16 +2027,6 @@ fn compute_remote_aware_editability(
         if subdir_filter.is_some() && seen > limit {
             return Ok(CommitEditability::Unknown);
         }
-        if mode == GitLogMode::Graph {
-            let (not_on_head, _) =
-                collect_bounded_not_on_head(repo_root, subdir, max_commits, cancel)?;
-            return Ok(CommitEditability::Graph {
-                editable: Some(editable),
-                not_on_head,
-                unpushed_head: None,
-                head_fallback: CommitEditBlockReason::OnRemote,
-            });
-        }
         // Without any local merge commit on the first-parent chain, the unpushed subgraph
         // is strictly linear, so every commit outside `editable` is already on remote.
         return Ok(CommitEditability::Partitioned {
@@ -2060,16 +2051,6 @@ fn compute_remote_aware_editability(
             unpushed = collect_rev_list_hashes(&mut sub_cmd, cancel)?;
         }
     }
-    if mode == GitLogMode::Graph {
-        let (not_on_head, _) =
-            collect_bounded_not_on_head(repo_root, subdir, max_commits, cancel)?;
-        return Ok(CommitEditability::Graph {
-            editable: Some(editable),
-            not_on_head,
-            unpushed_head: Some(unpushed),
-            head_fallback: CommitEditBlockReason::OnRemote,
-        });
-    }
     Ok(CommitEditability::Mixed { editable, unpushed })
 }
 
@@ -2083,22 +2064,78 @@ fn try_compute_commit_editability(
     if cancel.is_cancelled() {
         return Err("Cancelled.".into());
     }
-    let has_upstream = rev_exists(repo_root, "@{u}", Some(cancel))?;
-    let has_push = rev_exists(repo_root, "@{push}", Some(cancel))?;
-    let has_remote_refs = has_any_remote_ref(repo_root, Some(cancel))?;
-    if !has_upstream && !has_push && !has_remote_refs {
-        compute_local_only_editability(repo_root, subdir, max_commits, mode, cancel)
-    } else {
-        compute_remote_aware_editability(
-            repo_root,
-            subdir,
-            max_commits,
-            mode,
-            has_remote_refs,
-            has_upstream,
-            has_push,
-            cancel,
-        )
+    // In Graph mode, collect non-HEAD local-branch commits concurrently with
+    // HEAD's remote/merge editability walk so large repos don't pay both latencies sequentially.
+    let (head_ed, not_on_head_res) = thread::scope(|scope| {
+        let not_on_head_handle = (mode == GitLogMode::Graph).then(|| {
+            scope.spawn(|| collect_bounded_not_on_head(repo_root, subdir, max_commits, cancel))
+        });
+        let head_ed = (|| {
+            let has_upstream = rev_exists(repo_root, "@{u}", Some(cancel))?;
+            let has_push = rev_exists(repo_root, "@{push}", Some(cancel))?;
+            let has_remote_refs = has_any_remote_ref(repo_root, Some(cancel))?;
+            if !has_upstream && !has_push && !has_remote_refs {
+                compute_local_only_editability(repo_root, subdir, max_commits, cancel)
+            } else {
+                compute_remote_aware_editability(
+                    repo_root,
+                    subdir,
+                    max_commits,
+                    has_remote_refs,
+                    has_upstream,
+                    has_push,
+                    cancel,
+                )
+            }
+        })();
+        let not_on_head_res = not_on_head_handle.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err("not-on-head editability worker panicked".into()))
+        });
+        (head_ed, not_on_head_res)
+    });
+
+    let head_ed = head_ed?;
+    let Some(not_on_head_res) = not_on_head_res else {
+        return Ok(head_ed);
+    };
+    let (not_on_head, truncated) = not_on_head_res?;
+    match head_ed {
+        CommitEditability::AllEditable => {
+            if !truncated {
+                return Ok(CommitEditability::Graph {
+                    editable: None,
+                    not_on_head,
+                    unpushed_head: None,
+                    head_fallback: CommitEditBlockReason::NotOnHead,
+                });
+            }
+            compute_bounded_linear_head_editability(
+                repo_root,
+                subdir,
+                max_commits,
+                not_on_head,
+                cancel,
+            )
+        }
+        CommitEditability::Partitioned {
+            editable,
+            other_reason,
+        } => Ok(CommitEditability::Graph {
+            editable: Some(editable),
+            not_on_head,
+            unpushed_head: None,
+            head_fallback: other_reason,
+        }),
+        CommitEditability::Mixed { editable, unpushed } => Ok(CommitEditability::Graph {
+            editable: Some(editable),
+            not_on_head,
+            unpushed_head: Some(unpushed),
+            head_fallback: CommitEditBlockReason::OnRemote,
+        }),
+        other @ (CommitEditability::Loading
+        | CommitEditability::Unknown
+        | CommitEditability::Graph { .. }) => Ok(other),
     }
 }
 
@@ -4695,6 +4732,17 @@ mod tests {
             parse_decorations("refs/remotes/origin/HEAD -> refs/remotes/origin/main"),
             vec![remote("origin/HEAD"), remote("origin/main")]
         );
+        // Valid ref names containing `,` or `->` must not be split apart.
+        assert_eq!(
+            parse_decorations(
+                "tag: refs/tags/v1,2, refs/remotes/origin/a,b, refs/heads/fix->perf, refs/stash"
+            ),
+            vec![
+                remote("origin/a,b"),
+                local("fix->perf"),
+                local("refs/stash"),
+            ]
+        );
         assert_eq!(parse_decorations("HEAD"), vec![local("HEAD")]);
         assert_eq!(parse_decorations(""), Vec::<GitLogBranch>::new());
     }
@@ -6542,7 +6590,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
     fn parse_git_log_graph_line_handles_commits_connectors_and_special_subjects() {
         let bases = HashSet::new();
 
-        // Pure graph connector line (no `\x1f`).
+        // Pure graph connector line (no `\x00`).
         let conn = parse_git_log_graph_line(b"\x1b[31m|\x1b[m\x1b[32m\\\x1b[m  \r\n", &bases);
         assert_eq!(
             conn,
@@ -6554,10 +6602,10 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
         // Blank line is ignored.
         assert_eq!(parse_git_log_graph_line(b"\r\n", &bases), None);
 
-        // Commit line whose subject itself contains `\x1f`.
+        // Commit line whose author email and subject contain `\x1f` and ANSI escapes.
         let full = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let raw = format!(
-            "\x1b[31m|\x1b[m * \x1f{full}\x1faaaaaaa\x1f2026-12-27 10:00:00\x1fdev@example.com\x1f\x1b[33maaaaaaa\x1b[m \x1b[34m[2026-12-27 10:00:00]\x1b[m \x1f\x1b[2m<dev@example.com>\x1b[m \x1fkeep\x1fsubject\n"
+            "\x1b[31m|\x1b[m * \x00{full}\x00aaaaaaa\x002026-12-27 10:00:00\x00dev\x1f\x1b[31m@example.com\x00 \x1b[32m(main)\x1b[m\x00keep\x1fsubject\n"
         );
         let parsed = parse_git_log_graph_line(raw.as_bytes(), &bases).unwrap();
         let GitLogGraphLine::Commit(commit) = parsed else {
@@ -6566,21 +6614,25 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
         assert_eq!(commit.full_hash, full);
         assert_eq!(commit.short_hash, "aaaaaaa");
         assert_eq!(commit.date, "2026-12-27 10:00:00");
-        assert_eq!(commit.author_email, "dev@example.com");
+        assert_eq!(commit.author_email, "dev\x1f\x1b[31m@example.com");
         assert_eq!(commit.subject, "keep\x1fsubject");
         let graph = commit.graph_display.expect("graph_display should be populated");
         assert_eq!(graph.graph_prefix, "\x1b[31m|\x1b[m * ");
-        assert!(graph.styled_mono_head.contains("\x1b[33maaaaaaa\x1b[m"));
-        assert!(graph.styled_primary_meta.contains("<dev@example.com>"));
+        assert_eq!(graph.styled_decorations, " \x1b[32m(main)\x1b[m");
 
-        // Commit with empty subject still parses cleanly.
+        // Commit with empty decorations and empty subject still parses cleanly.
         let empty_subj = format!(
-            "* \x1f{full}\x1faaaaaaa\x1f2026-12-27 10:00:00\x1fdev@example.com\x1fHEAD \x1fMETA \x1f\n"
+            "* \x00{full}\x00aaaaaaa\x002026-12-27 10:00:00\x00dev@example.com\x00\x00\n"
         );
         let parsed_empty = parse_git_log_graph_line(empty_subj.as_bytes(), &bases).unwrap();
         assert!(matches!(
             parsed_empty,
-            GitLogGraphLine::Commit(c) if c.subject.is_empty() && c.full_hash == full
+            GitLogGraphLine::Commit(c)
+                if c.subject.is_empty()
+                    && c.full_hash == full
+                    && c.graph_display
+                        .as_deref()
+                        .is_some_and(|g| g.styled_decorations.is_empty())
         ));
     }
 
@@ -6672,16 +6724,26 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
         for c in &commits {
             let graph = c.graph_display.as_ref().expect("graph_display missing");
             assert!(
-                graph.styled_primary_meta.contains(&format!("<{}>", c.author_email)),
-                "expected author email in graph line: {}",
-                graph.styled_primary_meta
+                !graph.graph_prefix.is_empty(),
+                "expected graph prefix for commit {}",
+                c.short_hash
             );
-            assert!(
-                graph.styled_mono_head.contains(&format!("[{}]", c.date)),
-                "expected timestamp in graph line: {}",
-                graph.styled_mono_head
-            );
+            assert!(!c.author_email.is_empty());
+            assert!(!c.date.is_empty());
         }
+        let merge_entry = commits
+            .iter()
+            .find(|c| c.full_hash == merge_c)
+            .expect("merge commit present");
+        assert!(
+            merge_entry
+                .graph_display
+                .as_ref()
+                .unwrap()
+                .styled_decorations
+                .contains("main"),
+            "expected main ref decoration on merge commit"
+        );
 
         // Editability in Graph mode: HEAD merge is editable, HEAD ancestors below merge are
         // merge-blocked, and the unmerged `side` commit is blocked as `NotOnHead`.
@@ -6862,5 +6924,47 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
             ed_detached.block_reason(&topic_commit),
             Some(CommitEditBlockReason::NotOnHead)
         );
+
+        // Unborn orphan HEAD still streams other local branches in Graph mode with NotOnHead editability.
+        run_git(root, &["checkout", "-q", "--orphan", "unborn_orphan"]);
+        run_git(root, &["rm", "-rf", "-q", "."]);
+        let handle = spawn_git_log_stream_with_mode(
+            crate::RepaintNotifier::new(),
+            root.to_path_buf(),
+            None,
+            GitLogMode::Graph,
+        );
+        let mut orphan_hashes = HashSet::new();
+        let mut orphan_ed = None;
+        loop {
+            match handle.rx.recv_timeout(Duration::from_secs(15)).unwrap() {
+                GitLogEvent::GraphBatch(batch) => {
+                    for line in batch {
+                        if let GitLogGraphLine::Commit(c) = line {
+                            orphan_hashes.insert(c.full_hash);
+                        }
+                    }
+                }
+                GitLogEvent::Editability(ed) => orphan_ed = Some(ed),
+                GitLogEvent::Done { .. } => break,
+                GitLogEvent::Error(err) => panic!("orphan graph stream failed: {err}"),
+                _ => {}
+            }
+        }
+        assert!(orphan_hashes.contains(&local_main));
+        assert!(orphan_hashes.contains(&topic_commit));
+        assert_eq!(
+            orphan_ed.expect("editability emitted on unborn orphan").block_reason(&local_main),
+            Some(CommitEditBlockReason::NotOnHead)
+        );
+
+        // Non-UTF-8 `i18n.logOutputEncoding` is overridden by `--encoding=UTF-8`.
+        run_git(root, &["checkout", "-q", "main"]);
+        run_git(root, &["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
+        fs::write(root.join("utf8.txt"), "u\n").unwrap();
+        run_git(root, &["add", "utf8.txt"]);
+        run_git(root, &["commit", "-q", "-m", "café 日本語"]);
+        let utf8_commits = load_commits(root, None, &HashSet::new(), 5).unwrap();
+        assert_eq!(utf8_commits[0].subject, "café 日本語");
     }
 }

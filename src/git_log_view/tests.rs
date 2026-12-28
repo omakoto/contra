@@ -499,7 +499,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
         None,
         GitLogStreamHandle::from_receiver(rx2),
     );
-    tab2.pending_restore_key = Some(GitLogRow::Commit(commit2.clone()).stable_key());
+    tab2.pending_restore_key = Some(GitLogRow::Commit(Box::new(commit2.clone())).stable_key());
     tx2.send(GitLogEvent::CommitsBatch(vec![sample_commit(), commit2.clone()]))
         .unwrap();
     tab2.poll_background(&ctx);
@@ -515,7 +515,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
     assert_eq!(tab2.selected_row, Some(2));
     assert_eq!(
         tab2.selected_key.as_deref(),
-        Some(GitLogRow::Commit(commit2).stable_key().as_str())
+        Some(GitLogRow::Commit(Box::new(commit2)).stable_key().as_str())
     );
 
     // Post-amend/inject refresh where the old commit hash vanished: even when
@@ -1489,7 +1489,7 @@ fn edit_buttons_and_context_menu_disable_for_pushed_and_merge_blocked_commits() 
     run_git(work_dir.path(), &["commit", "-q", "-m", "side"]);
     run_git(work_dir.path(), &["checkout", "-q", "main"]);
     run_git(work_dir.path(), &["merge", "-q", "--no-ff", "side", "-m", "merge"]);
-    tab.rows = vec![GitLogRow::Commit(local_commit)];
+    tab.rows = vec![GitLogRow::Commit(Box::new(local_commit))];
     tab.start_amend_for_row(&ctx, 0, ThemeId::Dark);
     wait_for_amend_prep(&mut tab);
     assert!(tab.amend_modal.is_none());
@@ -1765,7 +1765,7 @@ fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() 
         subject: "Inserted commit".into(),
         graph_display: None,
     };
-    tab.rows.insert(1, GitLogRow::Commit(inserted));
+    tab.rows.insert(1, GitLogRow::Commit(Box::new(inserted)));
     let shifted_menu = pump(&mut tab, &mut preview_h, egui::RawInput::default());
     assert!(tab.is_context_menu_open());
     let copy_short_pos = find_text_center(&shifted_menu.shapes, &|t| t == "Copy Short Hash")
@@ -2422,11 +2422,11 @@ fn activate_row_builds_diff_request_asynchronously() {
     let palette = Palette::dark();
     let mut tab = GitLogTab::new(&ctx, 204, root.to_path_buf(), None);
     tab.load_handle = None;
-    tab.rows = vec![GitLogRow::Commit(GitLogCommit {
+    tab.rows = vec![GitLogRow::Commit(Box::new(GitLogCommit {
         full_hash: head.clone(),
         short_hash: head[..7].to_owned(),
         ..sample_commit()
-    })];
+    }))];
 
     assert!(tab.activate_row(&ctx, 0).is_none());
     assert!(tab.pending_diff_open.is_some());
@@ -2676,15 +2676,16 @@ fn graph_row_layout_preserves_ansi_colors_inserts_base_after_graph_prefix_and_es
     crate::fonts::FontState::default().install(&ctx);
     let palette = Palette::dark();
     let commit = GitLogCommit {
-        graph_display: Some(crate::git_log::GitLogGraphDisplay {
+        author_email: "dev\x1b[31m@example.com".into(),
+        is_upstream_base: true,
+        graph_display: Some(Box::new(crate::git_log::GitLogGraphDisplay {
             graph_prefix: "\x1b[31m|\x1b[m * ".into(),
-            styled_mono_head: "\x1b[33m0123456\x1b[m \x1b[34m[2026-12-18 18:00:00]\x1b[m ".into(),
-            styled_primary_meta: "\x1b[2m<dev@example.com>\x1b[m \x1b[32m(main)\x1b[m ".into(),
-        }),
+            styled_decorations: " \x1b[32m(main)\x1b[m".into(),
+        })),
         subject: "literal \x1b[31mnot-ansi\x1b[m".into(),
         ..sample_commit()
     };
-    let row = GitLogRow::Commit(commit);
+    let row = GitLogRow::Commit(Box::new(commit));
     let connector = GitLogRow::GraphConnector {
         line_index: 0,
         ansi_text: "\x1b[31m|\x1b[m\x1b[32m\\\x1b[m  ".into(),
@@ -2693,20 +2694,16 @@ fn graph_row_layout_preserves_ansi_colors_inserts_base_after_graph_prefix_and_es
     let _ = ctx.run(egui::RawInput::default(), |ctx| {
         CentralPanel::default().show(ctx, |ui| {
             let metrics = tree_font_metrics(ui, 13.0);
+            assert_ne!(metrics.mono, metrics.primary);
             let job = ansi::build_row_layout_job(&row, true, &palette, &metrics);
-            assert!(
-                job.text.starts_with("| * [BASE] 0123456 [2026-12-18 18:00:00] <dev@example.com> (main) "),
-                "BASE badge must follow graph prefix to preserve column alignment; got: {:?}",
-                job.text
-            );
-            assert!(
-                job.text.ends_with("literal \x1b[31mnot-ansi\x1b[m"),
-                "subject escape sequences must be rendered literally; got: {:?}",
-                job.text
+            assert_eq!(
+                job.text,
+                "| * [BASE] 0123456 [2026-12-18 18:00:00] <dev\x1b[31m@example.com> (main) (upstream-base) literal \x1b[31mnot-ansi\x1b[m",
+                "graph row should keep BASE after graph prefix, render upstream-base, and keep email/subject escapes literal"
             );
             assert_eq!(job.sections[0].format.color, palette.status_deleted);
-            // Graph prefix, `[BASE]`, hash, and timestamp use monospace; email, refs, and
-            // subject use the tree primary font, matching standard mode.
+            // Graph prefix, `[BASE]`, hash, and timestamp use monospace; email, refs,
+            // upstream-base, and subject use the tree primary font, matching standard mode.
             let mono_prefix_len = "| * [BASE] 0123456 [2026-12-18 18:00:00] ".len();
             for sec in &job.sections {
                 if sec.byte_range.start < mono_prefix_len {
@@ -2716,11 +2713,23 @@ fn graph_row_layout_preserves_ansi_colors_inserts_base_after_graph_prefix_and_es
                     assert_eq!(sec.format.font_id, metrics.primary);
                 }
             }
+            let email_sec = job
+                .sections
+                .iter()
+                .find(|s| &job.text[s.byte_range.clone()] == "<dev\x1b[31m@example.com>")
+                .expect("email section must remain literal and unsplit by ANSI escape");
+            assert_eq!(email_sec.format.color, palette.muted);
+            let upstream_sec = job
+                .sections
+                .iter()
+                .find(|s| &job.text[s.byte_range.clone()] == "upstream-base")
+                .expect("upstream-base badge should render in Graph mode");
+            assert_eq!(upstream_sec.format.color, palette.status_error);
             assert_eq!(job.sections.last().unwrap().format.color, palette.editor_text);
 
             // Standard commit rows share the same mono-to-primary split right before `<email>`,
             // wrap refs in `(...)`, and color remote refs red (`palette.status_deleted`).
-            let std_row = GitLogRow::Commit(GitLogCommit {
+            let std_row = GitLogRow::Commit(Box::new(GitLogCommit {
                 branches: vec![
                     crate::git_log::GitLogBranch {
                         name: "feature/local".into(),
@@ -2733,7 +2742,7 @@ fn graph_row_layout_preserves_ansi_colors_inserts_base_after_graph_prefix_and_es
                 ],
                 is_upstream_base: true,
                 ..sample_commit()
-            });
+            }));
             let std_job = ansi::build_row_layout_job(&std_row, true, &palette, &metrics);
             assert!(!std_job.sections.is_empty());
             assert_eq!(
@@ -2777,11 +2786,11 @@ fn graph_row_layout_preserves_ansi_colors_inserts_base_after_graph_prefix_and_es
 #[test]
 fn step_selectable_row_skips_graph_connectors_for_all_navigation_keys() {
     let c = |n: usize| {
-        GitLogRow::Commit(GitLogCommit {
+        GitLogRow::Commit(Box::new(GitLogCommit {
             full_hash: format!("{n:040x}"),
             short_hash: format!("{n:07x}"),
             ..sample_commit()
-        })
+        }))
     };
     let conn = |idx: usize| GitLogRow::GraphConnector {
         line_index: idx,
@@ -2800,6 +2809,12 @@ fn step_selectable_row_skips_graph_connectors_for_all_navigation_keys() {
     assert_eq!(step_selectable_row(&rows, Some(5), 1, LogListNav::PageUp), Some(3));
     assert_eq!(step_selectable_row(&rows, Some(5), 2, LogListNav::Home), Some(0));
     assert_eq!(step_selectable_row(&rows, Some(0), 2, LogListNav::End), Some(5));
+
+    // Out-of-bounds or connector-pointed `selected` normalizes without panicking.
+    assert_eq!(step_selectable_row(&rows, Some(100), 2, LogListNav::PageUp), Some(0));
+    assert_eq!(step_selectable_row(&rows, Some(usize::MAX), 2, LogListNav::Down), Some(0));
+    assert_eq!(step_selectable_row(&rows, Some(6), 2, LogListNav::Down), Some(0));
+    assert_eq!(step_selectable_row(&rows, Some(6), 2, LogListNav::Up), Some(5));
 }
 
 #[test]
@@ -2964,22 +2979,20 @@ fn graph_connector_clicks_are_ignored_and_ctrl_g_is_blocked_during_modals() {
         full_hash: "1111111111111111111111111111111111111111".into(),
         short_hash: "1111111".into(),
         subject: "top commit".into(),
-        graph_display: Some(crate::git_log::GitLogGraphDisplay {
+        graph_display: Some(Box::new(crate::git_log::GitLogGraphDisplay {
             graph_prefix: "*   ".into(),
-            styled_mono_head: "1111111 [2026-12-27 10:00:00] ".into(),
-            styled_primary_meta: "<dev@example.com> ".into(),
-        }),
+            styled_decorations: String::new(),
+        })),
         ..sample_commit()
     };
     let c1 = GitLogCommit {
         full_hash: "2222222222222222222222222222222222222222".into(),
         short_hash: "2222222".into(),
         subject: "child commit".into(),
-        graph_display: Some(crate::git_log::GitLogGraphDisplay {
+        graph_display: Some(Box::new(crate::git_log::GitLogGraphDisplay {
             graph_prefix: "| * ".into(),
-            styled_mono_head: "2222222 [2026-12-27 09:00:00] ".into(),
-            styled_primary_meta: "<dev@example.com> ".into(),
-        }),
+            styled_decorations: String::new(),
+        })),
         ..sample_commit()
     };
     tx.send(GitLogEvent::GraphBatch(vec![
@@ -3023,6 +3036,35 @@ fn graph_connector_clicks_are_ignored_and_ctrl_g_is_blocked_during_modals() {
         assert_eq!(tab.selected_row, Some(0));
         assert!(!tab.is_context_menu_open());
     }
+
+    // Ctrl+G is ignored when the Ui is disabled.
+    let mut ctrl_g_disabled = egui::RawInput::default();
+    ctrl_g_disabled.events.push(egui::Event::Key {
+        key: Key::G,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    });
+    let _ = ctx.run(ctrl_g_disabled, |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            ui.disable();
+            let _ = tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
+        });
+    });
+    assert_eq!(
+        tab.mode,
+        GitLogMode::Graph,
+        "Ctrl+G must not toggle mode when Ui is disabled"
+    );
+
+    // `toggle_mode` explicitly queues `pending_scroll_to = Some(0.0)` so ScrollArea resets.
+    tab.scroll_y = 240.0;
+    tab.toggle_mode(&ctx);
+    assert_eq!(tab.mode, GitLogMode::Standard);
+    assert_eq!(tab.pending_scroll_to, Some(0.0));
+    tab.mode = GitLogMode::Graph;
+    tab.load_handle = None;
 
     // Ctrl+G is ignored while a modal (e.g. Amend) is open.
     tab.open_test_amend_modal(false);

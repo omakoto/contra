@@ -392,11 +392,13 @@ impl GitLogTab {
             GitLogMode::Standard => GitLogMode::Graph,
             GitLogMode::Graph => GitLogMode::Standard,
         };
-        // Reset vertical scroll so switching away from a commit absent in the
-        // target mode lands at the top rather than a stale scrolled offset; if
-        // the selected commit is present, `pending_scroll_to_selected` re-centers it.
+        // Reset vertical scroll (and queue an explicit ScrollArea offset of 0)
+        // so switching away from a commit absent in the target mode lands at the
+        // top even when the first batch arrives before an empty frame renders; if
+        // the selected commit is present, `pending_scroll_to_selected` overrides it.
         self.scroll_y = 0.0;
         self.refresh(ctx);
+        self.pending_scroll_to = Some(0.0);
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
@@ -726,7 +728,7 @@ impl GitLogTab {
                         if self.upstream_bases.contains(&commit.full_hash) {
                             commit.is_upstream_base = true;
                         }
-                        self.rows.push(GitLogRow::Commit(commit));
+                        self.rows.push(GitLogRow::Commit(Box::new(commit)));
                         self.commit_count += 1;
                     }
                     self.apply_post_batch_selection(start_idx);
@@ -739,7 +741,7 @@ impl GitLogTab {
                                 if self.upstream_bases.contains(&commit.full_hash) {
                                     commit.is_upstream_base = true;
                                 }
-                                self.rows.push(GitLogRow::Commit(commit));
+                                self.rows.push(GitLogRow::Commit(Box::new(commit)));
                                 self.commit_count += 1;
                             }
                             GitLogGraphLine::Connector(ansi_text) => {
@@ -1029,7 +1031,7 @@ impl GitLogTab {
         self.selected_row
             .and_then(|i| self.rows.get(i))
             .and_then(|r| match r {
-                GitLogRow::Commit(c) => Some(c),
+                GitLogRow::Commit(c) => Some(c.as_ref()),
                 _ => None,
             })
     }
@@ -1109,11 +1111,11 @@ impl GitLogTab {
             Some(CommitEditBlockReason::Unknown) => CommitEditActionState {
                 can_inject: false,
                 inject_disabled_tip: Some(
-                    "Could not verify whether this commit is pushed to remote",
+                    "Could not verify whether this commit can be safely modified",
                 ),
                 can_amend: false,
                 amend_disabled_tip: Some(
-                    "Could not verify whether this commit is pushed to remote",
+                    "Could not verify whether this commit can be safely modified",
                 ),
             },
         }
@@ -1157,7 +1159,7 @@ impl GitLogTab {
         self.inject_prep_rx = Some(spawn_prepare_inject(
             crate::RepaintNotifier::from_ctx(ctx.clone()),
             self.repo_root.clone(),
-            commit,
+            *commit,
         ));
     }
 
@@ -1188,7 +1190,7 @@ impl GitLogTab {
             handle: spawn_prepare_amend(
                 crate::RepaintNotifier::from_ctx(ctx.clone()),
                 self.repo_root.clone(),
-                commit,
+                *commit,
             ),
         });
     }
@@ -1242,9 +1244,11 @@ impl GitLogTab {
         if shortcuts_enabled && !self.has_modal_open() && !popup_open {
             if crate::refresh_shortcut_pressed(ui) {
                 self.refresh(ui.ctx());
-            } else if ui.input_mut(|i| {
-                crate::consume_exact_binding(i, &[(Modifiers::COMMAND, Key::G, ())]).is_some()
-            }) {
+            } else if ui.is_enabled()
+                && ui.input_mut(|i| {
+                    crate::consume_exact_binding(i, &[(Modifiers::COMMAND, Key::G, ())]).is_some()
+                })
+            {
                 self.toggle_mode(ui.ctx());
             }
         }
@@ -1802,13 +1806,15 @@ fn step_selectable_row(
     if rows.is_empty() {
         return None;
     }
+    let selected = selected.filter(|&i| rows.get(i).is_some_and(GitLogRow::is_selectable));
     let last = rows.len() - 1;
     let first_selectable = || rows.iter().position(GitLogRow::is_selectable);
     let last_selectable = || rows.iter().rposition(GitLogRow::is_selectable);
     let next_after = |from: usize| {
-        rows.get(from + 1..)
+        let start = from.saturating_add(1);
+        rows.get(start..)
             .and_then(|tail| tail.iter().position(GitLogRow::is_selectable))
-            .map(|rel| from + 1 + rel)
+            .map(|rel| start + rel)
     };
     let prev_before = |from: usize| {
         rows.get(..from)
