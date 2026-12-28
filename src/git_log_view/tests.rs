@@ -2678,7 +2678,8 @@ fn graph_row_layout_preserves_ansi_colors_inserts_base_after_graph_prefix_and_es
     let commit = GitLogCommit {
         graph_display: Some(crate::git_log::GitLogGraphDisplay {
             graph_prefix: "\x1b[31m|\x1b[m * ".into(),
-            styled_meta: "\x1b[33m0123456\x1b[m \x1b[34m[2026-12-18 18:00:00]\x1b[m \x1b[2m<dev@example.com>\x1b[m \x1b[32m(main)\x1b[m ".into(),
+            styled_mono_head: "\x1b[33m0123456\x1b[m \x1b[34m[2026-12-18 18:00:00]\x1b[m ".into(),
+            styled_primary_meta: "\x1b[2m<dev@example.com>\x1b[m \x1b[32m(main)\x1b[m ".into(),
         }),
         subject: "literal \x1b[31mnot-ansi\x1b[m".into(),
         ..sample_commit()
@@ -2704,14 +2705,41 @@ fn graph_row_layout_preserves_ansi_colors_inserts_base_after_graph_prefix_and_es
                 job.text
             );
             assert_eq!(job.sections[0].format.color, palette.status_deleted);
-            assert_eq!(job.sections[0].format.font_id, metrics.mono);
+            // Graph prefix, `[BASE]`, hash, and timestamp use monospace; email, refs, and
+            // subject use the tree primary font, matching standard mode.
+            let mono_prefix_len = "| * [BASE] 0123456 [2026-12-18 18:00:00] ".len();
+            for sec in &job.sections {
+                if sec.byte_range.start < mono_prefix_len {
+                    assert!(sec.byte_range.end <= mono_prefix_len);
+                    assert_eq!(sec.format.font_id, metrics.mono);
+                } else {
+                    assert_eq!(sec.format.font_id, metrics.primary);
+                }
+            }
             assert_eq!(job.sections.last().unwrap().format.color, palette.editor_text);
+
+            // Standard commit rows share the same mono-to-primary split right before `<email>`.
+            let std_row = GitLogRow::Commit(sample_commit());
+            let std_job = ansi::build_row_layout_job(&std_row, true, &palette, &metrics);
+            assert!(!std_job.sections.is_empty());
+            let std_mono_len = "[BASE] 0123456 [2026-12-18 18:00:00] ".len();
+            for sec in &std_job.sections {
+                if sec.byte_range.start < std_mono_len {
+                    assert!(sec.byte_range.end <= std_mono_len);
+                    assert_eq!(sec.format.font_id, metrics.mono);
+                } else {
+                    assert_eq!(sec.format.font_id, metrics.primary);
+                }
+            }
 
             let conn_job = ansi::build_row_layout_job(&connector, false, &palette, &metrics);
             assert_eq!(conn_job.text, "|\\  ");
             assert_eq!(conn_job.sections[0].format.color, palette.status_deleted);
             assert_eq!(conn_job.sections[1].format.color, palette.status_added);
-            assert_eq!(conn_job.sections[0].format.font_id, metrics.mono);
+            assert!(conn_job
+                .sections
+                .iter()
+                .all(|sec| sec.format.font_id == metrics.mono));
         });
     });
 }
@@ -2908,7 +2936,8 @@ fn graph_connector_clicks_are_ignored_and_ctrl_g_is_blocked_during_modals() {
         subject: "top commit".into(),
         graph_display: Some(crate::git_log::GitLogGraphDisplay {
             graph_prefix: "*   ".into(),
-            styled_meta: "1111111 [2026-12-27 10:00:00] <dev@example.com> ".into(),
+            styled_mono_head: "1111111 [2026-12-27 10:00:00] ".into(),
+            styled_primary_meta: "<dev@example.com> ".into(),
         }),
         ..sample_commit()
     };
@@ -2918,7 +2947,8 @@ fn graph_connector_clicks_are_ignored_and_ctrl_g_is_blocked_during_modals() {
         subject: "child commit".into(),
         graph_display: Some(crate::git_log::GitLogGraphDisplay {
             graph_prefix: "| * ".into(),
-            styled_meta: "2222222 [2026-12-27 09:00:00] <dev@example.com> ".into(),
+            styled_mono_head: "2222222 [2026-12-27 09:00:00] ".into(),
+            styled_primary_meta: "<dev@example.com> ".into(),
         }),
         ..sample_commit()
     };

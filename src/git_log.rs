@@ -31,12 +31,14 @@ pub enum GitLogMode {
 }
 
 /// Pre-styled ANSI fragments emitted by `git log --graph` for a commit line.
-/// Kept split around the commit body so `[BASE] ` can be inserted after the
-/// graph prefix without shifting vertical graph columns.
+/// Split so `[BASE] ` can be inserted after the graph prefix without shifting
+/// vertical graph columns, and so fixed-width fields (`graph_prefix`, hash,
+/// timestamp) can render in monospace while email/refs/subject use the tree font.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitLogGraphDisplay {
     pub graph_prefix: String,
-    pub styled_meta: String,
+    pub styled_mono_head: String,
+    pub styled_primary_meta: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -808,7 +810,7 @@ fn build_git_log_graph_command(
         "-n",
         &max_commits.to_string(),
         "--date=format:%Y-%m-%d %H:%M:%S",
-        "--format=%x1f%H%x1f%h%x1f%ad%x1f%aE%x1f%C(auto)%h %C(blue)[%ad]%C(reset) %C(dim)<%aE>%C(reset)%C(auto)%d%C(reset) %x1f%s",
+        "--format=%x1f%H%x1f%h%x1f%ad%x1f%aE%x1f%C(auto)%h %C(blue)[%ad]%C(reset) %x1f%C(dim)<%aE>%C(reset)%C(auto)%d%C(reset) %x1f%s",
         "--",
     ]);
     if let Some(sub) = non_trivial_subdir(subdir) {
@@ -1246,7 +1248,7 @@ pub(crate) fn parse_git_log_graph_line(
     if !text.contains('\x1f') {
         return Some(GitLogGraphLine::Connector(text.into_owned()));
     }
-    let mut fields = text.splitn(7, '\x1f');
+    let mut fields = text.splitn(8, '\x1f');
     let graph_prefix = fields.next()?;
     let full_hash = fields.next()?.trim().to_owned();
     if full_hash.is_empty() {
@@ -1255,7 +1257,8 @@ pub(crate) fn parse_git_log_graph_line(
     let short_hash = fields.next()?.trim().to_owned();
     let date = fields.next()?.trim().to_owned();
     let author_email = fields.next()?.trim().to_owned();
-    let styled_meta = fields.next()?.to_owned();
+    let styled_mono_head = fields.next()?.to_owned();
+    let styled_primary_meta = fields.next()?.to_owned();
     let subject = fields.next().unwrap_or("").to_owned();
     let is_upstream_base = merge_bases.contains(&full_hash);
     Some(GitLogGraphLine::Commit(GitLogCommit {
@@ -1268,7 +1271,8 @@ pub(crate) fn parse_git_log_graph_line(
         subject,
         graph_display: Some(GitLogGraphDisplay {
             graph_prefix: graph_prefix.to_owned(),
-            styled_meta,
+            styled_mono_head,
+            styled_primary_meta,
         }),
     }))
 }
@@ -6476,7 +6480,7 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         // Commit line whose subject itself contains `\x1f`.
         let full = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let raw = format!(
-            "\x1b[31m|\x1b[m * \x1f{full}\x1faaaaaaa\x1f2026-12-27 10:00:00\x1fdev@example.com\x1f\x1b[33maaaaaaa\x1b[m \x1b[34m[2026-12-27 10:00:00]\x1b[m \x1b[2m<dev@example.com>\x1b[m \x1fkeep\x1fsubject\n"
+            "\x1b[31m|\x1b[m * \x1f{full}\x1faaaaaaa\x1f2026-12-27 10:00:00\x1fdev@example.com\x1f\x1b[33maaaaaaa\x1b[m \x1b[34m[2026-12-27 10:00:00]\x1b[m \x1f\x1b[2m<dev@example.com>\x1b[m \x1fkeep\x1fsubject\n"
         );
         let parsed = parse_git_log_graph_line(raw.as_bytes(), &bases).unwrap();
         let GitLogGraphLine::Commit(commit) = parsed else {
@@ -6489,12 +6493,12 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         assert_eq!(commit.subject, "keep\x1fsubject");
         let graph = commit.graph_display.expect("graph_display should be populated");
         assert_eq!(graph.graph_prefix, "\x1b[31m|\x1b[m * ");
-        assert!(graph.styled_meta.contains("\x1b[33maaaaaaa\x1b[m"));
-        assert!(graph.styled_meta.contains("<dev@example.com>"));
+        assert!(graph.styled_mono_head.contains("\x1b[33maaaaaaa\x1b[m"));
+        assert!(graph.styled_primary_meta.contains("<dev@example.com>"));
 
         // Commit with empty subject still parses cleanly.
         let empty_subj = format!(
-            "* \x1f{full}\x1faaaaaaa\x1f2026-12-27 10:00:00\x1fdev@example.com\x1fMETA \x1f\n"
+            "* \x1f{full}\x1faaaaaaa\x1f2026-12-27 10:00:00\x1fdev@example.com\x1fHEAD \x1fMETA \x1f\n"
         );
         let parsed_empty = parse_git_log_graph_line(empty_subj.as_bytes(), &bases).unwrap();
         assert!(matches!(
@@ -6591,14 +6595,14 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         for c in &commits {
             let graph = c.graph_display.as_ref().expect("graph_display missing");
             assert!(
-                graph.styled_meta.contains(&format!("<{}>", c.author_email)),
+                graph.styled_primary_meta.contains(&format!("<{}>", c.author_email)),
                 "expected author email in graph line: {}",
-                graph.styled_meta
+                graph.styled_primary_meta
             );
             assert!(
-                graph.styled_meta.contains(&format!("[{}]", c.date)),
+                graph.styled_mono_head.contains(&format!("[{}]", c.date)),
                 "expected timestamp in graph line: {}",
-                graph.styled_meta
+                graph.styled_mono_head
             );
         }
 

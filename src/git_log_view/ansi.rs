@@ -304,10 +304,14 @@ pub(super) fn build_row_layout_job(
         }
         GitLogRow::Commit(commit) => {
             if let Some(graph) = &commit.graph_display {
+                // Keep graph markers, `[BASE]`, hash, and timestamp in monospace so
+                // columns stay aligned, while rendering email, refs, and subject in
+                // the tree font to match standard mode.
                 append_ansi_spans(&mut job, &graph.graph_prefix, &metrics.mono, palette);
                 emit_leading_base(&mut job);
-                append_ansi_spans(&mut job, &graph.styled_meta, &metrics.mono, palette);
-                append_span(&mut job, &commit.subject, &metrics.mono, palette.editor_text);
+                append_ansi_spans(&mut job, &graph.styled_mono_head, &metrics.mono, palette);
+                append_ansi_spans(&mut job, &graph.styled_primary_meta, &metrics.primary, palette);
+                append_span(&mut job, &commit.subject, &metrics.primary, palette.editor_text);
             } else {
                 emit_leading_base(&mut job);
                 append_span(&mut job, &commit.short_hash, &metrics.mono, palette.status_error);
