@@ -41,13 +41,20 @@ pub struct GitLogGraphDisplay {
     pub styled_primary_meta: String,
 }
 
+/// A branch or ref decoration parsed from `git log --decorate=full`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitLogBranch {
+    pub name: String,
+    pub is_remote: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitLogCommit {
     pub full_hash: String,
     pub short_hash: String,
     pub date: String,
     pub author_email: String,
-    pub branches: Vec<String>,
+    pub branches: Vec<GitLogBranch>,
     pub is_upstream_base: bool,
     pub subject: String,
     pub graph_display: Option<GitLogGraphDisplay>,
@@ -771,7 +778,7 @@ fn build_git_log_command(repo_root: &Path, subdir: Option<&Path>, max_commits: u
         "log",
         "-z",
         "--no-show-signature",
-        "--decorate=short",
+        "--decorate=full",
         SHORT_HASH_ABBREV_ARG,
         "-n",
         &max_commits.to_string(),
@@ -1286,14 +1293,41 @@ pub fn parse_git_log_output(stdout: &[u8], merge_bases: &HashSet<String>) -> Vec
         .collect()
 }
 
-/// Parses `%D` ref decorations the same way as `git-history-fzf`: skips tags,
-/// splits `HEAD -> branch` into `branch` (keeping non-HEAD left sides if any),
-/// and deduplicates while preserving order.
-pub fn parse_decorations(deco: &str) -> Vec<String> {
+fn parse_decoration_ref(raw: &str) -> Option<GitLogBranch> {
+    let item = raw.trim();
+    if item.is_empty() {
+        return None;
+    }
+    if let Some(local) = item.strip_prefix("refs/heads/") {
+        return (!local.is_empty()).then(|| GitLogBranch {
+            name: local.to_owned(),
+            is_remote: false,
+        });
+    }
+    if let Some(remote) = item.strip_prefix("refs/remotes/") {
+        return (!remote.is_empty()).then(|| GitLogBranch {
+            name: remote.to_owned(),
+            is_remote: true,
+        });
+    }
+    Some(GitLogBranch {
+        name: item.to_owned(),
+        is_remote: false,
+    })
+}
+
+/// Parses `%D` ref decorations emitted with `--decorate=full`: skips tags,
+/// strips `refs/heads/` and `refs/remotes/` (tagging remote-tracking refs so
+/// the UI can color them red even when local branch names contain `/`), splits
+/// `HEAD -> branch` into `branch` (keeping non-HEAD left sides if any), and
+/// deduplicates while preserving order.
+pub fn parse_decorations(deco: &str) -> Vec<GitLogBranch> {
     let mut branches = Vec::new();
-    let mut push_unique = |name: &str| {
-        if !name.is_empty() && !branches.iter().any(|b: &String| b == name) {
-            branches.push(name.to_owned());
+    let mut push_unique = |raw: &str| {
+        if let Some(branch) = parse_decoration_ref(raw) {
+            if !branches.contains(&branch) {
+                branches.push(branch);
+            }
         }
     };
     for raw_item in deco.split(',') {
@@ -4634,33 +4668,63 @@ mod tests {
     }
 
     #[test]
-    fn parse_decorations_skips_tags_and_splits_head_pointer() {
+    fn parse_decorations_skips_tags_splits_head_and_classifies_remote_refs() {
+        let local = |name: &str| GitLogBranch {
+            name: name.to_owned(),
+            is_remote: false,
+        };
+        let remote = |name: &str| GitLogBranch {
+            name: name.to_owned(),
+            is_remote: true,
+        };
         assert_eq!(
-            parse_decorations("HEAD -> main, origin/main, tag: v1.0, feature"),
-            vec!["main", "origin/main", "feature"]
+            parse_decorations(
+                "HEAD -> refs/heads/feature/sub, refs/remotes/origin/main, tag: refs/tags/v1.0, refs/heads/main"
+            ),
+            vec![
+                local("feature/sub"),
+                remote("origin/main"),
+                local("main"),
+            ]
         );
         assert_eq!(
-            parse_decorations("HEAD -> main, main, tag: v2.0"),
-            vec!["main"]
+            parse_decorations("HEAD -> refs/heads/main, refs/heads/main, tag: refs/tags/v2.0"),
+            vec![local("main")]
         );
-        assert_eq!(parse_decorations("HEAD"), vec!["HEAD"]);
-        assert_eq!(parse_decorations(""), Vec::<String>::new());
+        assert_eq!(
+            parse_decorations("refs/remotes/origin/HEAD -> refs/remotes/origin/main"),
+            vec![remote("origin/HEAD"), remote("origin/main")]
+        );
+        assert_eq!(parse_decorations("HEAD"), vec![local("HEAD")]);
+        assert_eq!(parse_decorations(""), Vec::<GitLogBranch>::new());
     }
 
     #[test]
     fn parse_git_log_output_marks_upstream_base() {
-        let raw = b"aaaa1111\x1faaaa111\x1f2026-12-18 10:00:00\x1fdev@example.com\x1fHEAD -> main\x1fSecond commit\0\
-bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1fFirst commit\0";
+        let raw = b"aaaa1111\x1faaaa111\x1f2026-12-18 10:00:00\x1fdev@example.com\x1fHEAD -> refs/heads/main\x1fSecond commit\0\
+bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/origin/main\x1fFirst commit\0";
         let mut bases = HashSet::new();
         bases.insert("bbbb2222".to_owned());
         let commits = parse_git_log_output(raw, &bases);
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].short_hash, "aaaa111");
-        assert_eq!(commits[0].branches, vec!["main"]);
+        assert_eq!(
+            commits[0].branches,
+            vec![GitLogBranch {
+                name: "main".into(),
+                is_remote: false,
+            }]
+        );
         assert!(!commits[0].is_upstream_base);
         assert_eq!(commits[0].subject, "Second commit");
         assert!(commits[1].is_upstream_base);
-        assert_eq!(commits[1].branches, vec!["origin/main"]);
+        assert_eq!(
+            commits[1].branches,
+            vec![GitLogBranch {
+                name: "origin/main".into(),
+                is_remote: true,
+            }]
+        );
     }
 
     #[test]
@@ -5612,6 +5676,8 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         fs::write(route_dir.join("page.rs"), "v1\n").unwrap();
         run_git(root, &["add", "."]);
         run_git(root, &["commit", "-q", "-m", "add dynamic route"]);
+        let head = run_git(root, &["rev-parse", "HEAD"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", &head]);
 
         let commits = load_commits(
             root,
@@ -5623,8 +5689,19 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1forigin/main\x1f
         assert_eq!(commits.len(), 1);
         assert_eq!(commits[0].subject, "add dynamic route");
         assert!(
-            commits[0].branches.iter().any(|b| b == "main"),
-            "expected --decorate=short to preserve branch decorations even when log.decorate=false: {:?}",
+            commits[0]
+                .branches
+                .iter()
+                .any(|b| b.name == "main" && !b.is_remote),
+            "expected --decorate=full to preserve local branch decorations even when log.decorate=false: {:?}",
+            commits[0].branches
+        );
+        assert!(
+            commits[0]
+                .branches
+                .iter()
+                .any(|b| b.name == "origin/main" && b.is_remote),
+            "expected --decorate=full to classify remote-tracking refs: {:?}",
             commits[0].branches
         );
     }

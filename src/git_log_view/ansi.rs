@@ -330,14 +330,19 @@ pub(super) fn build_row_layout_job(
                     palette.muted,
                 );
                 if !commit.branches.is_empty() || commit.is_upstream_base {
-                    append_span(&mut job, " [", &metrics.primary, palette.status_added);
+                    append_span(&mut job, " (", &metrics.primary, palette.status_added);
                     let mut first = true;
                     for branch in &commit.branches {
                         if !first {
                             append_span(&mut job, ", ", &metrics.primary, palette.status_added);
                         }
                         first = false;
-                        append_span(&mut job, branch, &metrics.primary, palette.status_added);
+                        let color = if branch.is_remote {
+                            palette.status_deleted
+                        } else {
+                            palette.status_added
+                        };
+                        append_span(&mut job, &branch.name, &metrics.primary, color);
                     }
                     if commit.is_upstream_base {
                         if !first {
@@ -345,7 +350,7 @@ pub(super) fn build_row_layout_job(
                         }
                         append_span(&mut job, "upstream-base", &metrics.primary, palette.status_error);
                     }
-                    append_span(&mut job, "]", &metrics.primary, palette.status_added);
+                    append_span(&mut job, ")", &metrics.primary, palette.status_added);
                 }
                 append_span(&mut job, " ", &metrics.primary, palette.editor_text);
                 append_span(&mut job, &commit.subject, &metrics.primary, palette.editor_text);

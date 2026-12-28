@@ -2718,10 +2718,40 @@ fn graph_row_layout_preserves_ansi_colors_inserts_base_after_graph_prefix_and_es
             }
             assert_eq!(job.sections.last().unwrap().format.color, palette.editor_text);
 
-            // Standard commit rows share the same mono-to-primary split right before `<email>`.
-            let std_row = GitLogRow::Commit(sample_commit());
+            // Standard commit rows share the same mono-to-primary split right before `<email>`,
+            // wrap refs in `(...)`, and color remote refs red (`palette.status_deleted`).
+            let std_row = GitLogRow::Commit(GitLogCommit {
+                branches: vec![
+                    crate::git_log::GitLogBranch {
+                        name: "feature/local".into(),
+                        is_remote: false,
+                    },
+                    crate::git_log::GitLogBranch {
+                        name: "origin/main".into(),
+                        is_remote: true,
+                    },
+                ],
+                is_upstream_base: true,
+                ..sample_commit()
+            });
             let std_job = ansi::build_row_layout_job(&std_row, true, &palette, &metrics);
             assert!(!std_job.sections.is_empty());
+            assert_eq!(
+                std_job.text,
+                "[BASE] 0123456 [2026-12-18 18:00:00] <dev@example.com> (feature/local, origin/main, upstream-base) Initial subject"
+            );
+            let local_sec = std_job
+                .sections
+                .iter()
+                .find(|s| &std_job.text[s.byte_range.clone()] == "feature/local")
+                .expect("local branch section");
+            assert_eq!(local_sec.format.color, palette.status_added);
+            let remote_sec = std_job
+                .sections
+                .iter()
+                .find(|s| &std_job.text[s.byte_range.clone()] == "origin/main")
+                .expect("remote branch section");
+            assert_eq!(remote_sec.format.color, palette.status_deleted);
             let std_mono_len = "[BASE] 0123456 [2026-12-18 18:00:00] ".len();
             for sec in &std_job.sections {
                 if sec.byte_range.start < std_mono_len {
