@@ -381,9 +381,21 @@ impl LfsCancelToken {
         child
     }
 
-    fn take_live_children(&self) -> Vec<Arc<Self>> {
+    fn live_children(&self, drain: bool) -> Vec<Arc<Self>> {
         let mut guard = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        guard.drain(..).filter_map(|w| w.upgrade()).collect()
+        if drain {
+            return guard.drain(..).filter_map(|w| w.upgrade()).collect();
+        }
+        let mut live = Vec::with_capacity(guard.len());
+        guard.retain(|w| {
+            if let Some(arc) = w.upgrade() {
+                live.push(arc);
+                true
+            } else {
+                false
+            }
+        });
+        live
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -408,7 +420,7 @@ impl LfsCancelToken {
                 }
             }
         }
-        for child in self.take_live_children() {
+        for child in self.live_children(true) {
             child.cancel();
         }
     }
@@ -447,7 +459,9 @@ impl LfsCancelToken {
                 }
             }
         }
-        for child in self.take_live_children() {
+        // Keep live children registered so a follow-up `cancel()` escalates
+        // any graceful subprocesses tracked on child tokens.
+        for child in self.live_children(false) {
             child.cancel_graceful();
         }
     }
@@ -1360,6 +1374,26 @@ mod tests {
             "stdout read was not unblocked by cancel_graceful"
         );
         token.terminate_and_clear(&mut child);
+    }
+
+    #[test]
+    fn cancel_graceful_retains_live_children_for_cancel_escalation() {
+        let parent = LfsCancelToken::new();
+        let child = parent.child_token();
+
+        parent.cancel_graceful();
+        assert!(child.is_cancelled());
+        assert_eq!(
+            parent.live_children(false).len(),
+            1,
+            "cancel_graceful must retain live children for follow-up cancel() escalation"
+        );
+
+        parent.cancel();
+        assert!(
+            parent.live_children(false).is_empty(),
+            "cancel() drains tracked children after propagating termination"
+        );
     }
 }
 

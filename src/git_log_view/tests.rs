@@ -3347,10 +3347,20 @@ fn local_branches_replace_preserves_selection_and_disambiguates_duplicate_bases(
         .count();
     assert_eq!(base_badges, 1, "only the chosen duplicate occurrence should render [BASE]");
 
-    // Switching out of LocalBranches clears occurrence pinning on restore key and base row.
+    // Switching out of LocalBranches clears occurrence pinning on selected/restore keys and base row,
+    // so an immediate refresh before the first batch arrives does not restore `#1`.
     tab.toggle_local_branches(&ctx);
     assert_eq!(tab.mode, GitLogMode::Standard);
     assert_eq!(tab.base_row_key, None);
+    assert_eq!(
+        tab.selected_key.as_deref(),
+        Some("commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(
+        tab.pending_restore_key.as_deref(),
+        Some("commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    tab.refresh(&ctx);
     assert_eq!(
         tab.pending_restore_key.as_deref(),
         Some("commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
@@ -3409,6 +3419,25 @@ fn local_branches_replace_preserves_selection_and_disambiguates_duplicate_bases(
     tab2.poll_background(&ctx);
     assert_eq!(tab2.pending_restore_key, None);
     assert_eq!(tab2.selected_row, Some(1));
+
+    // When a user-selected preview row disappears on final replacement, fallback
+    // returns to row 0 and queues `pending_scroll_to_selected`.
+    tab2.pending_scroll_to_selected = false;
+    tx2.send(GitLogEvent::LocalBranchesReplace {
+        items: vec![crate::git_log::GitLogLocalBranchesItem::Commit(
+            GitLogCommit {
+                full_hash: "3333333333333333333333333333333333333333".into(),
+                short_hash: "33333333".into(),
+                subject: "new head".into(),
+                ..sample_commit()
+            },
+        )],
+        is_final: true,
+    })
+    .unwrap();
+    tab2.poll_background(&ctx);
+    assert_eq!(tab2.selected_row, Some(0));
+    assert!(tab2.pending_scroll_to_selected);
 }
 
 #[test]

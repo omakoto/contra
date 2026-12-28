@@ -404,19 +404,19 @@ impl GitLogTab {
         // Clear per-row occurrence pinning when changing modes so `[BASE]`
         // still highlights the matching commit in views without duplicates.
         self.base_row_key = None;
+        if prev_mode == GitLogMode::LocalBranches && next_mode != GitLogMode::LocalBranches {
+            if let Some(key) = &mut self.selected_key {
+                if let Some(base) = strip_commit_occurrence_suffix(key) {
+                    *key = base.to_owned();
+                }
+            }
+        }
         // Reset vertical scroll (and queue an explicit ScrollArea offset of 0)
         // so switching away from a commit absent in the target mode lands at the
         // top even when the first batch arrives before an empty frame renders; if
         // the selected commit is present, `pending_scroll_to_selected` overrides it.
         self.scroll_y = 0.0;
         self.refresh(ctx);
-        if prev_mode == GitLogMode::LocalBranches && next_mode != GitLogMode::LocalBranches {
-            if let Some(key) = &mut self.pending_restore_key {
-                if let Some(base) = strip_commit_occurrence_suffix(key) {
-                    *key = base.to_owned();
-                }
-            }
-        }
         self.pending_scroll_to = Some(0.0);
     }
 
@@ -615,9 +615,13 @@ impl GitLogTab {
 
         // Before an explicit user selection, keep focus synced with the first
         // selectable row so replacing a `HEAD` preview never leaves a stale index
-        // or key pointing at a different row.
+        // or key pointing at a different row. If a previously user-selected row
+        // vanished, scroll the fallback row into view as well.
         let first = self.first_selectable_row();
         self.set_selected_row(first);
+        if self.user_selected && first.is_some() && prev_selected_row != first {
+            self.pending_scroll_to_selected = true;
+        }
     }
 
     fn first_selectable_row(&self) -> Option<usize> {

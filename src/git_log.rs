@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -754,53 +754,69 @@ pub fn spawn_git_log_stream_with_mode(
         if cancel_worker.is_cancelled() {
             return;
         }
-        let has_head = has_head_commit_with_cancel(&repo_root, Some(&cancel_worker));
+        let head_sha = resolve_head_hash(&repo_root, Some(&cancel_worker));
+        let has_head = head_sha.is_some();
         if cancel_worker.is_cancelled() {
             return;
         }
 
+        let has_subdir = non_trivial_subdir(subdir.as_deref()).is_some();
+        // When `LocalBranches` runs on the repo root with a commit at `HEAD`,
+        // `stream_local_branches` derives editability directly from the single
+        // `--not --remotes` walk whenever remote refs cover `@{u}` and `@{push}`,
+        // avoiding redundant 12k-ref walks and a slow `merge-base HEAD @{u}`.
+        let delegate_editability_to_stream =
+            mode == GitLogMode::LocalBranches && has_head && !has_subdir;
+
         // Run editability/merge-base traversal independently of dirty/parent/submodule
         // metadata and commit streaming so header rows appear promptly without waiting
         // on full submodule scans or editability history walks.
-        let edit_tx = tx.clone();
-        let edit_notifier = notifier.clone();
-        let edit_root = repo_root.clone();
-        let edit_subdir = subdir.clone();
-        let edit_cancel = Arc::clone(&cancel_worker);
-        let edit_handle = thread::spawn(move || {
-            if edit_cancel.is_cancelled() {
-                return;
-            }
-            if !has_head {
-                if mode.shows_all_local_branches() {
-                    // On an unborn orphan branch, commits on other local branches are
-                    // still visible in multi-branch modes, but none can be rewritten on HEAD.
-                    let _ = edit_tx.send(GitLogEvent::Editability(CommitEditability::Partitioned {
-                        editable: HashSet::new(),
-                        other_reason: CommitEditBlockReason::NotOnHead,
-                    }));
-                    edit_notifier.request_repaint();
+        let edit_handle = (!delegate_editability_to_stream).then(|| {
+            let edit_tx = tx.clone();
+            let edit_notifier = notifier.clone();
+            let edit_root = repo_root.clone();
+            let edit_subdir = subdir.clone();
+            let edit_cancel = Arc::clone(&cancel_worker);
+            thread::spawn(move || {
+                if edit_cancel.is_cancelled() {
+                    return;
                 }
-                return;
-            }
-            let bases = get_upstream_merge_bases(&edit_root, &edit_cancel);
-            if !bases.is_empty() && !edit_cancel.is_cancelled() {
-                let _ = edit_tx.send(GitLogEvent::UpstreamBases(bases));
-                edit_notifier.request_repaint();
-            }
-            if !edit_cancel.is_cancelled() {
-                let editability = compute_commit_editability_for_mode(
+                if !has_head {
+                    if mode.shows_all_local_branches() {
+                        // On an unborn orphan branch, commits on other local branches are
+                        // still visible in multi-branch modes, but none can be rewritten on HEAD.
+                        let _ = edit_tx.send(GitLogEvent::Editability(
+                            CommitEditability::Partitioned {
+                                editable: HashSet::new(),
+                                other_reason: CommitEditBlockReason::NotOnHead,
+                            },
+                        ));
+                        edit_notifier.request_repaint();
+                    }
+                    return;
+                }
+                // `LocalBranches` already tags `HEAD`'s nearest remote boundary via
+                // `--boundary`, so only compute `merge-base HEAD @{u}` when `@{u}`
+                // resolves outside `refs/remotes/` (e.g. tracking a local branch).
+                let fetch_upstream_bases = if mode == GitLogMode::LocalBranches {
+                    !matches!(
+                        classify_tracking_ref(&edit_root, "@{u}", &edit_cancel),
+                        Ok(TrackingRefScope::Remote | TrackingRefScope::Missing)
+                    )
+                } else {
+                    true
+                };
+                emit_fallback_editability(
                     &edit_root,
                     edit_subdir.as_deref(),
                     DEFAULT_MAX_COMMITS,
                     mode,
+                    fetch_upstream_bases,
                     &edit_cancel,
+                    &edit_tx,
+                    &edit_notifier,
                 );
-                if !edit_cancel.is_cancelled() {
-                    let _ = edit_tx.send(GitLogEvent::Editability(editability));
-                    edit_notifier.request_repaint();
-                }
-            }
+            })
         });
 
         let meta_tx = tx.clone();
@@ -836,16 +852,30 @@ pub fn spawn_git_log_stream_with_mode(
         });
 
         if has_head || mode.shows_all_local_branches() {
-            if let Err(err) = stream_commits(
-                &repo_root,
-                subdir.as_deref(),
-                DEFAULT_MAX_COMMITS,
-                mode,
-                has_head,
-                &cancel_worker,
-                &tx,
-                &notifier,
-            ) {
+            let res = if delegate_editability_to_stream {
+                stream_local_branches(
+                    &repo_root,
+                    subdir.as_deref(),
+                    DEFAULT_MAX_COMMITS,
+                    head_sha.as_deref(),
+                    true,
+                    &cancel_worker,
+                    &tx,
+                    &notifier,
+                )
+            } else {
+                stream_commits(
+                    &repo_root,
+                    subdir.as_deref(),
+                    DEFAULT_MAX_COMMITS,
+                    mode,
+                    head_sha.as_deref(),
+                    &cancel_worker,
+                    &tx,
+                    &notifier,
+                )
+            };
+            if let Err(err) = res {
                 if !cancel_worker.is_cancelled() {
                     let _ = tx.send(GitLogEvent::Error(err));
                     notifier.request_repaint();
@@ -853,7 +883,9 @@ pub fn spawn_git_log_stream_with_mode(
             }
         }
 
-        let _ = edit_handle.join();
+        if let Some(handle) = edit_handle {
+            let _ = handle.join();
+        }
         let _ = meta_handle.join();
         if !cancel_worker.is_cancelled() {
             let _ = tx.send(GitLogEvent::Done {
@@ -1037,9 +1069,10 @@ fn collect_local_branch_records(
 /// Lists `HEAD` first (attached or detached) followed by all remaining local
 /// branches ordered by descending committer date. Uses `%(HEAD)` in a single
 /// `for-each-ref` call to detect the checked-out branch, falling back to
-/// `rev-parse HEAD` only when `HEAD` is detached or outside `refs/heads/`.
-/// Keeping `HEAD` first ensures the authoritative multi-branch replacement
-/// appends cleanly beneath the fast `HEAD` preview without shifting rows.
+/// `rev-parse HEAD` only when `HEAD` is detached or outside `refs/heads/` so
+/// mid-flight detached-`HEAD` moves are still observed. Keeping `HEAD` first
+/// ensures the authoritative multi-branch replacement appends cleanly beneath
+/// the fast `HEAD` preview without shifting rows.
 fn list_local_branch_tips(
     repo_root: &Path,
     has_head: bool,
@@ -1116,6 +1149,7 @@ fn collect_reachable_group(
     nodes: &[ParsedLocalBranchCommit],
     index_by_sha: &HashMap<&str, usize>,
     start_indices: &[usize],
+    stop_at: Option<&HashSet<usize>>,
 ) -> (Vec<usize>, Vec<usize>) {
     let mut visited = HashSet::new();
     let mut stack: Vec<usize> = start_indices.to_vec();
@@ -1123,6 +1157,9 @@ fn collect_reachable_group(
     let mut boundary_indices = Vec::new();
     while let Some(idx) = stack.pop() {
         if !visited.insert(idx) {
+            continue;
+        }
+        if stop_at.is_some_and(|stop| stop.contains(&idx)) {
             continue;
         }
         let node = &nodes[idx];
@@ -1205,18 +1242,56 @@ struct LocalBranchGroupEmitter<'a> {
     nodes: &'a [ParsedLocalBranchCommit],
     index_by_sha: &'a HashMap<&'a str, usize>,
     mark_boundaries: bool,
+    max_commits: usize,
+    max_emitted_commits: usize,
+    dedup_shared: bool,
     items: Vec<GitLogLocalBranchesItem>,
+    emitted_commits: usize,
     occurrences: HashMap<String, usize>,
     emitted_local: HashSet<usize>,
 }
 
 impl<'a> LocalBranchGroupEmitter<'a> {
     fn emit_from(&mut self, starts: &[usize]) {
-        if starts.is_empty() {
+        if starts.is_empty() || self.emitted_commits >= self.max_emitted_commits {
             return;
         }
-        let (local_indices, boundary_indices) =
-            collect_reachable_group(self.nodes, self.index_by_sha, starts);
+        if self.emitted_commits >= self.max_commits {
+            self.dedup_shared = true;
+        }
+        let stop_at = self.dedup_shared.then_some(&self.emitted_local);
+        let (mut local_indices, mut boundary_indices) =
+            collect_reachable_group(self.nodes, self.index_by_sha, starts, stop_at);
+        // Once repeating shared unpushed ancestors across forked branches would
+        // exceed `max_commits`, switch to stopping at already-emitted local
+        // commits so later branches keep their unique commits within the
+        // `2 * max_commits` row cap in O(N + B).
+        let full_budget = self.max_commits.saturating_sub(self.emitted_commits);
+        if !self.dedup_shared
+            && !self.emitted_local.is_empty()
+            && local_indices.len().saturating_add(boundary_indices.len()) > full_budget
+        {
+            self.dedup_shared = true;
+            let (dedup_local, dedup_boundary) = collect_reachable_group(
+                self.nodes,
+                self.index_by_sha,
+                starts,
+                Some(&self.emitted_local),
+            );
+            local_indices = dedup_local;
+            boundary_indices = dedup_boundary;
+        }
+        if local_indices.is_empty() {
+            return;
+        }
+        let remaining = self.max_emitted_commits.saturating_sub(self.emitted_commits);
+        if local_indices.len() > remaining {
+            local_indices.truncate(remaining);
+            boundary_indices.clear();
+        } else {
+            boundary_indices.truncate(remaining - local_indices.len());
+        }
+        self.emitted_commits += local_indices.len() + boundary_indices.len();
         self.emitted_local.extend(local_indices.iter().copied());
         append_local_branch_group(
             &mut self.items,
@@ -1256,7 +1331,11 @@ fn group_local_branch_commits(
         nodes,
         index_by_sha: &index_by_sha,
         mark_boundaries: local_count < max_commits,
+        max_commits,
+        max_emitted_commits: max_commits.saturating_mul(2),
+        dedup_shared: false,
         items: Vec::new(),
+        emitted_commits: 0,
         occurrences: HashMap::new(),
         emitted_local: HashSet::new(),
     };
@@ -1317,27 +1396,311 @@ fn group_local_branch_commits(
     emitter.items
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackingRefScope {
+    Missing,
+    Remote,
+    OutsideRemotes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalBranchesRemoteScope {
+    has_remote_refs: bool,
+    upstream: TrackingRefScope,
+    push: TrackingRefScope,
+}
+
+impl LocalBranchesRemoteScope {
+    /// Returns `true` when `--not --remotes` already stops at every ref covered
+    /// by `--not --remotes @{u} @{push}`, allowing editability to be derived
+    /// directly from the `LocalBranches` log output without redundant walks.
+    const fn covered_by_remotes(self) -> bool {
+        self.has_remote_refs
+            && !matches!(self.upstream, TrackingRefScope::OutsideRemotes)
+            && !matches!(self.push, TrackingRefScope::OutsideRemotes)
+    }
+
+    const fn has_local_upstream(self) -> bool {
+        matches!(self.upstream, TrackingRefScope::OutsideRemotes)
+    }
+}
+
+fn classify_tracking_ref(
+    repo_root: &Path,
+    rev: &str,
+    cancel: &LfsCancelToken,
+) -> Result<TrackingRefScope, String> {
+    let mut cmd = git_command(repo_root);
+    cmd.args([
+        "rev-parse",
+        "--symbolic-full-name",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        rev,
+    ]);
+    let Some(output) = run_cmd_output(&mut cmd, Some(cancel))
+        .map_err(|err| format!("Failed to inspect tracking ref '{rev}': {err}"))?
+    else {
+        return Err("Cancelled.".into());
+    };
+    if output.status.success() {
+        let full = String::from_utf8_lossy(&output.stdout);
+        return if full.trim().starts_with("refs/remotes/") {
+            Ok(TrackingRefScope::Remote)
+        } else {
+            Ok(TrackingRefScope::OutsideRemotes)
+        };
+    }
+    if output.status.code() == Some(1)
+        && output.stderr.iter().all(|b| b.is_ascii_whitespace())
+    {
+        return Ok(TrackingRefScope::Missing);
+    }
+    Err(format!(
+        "Failed to inspect tracking ref '{rev}' ({}).",
+        format_exit_status(output.status)
+    ))
+}
+
+fn inspect_local_branches_remote_scope(
+    repo_root: &Path,
+    cancel: &LfsCancelToken,
+) -> Result<LocalBranchesRemoteScope, String> {
+    let has_remote_refs = has_any_remote_ref(repo_root, Some(cancel))?;
+    let upstream = classify_tracking_ref(repo_root, "@{u}", cancel)?;
+    let push = if has_remote_refs && !matches!(upstream, TrackingRefScope::OutsideRemotes) {
+        classify_tracking_ref(repo_root, "@{push}", cancel)?
+    } else {
+        TrackingRefScope::Missing
+    };
+    Ok(LocalBranchesRemoteScope {
+        has_remote_refs,
+        upstream,
+        push,
+    })
+}
+
+/// Returns `false` when `HEAD` is the only local branch (or detached with zero
+/// local branches), so `HEAD --branches` already equals `HEAD` alone and a
+/// separate preview walk would be pure duplicate work.
+fn should_spawn_head_preview(repo_root: &Path, cancel: &LfsCancelToken) -> bool {
+    let mut cmd = git_command(repo_root);
+    cmd.args(["for-each-ref", "--count=2", "--format=%(HEAD)", "refs/heads"]);
+    let Ok(Some(output)) = run_cmd_output(&mut cmd, Some(cancel)) else {
+        return false;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let lines: Vec<&[u8]> = output
+        .stdout
+        .split(|&b| b == b'\n')
+        .map(strip_trailing_line_endings)
+        .filter(|l| !l.is_empty())
+        .collect();
+    !matches!(lines.as_slice(), [] | [b"*"])
+}
+
+/// Derives `CommitEditability` directly from an un-filtered (`subdir == None`)
+/// `--not --remotes --boundary --parents` walk when `@{u}`/`@{push}` do not
+/// lie outside `refs/remotes/`. Returns `None` when `max_commits` is reached or
+/// a parent is missing so callers fall back to the standalone editability query.
+fn derive_editability_from_nodes(
+    nodes: &[ParsedLocalBranchCommit],
+    head_sha: &str,
+    max_commits: usize,
+) -> Option<CommitEditability> {
+    let mut index_by_sha: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    let mut local_count = 0usize;
+    for (idx, node) in nodes.iter().enumerate() {
+        index_by_sha
+            .entry(node.commit.full_hash.as_str())
+            .or_insert(idx);
+        if !node.is_boundary {
+            local_count += 1;
+        }
+    }
+    if local_count >= max_commits {
+        return None;
+    }
+    let head_idx = match index_by_sha.get(head_sha) {
+        Some(&idx) if !nodes[idx].is_boundary => idx,
+        _ => {
+            // `HEAD` is clean (excluded by `--not --remotes`) or moved after
+            // resolution; failing closed marks all displayed local commits as
+            // `NotOnHead` and boundaries as `OnRemote`.
+            let not_on_head = nodes
+                .iter()
+                .filter(|n| !n.is_boundary)
+                .map(|n| n.commit.full_hash.clone())
+                .collect();
+            return Some(CommitEditability::Graph {
+                editable: Some(HashSet::new()),
+                not_on_head,
+                unpushed_head: None,
+                head_fallback: CommitEditBlockReason::OnRemote,
+            });
+        }
+    };
+
+    let mut editable = HashSet::new();
+    let mut hit_merge = false;
+    let mut cur = head_idx;
+    let mut seen_fp = HashSet::new();
+    let mut steps = 0usize;
+    while seen_fp.insert(cur) {
+        let node = &nodes[cur];
+        if steps > 0 && node.parents.len() >= 2 {
+            hit_merge = true;
+            break;
+        }
+        // `HEAD` itself remains editable via `git commit --amend` even when it
+        // is a merge commit, while its ancestors require crossing that merge.
+        editable.insert(node.commit.full_hash.clone());
+        if node.parents.len() >= 2 {
+            hit_merge = true;
+            break;
+        }
+        let Some(first_parent) = node.parents.first() else {
+            break;
+        };
+        let &parent_idx = index_by_sha.get(first_parent.as_str())?;
+        if nodes[parent_idx].is_boundary {
+            break;
+        }
+        cur = parent_idx;
+        steps += 1;
+    }
+
+    let (head_reachable, _) = collect_reachable_group(nodes, &index_by_sha, &[head_idx], None);
+    let head_set: HashSet<usize> = head_reachable.iter().copied().collect();
+    let not_on_head = nodes
+        .iter()
+        .enumerate()
+        .filter(|(idx, n)| !n.is_boundary && !head_set.contains(idx))
+        .map(|(_, n)| n.commit.full_hash.clone())
+        .collect();
+    let unpushed_head = hit_merge.then(|| {
+        head_reachable
+            .iter()
+            .map(|&idx| nodes[idx].commit.full_hash.clone())
+            .collect()
+    });
+    Some(CommitEditability::Graph {
+        editable: Some(editable),
+        not_on_head,
+        unpushed_head,
+        head_fallback: CommitEditBlockReason::OnRemote,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_fallback_editability(
+    repo_root: &Path,
+    subdir: Option<&Path>,
+    max_commits: usize,
+    mode: GitLogMode,
+    fetch_upstream_bases: bool,
+    cancel: &LfsCancelToken,
+    tx: &mpsc::Sender<GitLogEvent>,
+    notifier: &crate::RepaintNotifier,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    if fetch_upstream_bases {
+        let bases = get_upstream_merge_bases(repo_root, cancel);
+        if !bases.is_empty() && !cancel.is_cancelled() {
+            let _ = tx.send(GitLogEvent::UpstreamBases(bases));
+            notifier.request_repaint();
+        }
+    }
+    if !cancel.is_cancelled() {
+        let editability =
+            compute_commit_editability_for_mode(repo_root, subdir, max_commits, mode, cancel);
+        if !cancel.is_cancelled() {
+            let _ = tx.send(GitLogEvent::Editability(editability));
+            notifier.request_repaint();
+        }
+    }
+}
+
+const SCOPE_PENDING: u8 = 0;
+const SCOPE_COVERED_BY_REMOTES: u8 = 1;
+const SCOPE_FALLBACK: u8 = 2;
+
 /// Runs the parallel-hybrid `LocalBranches` loader: a fast `HEAD`-only
 /// `--not --remotes` preview runs concurrently with `for-each-ref` and the
 /// single-walk multi-branch query so the current branch paints immediately
-/// without repeating the deep remote walk per older branch.
+/// without repeating the deep remote walk per older branch. When
+/// `derive_editability` is true and `--remotes` covers `@{u}`/`@{push}`,
+/// `Editability` is computed directly from those records instead of spawning
+/// redundant `--remotes` or `merge-base` walks.
 #[allow(clippy::too_many_arguments)]
 fn stream_local_branches(
     repo_root: &Path,
     subdir: Option<&Path>,
     max_commits: usize,
-    has_head: bool,
+    head_sha: Option<&str>,
+    derive_editability: bool,
     cancel: &LfsCancelToken,
     tx: &mpsc::Sender<GitLogEvent>,
     notifier: &crate::RepaintNotifier,
 ) -> Result<(), String> {
     let final_sent = Mutex::new(false);
-    let preview_cancel = cancel.child_token();
+    let scope_cancel = cancel.child_token();
+    let preview_cancel = scope_cancel.child_token();
+    let scope_state = AtomicU8::new(SCOPE_PENDING);
     let has_subdir = non_trivial_subdir(subdir).is_some();
+    let has_head = head_sha.is_some();
+    let derive_editability = derive_editability && has_head && !has_subdir;
 
-    thread::scope(|scope| {
+    let (final_res, needs_fallback_editability) = thread::scope(|scope| {
+        let (scope_handle, scope_rx) = if derive_editability {
+            let (stx, srx) = mpsc::sync_channel(1);
+            let scope_cancel_ref = &scope_cancel;
+            let scope_state_ref = &scope_state;
+            let handle = scope.spawn(move || {
+                let inspected = inspect_local_branches_remote_scope(repo_root, scope_cancel_ref);
+                match inspected {
+                    Ok(s) if s.covered_by_remotes() => {
+                        scope_state_ref.store(SCOPE_COVERED_BY_REMOTES, Ordering::Release);
+                        let _ = stx.send(true);
+                    }
+                    other => {
+                        scope_state_ref.store(SCOPE_FALLBACK, Ordering::Release);
+                        let _ = stx.send(false);
+                        let fetch_bases = match other {
+                            Err(_) => true,
+                            Ok(s) => s.has_local_upstream(),
+                        };
+                        emit_fallback_editability(
+                            repo_root,
+                            subdir,
+                            max_commits,
+                            GitLogMode::LocalBranches,
+                            fetch_bases,
+                            scope_cancel_ref,
+                            tx,
+                            notifier,
+                        );
+                    }
+                }
+            });
+            (Some(handle), Some(srx))
+        } else {
+            (None, None)
+        };
+
         let preview_handle = has_head.then(|| {
             scope.spawn(|| {
+                let Some(sha) = head_sha else {
+                    return;
+                };
+                if !should_spawn_head_preview(repo_root, &preview_cancel) {
+                    return;
+                }
                 let Ok(Some(nodes)) = collect_local_branch_records(
                     repo_root,
                     subdir,
@@ -1355,8 +1718,14 @@ fn stream_local_branches(
                 if items.is_empty() {
                     return;
                 }
+                let preview_ed = (scope_state.load(Ordering::Acquire) == SCOPE_COVERED_BY_REMOTES)
+                    .then(|| derive_editability_from_nodes(&nodes, sha, max_commits))
+                    .flatten();
                 let guard = final_sent.lock().unwrap_or_else(|e| e.into_inner());
                 if !*guard && !preview_cancel.is_cancelled() {
+                    if let Some(ed) = preview_ed {
+                        let _ = tx.send(GitLogEvent::Editability(ed));
+                    }
                     let _ = tx.send(GitLogEvent::LocalBranchesReplace {
                         items,
                         is_final: false,
@@ -1366,45 +1735,115 @@ fn stream_local_branches(
             })
         });
 
-        let refs_handle = scope.spawn(|| list_local_branch_tips(repo_root, has_head, cancel));
-        let all_res =
-            collect_local_branch_records(repo_root, subdir, max_commits, true, has_head, cancel);
+        // Cancel sibling scope work on both `Err` and panic so an in-flight
+        // log walk or fallback editability query stops promptly.
+        struct CancelOnDrop<'a>(&'a LfsCancelToken, bool);
+        impl Drop for CancelOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.cancel();
+                }
+            }
+        }
+        let refs_handle = scope.spawn(|| {
+            let mut cancel_guard = CancelOnDrop(&scope_cancel, true);
+            let res = list_local_branch_tips(repo_root, has_head, &scope_cancel);
+            if res.is_ok() {
+                cancel_guard.1 = false;
+            }
+            res
+        });
+
+        let all_res = collect_local_branch_records(
+            repo_root,
+            subdir,
+            max_commits,
+            true,
+            has_head,
+            &scope_cancel,
+        );
+        if all_res.is_err() {
+            scope_cancel.cancel();
+        }
         let refs_res = refs_handle
             .join()
             .unwrap_or_else(|_| Err("local-branches ref worker panicked".into()));
 
-        let final_res = match (all_res, refs_res) {
-            (Ok(Some(nodes)), Ok(Some(tips))) => {
-                if !cancel.is_cancelled() {
+        // Receive only the fast scope decision (not the fallback editability
+        // walk) so final rows paint immediately while fallback editability runs.
+        let derived_requested = scope_rx.and_then(|rx| rx.recv().ok()).unwrap_or(false);
+
+        let (final_res, needs_fallback) = if cancel.is_cancelled() {
+            (Ok(()), false)
+        } else {
+            match (all_res, refs_res) {
+                (Ok(Some(nodes)), Ok(Some(tips))) => {
                     let items = group_local_branch_commits(&tips, &nodes, max_commits, has_subdir);
+                    let derived_ed = if derived_requested {
+                        let stable_head = head_sha.filter(|sha| {
+                            tips.first().is_some_and(|t| t.is_head && t.sha == *sha)
+                        });
+                        stable_head
+                            .and_then(|sha| derive_editability_from_nodes(&nodes, sha, max_commits))
+                    } else {
+                        None
+                    };
+                    let needs_fallback = derived_requested && derived_ed.is_none();
                     let mut guard = final_sent.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = true;
                     if !cancel.is_cancelled() {
+                        // Emit `Editability` before the final rows so non-HEAD
+                        // commits never briefly render under preview editability.
+                        // If fallback editability is required, reset to `Loading`
+                        // so any earlier preview editability cannot linger.
+                        if let Some(ed) = derived_ed {
+                            let _ = tx.send(GitLogEvent::Editability(ed));
+                        } else if needs_fallback {
+                            let _ = tx.send(GitLogEvent::Editability(CommitEditability::Loading));
+                        }
                         let _ = tx.send(GitLogEvent::LocalBranchesReplace {
                             items,
                             is_final: true,
                         });
                         notifier.request_repaint();
                     }
+                    (Ok(()), needs_fallback)
                 }
-                Ok(())
-            }
-            (Ok(None), _) | (_, Ok(None)) => Ok(()),
-            (Err(err), _) | (_, Err(err)) => {
-                let mut guard = final_sent.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = true;
-                Err(err)
+                (Err(err), _) | (_, Err(err)) => {
+                    scope_cancel.cancel();
+                    let mut guard = final_sent.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = true;
+                    (Err(err), false)
+                }
+                _ => (Ok(()), false),
             }
         };
 
-        // Terminate any still-running preview before joining so a slower preview
-        // never wastes CPU or delays `Done`/`Error` once the final walk completes.
+        // Cancel only the speculative preview on normal completion so a
+        // fallback editability walk inside `scope_handle` finishes cleanly.
         preview_cancel.cancel();
         if let Some(handle) = preview_handle {
             let _ = handle.join();
         }
-        final_res
-    })
+        if let Some(handle) = scope_handle {
+            let _ = handle.join();
+        }
+        (final_res, needs_fallback)
+    });
+
+    if needs_fallback_editability && !cancel.is_cancelled() {
+        emit_fallback_editability(
+            repo_root,
+            subdir,
+            max_commits,
+            GitLogMode::LocalBranches,
+            true,
+            cancel,
+            tx,
+            notifier,
+        );
+    }
+    final_res
 }
 
 enum LocalBranchRefLookup {
@@ -1575,7 +2014,7 @@ fn stream_commits(
     subdir: Option<&Path>,
     max_commits: usize,
     mode: GitLogMode,
-    has_head: bool,
+    head_sha: Option<&str>,
     cancel: &LfsCancelToken,
     tx: &mpsc::Sender<GitLogEvent>,
     notifier: &crate::RepaintNotifier,
@@ -1597,7 +2036,8 @@ fn stream_commits(
             repo_root,
             subdir,
             max_commits,
-            has_head,
+            head_sha,
+            false,
             cancel,
             tx,
             notifier,
@@ -1608,7 +2048,7 @@ fn stream_commits(
                 LocalBranchRefLookup::Unavailable => None,
                 LocalBranchRefLookup::Refs(refs) => Some(refs),
             };
-            let cmd = build_git_log_graph_command(repo_root, subdir, max_commits, has_head);
+            let cmd = build_git_log_graph_command(repo_root, subdir, max_commits, head_sha.is_some());
             stream_git_log_items(
                 cmd,
                 b'\n',
@@ -1911,7 +2351,10 @@ pub(crate) fn parse_git_log_graph_line(
     let raw_decorations = fields.next()?;
     let subject = fields.next().unwrap_or("").to_owned();
     let is_upstream_base = merge_bases.contains(&full_hash);
-    let mut branches = parse_decorations(raw_decorations);
+    // Pass `strip_ref_prefixes = false` because `--decorate=short` already
+    // stripped one leading `refs/heads/` or `refs/remotes/`; stripping again
+    // would corrupt branches literally named `refs/heads/...` or `refs/remotes/...`.
+    let mut branches = parse_decorations_inner(raw_decorations, false);
     for branch in &mut branches {
         branch.kind = classify_short_decoration(&full_hash, &branch.name, local_refs);
     }
@@ -1931,6 +2374,23 @@ pub(crate) fn parse_git_log_graph_line(
     }))
 }
 
+fn is_pseudo_decoration(name: &str) -> bool {
+    matches!(
+        name,
+        "HEAD"
+            | "grafted"
+            | "replaced"
+            | "ORIG_HEAD"
+            | "FETCH_HEAD"
+            | "MERGE_HEAD"
+            | "CHERRY_PICK_HEAD"
+            | "REVERT_HEAD"
+            | "BISECT_HEAD"
+            | "REBASE_HEAD"
+            | "AUTO_MERGE"
+    ) || name.starts_with("refs/")
+}
+
 fn classify_short_decoration(
     commit_hash: &str,
     name: &str,
@@ -1943,12 +2403,14 @@ fn classify_short_decoration(
         {
             return GitLogBranchKind::Local;
         }
-        if name == "HEAD" || name == "grafted" || name.starts_with("refs/") || !name.contains('/') {
+        if is_pseudo_decoration(name) || !name.contains('/') {
             return GitLogBranchKind::Other;
         }
         GitLogBranchKind::Remote
-    } else if name == "HEAD" || name == "grafted" || name.starts_with("refs/") {
+    } else if is_pseudo_decoration(name) {
         GitLogBranchKind::Other
+    } else if name.contains('/') {
+        GitLogBranchKind::Remote
     } else {
         GitLogBranchKind::Local
     }
@@ -1963,22 +2425,24 @@ pub fn parse_git_log_output(stdout: &[u8], merge_bases: &HashSet<String>) -> Vec
         .collect()
 }
 
-fn parse_decoration_ref(raw: &str) -> Option<GitLogBranch> {
+fn parse_decoration_ref(raw: &str, strip_ref_prefixes: bool) -> Option<GitLogBranch> {
     let item = raw.trim();
     if item.is_empty() {
         return None;
     }
-    if let Some(local) = item.strip_prefix("refs/heads/") {
-        return (!local.is_empty()).then(|| GitLogBranch {
-            name: local.to_owned(),
-            kind: GitLogBranchKind::Local,
-        });
-    }
-    if let Some(remote) = item.strip_prefix("refs/remotes/") {
-        return (!remote.is_empty()).then(|| GitLogBranch {
-            name: remote.to_owned(),
-            kind: GitLogBranchKind::Remote,
-        });
+    if strip_ref_prefixes {
+        if let Some(local) = item.strip_prefix("refs/heads/") {
+            return (!local.is_empty()).then(|| GitLogBranch {
+                name: local.to_owned(),
+                kind: GitLogBranchKind::Local,
+            });
+        }
+        if let Some(remote) = item.strip_prefix("refs/remotes/") {
+            return (!remote.is_empty()).then(|| GitLogBranch {
+                name: remote.to_owned(),
+                kind: GitLogBranchKind::Remote,
+            });
+        }
     }
     Some(GitLogBranch {
         name: item.to_owned(),
@@ -1986,17 +2450,20 @@ fn parse_decoration_ref(raw: &str) -> Option<GitLogBranch> {
     })
 }
 
-/// Parses `%D` ref decorations emitted by `git log`: skips tags (`tag: ...`),
-/// strips `refs/heads/` and `refs/remotes/` (classifying each entry so the UI
-/// can color remote refs red and exclude pseudo-decorations such as `grafted`
-/// or `refs/stash` from clipboard copy), splits `HEAD -> branch` into `branch`
-/// (keeping non-HEAD left sides if any), and deduplicates while preserving
-/// order. When called on `--decorate=short` output, callers reclassify `kind`
-/// against known local `refs/heads/` entries.
+/// Parses `%D` ref decorations emitted with `--decorate=full`: skips tags
+/// (`tag: ...`), strips `refs/heads/` and `refs/remotes/` (classifying each
+/// entry so the UI can color remote refs red and exclude pseudo-decorations
+/// such as `grafted` or `refs/stash` from clipboard copy), splits
+/// `HEAD -> branch` into `branch` (keeping non-HEAD left sides if any), and
+/// deduplicates while preserving order.
 pub fn parse_decorations(deco: &str) -> Vec<GitLogBranch> {
+    parse_decorations_inner(deco, true)
+}
+
+fn parse_decorations_inner(deco: &str, strip_ref_prefixes: bool) -> Vec<GitLogBranch> {
     let mut branches = Vec::new();
     let mut push_unique = |raw: &str| {
-        if let Some(branch) = parse_decoration_ref(raw) {
+        if let Some(branch) = parse_decoration_ref(raw, strip_ref_prefixes) {
             if !branches.contains(&branch) {
                 branches.push(branch);
             }
@@ -2481,46 +2948,53 @@ fn non_trivial_subdir(subdir: Option<&Path>) -> Option<&Path> {
     subdir.filter(|sub| !sub.as_os_str().is_empty() && *sub != Path::new("."))
 }
 
-/// Collects commits on local branches that are not reachable from `HEAD`
-/// (`--topo-order --branches --not HEAD`), returning `(hashes, truncated)`.
-/// Using `--topo-order` aligns truncation with `git log --graph`, and querying
-/// the complement of `HEAD` stays fast and exact even when `HEAD` has tens of
-/// thousands of commits.
+fn build_not_on_head_cmd(
+    repo_root: &Path,
+    probe_limit: usize,
+    exclude_remotes: bool,
+    subdir: Option<&Path>,
+) -> Command {
+    let mut cmd = if subdir.is_some() {
+        git_literal_command(repo_root)
+    } else {
+        git_command(repo_root)
+    };
+    cmd.arg("rev-list");
+    // `--topo-order` aligns truncation with `git log --graph`; `LocalBranches`
+    // only displays unpushed commits, so excluding `--remotes` without sorting
+    // avoids walking thousands of diverged remote commits when `HEAD` is old.
+    if !exclude_remotes {
+        cmd.arg("--topo-order");
+    }
+    cmd.args(["-n", &probe_limit.to_string(), "--branches", "--not", "HEAD"]);
+    if exclude_remotes {
+        cmd.arg("--remotes");
+    }
+    cmd.arg("--");
+    if let Some(sub) = subdir {
+        cmd.arg(sub);
+    }
+    cmd
+}
+
+/// Collects commits on local branches that are not reachable from `HEAD`,
+/// returning `(hashes, truncated)`.
 fn collect_bounded_not_on_head(
     repo_root: &Path,
     subdir: Option<&Path>,
     max_commits: usize,
+    exclude_remotes: bool,
     cancel: &LfsCancelToken,
 ) -> Result<(HashSet<String>, bool), String> {
     let probe_limit = max_commits.saturating_add(1);
-    let mut cmd = git_command(repo_root);
-    cmd.args([
-        "rev-list",
-        "--topo-order",
-        "-n",
-        &probe_limit.to_string(),
-        "--branches",
-        "--not",
-        "HEAD",
-        "--",
-    ]);
+    let mut cmd = build_not_on_head_cmd(repo_root, probe_limit, exclude_remotes, None);
     let hashes = collect_rev_list_hashes(&mut cmd, cancel)?;
     if hashes.len() <= max_commits {
         return Ok((hashes, false));
     }
     if let Some(sub) = non_trivial_subdir(subdir) {
-        let mut sub_cmd = git_literal_command(repo_root);
-        sub_cmd.args([
-            "rev-list",
-            "--topo-order",
-            "-n",
-            &probe_limit.to_string(),
-            "--branches",
-            "--not",
-            "HEAD",
-            "--",
-        ]);
-        sub_cmd.arg(sub);
+        let mut sub_cmd =
+            build_not_on_head_cmd(repo_root, probe_limit, exclude_remotes, Some(sub));
         let sub_hashes = collect_rev_list_hashes(&mut sub_cmd, cancel)?;
         let truncated = sub_hashes.len() > max_commits;
         return Ok((sub_hashes, truncated));
@@ -2723,16 +3197,31 @@ fn try_compute_commit_editability(
     if cancel.is_cancelled() {
         return Err("Cancelled.".into());
     }
+    // Check whether remote refs exist up front in `LocalBranches` so
+    // `collect_bounded_not_on_head` can stop at `--remotes` without walking
+    // diverged remote history between `HEAD` and other branches.
+    let prechecked_remote_refs = if mode == GitLogMode::LocalBranches {
+        Some(has_any_remote_ref(repo_root, Some(cancel))?)
+    } else {
+        None
+    };
+    let exclude_remotes = prechecked_remote_refs.unwrap_or(false);
+
     // In multi-branch modes, collect non-HEAD local-branch commits concurrently with
     // HEAD's remote/merge editability walk so large repos don't pay both latencies sequentially.
     let (head_ed, not_on_head_res) = thread::scope(|scope| {
         let not_on_head_handle = mode.shows_all_local_branches().then(|| {
-            scope.spawn(|| collect_bounded_not_on_head(repo_root, subdir, max_commits, cancel))
+            scope.spawn(|| {
+                collect_bounded_not_on_head(repo_root, subdir, max_commits, exclude_remotes, cancel)
+            })
         });
         let head_ed = (|| {
             let has_upstream = rev_exists(repo_root, "@{u}", Some(cancel))?;
             let has_push = rev_exists(repo_root, "@{push}", Some(cancel))?;
-            let has_remote_refs = has_any_remote_ref(repo_root, Some(cancel))?;
+            let has_remote_refs = match prechecked_remote_refs {
+                Some(has) => has,
+                None => has_any_remote_ref(repo_root, Some(cancel))?,
+            };
             if !has_upstream && !has_push && !has_remote_refs {
                 compute_local_only_editability(repo_root, subdir, max_commits, cancel)
             } else {
@@ -7343,6 +7832,53 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
             vec!["origin/main"]
         );
 
+        // Short decorations must not double-strip `refs/heads/` or `refs/remotes/`
+        // from branches whose short names literally begin with those prefixes.
+        let nested_refs = HashMap::from([(
+            full.to_owned(),
+            vec![
+                "refs/heads/nested".to_owned(),
+                "refs/remotes/origin/fake".to_owned(),
+            ],
+        )]);
+        let nested_raw = format!(
+            "* \x00{full}\x00aaaaaaa\x002026-12-27 10:00:00\x00dev@example.com\x00\x00refs/heads/nested, refs/remotes/origin/fake\x00subj\n"
+        );
+        let GitLogGraphLine::Commit(nested_commit) =
+            parse_git_log_graph_line(nested_raw.as_bytes(), &bases, Some(&nested_refs)).unwrap()
+        else {
+            panic!("expected Commit");
+        };
+        assert_eq!(
+            nested_commit.copyable_branch_names(),
+            vec!["refs/heads/nested", "refs/remotes/origin/fake"]
+        );
+
+        // When `local_refs` is unavailable (`None`), pseudorefs and `origin/HEAD`
+        // are excluded, unslashed refs stay `Local`, and slashed refs stay `Remote`.
+        let fallback_raw = format!(
+            "* \x00{full}\x00aaaaaaa\x002026-12-27 10:00:00\x00dev@example.com\x00\x00HEAD, grafted, replaced, ORIG_HEAD, FETCH_HEAD, REBASE_HEAD, origin/HEAD -> origin/main, main\x00subj\n"
+        );
+        let GitLogGraphLine::Commit(fallback_commit) =
+            parse_git_log_graph_line(fallback_raw.as_bytes(), &bases, None).unwrap()
+        else {
+            panic!("expected Commit");
+        };
+        assert_eq!(fallback_commit.copyable_branch_names(), vec!["main"]);
+
+        let fallback_remote_raw = format!(
+            "* \x00{full}\x00aaaaaaa\x002026-12-27 10:00:00\x00dev@example.com\x00\x00grafted, ORIG_HEAD, origin/HEAD, origin/main\x00subj\n"
+        );
+        let GitLogGraphLine::Commit(fallback_remote_commit) =
+            parse_git_log_graph_line(fallback_remote_raw.as_bytes(), &bases, None).unwrap()
+        else {
+            panic!("expected Commit");
+        };
+        assert_eq!(
+            fallback_remote_commit.copyable_branch_names(),
+            vec!["origin/main"]
+        );
+
         // Commit with empty decorations and empty subject still parses cleanly.
         let empty_subj = format!(
             "* \x00{full}\x00aaaaaaa\x002026-12-27 10:00:00\x00dev@example.com\x00\x00\x00\n"
@@ -7973,5 +8509,155 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
             parent.child_token().is_cancelled(),
             "child tokens created after parent cancellation start cancelled"
         );
+    }
+
+    #[test]
+    fn local_branches_bounds_repeated_shared_ancestors_across_forked_branches() {
+        let make_node = |id: &str, parent: Option<&str>| ParsedLocalBranchCommit {
+            is_boundary: false,
+            source: "main".to_owned(),
+            parents: parent.into_iter().map(str::to_owned).collect(),
+            commit: GitLogCommit {
+                full_hash: id.to_owned(),
+                short_hash: id.to_owned(),
+                date: "2026-12-28 10:00:00".to_owned(),
+                author_email: "dev@example.com".to_owned(),
+                branches: Vec::new(),
+                is_upstream_base: false,
+                subject: id.to_owned(),
+                graph_display: None,
+                occurrence: 0,
+            },
+        };
+        // 15 forked tips all sharing a 20-commit unpushed ancestor chain.
+        let mut nodes = Vec::new();
+        let mut tips = Vec::new();
+        for i in 0..15 {
+            let id = format!("f{i:02}");
+            nodes.push(make_node(&id, Some("s00")));
+            tips.push(LocalBranchTip {
+                sha: id.clone(),
+                short_name: format!("branch-{i}"),
+                is_head: i == 0,
+            });
+        }
+        for i in 0..20 {
+            let id = format!("s{i:02}");
+            let parent = (i + 1 < 20).then(|| format!("s{:02}", i + 1));
+            nodes.push(make_node(&id, parent.as_deref()));
+        }
+
+        let max_commits = 25;
+        let items = group_local_branch_commits(&tips, &nodes, max_commits, false);
+        let commit_hashes: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match item {
+                GitLogLocalBranchesItem::Commit(c) => Some(c.full_hash.as_str()),
+                GitLogLocalBranchesItem::Separator => None,
+            })
+            .collect();
+        assert!(
+            commit_hashes.len() <= max_commits * 2,
+            "expected bounded output <= {}, got {}",
+            max_commits * 2,
+            commit_hashes.len()
+        );
+        for i in 0..15 {
+            let id = format!("f{i:02}");
+            assert!(
+                commit_hashes.contains(&id.as_str()),
+                "forked tip {id} must still be shown"
+            );
+        }
+    }
+
+    #[test]
+    fn local_branches_preview_skip_and_derived_editability_cover_merge_clean_diverged_and_local_upstream() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cancel = LfsCancelToken::new();
+        run_git_at(root, &["init", "-q", "-b", "main"], "1700000000 +0000");
+        fs::write(root.join("f.txt"), "base\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000001 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "base"], "1700000001 +0000");
+        let base = run_git(root, &["rev-parse", "HEAD"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", &base]);
+        run_git(root, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+        run_git(root, &["config", "branch.main.remote", "origin"]);
+        run_git(root, &["config", "branch.main.merge", "refs/heads/main"]);
+
+        // Single local branch (`main`) skips the redundant HEAD preview walk.
+        assert!(!should_spawn_head_preview(root, &cancel));
+        assert!(inspect_local_branches_remote_scope(root, &cancel)
+            .unwrap()
+            .covered_by_remotes());
+
+        // Diverged remote commit + branch built on it.
+        run_git(root, &["checkout", "-q", "--orphan", "div-remote"]);
+        run_git(root, &["rm", "-rf", "-q", "."]);
+        fs::write(root.join("d.txt"), "dr\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000002 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "div-remote"], "1700000002 +0000");
+        let div_remote = run_git(root, &["rev-parse", "HEAD"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/old", &div_remote]);
+        fs::write(root.join("d.txt"), "dl\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000003 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "div-local"], "1700000003 +0000");
+        let div_local = run_git(root, &["rev-parse", "HEAD"]);
+
+        run_git(root, &["checkout", "-q", "-b", "topic", &base]);
+        fs::write(root.join("t.txt"), "t1\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000010 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "t1"], "1700000010 +0000");
+        let t1 = run_git(root, &["rev-parse", "HEAD"]);
+
+        run_git(root, &["checkout", "-q", "main"]);
+        assert!(should_spawn_head_preview(root, &cancel));
+
+        // Clean HEAD: diverged remote boundary is OnRemote; sibling local commits are NotOnHead.
+        let (_, clean_ed) = collect_local_branches_stream(root, None);
+        let clean_ed = clean_ed.unwrap();
+        assert_eq!(clean_ed.block_reason(&base), Some(CommitEditBlockReason::OnRemote));
+        assert_eq!(clean_ed.block_reason(&div_remote), Some(CommitEditBlockReason::OnRemote));
+        assert_eq!(clean_ed.block_reason(&div_local), Some(CommitEditBlockReason::NotOnHead));
+        assert_eq!(clean_ed.block_reason(&t1), Some(CommitEditBlockReason::NotOnHead));
+
+        // Merge commit on HEAD: HEAD itself is editable, unpushed ancestors are MergeInRebaseRange.
+        fs::write(root.join("m.txt"), "m1\n").unwrap();
+        run_git_at(root, &["add", "."], "1700000020 +0000");
+        run_git_at(root, &["commit", "-q", "-m", "m1"], "1700000020 +0000");
+        let m1 = run_git(root, &["rev-parse", "HEAD"]);
+        run_git_at(root, &["merge", "-q", "--no-ff", "-m", "merge topic", "topic"], "1700000030 +0000");
+        let merge_head = run_git(root, &["rev-parse", "HEAD"]);
+
+        let (_, merge_ed) = collect_local_branches_stream(root, None);
+        let merge_ed = merge_ed.unwrap();
+        assert_eq!(merge_ed.block_reason(&merge_head), None);
+        assert_eq!(merge_ed.block_reason(&m1), Some(CommitEditBlockReason::MergeInRebaseRange));
+        assert_eq!(merge_ed.block_reason(&t1), Some(CommitEditBlockReason::MergeInRebaseRange));
+        assert_eq!(merge_ed.block_reason(&base), Some(CommitEditBlockReason::OnRemote));
+        assert_eq!(merge_ed.block_reason(&div_local), Some(CommitEditBlockReason::NotOnHead));
+
+        // Local-tracking `@{u}` resolves outside `refs/remotes/` and triggers fallback editability.
+        run_git(root, &["config", "branch.main.remote", "."]);
+        run_git(root, &["config", "branch.main.merge", "refs/heads/topic"]);
+        assert_eq!(
+            classify_tracking_ref(root, "@{u}", &cancel).unwrap(),
+            TrackingRefScope::OutsideRemotes
+        );
+        assert!(!inspect_local_branches_remote_scope(root, &cancel)
+            .unwrap()
+            .covered_by_remotes());
+        let (_, local_up_ed) = collect_local_branches_stream(root, None);
+        let local_up_ed = local_up_ed.unwrap();
+        assert_eq!(local_up_ed.block_reason(&merge_head), None);
+        assert_eq!(local_up_ed.block_reason(&t1), Some(CommitEditBlockReason::OnRemote));
+
+        // Detached HEAD observes the current commit SHA rather than reusing a stale value.
+        run_git(root, &["checkout", "-q", "--detach", &t1]);
+        let detached_tips = list_local_branch_tips(root, true, &cancel).unwrap().unwrap();
+        assert_eq!(detached_tips[0].short_name, "HEAD");
+        assert!(detached_tips[0].is_head);
+        assert_eq!(detached_tips[0].sha, t1);
     }
 }
