@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ use crate::settings::{
     DEFAULT_WHEEL_SCROLL_SPEED, MAX_UI_ZOOM, MIN_UI_ZOOM, MIN_WINDOW_SIZE,
 };
 use crate::settings_view::{SettingsDialog, SettingsDialogStatus};
+use crate::shared_buf::{global_change_seq, BufferRegistry};
 use crate::syntax::FiletypeMappingRule;
 use crate::theme::{font_alpha_from_coverage, DiffColorStrength, Palette, ThemeId};
 use crate::tree_list::TreeOpenBatch;
@@ -112,7 +114,7 @@ fn apply_wheel_scroll_speed(ctx: &egui::Context, speed: f32) {
     plugin.lock().multiplier = multiplier;
 }
 
-struct TabEntry {
+pub(super) struct TabEntry {
     id: u64,
     kind: Tab,
     window_title: String,
@@ -262,11 +264,11 @@ impl Tab {
             Self::DirDiff(dir_tab) => dir_tab.has_modal_open(),
             Self::GitVcs(vcs_tab) => vcs_tab.has_modal_open(),
             Self::GitLog(log_tab) => log_tab.has_modal_open(),
+            Self::MarkdownView(md_tab) => md_tab.has_modal_open(),
             Self::Launcher(_)
             | Self::DeferredFileDiff(_)
             | Self::DeferredGitLog(_)
-            | Self::RepoTop(_)
-            | Self::MarkdownView(_) => false,
+            | Self::RepoTop(_) => false,
         }
     }
 
@@ -305,6 +307,7 @@ struct TabFrameActions {
     git_log_action: Option<GitLogOpenDiff>,
     repo_top_action: Option<RepoTopOpenAction>,
     open_markdown: Option<PathBuf>,
+    detached_dirty_docs: Vec<u64>,
 }
 
 impl TabFrameActions {
@@ -315,6 +318,7 @@ impl TabFrameActions {
             || self.git_log_action.is_some()
             || self.repo_top_action.is_some()
             || self.open_markdown.is_some()
+            || !self.detached_dirty_docs.is_empty()
     }
 }
 
@@ -372,6 +376,7 @@ fn render_tab_entry(
             if file_tab.take_paths_rebound() && !entry.fixed_window_title {
                 entry.window_title = window_title_for_files(&file_tab.pane_paths());
             }
+            actions.detached_dirty_docs = file_tab.take_detached_dirty_docs();
         }
         Tab::DirDiff(dir_tab) => {
             actions.dir_action = dir_tab.show(
@@ -465,11 +470,11 @@ fn render_tab_entry_modal(
                 entry.window_title = window_title_for_dir(log_tab.repo_root());
             }
         }
+        Tab::MarkdownView(md_tab) => md_tab.show_modal(ctx, render.palette),
         Tab::Launcher(_)
         | Tab::DeferredFileDiff(_)
         | Tab::DeferredGitLog(_)
-        | Tab::RepoTop(_)
-        | Tab::MarkdownView(_) => {}
+        | Tab::RepoTop(_) => {}
     }
 }
 
@@ -557,6 +562,7 @@ pub struct ContraApp {
     font_catalog: FontCatalogState,
     font_state: FontState,
     markdown_cache: MarkdownCache,
+    buffer_registry: BufferRegistry,
     startup_fonts_rx: Option<Receiver<StartupFontEvent>>,
     awaiting_startup_fonts: bool,
     startup_font_wait_started: Instant,
@@ -679,6 +685,7 @@ impl ContraApp {
             font_catalog: FontCatalogState::default(),
             font_state,
             markdown_cache: MarkdownCache::default(),
+            buffer_registry: BufferRegistry::new(),
             startup_fonts_rx: prefetch.fonts,
             awaiting_startup_fonts,
             startup_font_wait_started: Instant::now(),
@@ -792,6 +799,7 @@ impl ContraApp {
                 text_filters: self.settings.text_filters.clone(),
                 filetype_mappings: &self.settings.filetype_mappings,
                 theme_id: self.settings.theme,
+                buffer_registry: self.buffer_registry.clone(),
             },
         )
     }
@@ -1177,9 +1185,9 @@ impl ContraApp {
                 repo_top,
                 self.settings.repo_frequently_modified_dirs.clone(),
             ))),
-            ClosedTabKind::MarkdownView { path } => {
-                Tab::MarkdownView(Box::new(MarkdownViewTab::new(ctx, id, path)))
-            }
+            ClosedTabKind::MarkdownView { path } => Tab::MarkdownView(Box::new(
+                MarkdownViewTab::new_with_registry(ctx, id, path, self.buffer_registry.clone()),
+            )),
         }
     }
 
@@ -1523,7 +1531,12 @@ impl ContraApp {
                 _,
                 PrefetchedTargetWork::MarkdownLoad { path, handle },
             ) => {
-                let tab = MarkdownViewTab::new_with_load(id, path, handle);
+                let tab = MarkdownViewTab::new_with_load(
+                    id,
+                    path,
+                    handle,
+                    self.buffer_registry.clone(),
+                );
                 self.push_tab_with_activation(
                     id,
                     Tab::MarkdownView(Box::new(tab)),
@@ -1661,7 +1674,12 @@ impl ContraApp {
                 );
             }
             (LaunchTarget::Markdown { path }, _) => {
-                let tab = MarkdownViewTab::new(ctx, id, path);
+                let tab = MarkdownViewTab::new_with_registry(
+                    ctx,
+                    id,
+                    path,
+                    self.buffer_registry.clone(),
+                );
                 self.push_tab_with_activation(
                     id,
                     Tab::MarkdownView(Box::new(tab)),
@@ -1851,10 +1869,80 @@ impl ContraApp {
         let Some(entry) = self.tabs.get(index) else {
             return;
         };
-        if entry.kind.has_unsaved() {
-            self.pending_close_id = Some(entry.id);
+        let tab_id = entry.id;
+        if self.tab_has_exclusive_unsaved(index) {
+            self.pending_close_id = Some(tab_id);
         } else {
             self.force_close_tab(ctx, index);
+        }
+    }
+
+    pub(super) fn tab_has_exclusive_unsaved_against(
+        entry: &TabEntry,
+        other_editable_docs: &HashSet<u64>,
+    ) -> bool {
+        if entry.kind.has_unsaved_amend_draft() {
+            return true;
+        }
+        match &entry.kind {
+            Tab::FileDiff(file_tab) => file_tab
+                .dirty_doc_ids()
+                .into_iter()
+                .any(|doc_id| !other_editable_docs.contains(&doc_id)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn collect_editable_doc_ids<'a>(
+        entries: impl Iterator<Item = &'a TabEntry>,
+        exclude_tab_id: Option<u64>,
+    ) -> HashSet<u64> {
+        entries
+            .filter(|t| exclude_tab_id.is_none_or(|skip| t.id != skip))
+            .filter_map(|t| match &t.kind {
+                Tab::FileDiff(ft) => Some(ft.editable_doc_ids()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn tab_has_exclusive_unsaved(&self, index: usize) -> bool {
+        let Some(entry) = self.tabs.get(index) else {
+            return false;
+        };
+        let other_editable = Self::collect_editable_doc_ids(self.all_tabs(), Some(entry.id));
+        Self::tab_has_exclusive_unsaved_against(entry, &other_editable)
+    }
+
+    pub(super) fn cleanup_discarded_buffers(
+        &mut self,
+        ctx: &egui::Context,
+        closed_dirty_docs: Vec<u64>,
+    ) {
+        if closed_dirty_docs.is_empty() {
+            return;
+        }
+        let remaining_editable = Self::collect_editable_doc_ids(self.all_tabs(), None);
+        let discarded: HashSet<u64> = closed_dirty_docs
+            .into_iter()
+            .filter(|id| !remaining_editable.contains(id))
+            .collect();
+        if discarded.is_empty() {
+            return;
+        }
+        for &doc_id in &discarded {
+            self.buffer_registry.evict_doc(doc_id);
+        }
+        for entry in self.all_tabs_mut() {
+            if let Tab::MarkdownView(md_tab) = &mut entry.kind {
+                if md_tab
+                    .shared_doc_id()
+                    .is_some_and(|id| discarded.contains(&id))
+                {
+                    md_tab.detach_and_reload(ctx);
+                }
+            }
         }
     }
 
@@ -2164,7 +2252,12 @@ impl ContraApp {
                     // Replace a non-launcher last tab with a blank launcher so
                     // closing a diff in the main window does not kill open
                     // detached windows.
+                    let dirty_docs = match &self.tabs[0].kind {
+                        Tab::FileDiff(ft) => ft.dirty_doc_ids(),
+                        _ => Vec::new(),
+                    };
                     self.remove_closed_tab(0);
+                    self.cleanup_discarded_buffers(ctx, dirty_docs);
                     self.push_launcher_tab();
                     ctx.request_repaint();
                 }
@@ -2180,7 +2273,12 @@ impl ContraApp {
             self.close_window(ctx);
             return;
         }
+        let dirty_docs = match &self.tabs[index].kind {
+            Tab::FileDiff(ft) => ft.dirty_doc_ids(),
+            _ => Vec::new(),
+        };
         self.remove_closed_tab(index);
+        self.cleanup_discarded_buffers(ctx, dirty_docs);
         if index < self.active {
             self.active -= 1;
         } else if self.active >= self.tabs.len() {
@@ -2559,9 +2657,12 @@ impl ContraApp {
                     Some(ConfirmChoice::Save) => {
                         let mut first_failed_main = None;
                         let mut first_failed_detached_vp = None;
+                        let mut conflicted_docs = HashSet::new();
                         for (idx, entry) in self.tabs.iter_mut().enumerate() {
                             if let Tab::FileDiff(file_tab) = &mut entry.kind {
-                                if !file_tab.save_all() && first_failed_main.is_none() {
+                                if !file_tab.save_all_skipping_docs(&mut conflicted_docs)
+                                    && first_failed_main.is_none()
+                                {
                                     first_failed_main = Some(idx);
                                 }
                             }
@@ -2571,7 +2672,9 @@ impl ContraApp {
                             // dialog opened by `save_all()` is not hidden behind it.
                             detached.pending_close = false;
                             if let Tab::FileDiff(file_tab) = &mut detached.entry.kind {
-                                if !file_tab.save_all() && first_failed_detached_vp.is_none() {
+                                if !file_tab.save_all_skipping_docs(&mut conflicted_docs)
+                                    && first_failed_detached_vp.is_none()
+                                {
                                     first_failed_detached_vp = Some(detached.viewport_id);
                                 }
                             }
@@ -2773,6 +2876,9 @@ impl ContraApp {
             );
             focus_main = true;
         }
+        if !actions.detached_dirty_docs.is_empty() {
+            self.cleanup_discarded_buffers(ctx, actions.detached_dirty_docs);
+        }
         if self.active != active_before {
             surrender_focus_and_popups(ctx);
         }
@@ -2908,6 +3014,7 @@ impl ContraApp {
         };
         let external_editor = self.settings.external_editor_config();
         let file_filters_before_main = self.settings.file_filters.clone();
+        let shared_seq_before_main = global_change_seq();
         let mut main_tab_actions = TabFrameActions::default();
         let active_tab_id = self.tabs.get(self.active).map(|e| e.id);
         CentralPanel::default().show(ctx, |ui| {
@@ -2988,9 +3095,24 @@ impl ContraApp {
             }
         }
         self.show_unsaved_dialog(ctx);
+        if global_change_seq() != shared_seq_before_main {
+            if self.tabs.len() > 1 {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            for detached in &self.detached {
+                ctx.request_repaint_of(detached.viewport_id);
+            }
+        }
 
+        let shared_seq_before_detached = global_change_seq();
         let detached_summary =
             self.show_detached_windows(ctx, &palette, editor_view_opts, &external_editor);
+        if global_change_seq() != shared_seq_before_detached {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            for detached in &self.detached {
+                ctx.request_repaint_of(detached.viewport_id);
+            }
+        }
         if let Some(changed_id) = detached_summary.file_filters_changed_by {
             self.propagate_file_filters_excluding(ctx, changed_id);
         }

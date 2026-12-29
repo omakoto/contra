@@ -110,6 +110,7 @@ pub(crate) fn prefetch_file_load(
                 index,
                 source: spec.source.clone(),
                 lfs_mode: LfsLoadMode::DetectOnly,
+                is_reload: false,
             });
         }
     }
@@ -122,15 +123,17 @@ pub(crate) fn prefetch_file_load(
 }
 
 pub(super) struct LoadJob {
-
     pub(super) index: usize,
     pub(super) source: PaneSource,
     pub(super) lfs_mode: LfsLoadMode,
+    /// `true` for explicit user Reload (`Ctrl+R` / conflict reload), which
+    /// replaces any existing shared buffer in place rather than adopting it.
+    pub(super) is_reload: bool,
 }
 
 pub(super) struct LoadedPane {
-
     pub(super) index: usize,
+    pub(super) is_reload: bool,
     pub(super) syntax_hint: Option<PathBuf>,
     pub(super) outcome: Result<LoadOutcome, String>,
     pub(super) force_read_only: bool,
@@ -407,6 +410,7 @@ fn load_file_pane(
     index: usize,
     path: PathBuf,
     lfs_mode: &LfsLoadMode,
+    is_reload: bool,
     cancel: &LfsCancelToken,
 ) -> LoadedPane {
     let mut force_read_only = false;
@@ -452,6 +456,7 @@ fn load_file_pane(
     };
     LoadedPane {
         index,
+        is_reload,
         syntax_hint: Some(path),
         outcome,
         force_read_only,
@@ -472,6 +477,7 @@ fn load_git_blob_pane(
     missing_notice: String,
     worktree_match: Option<PathBuf>,
     lfs_mode: &LfsLoadMode,
+    is_reload: bool,
     cancel: &LfsCancelToken,
 ) -> LoadedPane {
     let mut force_read_only = true;
@@ -530,6 +536,7 @@ fn load_git_blob_pane(
     };
     LoadedPane {
         index,
+        is_reload,
         syntax_hint: Some(syntax_hint),
         outcome,
         force_read_only,
@@ -559,9 +566,13 @@ pub(super) fn spawn_file_loader_with_notifier(
         .name("contra-loader".into())
         .spawn(move || {
             let run_job = |job: LoadJob| match job.source {
-                PaneSource::File(path) => {
-                    load_file_pane(job.index, path, &job.lfs_mode, &worker_cancel)
-                }
+                PaneSource::File(path) => load_file_pane(
+                    job.index,
+                    path,
+                    &job.lfs_mode,
+                    job.is_reload,
+                    &worker_cancel,
+                ),
                 PaneSource::GitBlob {
                     repo_root,
                     spec,
@@ -576,6 +587,7 @@ pub(super) fn spawn_file_loader_with_notifier(
                     missing_notice,
                     worktree_match,
                     &job.lfs_mode,
+                    job.is_reload,
                     &worker_cancel,
                 ),
                 PaneSource::Empty { .. } => {

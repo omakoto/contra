@@ -2218,13 +2218,14 @@ fn save_and_save_as_clear_notice_only_for_matching_writable_targets() {
     assert_eq!(pane.notice, None);
 
     // Writable `save_as` clears the notice; read-only `save_as` preserves it.
+    let registry = crate::shared_buf::BufferRegistry::new();
     pane.notice = Some("stale".into());
-    assert!(pane.save_as(path_c, &mappings).unwrap());
+    assert!(pane.save_as(path_c, &mappings, &registry).unwrap());
     assert_eq!(pane.notice, None);
 
     pane.read_only = true;
     pane.notice = Some("keep ro notice".into());
-    assert!(!pane.save_as(path_b, &mappings).unwrap());
+    assert!(!pane.save_as(path_b, &mappings, &registry).unwrap());
     assert_eq!(pane.notice.as_deref(), Some("keep ro notice"));
 }
 
@@ -2429,4 +2430,37 @@ fn unwrapped_tab_line_caps_expanded_columns_and_clamps_cursor_scroll() {
         "multibyte scroll_x={} exceeded byte-truncated width",
         pane.scroll_x
     );
+}
+
+#[test]
+fn sync_from_shared_clamps_cursor_selection_and_updates_wrap_layout() {
+    let mappings = CompiledFiletypeMappings::default();
+    let shared = crate::shared_buf::SharedBuffer::new_standalone(TextBuffer::from_str_content(
+        "long line zero that wraps\nsecond line\nthird line\n",
+    ));
+    let mut pane_a = EditorPane::new("A".into(), None, None, false, &mappings, ThemeId::Dark);
+    let mut pane_b = EditorPane::new("B".into(), None, None, false, &mappings, ThemeId::Dark);
+    pane_a.attach_shared(shared.clone(), None, &mappings);
+    pane_b.attach_shared(shared, None, &mappings);
+
+    let wrap_opts = EditorViewOptions {
+        wrap_lines: true,
+        wrap_width: 10,
+        ..EditorViewOptions::default()
+    };
+    pane_b.sync_wrap_layout(wrap_opts);
+    let before_rows = pane_b.total_visual_rows();
+    assert!(before_rows > 3);
+
+    // Place pane B's cursor and anchor on line 2 (which will be removed by pane A).
+    pane_b.anchor = Some(Pos { line: 1, col: 4 });
+    pane_b.cursor = Pos { line: 2, col: 9 };
+
+    assert!(pane_a.replace_content("short\n"));
+    let sync = pane_b.sync_from_shared(Some(&mappings));
+    assert!(sync.content_changed);
+    assert!(!sync.doc_replaced);
+    assert_eq!(pane_b.cursor, Pos { line: 1, col: 0 });
+    assert_eq!(pane_b.anchor, Some(Pos { line: 1, col: 0 }));
+    assert_eq!(pane_b.total_visual_rows(), 2);
 }

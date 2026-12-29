@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -28,8 +28,9 @@ use crate::markdown_view::{
     is_markdown_path, is_markdown_syntax_name, show_markdown, MarkdownCache, MarkdownScrollState,
 };
 use crate::settings::{DiffPaneSplits, FileDiffSettings, DEFAULT_DIFF_PANE_SPLITS};
+use crate::shared_buf::{BufferRegistry, FileKey, SharedBuffer};
 use crate::syntax::{CompiledFiletypeMappings, FiletypeMappingRule, SyntaxSelection};
-use crate::text_buf::{DiskStamp, TextBuffer};
+use crate::text_buf::{next_history_order, DiskStamp, LoadOutcome, TextBuffer};
 use crate::theme::{ChunkVisual, Palette, ThemeId};
 
 mod bars;
@@ -149,6 +150,7 @@ struct PaneTextMetrics {
 pub struct FileDiffTab {
     id: Id,
     title: String,
+    buffer_registry: BufferRegistry,
     panes: Vec<EditorPane>,
     sources: Vec<Option<PaneSource>>,
     has_loaded: Vec<bool>,
@@ -168,12 +170,16 @@ pub struct FileDiffTab {
     next_generation: u64,
     min_generation: u64,
     diff_revisions: Vec<u64>,
+    requested_diff_revisions: Vec<u64>,
     diff_options_applied: DiffOptions,
     diff_elapsed_ms: f32,
     diff_pending: bool,
     diffmap_cache: [CachedDiffMap; 2],
-    undo_history: Vec<usize>,
-    redo_history: Vec<usize>,
+    /// Minimum `undo_order` required for this tab's Redo to apply an entry;
+    /// raised after a fresh edit in this tab so sibling panes' older undone
+    /// entries are not redone without destructively clearing shared redo stacks.
+    redo_floor_order: u64,
+    last_edited_pane: Option<usize>,
     focused_pane: usize,
     needs_focus: bool,
     last_scroll_y: Vec<f32>,
@@ -210,8 +216,12 @@ pub struct FileDiffTab {
     pane_markdown_scroll_ids: Vec<usize>,
     /// Per-pane keyboard scroll state for rendered Markdown preview panes.
     pane_markdown_scroll_states: Vec<MarkdownScrollState>,
-    /// Cached full-buffer strings for Markdown preview panes, keyed by `buf.revision()`.
+    /// Cached full-buffer strings for Markdown preview panes, keyed by `buf.content_version()`.
     pane_markdown_text_cache: Vec<(u64, String)>,
+    /// Dirty shared document IDs detached by Save As or failed reloads, drained
+    /// by `ContraApp` so orphaned dirty buffers are evicted when no editable tab
+    /// still references them.
+    detached_dirty_docs: Vec<u64>,
 }
 
 impl Drop for FileDiffTab {
@@ -229,6 +239,7 @@ pub(crate) struct FileDiffConfig<'a> {
     pub(crate) text_filters: Vec<TextFilterRule>,
     pub(crate) filetype_mappings: &'a [FiletypeMappingRule],
     pub(crate) theme_id: ThemeId,
+    pub(crate) buffer_registry: BufferRegistry,
 }
 
 impl FileDiffTab {
@@ -257,6 +268,7 @@ impl FileDiffTab {
                 text_filters,
                 filetype_mappings,
                 theme_id,
+                buffer_registry: BufferRegistry::new(),
             },
         )
     }
@@ -275,15 +287,18 @@ impl FileDiffTab {
             text_filters,
             filetype_mappings,
             theme_id,
+            buffer_registry,
         } = config;
         let pane_count = specs.len();
         let compiled_filetype_mappings = CompiledFiletypeMappings::compile(filetype_mappings);
         let mut panes = Vec::with_capacity(pane_count);
         let mut sources = Vec::with_capacity(pane_count);
         let mut has_loaded = Vec::with_capacity(pane_count);
+        let mut lfs_states = vec![PaneLfsState::default(); pane_count];
         let mut file_jobs = Vec::new();
 
         let has_prefetched = prefetched_load.is_some();
+        let mut any_reused_shared_file = false;
         for (index, spec) in specs.into_iter().enumerate() {
             let initial_ro = matches!(
                 spec.source,
@@ -298,7 +313,45 @@ impl FileDiffTab {
                 theme_id,
             );
             match spec.source {
-                src @ (PaneSource::File(_) | PaneSource::GitBlob { .. }) => {
+                PaneSource::File(file_path) => {
+                    let is_shareable = pane.path.as_ref() == pane.save_path.as_ref()
+                        && pane.path.is_some();
+                    if !has_prefetched && is_shareable {
+                        if let Some(shared) = buffer_registry.get_by_path(&file_path) {
+                            any_reused_shared_file = true;
+                            pane.pane_read_only = false;
+                            pane.pane_notice = None;
+                            pane.attach_shared(
+                                shared,
+                                Some(&file_path),
+                                &compiled_filetype_mappings,
+                            );
+                            if !pane.read_only
+                                && matches!(pane.disk_stamp(), DiskStamp::Present(_))
+                            {
+                                lfs_states[index].info =
+                                    detect_buffer_lfs_info(&file_path, &pane.buf.borrow());
+                            }
+                            sources.push(Some(PaneSource::File(file_path)));
+                            has_loaded.push(true);
+                            panes.push(pane);
+                            continue;
+                        }
+                    }
+                    pane.loading = true;
+                    let src = PaneSource::File(file_path);
+                    if !has_prefetched {
+                        file_jobs.push(LoadJob {
+                            index,
+                            source: src.clone(),
+                            lfs_mode: LfsLoadMode::DetectOnly,
+                            is_reload: false,
+                        });
+                    }
+                    sources.push(Some(src));
+                    has_loaded.push(false);
+                }
+                src @ PaneSource::GitBlob { .. } => {
                     if let PaneSource::GitBlob { syntax_hint, .. } = &src {
                         pane.set_syntax_hint(Some(syntax_hint.clone()));
                     }
@@ -308,17 +361,43 @@ impl FileDiffTab {
                             index,
                             source: src.clone(),
                             lfs_mode: LfsLoadMode::DetectOnly,
+                            is_reload: false,
                         });
                     }
                     sources.push(Some(src));
                     has_loaded.push(false);
                 }
                 PaneSource::Empty { notice, read_only } => {
+                    pane.pane_read_only = read_only;
                     pane.read_only = read_only;
-                    pane.notice = notice;
-                    if !read_only {
-                        if let Some(save_p) = &pane.save_path {
-                            pane.disk_stamp = DiskStamp::from_path(save_p);
+                    let is_shareable = !read_only
+                        && pane.path.is_some()
+                        && pane.path.as_ref() == pane.save_path.as_ref();
+                    if is_shareable {
+                        let file_path = pane.path.clone().unwrap();
+                        let key = FileKey::from_path(&file_path);
+                        let shared = buffer_registry.register_or_adopt(
+                            key,
+                            LoadOutcome {
+                                buffer: TextBuffer::new(),
+                                notice,
+                                read_only: false,
+                                disk_stamp: DiskStamp::from_path(&file_path),
+                            },
+                        );
+                        pane.pane_notice = None;
+                        pane.attach_shared(
+                            shared,
+                            Some(&file_path),
+                            &compiled_filetype_mappings,
+                        );
+                    } else {
+                        pane.pane_notice = notice.clone();
+                        pane.notice = notice;
+                        if !read_only {
+                            if let Some(save_p) = &pane.save_path {
+                                pane.set_disk_stamp(DiskStamp::from_path(save_p));
+                            }
                         }
                     }
                     sources.push(spec.reload_source);
@@ -349,10 +428,11 @@ impl FileDiffTab {
         let mut tab = Self {
             id: Id::new(("file_diff_tab", id_seed)),
             title,
+            buffer_registry,
             panes,
             sources,
             has_loaded,
-            lfs_states: vec![PaneLfsState::default(); pane_count],
+            lfs_states,
             loader_rx,
             loader_cancel,
             loader_fetching_lfs: false,
@@ -377,12 +457,13 @@ impl FileDiffTab {
             next_generation: 1,
             min_generation: 1,
             diff_revisions: vec![0; pane_count],
+            requested_diff_revisions: vec![0; pane_count],
             diff_options_applied: options,
             diff_elapsed_ms: 0.0,
             diff_pending: false,
             diffmap_cache: [CachedDiffMap::default(), CachedDiffMap::default()],
-            undo_history: Vec::new(),
-            redo_history: Vec::new(),
+            redo_floor_order: 0,
+            last_edited_pane: None,
             focused_pane,
             needs_focus: true,
             last_scroll_y: vec![0.0; pane_count],
@@ -420,8 +501,12 @@ impl FileDiffTab {
                 .map(|_| MarkdownScrollState::default())
                 .collect(),
             pane_markdown_text_cache: vec![(u64::MAX, String::new()); pane_count],
+            detached_dirty_docs: Vec::new(),
         };
         if !tab.is_loading() {
+            if any_reused_shared_file {
+                tab.pending_jump_first = true;
+            }
             tab.schedule_diff(Duration::ZERO);
         }
         tab
@@ -480,6 +565,38 @@ impl FileDiffTab {
         self.panes.iter().any(|p| p.buf.is_dirty())
     }
 
+    /// Document IDs of panes in this tab that currently hold unsaved edits.
+    pub fn dirty_doc_ids(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for pane in &self.panes {
+            if pane.buf.is_dirty() {
+                let id = pane.buf.doc_id();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Document IDs of writable panes in this tab that can save edits to disk.
+    pub fn editable_doc_ids(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for pane in &self.panes {
+            if !pane.read_only && pane.save_path.is_some() {
+                let id = pane.buf.doc_id();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    pub fn take_detached_dirty_docs(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.detached_dirty_docs)
+    }
+
     pub fn has_active_ime_preedit(&self) -> bool {
         self.panes.iter().any(EditorPane::has_ime_preedit)
     }
@@ -505,11 +622,11 @@ impl FileDiffTab {
                 .panes
                 .iter()
                 .zip(&self.diff_revisions)
-                .any(|(p, &rev)| p.buf.revision() != rev)
+                .any(|(p, &rev)| p.buf.content_version() != rev)
     }
 
     fn current_revisions(&self) -> Vec<u64> {
-        self.panes.iter().map(|p| p.buf.revision()).collect()
+        self.panes.iter().map(|p| p.buf.content_version()).collect()
     }
 
     fn schedule_diff(&mut self, debounce: Duration) {
@@ -518,11 +635,42 @@ impl FileDiffTab {
         }
         let generation = self.next_generation;
         self.next_generation += 1;
-        let ropes = self.panes.iter().map(|p| p.buf.rope().clone()).collect();
+        let ropes = self.panes.iter().map(|p| p.buf.rope()).collect();
         let revisions = self.current_revisions();
+        self.requested_diff_revisions = revisions.clone();
         self.diff_pending = true;
         self.diff_worker
             .request(generation, ropes, revisions, self.options.clone(), debounce);
+    }
+
+    /// Synchronizes all panes with any edits, saves, or reloads made to their
+    /// shared buffers from other tabs or sibling panes. Returns `true` when at
+    /// least one pane's text content changed externally.
+    fn sync_shared_panes(&mut self) -> bool {
+        let mut any_content_changed = false;
+        for idx in 0..self.panes.len() {
+            let sync = self.panes[idx].sync_from_shared(Some(&self.filetype_mappings));
+            if sync.content_changed {
+                any_content_changed = true;
+            }
+            if sync.doc_replaced {
+                self.pane_markdown_text_cache[idx] = (u64::MAX, String::new());
+                if !self.lfs_states[idx].showing_content {
+                    self.lfs_states[idx].info = match self.sources.get(idx) {
+                        Some(Some(PaneSource::File(source_path)))
+                            if !self.panes[idx].read_only
+                                && self.panes[idx].save_path.as_deref()
+                                    == Some(source_path.as_path())
+                                && matches!(self.panes[idx].disk_stamp(), DiskStamp::Present(_)) =>
+                        {
+                            detect_buffer_lfs_info(source_path, &self.panes[idx].buf.borrow())
+                        }
+                        _ => None,
+                    };
+                }
+            }
+        }
+        any_content_changed
     }
 
     fn clear_diff_state(&mut self) {
@@ -574,6 +722,7 @@ impl FileDiffTab {
                     } else {
                         LfsLoadMode::DetectOnly
                     },
+                    is_reload: true,
                 })
             })
             .collect();
@@ -607,6 +756,7 @@ impl FileDiffTab {
                     index: i,
                     source,
                     lfs_mode,
+                    is_reload: true,
                 })
             })
             .collect();
@@ -646,6 +796,7 @@ impl FileDiffTab {
                 } else {
                     LfsLoadMode::DetectOnly
                 },
+                is_reload: false,
             }],
             status,
         );
@@ -671,6 +822,7 @@ impl FileDiffTab {
                 index: pane_idx,
                 source,
                 lfs_mode: LfsLoadMode::FetchAndResolve(pointer),
+                is_reload: false,
             }],
             "",
         );
@@ -684,7 +836,7 @@ impl FileDiffTab {
             Some(Some(PaneSource::File(source_path)))
                 if pane.save_path.as_deref() == Some(source_path.as_path()) =>
             {
-                detect_buffer_lfs_info(source_path, &pane.buf)
+                detect_buffer_lfs_info(source_path, &pane.buf.borrow())
             }
             // When saving to a separate `--output` target, the buffer no longer reflects
             // `sources[pane_idx]`, so clear any stale LFS toggle state for that source.
@@ -721,6 +873,7 @@ impl FileDiffTab {
                             index: i,
                             source,
                             lfs_mode,
+                            is_reload: self.has_loaded[i],
                         });
                     } else {
                         pane.loading = false;
@@ -771,7 +924,7 @@ impl FileDiffTab {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| pane.label.clone());
-                let reason = match pane.disk_stamp {
+                let reason = match pane.disk_stamp() {
                     DiskStamp::Missing => "created on disk since opening",
                     DiskStamp::Present(_) => {
                         if pane
@@ -1003,6 +1156,161 @@ impl FileDiffTab {
         }
     }
 
+    fn apply_loaded_pane(
+        &mut self,
+        item: LoadedPane,
+        any_bound_worktree: &mut bool,
+        fetch_prompt: &mut Option<(usize, String, LfsPointer)>,
+        all_prompt_only: &mut bool,
+    ) {
+        let idx = item.index;
+        let prev_dirty_doc = self.panes[idx]
+            .buf
+            .is_dirty()
+            .then(|| self.panes[idx].buf.doc_id());
+        let pane = &mut self.panes[idx];
+        pane.loading = false;
+        self.has_loaded[idx] = true;
+        if self.last_edited_pane == Some(idx) {
+            self.last_edited_pane = None;
+        }
+        if item.prompt_fetch_lfs {
+            if fetch_prompt.is_none() {
+                if let Some(info) = &item.lfs_info {
+                    *fetch_prompt = Some((idx, pane.label.clone(), info.pointer.clone()));
+                }
+            }
+        } else {
+            *all_prompt_only = false;
+        }
+        let showing_lfs = item.lfs_info.is_some() && item.resolved_lfs;
+        self.lfs_states[idx] = PaneLfsState {
+            info: item.lfs_info,
+            showing_content: showing_lfs,
+            requested_content: showing_lfs,
+            content_loaded: showing_lfs && item.lfs_content_loaded,
+            in_flight_mode: None,
+        };
+        match item.outcome {
+            Ok(mut outcome) => {
+                let mut still_absent_file = false;
+                if let Some(wt_path) = item.bound_worktree {
+                    if pane.save_path.is_none() {
+                        pane.label.push_str(" (Worktree)");
+                    }
+                    pane.path = Some(wt_path.clone());
+                    pane.save_path = Some(wt_path.clone());
+                    self.sources[idx] = Some(PaneSource::File(wt_path));
+                    *any_bound_worktree = true;
+                } else if pane.path.is_none() {
+                    if let Some(PaneSource::File(file_path)) =
+                        self.sources.get(idx).and_then(Option::as_ref)
+                    {
+                        if matches!(outcome.disk_stamp, DiskStamp::Missing) {
+                            still_absent_file = true;
+                        } else {
+                            if let Some(stripped) = pane.label.strip_suffix(" (absent)") {
+                                pane.label = stripped.to_owned();
+                            }
+                            pane.path = Some(file_path.clone());
+                            pane.save_path = Some(file_path.clone());
+                        }
+                    }
+                }
+                let shareable_path = if !still_absent_file
+                    && !showing_lfs
+                    && !item.force_read_only
+                    && pane.path.is_some()
+                    && pane.path == pane.save_path
+                {
+                    pane.path.clone()
+                } else {
+                    None
+                };
+                if let Some(file_path) = shareable_path {
+                    // Preserve pane-local LFS fetch/cache failure notices on this
+                    // pane without leaking them into other tabs sharing the pointer.
+                    let lfs_failure_notice = (self.lfs_states[idx].info.is_some()
+                        && !showing_lfs
+                        && !item.is_reload)
+                        .then(|| outcome.notice.take())
+                        .flatten();
+                    let key = FileKey::from_path(&file_path);
+                    // Only replace an existing shared buffer on reload when this pane was
+                    // already attached to that exact file key (so `request_reload` already
+                    // confirmed discarding any dirty edits). Newly bound worktree/absent
+                    // panes adopt an existing live buffer instead of clobbering it.
+                    let already_attached = pane.buf.file_key().as_ref() == Some(&key);
+                    let shared = if item.is_reload && already_attached {
+                        self.buffer_registry.register_or_replace(key, outcome)
+                    } else {
+                        self.buffer_registry.register_or_adopt(key, outcome)
+                    };
+                    pane.pane_read_only = false;
+                    pane.pane_notice = lfs_failure_notice;
+                    pane.attach_shared(shared, item.syntax_hint.as_ref(), &self.filetype_mappings);
+                    if !(item.is_reload && already_attached) {
+                        self.lfs_states[idx].info = if !pane.read_only
+                            && matches!(pane.disk_stamp(), DiskStamp::Present(_))
+                        {
+                            detect_buffer_lfs_info(&file_path, &pane.buf.borrow())
+                        } else {
+                            None
+                        };
+                    }
+                } else {
+                    pane.pane_read_only = still_absent_file || item.force_read_only;
+                    pane.pane_notice = if still_absent_file {
+                        Some("File only exists on the other side.".into())
+                    } else {
+                        None
+                    };
+                    if still_absent_file {
+                        outcome.disk_stamp = DiskStamp::Untracked;
+                        outcome.notice = None;
+                    } else if pane.save_path.as_ref() != pane.path.as_ref() {
+                        outcome.disk_stamp = pane
+                            .save_path
+                            .as_ref()
+                            .map(|p| DiskStamp::from_path(p))
+                            .unwrap_or(DiskStamp::Untracked);
+                    }
+                    let standalone = SharedBuffer::from_load_outcome(outcome, None);
+                    pane.attach_shared(
+                        standalone,
+                        item.syntax_hint.as_ref(),
+                        &self.filetype_mappings,
+                    );
+                }
+            }
+            Err(err) => {
+                pane.pane_read_only = true;
+                pane.pane_notice = Some(err);
+                let standalone = SharedBuffer::from_load_outcome(
+                    LoadOutcome {
+                        buffer: TextBuffer::new(),
+                        notice: None,
+                        read_only: true,
+                        disk_stamp: DiskStamp::Untracked,
+                    },
+                    None,
+                );
+                pane.attach_shared(
+                    standalone,
+                    item.syntax_hint.as_ref(),
+                    &self.filetype_mappings,
+                );
+            }
+        }
+        pane.set_syntax_selection(self.syntax_selection);
+        self.pane_markdown_text_cache[idx] = (u64::MAX, String::new());
+        if let Some(old_id) = prev_dirty_doc {
+            if old_id != self.panes[idx].buf.doc_id() {
+                self.detached_dirty_docs.push(old_id);
+            }
+        }
+    }
+
     fn poll_background(&mut self) {
         if let Some(rx) = &self.loader_rx {
             match rx.try_recv() {
@@ -1014,97 +1322,12 @@ impl FileDiffTab {
                     let mut fetch_prompt: Option<(usize, String, LfsPointer)> = None;
                     let mut all_prompt_only = !loaded.is_empty();
                     for item in loaded {
-                        let pane = &mut self.panes[item.index];
-                        pane.loading = false;
-                        self.has_loaded[item.index] = true;
-                        self.undo_history.retain(|&idx| idx != item.index);
-                        self.redo_history.retain(|&idx| idx != item.index);
-                        if item.prompt_fetch_lfs {
-                            if fetch_prompt.is_none() {
-                                if let Some(info) = &item.lfs_info {
-                                    fetch_prompt =
-                                        Some((item.index, pane.label.clone(), info.pointer.clone()));
-                                }
-                            }
-                        } else {
-                            all_prompt_only = false;
-                        }
-                        let showing_lfs = item.lfs_info.is_some() && item.resolved_lfs;
-                        self.lfs_states[item.index] = PaneLfsState {
-                            info: item.lfs_info,
-                            showing_content: showing_lfs,
-                            requested_content: showing_lfs,
-                            content_loaded: showing_lfs && item.lfs_content_loaded,
-                            in_flight_mode: None,
-                        };
-                        match item.outcome {
-                            Ok(outcome) => {
-                                let mut still_absent_file = false;
-                                if let Some(wt_path) = item.bound_worktree {
-                                    if pane.save_path.is_none() {
-                                        pane.label.push_str(" (Worktree)");
-                                    }
-                                    pane.path = Some(wt_path.clone());
-                                    pane.save_path = Some(wt_path.clone());
-                                    self.sources[item.index] = Some(PaneSource::File(wt_path));
-                                    any_bound_worktree = true;
-                                } else if pane.path.is_none() {
-                                    if let Some(PaneSource::File(file_path)) =
-                                        self.sources.get(item.index).and_then(Option::as_ref)
-                                    {
-                                        if matches!(outcome.disk_stamp, DiskStamp::Missing) {
-                                            still_absent_file = true;
-                                        } else {
-                                            if let Some(stripped) =
-                                                pane.label.strip_suffix(" (absent)")
-                                            {
-                                                pane.label = stripped.to_owned();
-                                            }
-                                            pane.path = Some(file_path.clone());
-                                            pane.save_path = Some(file_path.clone());
-                                        }
-                                    }
-                                }
-                                if still_absent_file {
-                                    pane.read_only = true;
-                                    pane.notice =
-                                        Some("File only exists on the other side.".into());
-                                    pane.disk_stamp = DiskStamp::Untracked;
-                                } else {
-                                    pane.read_only = item.force_read_only || outcome.read_only;
-                                    pane.notice = outcome.notice;
-                                    pane.disk_stamp =
-                                        if pane.save_path.as_ref() == pane.path.as_ref() {
-                                            outcome.disk_stamp
-                                        } else if let Some(save_p) = &pane.save_path {
-                                            DiskStamp::from_path(save_p)
-                                        } else {
-                                            DiskStamp::Untracked
-                                        };
-                                }
-                                pane.set_buffer(
-                                    outcome.buffer,
-                                    item.syntax_hint.as_ref(),
-                                    &self.filetype_mappings,
-                                );
-                                pane.set_syntax_selection(self.syntax_selection);
-                                self.pane_markdown_text_cache[item.index] =
-                                    (u64::MAX, String::new());
-                            }
-                            Err(err) => {
-                                pane.read_only = true;
-                                pane.notice = Some(err);
-                                pane.disk_stamp = DiskStamp::Untracked;
-                                pane.set_buffer(
-                                    TextBuffer::new(),
-                                    item.syntax_hint.as_ref(),
-                                    &self.filetype_mappings,
-                                );
-                                pane.set_syntax_selection(self.syntax_selection);
-                                self.pane_markdown_text_cache[item.index] =
-                                    (u64::MAX, String::new());
-                            }
-                        }
+                        self.apply_loaded_pane(
+                            item,
+                            &mut any_bound_worktree,
+                            &mut fetch_prompt,
+                            &mut all_prompt_only,
+                        );
                     }
                     if any_bound_worktree
                         && self.panes.len() == 2
@@ -1310,13 +1533,12 @@ impl FileDiffTab {
             });
             return;
         }
-        let prev_seq = self.panes[idx].buf.undo_seq();
         if self.panes[idx].replace_selection_if_matches(
             &self.find_query,
             &self.replace_query,
             self.find_case_sensitive,
         ) {
-            self.record_pane_edit(idx, prev_seq);
+            self.record_pane_edit(idx);
             self.schedule_diff(EDIT_DIFF_DEBOUNCE);
         }
         self.run_find(false);
@@ -1336,7 +1558,6 @@ impl FileDiffTab {
             });
             return;
         }
-        let prev_seq = self.panes[idx].buf.undo_seq();
         let count = self.panes[idx].replace_all_matches(
             &self.find_query,
             &self.replace_query,
@@ -1344,7 +1565,7 @@ impl FileDiffTab {
         );
         self.find_not_found = count == 0;
         if count > 0 {
-            self.record_pane_edit(idx, prev_seq);
+            self.record_pane_edit(idx);
             self.schedule_diff(EDIT_DIFF_DEBOUNCE);
             self.set_status_message(format!(
                 "Replaced {count} occurrence(s) in {}",
@@ -1471,11 +1692,8 @@ impl FileDiffTab {
         if self.last_wrap_width.len() > right {
             self.last_wrap_width.swap(0, right);
         }
-        for idx in &mut self.undo_history {
-            *idx = remap(*idx);
-        }
-        for idx in &mut self.redo_history {
-            *idx = remap(*idx);
+        if let Some(last) = &mut self.last_edited_pane {
+            *last = remap(*last);
         }
         self.focused_pane = remap(self.focused_pane);
         if let Some((pane_idx, _)) = &mut self.save_as_rx {
@@ -1829,9 +2047,15 @@ impl FileDiffTab {
             self.set_status_message("Skipped Save As because the pane has not loaded.");
             return;
         }
-        match pane.save_as(target.clone(), &self.filetype_mappings) {
+        let prev_dirty_doc = pane.buf.is_dirty().then(|| pane.buf.doc_id());
+        match pane.save_as(target.clone(), &self.filetype_mappings, &self.buffer_registry) {
             Ok(rebound) => {
                 if rebound {
+                    if let Some(old_id) = prev_dirty_doc {
+                        if old_id != self.panes[pane_idx].buf.doc_id() {
+                            self.detached_dirty_docs.push(old_id);
+                        }
+                    }
                     self.sources[pane_idx] = Some(PaneSource::File(target));
                     self.refresh_pane_lfs_after_save(pane_idx);
                     self.paths_rebound = true;
@@ -1854,11 +2078,24 @@ impl FileDiffTab {
     /// no unsaved changes remain. Opens a confirmation modal and returns `false`
     /// if any dirty pane was modified on disk externally.
     pub fn save_all(&mut self) -> bool {
+        self.save_all_skipping_docs(&mut HashSet::new())
+    }
+
+    /// Variant of [`Self::save_all`] used during multi-tab quit so a conflicted
+    /// shared document only opens a `SaveConflict` modal on the first tab that
+    /// encounters it rather than duplicating modals across tabs.
+    pub fn save_all_skipping_docs(&mut self, conflicted_docs: &mut HashSet<u64>) -> bool {
         let mut saved_indices = Vec::new();
         let mut errors = Vec::new();
         let mut conflicted = Vec::new();
+        let mut skipped_conflicted = false;
         for (idx, pane) in self.panes.iter_mut().enumerate() {
             if !pane.buf.is_dirty() {
+                continue;
+            }
+            let doc_id = pane.buf.doc_id();
+            if conflicted_docs.contains(&doc_id) {
+                skipped_conflicted = true;
                 continue;
             }
             if pane.loading {
@@ -1870,6 +2107,7 @@ impl FileDiffTab {
                 continue;
             }
             if pane.has_external_disk_change() {
+                conflicted_docs.insert(doc_id);
                 conflicted.push(idx);
                 continue;
             }
@@ -1896,6 +2134,9 @@ impl FileDiffTab {
             self.set_status_message(errors.join("; "));
             return false;
         }
+        if skipped_conflicted {
+            return false;
+        }
         self.set_status_message(if saved == 0 {
             "No modified writable panes to save.".into()
         } else {
@@ -1904,53 +2145,61 @@ impl FileDiffTab {
         !self.has_unsaved_changes()
     }
 
-    fn can_undo(&self) -> bool {
-        if self.is_loading() {
-            return false;
+    fn select_history_pane(&self, order_of: impl Fn(&SharedBuffer) -> Option<u64>) -> Option<usize> {
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, pane) in self.panes.iter().enumerate() {
+            if !pane.is_editable() {
+                continue;
+            }
+            let Some(order) = order_of(&pane.buf) else {
+                continue;
+            };
+            let take = match best {
+                None => true,
+                Some((_, best_order)) if order > best_order => true,
+                // Prefer the focused pane when two panes in this tab share one buffer.
+                Some((best_idx, best_order))
+                    if order == best_order && idx == self.focused_pane && best_idx != idx =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if take {
+                best = Some((idx, order));
+            }
         }
-        self.undo_history
-            .iter()
-            .rev()
-            .any(|&idx| self.panes[idx].is_editable() && self.panes[idx].buf.can_undo())
+        best.map(|(idx, _)| idx)
+    }
+
+    fn next_undo_pane(&self) -> Option<usize> {
+        self.select_history_pane(SharedBuffer::top_undo_order)
+    }
+
+    fn next_redo_pane(&self) -> Option<usize> {
+        let floor = self.redo_floor_order;
+        self.select_history_pane(|buf| buf.top_redo_order().filter(|&order| order > floor))
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.is_loading() && self.next_undo_pane().is_some()
     }
 
     fn can_redo(&self) -> bool {
-        if self.is_loading() {
-            return false;
-        }
-        self.redo_history
-            .iter()
-            .rev()
-            .any(|&idx| self.panes[idx].is_editable() && self.panes[idx].buf.can_redo())
+        !self.is_loading() && self.next_redo_pane().is_some()
     }
 
-    /// Synchronizes the tab-wide chronological undo stack after `pane_idx` is
-    /// edited, clearing redo across all panes and pruning oldest entries if the
-    /// pane's bounded undo buffer trimmed history.
-    fn record_pane_edit(&mut self, pane_idx: usize, prev_undo_seq: u64) {
-        self.redo_history.clear();
-        for (i, pane) in self.panes.iter_mut().enumerate() {
-            if i != pane_idx {
-                pane.buf.clear_redo();
+    /// Updates tab-level undo/redo coordination after `pane_idx` is edited,
+    /// raising `redo_floor_order` so stale redo entries on sibling panes are
+    /// suppressed in this tab without wiping redo history of shared buffers
+    /// used in other tabs.
+    fn record_pane_edit(&mut self, pane_idx: usize) {
+        self.redo_floor_order = next_history_order();
+        self.last_edited_pane = Some(pane_idx);
+        for (i, pane) in self.panes.iter().enumerate() {
+            if i != pane_idx && !pane.buf.ptr_eq(&self.panes[pane_idx].buf) {
                 pane.buf.break_undo_coalescing();
             }
-        }
-        let pushed = self.panes[pane_idx].buf.undo_seq().wrapping_sub(prev_undo_seq) as usize;
-        for _ in 0..pushed {
-            self.undo_history.push(pane_idx);
-        }
-        let actual = self.panes[pane_idx].buf.undo_len();
-        let tracked = self.undo_history.iter().filter(|&&idx| idx == pane_idx).count();
-        if tracked > actual {
-            let mut to_drop = tracked - actual;
-            self.undo_history.retain(|&idx| {
-                if idx == pane_idx && to_drop > 0 {
-                    to_drop -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
         }
     }
 
@@ -1958,14 +2207,14 @@ impl FileDiffTab {
         if self.is_loading() {
             return false;
         }
-        while let Some(pane_idx) = self.undo_history.pop() {
-            if self.panes[pane_idx].undo() {
-                self.redo_history.push(pane_idx);
-                self.focused_pane = pane_idx;
-                self.needs_focus = true;
-                self.schedule_diff(Duration::ZERO);
-                return true;
-            }
+        let Some(pane_idx) = self.next_undo_pane() else {
+            return false;
+        };
+        if self.panes[pane_idx].undo() {
+            self.focused_pane = pane_idx;
+            self.needs_focus = true;
+            self.schedule_diff(Duration::ZERO);
+            return true;
         }
         false
     }
@@ -1974,14 +2223,14 @@ impl FileDiffTab {
         if self.is_loading() {
             return false;
         }
-        while let Some(pane_idx) = self.redo_history.pop() {
-            if self.panes[pane_idx].redo() {
-                self.undo_history.push(pane_idx);
-                self.focused_pane = pane_idx;
-                self.needs_focus = true;
-                self.schedule_diff(Duration::ZERO);
-                return true;
-            }
+        let Some(pane_idx) = self.next_redo_pane() else {
+            return false;
+        };
+        if self.panes[pane_idx].redo() {
+            self.focused_pane = pane_idx;
+            self.needs_focus = true;
+            self.schedule_diff(Duration::ZERO);
+            return true;
         }
         false
     }
@@ -1990,7 +2239,7 @@ impl FileDiffTab {
         if self.diff_stale() {
             return false;
         }
-        let (target_pane, prev_seq, changed) = match action {
+        let (target_pane, changed) = match action {
             HunkAction::Replace {
                 pair,
                 chunk,
@@ -2010,7 +2259,6 @@ impl FileDiffTab {
                 let c = &self.view.pairs[pair][chunk];
                 let raw = self.panes[src].buf.line_range_raw(c.side(left_to_right).clone());
                 let dst_range = c.side(!left_to_right);
-                let prev_seq = self.panes[dst].buf.undo_seq();
                 let changed = match action {
                     HunkAction::Replace { .. } => self.panes[dst].apply_hunk(dst_range.clone(), &raw),
                     HunkAction::CopyUp { .. } => {
@@ -2021,7 +2269,7 @@ impl FileDiffTab {
                     }
                     HunkAction::Delete { .. } => unreachable!(),
                 };
-                (dst, prev_seq, changed)
+                (dst, changed)
             }
             HunkAction::Delete {
                 pair,
@@ -2030,13 +2278,12 @@ impl FileDiffTab {
             } => {
                 let pane_idx = if left_side { pair } else { pair + 1 };
                 let target = self.view.pairs[pair][chunk].side(left_side).clone();
-                let prev_seq = self.panes[pane_idx].buf.undo_seq();
                 let changed = !target.is_empty() && self.panes[pane_idx].apply_hunk(target, "");
-                (pane_idx, prev_seq, changed)
+                (pane_idx, changed)
             }
         };
         if changed {
-            self.record_pane_edit(target_pane, prev_seq);
+            self.record_pane_edit(target_pane);
             self.focused_pane = target_pane;
             self.needs_focus = true;
             self.schedule_diff(Duration::ZERO);
@@ -2076,10 +2323,12 @@ impl FileDiffTab {
                 if self.view.inline_cache.len() >= MAX_INLINE_CACHE {
                     self.view.inline_cache.clear();
                 }
+                let left_rope = self.panes[pair_idx].buf.rope();
+                let right_rope = self.panes[pair_idx + 1].buf.rope();
                 let (inline, had_filter_error) = compute_inline_diff_checked(
-                    self.panes[pair_idx].buf.rope(),
+                    &left_rope,
                     left_range,
-                    self.panes[pair_idx + 1].buf.rope(),
+                    &right_rope,
                     right_range,
                     ws_mode,
                     &self.compiled_text_filters,
@@ -2165,6 +2414,40 @@ impl FileDiffTab {
     #[cfg(test)]
     pub(crate) fn pane_text_for_test(&self, idx: usize) -> Option<String> {
         self.panes.get(idx).map(|p| p.buf.rope().to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pane_doc_id_for_test(&self, idx: usize) -> Option<u64> {
+        self.panes.get(idx).map(|p| p.buf.doc_id())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_pane_for_test(&mut self, idx: usize, replacement: &str) -> bool {
+        let changed = self.panes[idx].replace_content(replacement);
+        if changed {
+            self.record_pane_edit(idx);
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn undo_last_for_test(&mut self) -> bool {
+        self.undo_last()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn redo_last_for_test(&mut self) -> bool {
+        self.redo_last()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reload_files_for_test(&mut self, ctx: &egui::Context) {
+        self.reload_files(ctx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_save_as_for_test(&mut self, pane_idx: usize, target: PathBuf) {
+        self.apply_save_as(pane_idx, target);
     }
 
     #[cfg(test)]
@@ -2327,6 +2610,15 @@ impl FileDiffTab {
         let popup_was_open =
             egui::Popup::is_any_open(ui.ctx()) || self.editor_context_menu_open;
         self.poll_background();
+        let external_changed = self.sync_shared_panes();
+        if !self.is_loading() && self.current_revisions() != self.requested_diff_revisions {
+            let debounce = if external_changed && self.diff_pending {
+                EDIT_DIFF_DEBOUNCE
+            } else {
+                Duration::ZERO
+            };
+            self.schedule_diff(debounce);
+        }
         // Disable interaction and shortcuts on the same frame `poll_background` opens a modal
         // (e.g. `FetchLfs`) so a simultaneous keypress or toolbar click cannot race with it.
         let modal_open = self.has_modal_open();
@@ -2586,11 +2878,7 @@ impl FileDiffTab {
                 continue;
             }
             let pane_id = self.id.with(("pane", pane_idx));
-            if self.undo_history.last() != Some(&pane_idx) {
-                self.panes[pane_idx].buf.break_undo_coalescing();
-            }
-            let prev_rev = self.panes[pane_idx].buf.revision();
-            let prev_seq = self.panes[pane_idx].buf.undo_seq();
+            let prev_ver = self.panes[pane_idx].buf.content_version();
             let view = &self.view;
             let pane = &mut self.panes[pane_idx];
             let mut out = pane.show(
@@ -2606,8 +2894,8 @@ impl FileDiffTab {
                 menu_state,
                 |row| view.decorate_row(pane_idx, row, stale, palette),
             );
-            if self.panes[pane_idx].buf.revision() != prev_rev {
-                self.record_pane_edit(pane_idx, prev_seq);
+            if self.panes[pane_idx].buf.content_version() != prev_ver {
+                self.record_pane_edit(pane_idx);
             }
             if focus_target.is_none() && out.focused {
                 self.focused_pane = pane_idx;
@@ -3940,7 +4228,7 @@ impl FileDiffTab {
         painter.rect_filled(rect, 0.0, palette.link_map_bg);
         let height = rect.height().max(1.0);
         let buckets_len = height.ceil() as usize;
-        let pane_rev = self.panes[pane_idx].buf.revision();
+        let pane_rev = self.panes[pane_idx].buf.content_version();
         let total_vis_usize = self.panes[pane_idx].total_visual_rows().max(1);
         let total_vis = total_vis_usize as f32;
         let pane_wrap = self.last_wrap_width.get(pane_idx).copied().flatten();
@@ -4219,7 +4507,7 @@ impl FileDiffTab {
             None
         };
 
-        let rev = self.panes[pane_idx].buf.revision();
+        let rev = self.panes[pane_idx].buf.content_version();
         if self.pane_markdown_text_cache[pane_idx].0 != rev {
             let text = self.panes[pane_idx].buf.rope().to_string();
             self.pane_markdown_text_cache[pane_idx] = (rev, text);

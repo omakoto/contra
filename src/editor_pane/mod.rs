@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -10,11 +11,24 @@ use eframe::egui::{
     ViewportCommand,
 };
 
+use crate::shared_buf::{BufferRegistry, BufferVersion, FileKey, SharedBuffer};
 use crate::syntax::{
     CompiledFiletypeMappings, SyntaxCache, SyntaxRow, SyntaxSelection, MAX_FIRST_LINE_DETECT_BYTES,
 };
 use crate::text_buf::{DiskStamp, EditGroup, Pos, TextBuffer};
 use crate::theme::{Palette, ThemeId};
+
+static NEXT_PANE_UID: AtomicU64 = AtomicU64::new(1);
+
+fn next_pane_uid() -> u64 {
+    NEXT_PANE_UID.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SharedSyncResult {
+    pub content_changed: bool,
+    pub doc_replaced: bool,
+}
 
 mod line_layout;
 mod wrap_layout;
@@ -222,16 +236,20 @@ pub struct PaneRenderOutput {
 }
 
 pub struct EditorPane {
-    pub buf: TextBuffer,
+    pub buf: SharedBuffer,
+    pane_uid: u64,
+    synced_version: BufferVersion,
+    synced_syntax_rev: u64,
     pub syntax: SyntaxCache,
     syntax_hint: Option<PathBuf>,
     pub label: String,
     pub path: Option<PathBuf>,
     pub save_path: Option<PathBuf>,
     pub read_only: bool,
+    pub pane_read_only: bool,
     pub notice: Option<String>,
+    pub pane_notice: Option<String>,
     pub loading: bool,
-    pub disk_stamp: DiskStamp,
     pub cursor: Pos,
     pub anchor: Option<Pos>,
     desired_col: Option<usize>,
@@ -263,17 +281,23 @@ impl EditorPane {
     ) -> Self {
         let syntax = SyntaxCache::new(path.as_deref(), None, mappings, theme_id);
         let syntax_hint = path.clone();
+        let buf = SharedBuffer::new_standalone(TextBuffer::new());
+        let synced_version = buf.version();
         Self {
-            buf: TextBuffer::new(),
+            buf,
+            pane_uid: next_pane_uid(),
+            synced_version,
+            synced_syntax_rev: synced_version.revision,
             syntax,
             syntax_hint,
             label,
             path,
             save_path,
             read_only,
+            pane_read_only: read_only,
             notice: None,
+            pane_notice: None,
             loading: false,
-            disk_stamp: DiskStamp::Untracked,
             cursor: Pos::default(),
             anchor: None,
             desired_col: None,
@@ -316,9 +340,40 @@ impl EditorPane {
         self.cache_epoch.syntax_highlight
     }
 
+    pub fn disk_stamp(&self) -> DiskStamp {
+        self.buf.disk_stamp()
+    }
+
+    pub fn set_disk_stamp(&self, stamp: DiskStamp) {
+        self.buf.set_disk_stamp(stamp);
+    }
+
     pub fn set_buffer(
         &mut self,
         buf: TextBuffer,
+        syntax_hint: Option<&PathBuf>,
+        mappings: &CompiledFiletypeMappings,
+    ) {
+        let shared = SharedBuffer::new_standalone(buf);
+        self.reset_with_buffer(shared, syntax_hint, mappings);
+    }
+
+    /// Attaches a [`SharedBuffer`] (either registry-backed or standalone) and
+    /// synchronizes pane read-only/notice state with its file-level metadata.
+    pub fn attach_shared(
+        &mut self,
+        buf: SharedBuffer,
+        syntax_hint: Option<&PathBuf>,
+        mappings: &CompiledFiletypeMappings,
+    ) {
+        self.read_only = self.pane_read_only || buf.file_read_only();
+        self.notice = self.pane_notice.clone().or_else(|| buf.file_notice());
+        self.reset_with_buffer(buf, syntax_hint, mappings);
+    }
+
+    fn reset_with_buffer(
+        &mut self,
+        buf: SharedBuffer,
         syntax_hint: Option<&PathBuf>,
         mappings: &CompiledFiletypeMappings,
     ) {
@@ -337,8 +392,89 @@ impl EditorPane {
         self.ime_preedit = None;
         self.search_match = None;
         self.wrap_layout.clear();
-        self.wrap_layout.sync_current(&self.buf);
+        {
+            let b = self.buf.borrow();
+            self.wrap_layout.sync_current(&b);
+        }
         self.galley_cache.clear();
+        self.synced_version = self.buf.version();
+        self.synced_syntax_rev = self.synced_version.revision;
+    }
+
+    /// Synchronizes per-pane caches, cursor/selection bounds, and file-level
+    /// metadata whenever another tab or sibling pane modifies, saves, or
+    /// reloads this pane's shared buffer.
+    pub fn sync_from_shared(
+        &mut self,
+        mappings: Option<&CompiledFiletypeMappings>,
+    ) -> SharedSyncResult {
+        let cur = self.buf.version();
+        let prev = self.synced_version;
+        if cur == prev {
+            return SharedSyncResult::default();
+        }
+        let doc_replaced = cur.doc_id != prev.doc_id || cur.doc_epoch != prev.doc_epoch;
+        let content_changed = cur.content_version != prev.content_version;
+        if doc_replaced {
+            self.estimated_max_cols = 40;
+            self.estimated_max_cols_tab_width = None;
+            self.max_line_px = 0.0;
+            if let Some(m) = mappings {
+                self.refresh_syntax_target(m);
+            }
+            self.syntax.invalidate_from(0);
+            self.synced_syntax_rev = cur.revision;
+            self.wrap_layout.clear();
+            {
+                let b = self.buf.borrow();
+                self.wrap_layout.sync_current(&b);
+            }
+            self.galley_cache.clear();
+            self.cursor = self.buf.clamp_pos(self.cursor);
+            self.anchor = self.anchor.map(|p| self.buf.clamp_pos(p));
+            self.desired_col = None;
+            self.ime_preedit = None;
+            self.search_match = None;
+            if self.buf.file_key().is_some() {
+                self.read_only = self.pane_read_only || self.buf.file_read_only();
+                self.notice = self.pane_notice.clone().or_else(|| self.buf.file_notice());
+            }
+        } else {
+            if cur.meta_epoch != prev.meta_epoch && self.buf.file_key().is_some() {
+                self.read_only = self.pane_read_only || self.buf.file_read_only();
+                self.notice = self.pane_notice.clone().or_else(|| self.buf.file_notice());
+            }
+            if cur.revision != prev.revision {
+                if let Some(dirty_line) = self.buf.dirty_syntax_from_since(self.synced_syntax_rev) {
+                    self.syntax.invalidate_from(dirty_line);
+                }
+                self.synced_syntax_rev = cur.revision;
+                {
+                    let b = self.buf.borrow();
+                    self.wrap_layout.sync_current(&b);
+                }
+                self.cursor = self.buf.clamp_pos(self.cursor);
+                self.anchor = self.anchor.map(|p| self.buf.clamp_pos(p));
+                self.search_match = None;
+                self.galley_cache.clear();
+            }
+        }
+        self.synced_version = cur;
+        SharedSyncResult {
+            content_changed,
+            doc_replaced,
+        }
+    }
+
+    fn prepare_for_edit(&self) {
+        if self.buf.last_edit_pane_uid() != Some(self.pane_uid) {
+            self.buf.break_undo_coalescing();
+        }
+    }
+
+    fn finish_local_edit(&mut self) {
+        self.buf.set_last_edit_pane_uid(Some(self.pane_uid));
+        self.synced_version = self.buf.version();
     }
 
     pub fn refresh_syntax_target(&mut self, mappings: &CompiledFiletypeMappings) {
@@ -404,8 +540,9 @@ impl EditorPane {
     }
 
     pub fn sync_wrap_layout(&mut self, view_opts: EditorViewOptions) {
+        let b = self.buf.borrow();
         self.wrap_layout.sync(
-            &self.buf,
+            &b,
             view_opts.active_wrap_width(),
             view_opts.effective_tab_width(),
         );
@@ -454,7 +591,7 @@ impl EditorPane {
         let Some(target) = &self.save_path else {
             return false;
         };
-        self.disk_stamp.differs_from_path(target)
+        self.buf.disk_stamp().differs_from_path(target)
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -468,33 +605,67 @@ impl EditorPane {
             return Err("No target save path".into());
         };
         self.buf
+            .borrow_mut()
             .save_to_path(&target)
             .map_err(|err| format!("Failed to save {}: {err}", target.display()))?;
-        self.disk_stamp = DiskStamp::from_path(&target);
+        self.buf.set_disk_stamp(DiskStamp::from_path(&target));
         if self.path.is_none() || self.save_path.as_ref() == self.path.as_ref() {
+            self.pane_notice = None;
+            self.buf.set_file_notice(None);
             self.notice = None;
+        }
+        // Only advance `synced_version` for metadata if this pane had already synced
+        // the current document revision; otherwise leave pending external edits for
+        // the next `sync_from_shared()` call.
+        let cur = self.buf.version();
+        if self.synced_version.doc_id == cur.doc_id
+            && self.synced_version.doc_epoch == cur.doc_epoch
+            && self.synced_version.revision == cur.revision
+        {
+            self.synced_version = cur;
         }
         Ok(())
     }
 
     /// Saves the pane buffer to `target`. For writable panes this rebinds the
-    /// pane's path, label, and syntax highlighter; for read-only panes it writes
-    /// a copy without mutating the pane's read-only state.
+    /// pane's path, label, and syntax highlighter (detaching from any previous
+    /// shared buffer when saving to a different path); for read-only panes it
+    /// writes a copy without mutating the pane's read-only state.
     pub fn save_as(
         &mut self,
         target: PathBuf,
         mappings: &CompiledFiletypeMappings,
+        registry: &BufferRegistry,
     ) -> Result<bool, String> {
         if self.read_only {
             self.buf
+                .borrow()
                 .write_copy_to_path(&target)
                 .map_err(|err| format!("Failed to save {}: {err}", target.display()))?;
             return Ok(false);
         }
-        self.buf
-            .save_to_path(&target)
-            .map_err(|err| format!("Failed to save {}: {err}", target.display()))?;
-        self.disk_stamp = DiskStamp::from_path(&target);
+        let new_key = FileKey::from_path(&target);
+        if self.buf.file_key().as_ref() == Some(&new_key) {
+            self.buf
+                .borrow_mut()
+                .save_to_path(&target)
+                .map_err(|err| format!("Failed to save {}: {err}", target.display()))?;
+            self.buf.set_disk_stamp(DiskStamp::from_path(&target));
+            self.buf.set_file_notice(None);
+        } else {
+            self.buf
+                .borrow()
+                .write_copy_to_path(&target)
+                .map_err(|err| format!("Failed to save {}: {err}", target.display()))?;
+            let new_stamp = DiskStamp::from_path(&target);
+            let clean_buf = self.buf.clone_clean_text_buffer();
+            let shared =
+                registry.register_or_replace_from_save_as(new_key, clean_buf, new_stamp);
+            self.buf = shared;
+        }
+        self.pane_read_only = false;
+        self.read_only = false;
+        self.pane_notice = None;
         self.notice = None;
         self.label = crate::path_display_name(&target);
         self.path = Some(target.clone());
@@ -505,6 +676,13 @@ impl EditorPane {
             .set_target(Some(target.as_path()), first_line.as_deref(), mappings);
         self.syntax.invalidate_from(0);
         self.galley_cache.clear();
+        self.wrap_layout.clear();
+        {
+            let b = self.buf.borrow();
+            self.wrap_layout.sync_current(&b);
+        }
+        self.synced_version = self.buf.version();
+        self.synced_syntax_rev = self.synced_version.revision;
         Ok(true)
     }
 
@@ -522,31 +700,39 @@ impl EditorPane {
         let Some((start, end)) = self.selection() else {
             return false;
         };
-        let selected = self.buf.slice_range(start, end);
-        if !crate::text_buf::text_matches_query(&selected, query, case_sensitive) {
+        let (changed, after) = {
+            let mut b = self.buf.borrow_mut();
+            let selected = b.slice_range(start, end);
+            if !crate::text_buf::text_matches_query(&selected, query, case_sensitive) {
+                return false;
+            }
+            let start_char = b.pos_to_char(start);
+            let end_char = b.pos_to_char(end);
+            let normalized = b.normalize_text_eols(replacement);
+            let prev_rev = b.revision();
+            let after = b.replace_chars(
+                start_char..end_char,
+                &normalized,
+                self.cursor,
+                self.anchor,
+                EditGroup::Discrete,
+            );
+            (b.revision() != prev_rev, after)
+        };
+        if !changed {
             return false;
         }
-        let start_char = self.buf.pos_to_char(start);
-        let end_char = self.buf.pos_to_char(end);
-        let normalized = self.buf.normalize_text_eols(replacement);
-        let prev_rev = self.buf.revision();
-        let after = self.buf.replace_chars(
-            start_char..end_char,
-            &normalized,
-            self.cursor,
-            self.anchor,
-            EditGroup::Discrete,
-        );
-        if self.buf.revision() == prev_rev {
-            return false;
+        {
+            let b = self.buf.borrow();
+            self.wrap_layout.sync_current(&b);
         }
-        self.wrap_layout.sync_current(&self.buf);
         self.cursor = after;
         self.anchor = None;
         self.desired_col = None;
         self.ime_preedit = None;
         self.search_match = None;
         self.pending_scroll_to_cursor = true;
+        self.finish_local_edit();
         true
     }
 
@@ -561,22 +747,30 @@ impl EditorPane {
         if !self.is_editable() {
             return 0;
         }
-        let prev_rev = self.buf.revision();
-        let (count, after) = self.buf.replace_all(
-            query,
-            replacement,
-            case_sensitive,
-            self.cursor,
-            self.anchor,
-        );
-        if count > 0 && self.buf.revision() != prev_rev {
-            self.wrap_layout.sync_current(&self.buf);
+        let (count, changed, after) = {
+            let mut b = self.buf.borrow_mut();
+            let prev_rev = b.revision();
+            let (count, after) = b.replace_all(
+                query,
+                replacement,
+                case_sensitive,
+                self.cursor,
+                self.anchor,
+            );
+            (count, count > 0 && b.revision() != prev_rev, after)
+        };
+        if changed {
+            {
+                let b = self.buf.borrow();
+                self.wrap_layout.sync_current(&b);
+            }
             self.cursor = after;
             self.anchor = None;
             self.desired_col = None;
             self.ime_preedit = None;
             self.search_match = None;
             self.pending_scroll_to_cursor = true;
+            self.finish_local_edit();
             count
         } else {
             0
@@ -596,7 +790,7 @@ impl EditorPane {
         if !self.is_editable() {
             return false;
         }
-        let step = self.buf.undo();
+        let step = self.buf.borrow_mut().undo();
         self.apply_history_step(step)
     }
 
@@ -604,7 +798,7 @@ impl EditorPane {
         if !self.is_editable() {
             return false;
         }
-        let step = self.buf.redo();
+        let step = self.buf.borrow_mut().redo();
         self.apply_history_step(step)
     }
 
@@ -612,13 +806,17 @@ impl EditorPane {
         let Some((cursor, anchor)) = step else {
             return false;
         };
-        self.wrap_layout.sync_current(&self.buf);
-        self.cursor = self.buf.clamp_pos(cursor);
-        self.anchor = anchor.map(|p| self.buf.clamp_pos(p));
+        {
+            let b = self.buf.borrow();
+            self.wrap_layout.sync_current(&b);
+            self.cursor = b.clamp_pos(cursor);
+            self.anchor = anchor.map(|p| b.clamp_pos(p));
+        }
         self.desired_col = None;
         self.ime_preedit = None;
         self.search_match = None;
         self.pending_scroll_to_cursor = true;
+        self.finish_local_edit();
         true
     }
 
@@ -639,7 +837,11 @@ impl EditorPane {
         if !self.is_editable() {
             return false;
         }
-        let Some(landing) = self.buf.replace_all_text(text, self.cursor, self.anchor) else {
+        let Some(landing) = self
+            .buf
+            .borrow_mut()
+            .replace_all_text(text, self.cursor, self.anchor)
+        else {
             return false;
         };
         self.cursor = landing;
@@ -650,8 +852,12 @@ impl EditorPane {
         self.estimated_max_cols = 40;
         self.estimated_max_cols_tab_width = None;
         self.max_line_px = 0.0;
-        self.wrap_layout.sync_current(&self.buf);
+        {
+            let b = self.buf.borrow();
+            self.wrap_layout.sync_current(&b);
+        }
         self.pending_scroll_to_cursor = true;
+        self.finish_local_edit();
         true
     }
 
@@ -659,20 +865,26 @@ impl EditorPane {
         if !self.is_editable() {
             return false;
         }
-        let prev_rev = self.buf.revision();
-        let next_cursor = self
-            .buf
-            .replace_line_range(range, replacement, self.cursor, self.anchor);
-        if self.buf.revision() == prev_rev {
+        let (changed, next_cursor) = {
+            let mut b = self.buf.borrow_mut();
+            let prev_rev = b.revision();
+            let next_cursor = b.replace_line_range(range, replacement, self.cursor, self.anchor);
+            (b.revision() != prev_rev, next_cursor)
+        };
+        if !changed {
             return false;
         }
         self.cursor = next_cursor;
-        self.wrap_layout.sync_current(&self.buf);
+        {
+            let b = self.buf.borrow();
+            self.wrap_layout.sync_current(&b);
+        }
         self.anchor = None;
         self.desired_col = None;
         self.ime_preedit = None;
         self.search_match = None;
         self.pending_scroll_to_cursor = true;
+        self.finish_local_edit();
         true
     }
 
@@ -682,9 +894,12 @@ impl EditorPane {
             (Some((_, end)), false) => end,
             (None, _) => self.cursor,
         };
-        if let Some((start, end)) = self.buf.find_next(query, origin, case_sensitive, backwards) {
-            let start = self.buf.clamp_pos(start);
-            let end = self.buf.clamp_pos(end);
+        let found = {
+            let b = self.buf.borrow();
+            b.find_next(query, origin, case_sensitive, backwards)
+                .map(|(start, end)| (b.clamp_pos(start), b.clamp_pos(end)))
+        };
+        if let Some((start, end)) = found {
             self.anchor = Some(start);
             self.cursor = end;
             self.search_match = Some((start, end));
@@ -735,10 +950,14 @@ impl EditorPane {
         context_menu: EditorContextMenuState,
         mut decorate: impl FnMut(usize) -> RowDecoration,
     ) -> PaneRenderOutput {
+        self.sync_from_shared(None);
         self.syntax.set_theme(palette.id);
         let wrap_width = view_opts.active_wrap_width();
         let tab_width = view_opts.effective_tab_width();
-        self.wrap_layout.sync(&self.buf, wrap_width, tab_width);
+        {
+            let b = self.buf.borrow();
+            self.wrap_layout.sync(&b, wrap_width, tab_width);
+        }
         let font_bits = font_id.size.to_bits();
         let ppp_bits = ui.ctx().pixels_per_point().to_bits();
         let layout_changed = self.cache_epoch.font_generation != font_generation
@@ -756,7 +975,7 @@ impl EditorPane {
         }
         // Invalidate cached galleys before `ensure_cursor_visible` runs so edits
         // or layout changes on this frame never measure against stale entries.
-        if layout_changed || self.cache_epoch.revision != self.buf.revision() {
+        if layout_changed || self.cache_epoch.revision != self.buf.content_version() {
             self.galley_cache.clear();
         }
         if wrap_width.is_none() && self.estimated_max_cols_tab_width != Some(tab_width) {
@@ -982,7 +1201,10 @@ impl EditorPane {
 
             if out.edited {
                 self.search_match = None;
-                self.wrap_layout.sync(&self.buf, wrap_width, tab_width);
+                {
+                    let b = self.buf.borrow();
+                    self.wrap_layout.sync(&b, wrap_width, tab_width);
+                }
                 let new_line_count = self.buf.editor_line_count();
                 let new_total_vis = self.total_visual_rows();
                 end_vis = (first_vis + visible_vis_count).min(new_total_vis);
@@ -1137,13 +1359,17 @@ impl EditorPane {
         visible_lines: Range<usize>,
         decorations: &[RowDecoration],
     ) {
-        if let Some(dirty_line) = self.buf.take_dirty_syntax_from() {
-            self.syntax.invalidate_from(dirty_line);
+        let cur_rev = self.buf.revision();
+        if cur_rev != self.synced_syntax_rev {
+            if let Some(dirty_line) = self.buf.dirty_syntax_from_since(self.synced_syntax_rev) {
+                self.syntax.invalidate_from(dirty_line);
+            }
+            self.synced_syntax_rev = cur_rev;
         }
         let wrap_width = view_opts.active_wrap_width();
         let tab_width = view_opts.effective_tab_width();
         let base_epoch = CacheEpoch {
-            revision: self.buf.revision(),
+            revision: self.buf.content_version(),
             syntax_epoch: self.syntax.epoch(),
             theme_id: palette.id,
             text_color_gamma_bits: palette.text_color_gamma.to_bits(),
@@ -1176,8 +1402,9 @@ impl EditorPane {
             return;
         }
         let (syntax_rows, needs_more) = if view_opts.syntax_highlight {
+            let b = self.buf.borrow();
             self.syntax.highlight_visible_with_gamma(
-                &self.buf,
+                &b,
                 visible_lines.clone(),
                 palette.editor_text,
                 palette.text_color_gamma,
@@ -1265,21 +1492,24 @@ impl EditorPane {
                 .is_some()
                 .then_some(true)
                 .or_else(|| self.wrap_layout.line_has_tab(row, self.buf.revision()));
-            let (jobs, new_tab_map, vis_len) = build_line_layout_jobs_for_row(
-                &self.buf,
-                row,
-                syntax_spans,
-                &deco.inline_spans,
-                search_span.as_ref(),
-                font_id,
-                palette,
-                wrap_width,
-                tab_width,
-                view_opts.show_whitespace,
-                cached_has_tab,
-                reusable_tab_map.as_ref(),
-                build_range,
-            );
+            let (jobs, new_tab_map, vis_len) = {
+                let b = self.buf.borrow();
+                build_line_layout_jobs_for_row(
+                    &b,
+                    row,
+                    syntax_spans,
+                    &deco.inline_spans,
+                    search_span.as_ref(),
+                    font_id,
+                    palette,
+                    wrap_width,
+                    tab_width,
+                    view_opts.show_whitespace,
+                    cached_has_tab,
+                    reusable_tab_map.as_ref(),
+                    build_range,
+                )
+            };
             let tab_map = reusable_tab_map.or(new_tab_map);
             if segments.is_empty() {
                 segments.reserve(jobs.len());
@@ -1505,7 +1735,7 @@ impl EditorPane {
         let end_col = if row == sel_end.line {
             sel_end.col
         } else {
-            self.buf.line_len_chars(row)
+            self.buf.borrow().line_len_chars(row)
         };
         let start_vis = entry.raw_to_vis(start_col);
         let end_vis = entry.raw_to_vis(end_col);
@@ -1615,11 +1845,11 @@ impl EditorPane {
             self.anchor = Some(Pos { line: pos.line, col: 0 });
             self.cursor = Pos {
                 line: pos.line,
-                col: self.buf.line_len_chars(pos.line),
+                col: self.buf.borrow().line_len_chars(pos.line),
             };
             self.desired_col = None;
         } else if response.double_clicked_by(PointerButton::Primary) {
-            let (start, end) = self.buf.word_bounds_at(pos);
+            let (start, end) = self.buf.borrow().word_bounds_at(pos);
             self.anchor = Some(start);
             self.cursor = end;
             self.desired_col = None;
@@ -1697,14 +1927,15 @@ impl EditorPane {
             let char_w = ui.fonts_mut(|f| f.glyph_width(font_id, 'M')).max(4.0);
             let est = (local_x / char_w).round() as usize;
             let vis = seg_start_vis + wrap_width.map_or(est, |w| est.min(w));
-            line_vis_to_raw_col(&self.buf, line, vis, self.wrap_layout.tab_width)
+            let b = self.buf.borrow();
+            line_vis_to_raw_col(&b, line, vis, self.wrap_layout.tab_width)
         };
         self.buf.clamp_pos(Pos { line, col })
     }
 
     fn copy_selection(&self, ctx: &egui::Context) {
         if let Some((a, b)) = self.selection() {
-            ctx.copy_text(self.buf.slice_range(a, b));
+            ctx.copy_text(self.buf.borrow().slice_range(a, b));
         }
     }
 
@@ -1714,7 +1945,7 @@ impl EditorPane {
         }
         if let Some((a, b)) = self.selection() {
             self.ime_preedit = None;
-            ctx.copy_text(self.buf.slice_range(a, b));
+            ctx.copy_text(self.buf.borrow().slice_range(a, b));
             self.delete_selection();
             return true;
         }
@@ -1726,7 +1957,7 @@ impl EditorPane {
             return false;
         }
         self.ime_preedit = None;
-        let normalized = self.buf.normalize_text_eols(text);
+        let normalized = self.buf.borrow().normalize_text_eols(text);
         self.insert_text(&normalized, EditGroup::Discrete)
     }
 
@@ -1961,7 +2192,7 @@ impl EditorPane {
                         .filter(|&c| !c.is_control() || c == '\n' || c == '\r' || c == '\t')
                         .collect();
                     if !clean.is_empty() {
-                        let normalized = self.buf.normalize_text_eols(&clean);
+                        let normalized = self.buf.borrow().normalize_text_eols(&clean);
                         out.edited |= self.insert_text(&normalized, EditGroup::Discrete);
                     }
                 }
@@ -2038,7 +2269,7 @@ impl EditorPane {
         match key {
             Key::ArrowLeft => {
                 let target = if cmd {
-                    self.buf.prev_word_pos(self.cursor)
+                    self.buf.borrow().prev_word_pos(self.cursor)
                 } else if !mods.shift {
                     if let Some((start, _)) = self.selection() {
                         start
@@ -2052,7 +2283,7 @@ impl EditorPane {
             }
             Key::ArrowRight => {
                 let target = if cmd {
-                    self.buf.next_word_pos(self.cursor)
+                    self.buf.borrow().next_word_pos(self.cursor)
                 } else if !mods.shift {
                     if let Some((_, end)) = self.selection() {
                         end
@@ -2085,24 +2316,27 @@ impl EditorPane {
             }
             Key::End => {
                 let target = if cmd {
-                    self.buf.end_pos()
+                    self.buf.borrow().end_pos()
                 } else {
                     Pos {
                         line: self.cursor.line,
-                        col: self.buf.line_len_chars(self.cursor.line),
+                        col: self.buf.borrow().line_len_chars(self.cursor.line),
                     }
                 };
                 self.move_cursor(target, mods.shift, true);
             }
             Key::Enter if self.is_editable() => {
-                let (start, end) = match self.selection() {
-                    Some((a, b)) => (self.buf.pos_to_char(a), self.buf.pos_to_char(b)),
-                    None => {
-                        let c = self.buf.pos_to_char(self.cursor);
-                        (c, c)
-                    }
+                let eol = {
+                    let b = self.buf.borrow();
+                    let (start, end) = match self.selection() {
+                        Some((a, b_pos)) => (b.pos_to_char(a), b.pos_to_char(b_pos)),
+                        None => {
+                            let c = b.pos_to_char(self.cursor);
+                            (c, c)
+                        }
+                    };
+                    b.eol_for_boundary(start, end)
                 };
-                let eol = self.buf.eol_for_boundary(start, end);
                 out.edited |= self.insert_text(eol, EditGroup::Discrete);
             }
             Key::Tab if self.is_editable() => {
@@ -2112,8 +2346,10 @@ impl EditorPane {
                     out.edited |= self.indent_selection(true, view_opts);
                 } else if view_opts.insert_spaces_for_tabs {
                     let tab_width = view_opts.effective_tab_width();
-                    let (vis_col, _) =
-                        line_raw_to_vis_col(&self.buf, self.cursor.line, self.cursor.col, tab_width);
+                    let (vis_col, _) = {
+                        let b = self.buf.borrow();
+                        line_raw_to_vis_col(&b, self.cursor.line, self.cursor.col, tab_width)
+                    };
                     let spaces = tab_advance(vis_col, tab_width);
                     out.edited |= self.insert_text(&" ".repeat(spaces), EditGroup::Discrete);
                 } else {
@@ -2134,7 +2370,7 @@ impl EditorPane {
         match key {
             Key::A => {
                 self.anchor = Some(Pos::default());
-                self.cursor = self.buf.end_pos();
+                self.cursor = self.buf.borrow().end_pos();
             }
             _ => return false,
         }
@@ -2142,7 +2378,7 @@ impl EditorPane {
     }
 
     fn select_current_word(&mut self) {
-        let (start, end) = self.buf.select_word_bounds_at(self.cursor);
+        let (start, end) = self.buf.borrow().select_word_bounds_at(self.cursor);
         if start != end {
             self.anchor = Some(start);
             self.cursor = end;
@@ -2152,7 +2388,7 @@ impl EditorPane {
     }
 
     fn indent_selection(&mut self, indent: bool, view_opts: EditorViewOptions) -> bool {
-        let Some((cursor, anchor)) = self.buf.indent_lines(
+        let Some((cursor, anchor)) = self.buf.borrow_mut().indent_lines(
             self.cursor,
             self.anchor,
             indent,
@@ -2163,29 +2399,40 @@ impl EditorPane {
         };
         self.cursor = cursor;
         self.anchor = anchor;
-        self.wrap_layout.sync_current(&self.buf);
+        {
+            let b = self.buf.borrow();
+            self.wrap_layout.sync_current(&b);
+        }
         self.desired_col = None;
         self.ime_preedit = None;
         self.pending_scroll_to_cursor = true;
+        self.finish_local_edit();
         true
     }
 
     fn insert_text(&mut self, text: &str, group: EditGroup) -> bool {
         self.ime_preedit = None;
-        let (start, end) = match self.selection() {
-            Some((a, b)) => (self.buf.pos_to_char(a), self.buf.pos_to_char(b)),
-            None => {
-                let c = self.buf.pos_to_char(self.cursor);
-                (c, c)
-            }
+        self.prepare_for_edit();
+        let (changed, next_cursor) = {
+            let mut b = self.buf.borrow_mut();
+            let (start, end) = match self.selection() {
+                Some((a, b_pos)) => (b.pos_to_char(a), b.pos_to_char(b_pos)),
+                None => {
+                    let c = b.pos_to_char(self.cursor);
+                    (c, c)
+                }
+            };
+            let prev_rev = b.revision();
+            let next_cursor = b.replace_chars(start..end, text, self.cursor, self.anchor, group);
+            (b.revision() != prev_rev, next_cursor)
         };
-        let prev_rev = self.buf.revision();
-        self.cursor = self
-            .buf
-            .replace_chars(start..end, text, self.cursor, self.anchor, group);
-        let changed = self.buf.revision() != prev_rev;
+        self.cursor = next_cursor;
         if changed {
-            self.wrap_layout.sync_current(&self.buf);
+            {
+                let b = self.buf.borrow();
+                self.wrap_layout.sync_current(&b);
+            }
+            self.finish_local_edit();
         }
         self.anchor = None;
         self.desired_col = None;
@@ -2194,16 +2441,22 @@ impl EditorPane {
     }
 
     fn delete_selection(&mut self) {
-        if let Some((a, b)) = self.selection() {
-            let range = self.buf.pos_to_char(a)..self.buf.pos_to_char(b);
-            self.cursor = self
-                .buf
-                .replace_chars(range, "", self.cursor, self.anchor, EditGroup::Discrete);
-            self.wrap_layout.sync_current(&self.buf);
+        if let Some((a, b_pos)) = self.selection() {
+            self.prepare_for_edit();
+            self.cursor = {
+                let mut b = self.buf.borrow_mut();
+                let range = b.pos_to_char(a)..b.pos_to_char(b_pos);
+                b.replace_chars(range, "", self.cursor, self.anchor, EditGroup::Discrete)
+            };
+            {
+                let b = self.buf.borrow();
+                self.wrap_layout.sync_current(&b);
+            }
             self.anchor = None;
             self.desired_col = None;
             self.ime_preedit = None;
             self.pending_scroll_to_cursor = true;
+            self.finish_local_edit();
         }
     }
 
@@ -2213,32 +2466,39 @@ impl EditorPane {
             self.delete_selection();
             return true;
         }
-        let end = self.buf.pos_to_char(self.cursor);
-        if end == 0 {
-            return false;
-        }
-        let start = if by_word {
-            self.buf.pos_to_char(self.buf.prev_word_pos(self.cursor))
-        } else if end >= 2
-            && self.buf.rope().char(end - 1) == '\n'
-            && self.buf.rope().char(end - 2) == '\r'
+        self.prepare_for_edit();
+        let next_cursor = {
+            let mut b = self.buf.borrow_mut();
+            let end = b.pos_to_char(self.cursor);
+            if end == 0 {
+                return false;
+            }
+            let start = if by_word {
+                b.pos_to_char(b.prev_word_pos(self.cursor))
+            } else if end >= 2
+                && b.rope().char(end - 1) == '\n'
+                && b.rope().char(end - 2) == '\r'
+            {
+                end - 2
+            } else {
+                end - 1
+            };
+            let group = if by_word {
+                EditGroup::Discrete
+            } else {
+                EditGroup::DeleteBack
+            };
+            b.replace_chars(start..end, "", self.cursor, self.anchor, group)
+        };
+        self.cursor = next_cursor;
         {
-            end - 2
-        } else {
-            end - 1
-        };
-        let group = if by_word {
-            EditGroup::Discrete
-        } else {
-            EditGroup::DeleteBack
-        };
-        self.cursor = self
-            .buf
-            .replace_chars(start..end, "", self.cursor, self.anchor, group);
-        self.wrap_layout.sync_current(&self.buf);
+            let b = self.buf.borrow();
+            self.wrap_layout.sync_current(&b);
+        }
         self.anchor = None;
         self.desired_col = None;
         self.pending_scroll_to_cursor = true;
+        self.finish_local_edit();
         true
     }
 
@@ -2248,33 +2508,40 @@ impl EditorPane {
             self.delete_selection();
             return true;
         }
-        let start = self.buf.pos_to_char(self.cursor);
-        let len = self.buf.rope().len_chars();
-        if start >= len {
-            return false;
-        }
-        let end = if by_word {
-            self.buf.pos_to_char(self.buf.next_word_pos(self.cursor))
-        } else if start + 1 < len
-            && self.buf.rope().char(start) == '\r'
-            && self.buf.rope().char(start + 1) == '\n'
+        self.prepare_for_edit();
+        let next_cursor = {
+            let mut b = self.buf.borrow_mut();
+            let start = b.pos_to_char(self.cursor);
+            let len = b.rope().len_chars();
+            if start >= len {
+                return false;
+            }
+            let end = if by_word {
+                b.pos_to_char(b.next_word_pos(self.cursor))
+            } else if start + 1 < len
+                && b.rope().char(start) == '\r'
+                && b.rope().char(start + 1) == '\n'
+            {
+                start + 2
+            } else {
+                start + 1
+            };
+            let group = if by_word {
+                EditGroup::Discrete
+            } else {
+                EditGroup::DeleteForward
+            };
+            b.replace_chars(start..end, "", self.cursor, self.anchor, group)
+        };
+        self.cursor = next_cursor;
         {
-            start + 2
-        } else {
-            start + 1
-        };
-        let group = if by_word {
-            EditGroup::Discrete
-        } else {
-            EditGroup::DeleteForward
-        };
-        self.cursor = self
-            .buf
-            .replace_chars(start..end, "", self.cursor, self.anchor, group);
-        self.wrap_layout.sync_current(&self.buf);
+            let b = self.buf.borrow();
+            self.wrap_layout.sync_current(&b);
+        }
         self.anchor = None;
         self.desired_col = None;
         self.pending_scroll_to_cursor = true;
+        self.finish_local_edit();
         true
     }
 
@@ -2288,7 +2555,7 @@ impl EditorPane {
             let prev_line = self.cursor.line - 1;
             Pos {
                 line: prev_line,
-                col: self.buf.line_len_chars(prev_line),
+                col: self.buf.borrow().line_len_chars(prev_line),
             }
         } else {
             Pos::default()
@@ -2296,13 +2563,14 @@ impl EditorPane {
     }
 
     fn step_right(&self) -> Pos {
-        let line_len = self.buf.line_len_chars(self.cursor.line);
+        let b = self.buf.borrow();
+        let line_len = b.line_len_chars(self.cursor.line);
         if self.cursor.col < line_len {
             Pos {
                 line: self.cursor.line,
                 col: self.cursor.col + 1,
             }
-        } else if self.cursor.line + 1 < self.buf.editor_line_count() {
+        } else if self.cursor.line + 1 < b.editor_line_count() {
             Pos {
                 line: self.cursor.line + 1,
                 col: 0,
@@ -2313,14 +2581,15 @@ impl EditorPane {
     }
 
     fn cursor_visual_location(&self, wrap_width: Option<usize>) -> (usize, usize, usize) {
+        let b = self.buf.borrow();
         let line = self
             .cursor
             .line
-            .min(self.buf.editor_line_count().saturating_sub(1));
+            .min(b.editor_line_count().saturating_sub(1));
         let (vis_col, vis_len) =
-            line_raw_to_vis_col(&self.buf, line, self.cursor.col, self.wrap_layout.tab_width);
+            line_raw_to_vis_col(&b, line, self.cursor.col, self.wrap_layout.tab_width);
         let (seg_idx, col_in_seg) = vis_col_to_segment(vis_col, vis_len, wrap_width);
-        let vis_row = self.line_to_visual_start(line) + seg_idx;
+        let vis_row = self.wrap_layout.line_to_visual_start(line, b.editor_line_count()) + seg_idx;
         (vis_row, seg_idx, col_in_seg)
     }
 
@@ -2330,16 +2599,17 @@ impl EditorPane {
         want_col_in_seg: usize,
         moving_down: bool,
     ) -> Pos {
-        let line_count = self.buf.editor_line_count();
+        let b = self.buf.borrow();
+        let line_count = b.editor_line_count();
         let (line, seg_idx) = self.wrap_layout.visual_row_to_line(target_vis_row, line_count);
         let tab_width = self.wrap_layout.tab_width;
         match self.wrap_layout.wrap_width {
             None => Pos {
                 line,
-                col: line_vis_to_raw_col(&self.buf, line, want_col_in_seg, tab_width),
+                col: line_vis_to_raw_col(&b, line, want_col_in_seg, tab_width),
             },
             Some(width) => {
-                let vis_len = line_visual_len(&self.buf, line, tab_width);
+                let vis_len = line_visual_len(&b, line, tab_width);
                 let num_segs = vis_len.max(1).div_ceil(width);
                 let seg_start = seg_idx * width;
                 let max_vis = if seg_idx + 1 < num_segs {
@@ -2348,18 +2618,18 @@ impl EditorPane {
                     vis_len
                 };
                 let target_vis = (seg_start + want_col_in_seg).min(max_vis);
-                let mut col = line_vis_to_raw_col(&self.buf, line, target_vis, tab_width);
+                let mut col = line_vis_to_raw_col(&b, line, target_vis, tab_width);
                 // Advance past a tab starting before this continuation segment when
                 // moving downward, or when the next character still sits on this
                 // segment, so upward movement escapes tabs spanning whole segments
                 // without skipping reachable continuation segments.
                 if seg_idx > 0 {
-                    let (actual_vis, _) = line_raw_to_vis_col(&self.buf, line, col, tab_width);
+                    let (actual_vis, _) = line_raw_to_vis_col(&b, line, col, tab_width);
                     if actual_vis < seg_start {
-                        let next_col = (col + 1).min(self.buf.line_len_chars(line));
+                        let next_col = (col + 1).min(b.line_len_chars(line));
                         let next_in_seg = moving_down || {
                             let (next_vis, _) =
-                                line_raw_to_vis_col(&self.buf, line, next_col, tab_width);
+                                line_raw_to_vis_col(&b, line, next_col, tab_width);
                             vis_col_to_segment(next_vis, vis_len, Some(width)).0 == seg_idx
                         };
                         if next_in_seg {
@@ -2433,8 +2703,9 @@ impl EditorPane {
     }
 
     fn ensure_estimated_max_cols(&mut self, tab_width: usize) {
+        let b = self.buf.borrow();
         self.estimated_max_cols =
-            estimate_unwrapped_max_cols(&self.buf, INITIAL_WIDTH_SAMPLE_LINES, tab_width).max(40);
+            estimate_unwrapped_max_cols(&b, INITIAL_WIDTH_SAMPLE_LINES, tab_width).max(40);
         self.estimated_max_cols_tab_width = Some(tab_width);
     }
 
@@ -2450,7 +2721,7 @@ impl EditorPane {
             .cursor
             .line
             .min(self.buf.editor_line_count().saturating_sub(1));
-        let cache_valid = self.cache_epoch.revision == self.buf.revision()
+        let cache_valid = self.cache_epoch.revision == self.buf.content_version()
             && self.cache_epoch.wrap_width == wrap_width
             && self.cache_epoch.tab_width == self.wrap_layout.tab_width;
         let cached_entry = cache_valid
@@ -2469,8 +2740,9 @@ impl EditorPane {
                         .map(|galley| seg_col_to_x(galley, clamped))
                 })
                 .unwrap_or_else(|| {
+                    let b = self.buf.borrow();
                     let (vis_col, _) = unwrapped_raw_to_vis_bounded(
-                        &self.buf,
+                        &b,
                         clamped_line,
                         self.cursor.col,
                         self.wrap_layout.tab_width,
@@ -2510,11 +2782,12 @@ impl EditorPane {
         if row != start.line || row != end.line {
             return None;
         }
-        let rope = self.buf.rope();
+        let b = self.buf.borrow();
+        let rope = b.rope();
         if row >= rope.len_lines() {
             return None;
         }
-        let max_col = self.buf.line_len_chars(row);
+        let max_col = b.line_len_chars(row);
         let slice = rope.line(row);
         let b0 = slice.char_to_byte(start.col.min(max_col));
         let b1 = slice.char_to_byte(end.col.min(max_col));

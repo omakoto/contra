@@ -424,10 +424,9 @@ fn undo_respects_find_focus_settings_modal_swap_and_interleaved_typing() {
 
     // Interleaved edits across panes break coalescing so each pane step undoes separately.
     let edit_pane = |tab: &mut FileDiffTab, pane_idx: usize, ch: &str| {
-        if tab.undo_history.last() != Some(&pane_idx) {
+        if tab.last_edited_pane != Some(pane_idx) {
             tab.panes[pane_idx].buf.break_undo_coalescing();
         }
-        let prev_seq = tab.panes[pane_idx].buf.undo_seq();
         let pos = tab.panes[pane_idx].cursor;
         let c = tab.panes[pane_idx].buf.pos_to_char(pos);
         tab.panes[pane_idx].cursor = tab.panes[pane_idx].buf.replace_chars(
@@ -437,7 +436,7 @@ fn undo_respects_find_focus_settings_modal_swap_and_interleaved_typing() {
             None,
             crate::text_buf::EditGroup::InsertWord,
         );
-        tab.record_pane_edit(pane_idx, prev_seq);
+        tab.record_pane_edit(pane_idx);
     };
 
     edit_pane(&mut tab, 0, "A");
@@ -2219,6 +2218,7 @@ fn loader_reports_permission_error_instead_of_treating_inaccessible_file_as_miss
             index: 0,
             source: PaneSource::File(secret.clone()),
             lfs_mode: LfsLoadMode::DetectOnly,
+            is_reload: false,
         }],
     );
     let loaded = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2670,6 +2670,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
             index: 0,
             source: PaneSource::File(outside_file),
             lfs_mode: LfsLoadMode::DetectOnly,
+            is_reload: false,
         }],
     );
     let loaded = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3012,21 +3013,25 @@ fn lfs_edge_cases_worktree_match_output_save_size_mismatch_invalid_utf8_and_over
                 index: 0,
                 source: PaneSource::File(root.join("mismatch.txt")),
                 lfs_mode: LfsLoadMode::ResolveCache,
+                is_reload: false,
             },
             LoadJob {
                 index: 1,
                 source: PaneSource::File(root.join("bin_mismatch.dat")),
                 lfs_mode: LfsLoadMode::ResolveCache,
+                is_reload: false,
             },
             LoadJob {
                 index: 2,
                 source: PaneSource::File(root.join("bad_utf8.txt")),
                 lfs_mode: LfsLoadMode::ResolveCache,
+                is_reload: false,
             },
             LoadJob {
                 index: 3,
                 source: PaneSource::File(root.join("missing.txt")),
                 lfs_mode: LfsLoadMode::ResolveCache,
+                is_reload: false,
             },
         ],
     );
@@ -4132,6 +4137,7 @@ fn cancel_or_disconnect_initial_file_load_guards_against_save_and_reload_restore
             text_filters: Vec::new(),
             filetype_mappings: &[],
             theme_id: ThemeId::Dark,
+            buffer_registry: BufferRegistry::new(),
         },
     );
     assert!(tab.is_loading());
@@ -4219,6 +4225,7 @@ fn cancel_or_disconnect_initial_file_load_guards_against_save_and_reload_restore
             text_filters: Vec::new(),
             filetype_mappings: &[],
             theme_id: ThemeId::Dark,
+            buffer_registry: BufferRegistry::new(),
         },
     );
     disc_tab.poll_background();
@@ -4233,15 +4240,13 @@ fn cancel_or_disconnect_initial_file_load_guards_against_save_and_reload_restore
 fn undo_and_redo_preserve_history_while_loading_and_restore_after_cancel() {
     let ctx = egui::Context::default();
     let mut tab = make_two_way_tab(&ctx, "a\nb\n", "x\ny\n");
-    let seq0 = tab.panes[0].buf.undo_seq();
     assert!(tab.panes[0].apply_hunk(0..1, "A\n"));
-    tab.record_pane_edit(0, seq0);
-    let seq1 = tab.panes[1].buf.undo_seq();
+    tab.record_pane_edit(0);
     assert!(tab.panes[1].apply_hunk(0..1, "X\n"));
-    tab.record_pane_edit(1, seq1);
+    tab.record_pane_edit(1);
     assert!(tab.undo_last());
-    assert_eq!(tab.undo_history, vec![0]);
-    assert_eq!(tab.redo_history, vec![1]);
+    assert_eq!(tab.next_undo_pane(), Some(0));
+    assert_eq!(tab.next_redo_pane(), Some(1));
 
     let (_tx, rx) = mpsc::channel();
     tab.loader_rx = Some(rx);
@@ -4250,8 +4255,8 @@ fn undo_and_redo_preserve_history_while_loading_and_restore_after_cancel() {
     assert!(!tab.can_redo());
     assert!(!tab.undo_last());
     assert!(!tab.redo_last());
-    assert_eq!(tab.undo_history, vec![0]);
-    assert_eq!(tab.redo_history, vec![1]);
+    assert!(tab.panes[0].buf.can_undo());
+    assert!(tab.panes[1].buf.can_redo());
     assert_eq!(tab.panes[0].buf.rope().to_string(), "A\nb\n");
     assert_eq!(tab.panes[1].buf.rope().to_string(), "x\ny\n");
 

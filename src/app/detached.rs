@@ -5,7 +5,7 @@
 //! live state, edits, and workers), while actions that open new tabs always
 //! target the main window.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use eframe::egui::{
     self, Align, CentralPanel, Key, Layout, Modifiers, TextStyle, TextWrapMode, TopBottomPanel,
@@ -364,17 +364,26 @@ impl ContraApp {
         }
 
         let alt_drag_plugin = ctx.plugin_or_default::<DetachedAltDragPlugin>();
-        let detached_list = std::mem::take(&mut self.detached);
-        let mut survivors = Vec::with_capacity(detached_list.len());
+        let mut detached_list: VecDeque<DetachedTab> = std::mem::take(&mut self.detached).into();
+        let mut survivors: Vec<DetachedTab> = Vec::with_capacity(detached_list.len());
         let mut to_reattach = Vec::new();
+        let mut closed_dirty_docs = Vec::new();
 
         let bar_height = titlebar_height(ctx);
-        for mut detached in detached_list {
+        while let Some(mut detached) = detached_list.pop_front() {
             let builder = detached.viewport_builder(self.custom_titlebar);
             let viewport_id = detached.viewport_id;
             let tab_id = detached.entry.id;
             let title_before = detached.entry.window_title.clone();
             let initial_mask = ctx.input_for(viewport_id, |i| non_primary_buttons_mask(&i.pointer));
+            let other_editable_docs = Self::collect_editable_doc_ids(
+                self.tabs
+                    .iter()
+                    .chain(survivors.iter().map(|d| &d.entry))
+                    .chain(to_reattach.iter())
+                    .chain(detached_list.iter().map(|d| &d.entry)),
+                Some(tab_id),
+            );
 
             {
                 let mut plugin = alt_drag_plugin.lock();
@@ -391,6 +400,7 @@ impl ContraApp {
                     vp_ctx,
                     class,
                     &mut detached,
+                    &other_editable_docs,
                     palette,
                     editor_view_opts,
                     external_editor,
@@ -435,6 +445,9 @@ impl ContraApp {
                     summary.state_changed = true;
                 }
                 DetachedDisposition::Close => {
+                    if let Tab::FileDiff(ft) = &detached.entry.kind {
+                        closed_dirty_docs.extend(ft.dirty_doc_ids());
+                    }
                     self.record_closed_tab(detached.entry);
                     summary.state_changed = true;
                 }
@@ -453,6 +466,9 @@ impl ContraApp {
         for entry in to_reattach {
             self.reattach_tab(ctx, entry);
         }
+        // Run discarded-buffer cleanup after reattaching so buffers kept alive
+        // by a tab reattaching on the same frame are not falsely evicted.
+        self.cleanup_discarded_buffers(ctx, closed_dirty_docs);
         self.debug_assert_tab_order_invariant();
         if summary.state_changed
             || summary.new_tab_count > 0
@@ -467,11 +483,13 @@ impl ContraApp {
         summary
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_detached_viewport(
         &mut self,
         ctx: &egui::Context,
         class: egui::ViewportClass,
         detached: &mut DetachedTab,
+        other_editable_docs: &HashSet<u64>,
         palette: &Palette,
         editor_view_opts: EditorViewOptions,
         external_editor: &ExternalEditorConfig,
@@ -487,6 +505,7 @@ impl ContraApp {
             _ => self.render_detached_immediate(
                 ctx,
                 detached,
+                other_editable_docs,
                 palette,
                 editor_view_opts,
                 external_editor,
@@ -506,6 +525,7 @@ impl ContraApp {
         ctx: &egui::Context,
         scope_id: egui::Id,
         detached: &mut DetachedTab,
+        other_editable_docs: &HashSet<u64>,
         actions: &mut DetachedWindowActions,
     ) -> WindowShortcutOutcome {
         if self.custom_titlebar && handle_system_menu_shortcut(ctx, scope_id) {
@@ -526,7 +546,7 @@ impl ContraApp {
             DetachedShortcut::NewTab => actions.new_tab = true,
             DetachedShortcut::CloseTab => {
                 surrender_focus_and_popups(ctx);
-                if self.request_close_detached_tab(ctx, detached) {
+                if self.request_close_detached_tab(ctx, detached, other_editable_docs) {
                     actions.disposition = Some(DetachedDisposition::Close);
                 }
                 suppress_resize = actions.disposition.is_some() || detached.pending_close;
@@ -638,10 +658,12 @@ impl ContraApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_detached_immediate(
         &mut self,
         ctx: &egui::Context,
         detached: &mut DetachedTab,
+        other_editable_docs: &HashSet<u64>,
         palette: &Palette,
         editor_view_opts: EditorViewOptions,
         external_editor: &ExternalEditorConfig,
@@ -663,7 +685,13 @@ impl ContraApp {
             && !self.allow_close
             && !ime_active_before
         {
-            self.handle_detached_shortcuts(ctx, scope_id, detached, &mut actions)
+            self.handle_detached_shortcuts(
+                ctx,
+                scope_id,
+                detached,
+                other_editable_docs,
+                &mut actions,
+            )
         } else {
             WindowShortcutOutcome::default()
         };
@@ -857,6 +885,7 @@ impl ContraApp {
         &mut self,
         ctx: &egui::Context,
         detached: &mut DetachedTab,
+        other_editable_docs: &HashSet<u64>,
     ) -> bool {
         poll_tab_entry_mutation(ctx, &mut detached.entry);
         if detached.entry.kind.has_active_mutation() {
@@ -867,7 +896,7 @@ impl ContraApp {
         if let Tab::GitLog(log_tab) = &mut detached.entry.kind {
             log_tab.sync_external_amend_file();
         }
-        if detached.entry.kind.has_unsaved() {
+        if Self::tab_has_exclusive_unsaved_against(&detached.entry, other_editable_docs) {
             detached.pending_close = true;
             ctx.request_repaint();
             false

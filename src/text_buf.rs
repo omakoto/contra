@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::ops::Range;
@@ -15,7 +16,14 @@ const EOL_PROBE_CHARS: usize = 64 * 1024;
 const MAX_UNDO_ENTRIES: usize = 500;
 const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
 const COALESCE_WINDOW: Duration = Duration::from_millis(600);
+const MAX_SYNTAX_DIRTY_LOG: usize = 64;
 const MAX_SYMLINK_HOPS: usize = 40;
+
+static NEXT_HISTORY_ORDER: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_history_order() -> u64 {
+    NEXT_HISTORY_ORDER.fetch_add(1, Ordering::Relaxed)
+}
 const ASCII_CI_FAST_NEEDLE_MIN: usize = 16;
 const ASCII_CI_FAST_HAYSTACK_MIN: usize = 256;
 
@@ -200,6 +208,12 @@ struct EditRecord {
     anchor_after: Option<Pos>,
     group: EditGroup,
     timestamp: Instant,
+    /// Global monotonic order assigned when this edit was made, used to
+    /// interleave undo chronologically across panes and shared buffers.
+    edit_order: u64,
+    /// Global monotonic order assigned when this edit was moved onto the redo
+    /// stack, used to redo in strict LIFO order across panes.
+    undo_order: u64,
 }
 
 impl EditRecord {
@@ -219,12 +233,11 @@ pub struct TextBuffer {
     rope: Rope,
     line_ending: LineEnding,
     revision: u64,
-    undo_seq: u64,
     undo: Vec<EditRecord>,
     redo: Vec<EditRecord>,
     undo_bytes: usize,
     saved_undo_depth: Option<usize>,
-    dirty_syntax_from: Option<usize>,
+    syntax_dirty_log: VecDeque<(u64, usize)>,
     last_edit: Option<(u64, LineEditSpan)>,
 }
 
@@ -245,16 +258,19 @@ impl TextBuffer {
 
     pub fn from_rope(rope: Rope) -> Self {
         let line_ending = detect_line_ending(&rope);
+        Self::from_rope_with_line_ending(rope, line_ending)
+    }
+
+    pub fn from_rope_with_line_ending(rope: Rope, line_ending: LineEnding) -> Self {
         Self {
             rope,
             line_ending,
             revision: 1,
-            undo_seq: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             undo_bytes: 0,
             saved_undo_depth: Some(0),
-            dirty_syntax_from: Some(0),
+            syntax_dirty_log: VecDeque::new(),
             last_edit: None,
         }
     }
@@ -459,7 +475,6 @@ impl TextBuffer {
         self.last_edit
     }
 
-    #[cfg(test)]
     pub fn line_ending(&self) -> LineEnding {
         self.line_ending
     }
@@ -472,8 +487,29 @@ impl TextBuffer {
         self.saved_undo_depth != Some(self.undo.len())
     }
 
-    pub fn take_dirty_syntax_from(&mut self) -> Option<usize> {
-        self.dirty_syntax_from.take()
+    /// Returns the earliest logical line that needs syntax re-highlighting
+    /// since an observer last synced at `seen_rev`, or `None` if unchanged.
+    /// Non-destructive so multiple panes sharing one buffer each track their
+    /// own syntax cache independently.
+    pub fn dirty_syntax_from_since(&self, seen_rev: u64) -> Option<usize> {
+        if seen_rev == self.revision {
+            return None;
+        }
+        if seen_rev == 0 || seen_rev > self.revision {
+            return Some(0);
+        }
+        let Some(&(oldest_rev, _)) = self.syntax_dirty_log.front() else {
+            return Some(0);
+        };
+        if oldest_rev > seen_rev.saturating_add(1) {
+            return Some(0);
+        }
+        self.syntax_dirty_log
+            .iter()
+            .filter(|&&(rev, _)| rev > seen_rev)
+            .map(|&(_, line)| line)
+            .min()
+            .or(Some(0))
     }
 
     /// Logical line count fed to the diff engine. Excludes `ropey`'s trailing
@@ -798,7 +834,7 @@ impl TextBuffer {
     }
 
     pub fn undo(&mut self) -> Option<(Pos, Option<Pos>)> {
-        let record = self.undo.pop()?;
+        let mut record = self.undo.pop()?;
         self.undo_bytes = self.undo_bytes.saturating_sub(record.byte_len());
         match &record.payload {
             EditPayload::Single(edit) => {
@@ -812,12 +848,13 @@ impl TextBuffer {
             EditPayload::Batch(edits) => self.undo_rope_batch(edits),
         }
         let result = (record.cursor_before, record.anchor_before);
+        record.undo_order = next_history_order();
         self.redo.push(record);
         Some(result)
     }
 
     pub fn redo(&mut self) -> Option<(Pos, Option<Pos>)> {
-        let record = self.redo.pop()?;
+        let mut record = self.redo.pop()?;
         match &record.payload {
             EditPayload::Single(edit) => {
                 let del_chars = edit.deleted.chars().count();
@@ -830,6 +867,7 @@ impl TextBuffer {
             EditPayload::Batch(edits) => self.apply_rope_batch(edits),
         }
         let result = (record.cursor_after, record.anchor_after);
+        record.edit_order = next_history_order();
         self.undo_bytes += record.byte_len();
         self.undo.push(record);
         self.trim_undo_history();
@@ -844,14 +882,17 @@ impl TextBuffer {
         !self.redo.is_empty()
     }
 
-    pub fn undo_len(&self) -> usize {
-        self.undo.len()
+    pub fn top_undo_order(&self) -> Option<u64> {
+        self.undo.last().map(|r| r.edit_order)
     }
 
-    /// Monotonic counter incremented whenever a distinct `EditRecord` is pushed
-    /// (as opposed to coalescing into the top record).
-    pub fn undo_seq(&self) -> u64 {
-        self.undo_seq
+    pub fn top_redo_order(&self) -> Option<u64> {
+        self.redo.last().map(|r| r.undo_order)
+    }
+
+    #[cfg(test)]
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
     }
 
     pub fn clear_redo(&mut self) {
@@ -1420,6 +1461,7 @@ impl TextBuffer {
         }
         last.cursor_after = cursor_after;
         last.timestamp = now;
+        last.edit_order = next_history_order();
         self.trim_undo_history();
         true
     }
@@ -1441,10 +1483,11 @@ impl TextBuffer {
             anchor_after: None,
             group,
             timestamp,
+            edit_order: next_history_order(),
+            undo_order: 0,
         };
         self.undo_bytes += record.byte_len();
         self.undo.push(record);
-        self.undo_seq = self.undo_seq.wrapping_add(1);
         self.trim_undo_history();
     }
 
@@ -1528,10 +1571,10 @@ impl TextBuffer {
     fn bump_revision(&mut self, affected_line: usize, span: LineEditSpan) {
         self.revision = self.revision.wrapping_add(1);
         self.last_edit = Some((self.revision, span));
-        self.dirty_syntax_from = Some(match self.dirty_syntax_from {
-            Some(prev) => prev.min(affected_line),
-            None => affected_line,
-        });
+        if self.syntax_dirty_log.len() >= MAX_SYNTAX_DIRTY_LOG {
+            self.syntax_dirty_log.pop_front();
+        }
+        self.syntax_dirty_log.push_back((self.revision, affected_line));
     }
 }
 
@@ -3088,5 +3131,35 @@ mod tests {
                 || format!("{:?}", write_err.kind()) == "FilesystemLoop",
             "unexpected error kind: {write_err:?}"
         );
+    }
+
+    #[test]
+    fn dirty_syntax_from_since_tracks_multiple_independent_observers_and_overflow() {
+        let mut buf = TextBuffer::from_str_content("line0\nline1\nline2\nline3\nline4\n");
+        let rev0 = buf.revision();
+        assert_eq!(buf.dirty_syntax_from_since(rev0), None);
+
+        // Edit line 3, then line 1.
+        let pos3 = buf.pos_to_char(Pos { line: 3, col: 0 });
+        buf.replace_chars(pos3..pos3, "x", Pos { line: 3, col: 0 }, None, EditGroup::Discrete);
+        let rev1 = buf.revision();
+        assert_eq!(buf.dirty_syntax_from_since(rev0), Some(3));
+
+        let pos1 = buf.pos_to_char(Pos { line: 1, col: 0 });
+        buf.replace_chars(pos1..pos1, "y", Pos { line: 1, col: 0 }, None, EditGroup::Discrete);
+        let rev2 = buf.revision();
+
+        // Observer A synced at rev0 sees min(3, 1) = 1; Observer B synced at rev1 sees 1;
+        // neither query mutates the log for the other.
+        assert_eq!(buf.dirty_syntax_from_since(rev0), Some(1));
+        assert_eq!(buf.dirty_syntax_from_since(rev1), Some(1));
+        assert_eq!(buf.dirty_syntax_from_since(rev2), None);
+
+        // Overflowing the bounded dirty log falls back safely to line 0 for lagging observers.
+        for _ in 0..(MAX_SYNTAX_DIRTY_LOG + 5) {
+            let p = buf.pos_to_char(Pos { line: 4, col: 0 });
+            buf.replace_chars(p..p, "z", Pos { line: 4, col: 0 }, None, EditGroup::Discrete);
+        }
+        assert_eq!(buf.dirty_syntax_from_since(rev0), Some(0));
     }
 }

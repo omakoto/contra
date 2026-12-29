@@ -1,17 +1,17 @@
 //! Markdown preview rendering helpers and the standalone Markdown viewer tab.
 
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use eframe::egui::{
-    self, Align, Id, Key, Layout, Modifiers, RichText, ScrollArea, Sense, Ui,
+    self, Align, Id, Key, Layout, Modifiers, RichText, ScrollArea, Sense, Ui, Window,
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 
 use crate::external_editor::ExternalEditorConfig;
+use crate::shared_buf::{BufferRegistry, BufferVersion, FileKey, SharedBuffer};
+use crate::text_buf::{LoadOutcome, TextBuffer};
 use crate::theme::Palette;
 use crate::RepaintNotifier;
 
@@ -115,21 +115,21 @@ pub fn show_markdown(
 }
 
 pub struct MarkdownLoadHandle {
-    rx: Receiver<Result<String, String>>,
+    rx: Receiver<Result<LoadOutcome, String>>,
 }
 
 /// Loads a Markdown file on a background thread and wakes the UI via `notifier`.
 pub fn spawn_markdown_load(notifier: RepaintNotifier, path: PathBuf) -> MarkdownLoadHandle {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let result = read_markdown_file(&path);
+        let result = read_markdown_load(&path);
         let _ = tx.send(result);
         notifier.request_repaint();
     });
     MarkdownLoadHandle { rx }
 }
 
-fn read_markdown_file(path: &Path) -> Result<String, String> {
+fn read_markdown_load(path: &Path) -> Result<LoadOutcome, String> {
     let meta = std::fs::metadata(path)
         .map_err(|err| format!("Failed to read {}: {err}", path.display()))?;
     if meta.is_dir() {
@@ -149,26 +149,37 @@ fn read_markdown_file(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
-    let file = File::open(path)
-        .map_err(|err| format!("Failed to open {}: {err}", path.display()))?;
-    let mut bytes = Vec::with_capacity(meta.len().min(MAX_MARKDOWN_FILE_BYTES) as usize);
-    file.take(MAX_MARKDOWN_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
+    let outcome = TextBuffer::load_from_path(path)
         .map_err(|err| format!("Failed to read {}: {err}", path.display()))?;
-    if bytes.len() as u64 > MAX_MARKDOWN_FILE_BYTES {
+    let is_binary = (outcome.read_only
+        && outcome
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Binary file")))
+        || outcome
+            .buffer
+            .rope()
+            .chunks()
+            .any(|chunk| chunk.as_bytes().contains(&0));
+    if is_binary {
+        return Err(format!(
+            "File appears to be binary and cannot be rendered as Markdown: {}",
+            path.display()
+        ));
+    }
+    if outcome.buffer.rope().len_bytes() as u64 > MAX_MARKDOWN_FILE_BYTES {
         return Err(format!(
             "Markdown file exceeds {} MiB preview limit: {}",
             MAX_MARKDOWN_FILE_BYTES / (1024 * 1024),
             path.display()
         ));
     }
-    if bytes.contains(&0) {
-        return Err(format!(
-            "File appears to be binary and cannot be rendered as Markdown: {}",
-            path.display()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(outcome)
+}
+
+#[cfg(test)]
+fn read_markdown_file(path: &Path) -> Result<String, String> {
+    read_markdown_load(path).map(|outcome| outcome.buffer.rope().to_string())
 }
 
 /// Vertical scroll position and keyboard navigation state shared by standalone
@@ -338,9 +349,15 @@ pub struct MarkdownViewTab {
     id: Id,
     path: PathBuf,
     title: String,
+    buffer_registry: BufferRegistry,
+    shared_buf: Option<SharedBuffer>,
+    cached_version: BufferVersion,
     content: String,
     raw_mode: bool,
     loading: bool,
+    pending_load_is_reload: bool,
+    pending_reload_confirmed: bool,
+    pending_reload_confirm: bool,
     error: Option<String>,
     status_message: Option<String>,
     load_handle: Option<MarkdownLoadHandle>,
@@ -349,20 +366,65 @@ pub struct MarkdownViewTab {
 }
 
 impl MarkdownViewTab {
+    #[cfg(test)]
     pub fn new(ctx: &egui::Context, id_seed: u64, path: PathBuf) -> Self {
-        let handle = spawn_markdown_load(RepaintNotifier::from_ctx(ctx.clone()), path.clone());
-        Self::new_with_load(id_seed, path, handle)
+        Self::new_with_registry(ctx, id_seed, path, BufferRegistry::new())
     }
 
-    pub fn new_with_load(id_seed: u64, path: PathBuf, handle: MarkdownLoadHandle) -> Self {
+    pub fn new_with_registry(
+        ctx: &egui::Context,
+        id_seed: u64,
+        path: PathBuf,
+        buffer_registry: BufferRegistry,
+    ) -> Self {
+        if let Some(shared) = buffer_registry.get_by_path(&path) {
+            let title = format!("md: {}", crate::path_display_name(&path));
+            let mut tab = Self {
+                id: Id::new(("markdown_view_tab", id_seed)),
+                path,
+                title,
+                buffer_registry,
+                shared_buf: Some(shared),
+                cached_version: BufferVersion::default(),
+                content: String::new(),
+                raw_mode: false,
+                loading: false,
+                pending_load_is_reload: false,
+                pending_reload_confirmed: false,
+                pending_reload_confirm: false,
+                error: None,
+                status_message: None,
+                load_handle: None,
+                preview_scroll: MarkdownScrollState::default(),
+                raw_scroll: MarkdownScrollState::default(),
+            };
+            tab.sync_from_shared();
+            return tab;
+        }
+        let handle = spawn_markdown_load(RepaintNotifier::from_ctx(ctx.clone()), path.clone());
+        Self::new_with_load(id_seed, path, handle, buffer_registry)
+    }
+
+    pub fn new_with_load(
+        id_seed: u64,
+        path: PathBuf,
+        handle: MarkdownLoadHandle,
+        buffer_registry: BufferRegistry,
+    ) -> Self {
         let title = format!("md: {}", crate::path_display_name(&path));
         Self {
             id: Id::new(("markdown_view_tab", id_seed)),
             path,
             title,
+            buffer_registry,
+            shared_buf: None,
+            cached_version: BufferVersion::default(),
             content: String::new(),
             raw_mode: false,
             loading: true,
+            pending_load_is_reload: false,
+            pending_reload_confirmed: false,
+            pending_reload_confirm: false,
             error: None,
             status_message: None,
             load_handle: Some(handle),
@@ -379,6 +441,14 @@ impl MarkdownViewTab {
         &self.title
     }
 
+    pub fn shared_doc_id(&self) -> Option<u64> {
+        self.shared_buf.as_ref().map(SharedBuffer::doc_id)
+    }
+
+    pub fn has_modal_open(&self) -> bool {
+        self.pending_reload_confirm
+    }
+
     #[cfg(test)]
     pub fn is_raw_mode(&self) -> bool {
         self.raw_mode
@@ -389,8 +459,42 @@ impl MarkdownViewTab {
         self.loading
     }
 
+    #[cfg(test)]
+    pub(crate) fn content_for_test(&self) -> &str {
+        &self.content
+    }
+
+    pub fn request_reload(&mut self, ctx: &egui::Context) {
+        let is_dirty = self.shared_buf.as_ref().is_some_and(SharedBuffer::is_dirty)
+            || self
+                .buffer_registry
+                .get_by_path(&self.path)
+                .is_some_and(|buf| buf.is_dirty());
+        if is_dirty {
+            self.pending_reload_confirm = true;
+            ctx.request_repaint();
+            return;
+        }
+        self.start_load(ctx, true, false);
+    }
+
     pub fn reload(&mut self, ctx: &egui::Context) {
+        self.start_load(ctx, true, true);
+    }
+
+    /// Detaches from a discarded dirty shared buffer and reloads the clean
+    /// on-disk file so this preview does not retain discarded edits.
+    pub fn detach_and_reload(&mut self, ctx: &egui::Context) {
+        self.shared_buf = None;
+        self.cached_version = BufferVersion::default();
+        self.start_load(ctx, false, false);
+    }
+
+    fn start_load(&mut self, ctx: &egui::Context, is_reload: bool, confirmed_discard: bool) {
         self.loading = true;
+        self.pending_load_is_reload = is_reload;
+        self.pending_reload_confirmed = confirmed_discard;
+        self.pending_reload_confirm = false;
         self.error = None;
         self.status_message = None;
         ctx.forget_all_images();
@@ -401,26 +505,124 @@ impl MarkdownViewTab {
         ctx.request_repaint();
     }
 
+    pub fn show_modal(&mut self, ctx: &egui::Context, _palette: &Palette) {
+        if !self.pending_reload_confirm {
+            return;
+        }
+        let esc = ctx.input_mut(crate::escape_shortcut_pressed);
+        let mut open = true;
+        let mut reload = false;
+        let mut cancel = false;
+        Window::new("Reload from disk?")
+            .id(self.id.with("confirm_reload"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("This file has unsaved edits in an open editor tab.");
+                ui.label("Reloading from disk will discard those edits.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Reload").clicked() {
+                        reload = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if reload {
+            self.pending_reload_confirm = false;
+            self.reload(ctx);
+        } else if cancel || !open || esc {
+            self.pending_reload_confirm = false;
+            ctx.request_repaint();
+        }
+    }
+
+    fn sync_from_shared(&mut self) {
+        let Some(shared) = &self.shared_buf else {
+            return;
+        };
+        let ver = shared.version();
+        if ver == self.cached_version {
+            return;
+        }
+        self.cached_version = ver;
+        if shared.file_read_only() {
+            if let Some(notice) = shared.file_notice() {
+                if notice.contains("Binary file") {
+                    self.content.clear();
+                    self.error = Some(format!(
+                        "File appears to be binary and cannot be rendered as Markdown: {}",
+                        self.path.display()
+                    ));
+                    return;
+                }
+                if notice.contains("exceeds the") {
+                    self.content.clear();
+                    self.error = Some(format!(
+                        "Markdown file exceeds {} MiB preview limit: {}",
+                        MAX_MARKDOWN_FILE_BYTES / (1024 * 1024),
+                        self.path.display()
+                    ));
+                    return;
+                }
+            }
+        }
+        let byte_len = shared.borrow().rope().len_bytes() as u64;
+        if byte_len > MAX_MARKDOWN_FILE_BYTES {
+            self.content.clear();
+            self.error = Some(format!(
+                "Markdown file exceeds {} MiB preview limit: {}",
+                MAX_MARKDOWN_FILE_BYTES / (1024 * 1024),
+                self.path.display()
+            ));
+            return;
+        }
+        self.content = shared.rope().to_string();
+        self.error = None;
+    }
+
     fn poll_load(&mut self) {
         let Some(handle) = &self.load_handle else {
             return;
         };
         match handle.rx.try_recv() {
-            Ok(Ok(text)) => {
-                self.content = text;
-                self.error = None;
+            Ok(Ok(outcome)) => {
+                let key = FileKey::from_path(&self.path);
+                let existing_is_dirty = self
+                    .buffer_registry
+                    .get(&key)
+                    .is_some_and(|buf| buf.is_dirty());
+                let allow_replace = self.pending_load_is_reload
+                    && (self.pending_reload_confirmed || !existing_is_dirty);
+                let shared = if allow_replace {
+                    self.buffer_registry.register_or_replace(key, outcome)
+                } else {
+                    self.buffer_registry.register_or_adopt(key, outcome)
+                };
+                self.shared_buf = Some(shared);
+                self.cached_version = BufferVersion::default();
                 self.loading = false;
+                self.pending_load_is_reload = false;
+                self.pending_reload_confirmed = false;
                 self.load_handle = None;
+                self.sync_from_shared();
             }
             Ok(Err(err)) => {
                 self.error = Some(err);
                 self.loading = false;
+                self.pending_load_is_reload = false;
+                self.pending_reload_confirmed = false;
                 self.load_handle = None;
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.error = Some("Markdown loader terminated unexpectedly.".into());
                 self.loading = false;
+                self.pending_load_is_reload = false;
+                self.pending_reload_confirmed = false;
                 self.load_handle = None;
             }
         }
@@ -446,7 +648,7 @@ impl MarkdownViewTab {
             return;
         }
         if crate::refresh_shortcut_pressed(ui) {
-            self.reload(ui.ctx());
+            self.request_reload(ui.ctx());
             return;
         }
         #[derive(Clone, Copy)]
@@ -471,6 +673,7 @@ impl MarkdownViewTab {
 
     pub fn show_loading_chrome(&mut self, ui: &mut Ui) {
         self.poll_load();
+        self.sync_from_shared();
         ui.allocate_space(ui.available_size());
     }
 
@@ -483,6 +686,12 @@ impl MarkdownViewTab {
         shortcuts_enabled: bool,
     ) {
         self.poll_load();
+        self.sync_from_shared();
+        let modal_open = self.has_modal_open();
+        let shortcuts_enabled = shortcuts_enabled && !modal_open;
+        if modal_open {
+            ui.disable();
+        }
         self.handle_shortcuts(ui, external_editor, shortcuts_enabled);
 
         let mut reload = false;
@@ -523,7 +732,7 @@ impl MarkdownViewTab {
                 .on_hover_text(&path_text);
         });
         if reload {
-            self.reload(ui.ctx());
+            self.request_reload(ui.ctx());
         }
         if open_external {
             self.open_external(ui.ctx(), external_editor);

@@ -9705,4 +9705,549 @@ fn wheel_scroll_speed_plugin_scales_scroll_by_setting_across_units_viewports_and
     );
 }
 
+fn wait_tab_loaded_in_app(ctx: &egui::Context, app: &mut ContraApp, tab_idx: usize) {
+    for _ in 0..200 {
+        app.active = tab_idx;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+        let done = match &app.tabs[tab_idx].kind {
+            Tab::FileDiff(t) => !t.is_loading(),
+            Tab::MarkdownView(m) => !m.is_loading(),
+            _ => true,
+        };
+        if done {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("tab {tab_idx} did not finish loading");
+}
+
+#[test]
+fn shared_buffer_syncs_edits_undo_redo_save_and_reload_across_diff_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("a.txt");
+    let file_b = dir.path().join("b.txt");
+    let file_c = dir.path().join("c.txt");
+    std::fs::write(&file_a, "alpha\n").unwrap();
+    std::fs::write(&file_b, "beta\n").unwrap();
+    std::fs::write(&file_c, "gamma\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_b.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+
+    // Edit file A in Tab 0 before opening Tab 1.
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(tab0.edit_pane_for_test(0, "alpha edited\n"));
+    }
+    assert!(app.tabs[0].kind.has_unsaved());
+
+    // Open Tab 1 comparing file A vs file C: pane 0 must reuse Tab 0's live buffer immediately.
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_c.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+
+    let (doc0, doc1, text1) = match (&app.tabs[0].kind, &app.tabs[1].kind) {
+        (Tab::FileDiff(t0), Tab::FileDiff(t1)) => (
+            t0.pane_doc_id_for_test(0),
+            t1.pane_doc_id_for_test(0),
+            t1.pane_text_for_test(0),
+        ),
+        _ => panic!("expected FileDiff tabs"),
+    };
+    assert_eq!(doc0, doc1);
+    assert_eq!(text1.as_deref(), Some("alpha edited\n"));
+    assert!(app.tabs[1].kind.has_unsaved());
+
+    // Undo in Tab 1 reverses the edit made in Tab 0 (shared undo buffer).
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        assert!(tab1.undo_last_for_test());
+    }
+    if let Tab::FileDiff(tab0) = &app.tabs[0].kind {
+        assert_eq!(tab0.pane_text_for_test(0).as_deref(), Some("alpha\n"));
+    }
+    assert!(!app.tabs[0].kind.has_unsaved());
+    assert!(!app.tabs[1].kind.has_unsaved());
+
+    // Redo in Tab 0 reapplies the edit, visible in Tab 1.
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(tab0.redo_last_for_test());
+    }
+    if let Tab::FileDiff(tab1) = &app.tabs[1].kind {
+        assert_eq!(tab1.pane_text_for_test(0).as_deref(), Some("alpha edited\n"));
+    }
+
+    // Interleaved edits across Tab 0 pane B and Tab 1 pane A undo in exact chronological order.
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(tab0.edit_pane_for_test(1, "beta edited\n"));
+    }
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        assert!(tab1.edit_pane_for_test(0, "alpha edited 2\n"));
+    }
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(tab0.undo_last_for_test());
+        assert_eq!(tab0.pane_text_for_test(0).as_deref(), Some("alpha edited\n"));
+        assert_eq!(tab0.pane_text_for_test(1).as_deref(), Some("beta edited\n"));
+        assert!(tab0.undo_last_for_test());
+        assert_eq!(tab0.pane_text_for_test(1).as_deref(), Some("beta\n"));
+    }
+
+    // Saving in Tab 0 marks Tab 1 clean and updates DiskStamp so saving again in Tab 1 has no conflict.
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(tab0.save_all());
+    }
+    assert!(!app.tabs[0].kind.has_unsaved());
+    assert!(!app.tabs[1].kind.has_unsaved());
+    assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "alpha edited\n");
+
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        assert!(tab1.edit_pane_for_test(0, "alpha from tab1\n"));
+        assert!(tab1.save_all());
+        assert!(!tab1.has_modal_open());
+    }
+    assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "alpha from tab1\n");
+
+    // External disk change + Reload in Tab 0 refreshes Tab 1 in place.
+    std::fs::write(&file_a, "reloaded from disk\n").unwrap();
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        tab0.reload_files_for_test(&ctx);
+    }
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+    // Run one frame on Tab 1 so sync_shared_panes runs.
+    app.active = 1;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    if let Tab::FileDiff(tab1) = &app.tabs[1].kind {
+        assert_eq!(
+            tab1.pane_text_for_test(0).as_deref(),
+            Some("reloaded from disk\n")
+        );
+    }
+}
+
+#[test]
+fn shared_buffer_live_mirrors_markdown_tab_and_close_prompts_only_on_last_editable_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let md_file = dir.path().join("notes.md");
+    let other_b = dir.path().join("b.md");
+    let other_c = dir.path().join("c.md");
+    std::fs::write(&md_file, "# Original\n").unwrap();
+    std::fs::write(&other_b, "# B\n").unwrap();
+    std::fs::write(&other_c, "# C\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Markdown {
+            path: md_file.clone(),
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    // Tab 0: MarkdownViewTab opened FIRST.
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+
+    // Tab 1 and Tab 2: two FileDiffTabs opening the same markdown file.
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![md_file.clone(), other_b.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![md_file.clone(), other_c.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 2);
+
+    // Editing in Tab 1 updates Tab 0 (MarkdownViewTab) live without saving to disk.
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        assert!(tab1.edit_pane_for_test(0, "# Live Unsaved Edit\n"));
+    }
+    app.active = 0;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    if let Tab::MarkdownView(md_tab) = &app.tabs[0].kind {
+        assert_eq!(md_tab.content_for_test(), "# Live Unsaved Edit\n");
+    } else {
+        panic!("expected MarkdownView tab");
+    }
+
+    // Pressing Reload in MarkdownViewTab while dirty prompts confirmation instead of clobbering.
+    if let Tab::MarkdownView(md_tab) = &mut app.tabs[0].kind {
+        md_tab.request_reload(&ctx);
+        assert!(md_tab.has_modal_open());
+    }
+    // Cancel the modal with Escape.
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![key_press_event(Key::Escape, Modifiers::NONE)],
+            ..Default::default()
+        },
+        |ctx| app.update_ui(ctx),
+    );
+    assert!(!app.tabs[0].kind.has_modal_open());
+
+    // Closing Tab 1 closes immediately without prompting because Tab 2 is still editable on the same buffer.
+    app.request_close_tab(&ctx, 1);
+    assert!(app.pending_close_id.is_none());
+    assert_eq!(app.tabs.len(), 2);
+
+    // Closing Tab 1 (formerly Tab 2) MUST prompt even though Tab 0 (MarkdownViewTab) still displays the file,
+    // because Tab 1 is the last editable tab holding the dirty buffer.
+    let last_diff_id = app.tabs[1].id;
+    app.request_close_tab(&ctx, 1);
+    assert_eq!(app.pending_close_id, Some(last_diff_id));
+
+    // Discarding the last editable tab evicts the discarded buffer and reloads the MarkdownViewTab from disk.
+    app.pending_close_id = None;
+    app.force_close_tab(&ctx, 1);
+    assert_eq!(app.tabs.len(), 1);
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+    if let Tab::MarkdownView(md_tab) = &app.tabs[0].kind {
+        assert_eq!(md_tab.content_for_test(), "# Original\n");
+    } else {
+        panic!("expected MarkdownView tab");
+    }
+}
+
+#[test]
+fn save_as_detaches_cleanly_same_pane_shares_and_output_mode_stays_isolated() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("a.txt");
+    let file_b = dir.path().join("b.txt");
+    let file_d = dir.path().join("d.txt");
+    let file_e = dir.path().join("e.txt");
+    let file_out = dir.path().join("out.txt");
+    std::fs::write(&file_a, "orig A\n").unwrap();
+    std::fs::write(&file_b, "orig B\n").unwrap();
+    std::fs::write(&file_e, "orig E\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_b.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+
+    // Tab 1: A vs A (same file in both panes of one tab).
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_a.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+
+    // Tab 2: E vs B so we can test Save As targeting an already-open file E.
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_e.clone(), file_b.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 2);
+
+    // Tab 3: `--output` mode on A -> out.txt must NOT share Tab 0's buffer for B.
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_b.clone()],
+            labels: Vec::new(),
+            output: Some(file_out.clone()),
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 3);
+
+    // Both panes of Tab 1 share the same buffer as Tab 0 pane 0.
+    // In 2-way `--output` mode (Tab 3), pane 1 saves to `out.txt` so it must stay isolated from Tab 0 pane 1,
+    // while pane 0 (normal `file_a`) still shares with Tab 0 pane 0.
+    let (d0_a, d0_b, d1_left, d1_right, d3_left, d3_out_right) = match (
+        &app.tabs[0].kind,
+        &app.tabs[1].kind,
+        &app.tabs[3].kind,
+    ) {
+        (Tab::FileDiff(t0), Tab::FileDiff(t1), Tab::FileDiff(t3)) => (
+            t0.pane_doc_id_for_test(0),
+            t0.pane_doc_id_for_test(1),
+            t1.pane_doc_id_for_test(0),
+            t1.pane_doc_id_for_test(1),
+            t3.pane_doc_id_for_test(0),
+            t3.pane_doc_id_for_test(1),
+        ),
+        _ => panic!("expected FileDiff tabs"),
+    };
+    assert_eq!(d0_a, d1_left);
+    assert_eq!(d1_left, d1_right);
+    assert_eq!(d0_a, d3_left);
+    assert_ne!(d0_b, d3_out_right);
+
+    // Edit A in Tab 0, then Save As -> D in Tab 1 pane 0.
+    // Tab 0 must remain dirty on A while Tab 1 pane 0 rebinds cleanly to D.
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(tab0.edit_pane_for_test(0, "unsaved A\n"));
+    }
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        tab1.apply_save_as_for_test(0, file_d.clone());
+    }
+    assert_eq!(std::fs::read_to_string(&file_d).unwrap(), "unsaved A\n");
+    assert!(app.tabs[0].kind.has_unsaved());
+    if let Tab::FileDiff(tab0) = &app.tabs[0].kind {
+        assert_eq!(tab0.pane_text_for_test(0).as_deref(), Some("unsaved A\n"));
+    }
+
+    // Now Save As -> E (already open in Tab 2): Tab 2 must see the newly saved content immediately.
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        tab1.apply_save_as_for_test(0, file_e.clone());
+    }
+    assert_eq!(std::fs::read_to_string(&file_e).unwrap(), "unsaved A\n");
+    app.active = 2;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    if let Tab::FileDiff(tab2) = &app.tabs[2].kind {
+        assert_eq!(tab2.pane_text_for_test(0).as_deref(), Some("unsaved A\n"));
+    }
+}
+
+#[test]
+fn save_as_on_last_editable_tab_reloads_markdown_preview_and_evicts_orphaned_dirty_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let md_file = dir.path().join("doc.md");
+    let other_file = dir.path().join("other.md");
+    let copy_file = dir.path().join("copy.md");
+    std::fs::write(&md_file, "# Disk Version\n").unwrap();
+    std::fs::write(&other_file, "# Other\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![md_file.clone(), other_file.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Markdown {
+            path: md_file.clone(),
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+
+    // Dirty doc.md in the only editable tab, then verify Markdown preview mirrors it.
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(tab0.edit_pane_for_test(0, "# Unsaved Draft\n"));
+    }
+    app.active = 1;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    if let Tab::MarkdownView(md) = &app.tabs[1].kind {
+        assert_eq!(md.content_for_test(), "# Unsaved Draft\n");
+    }
+
+    // Save As -> copy.md detaches the last editable tab from doc.md; running a frame
+    // must evict the orphaned dirty buffer and reload MarkdownViewTab from disk.
+    app.active = 0;
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        tab0.apply_save_as_for_test(0, copy_file.clone());
+    }
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+    if let Tab::MarkdownView(md) = &app.tabs[1].kind {
+        assert_eq!(md.content_for_test(), "# Disk Version\n");
+    } else {
+        panic!("expected MarkdownView tab");
+    }
+}
+
+#[test]
+fn typing_coalesces_in_same_file_diff_panes_and_breaks_when_switching_panes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("same.txt");
+    std::fs::write(&file_a, "base\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_a.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+
+    // Type three consecutive characters into the focused pane across separate frames.
+    for ch in ["a", "b", "c"] {
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Text(ch.into())],
+                ..Default::default()
+            },
+            |ctx| app.update_ui(ctx),
+        );
+    }
+    if let Tab::FileDiff(tab) = &mut app.tabs[0].kind {
+        assert_eq!(tab.pane_text_for_test(0).as_deref(), Some("abcbase\n"));
+        assert_eq!(tab.pane_text_for_test(1).as_deref(), Some("abcbase\n"));
+        // Coalesced typing must undo in a single step even though pane 1 shares the same buffer.
+        assert!(tab.undo_last_for_test());
+        assert_eq!(tab.pane_text_for_test(0).as_deref(), Some("base\n"));
+    } else {
+        panic!("expected FileDiff tab");
+    }
+}
+
+#[test]
+fn detached_reattach_and_sibling_close_on_same_frame_preserves_shared_dirty_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("a.txt");
+    let file_b = dir.path().join("b.txt");
+    let file_c = dir.path().join("c.txt");
+    std::fs::write(&file_a, "shared\n").unwrap();
+    std::fs::write(&file_b, "b\n").unwrap();
+    std::fs::write(&file_c, "c\n").unwrap();
+
+    let mut h = ImmediateViewportHarness::new(
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_b.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        2,
+        false,
+    );
+    h.wait_for_file_diff_loaded(0);
+
+    h.app.open_target_with_prefetch(
+        &h.ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_c.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    h.wait_for_file_diff_loaded(2);
+
+    // Edit shared file A, then detach BOTH diff tabs (Tab 0 -> vp0, Tab 1 -> vp1),
+    // leaving the launcher tab in the main window.
+    if let Tab::FileDiff(tab0) = &mut h.app.tabs[0].kind {
+        assert!(tab0.edit_pane_for_test(0, "shared dirty\n"));
+    }
+    h.app.detach_tab(&h.ctx, 0);
+    h.app.detach_tab(&h.ctx, 1);
+    let vp0 = h.app.detached[0].viewport_id;
+    let vp1 = h.app.detached[1].viewport_id;
+    h.frame(vec![]);
+    assert_eq!(h.app.detached.len(), 2);
+
+    // Same frame: vp0 requests OS close (reattaches to main) while vp1 presses Ctrl+W (closes).
+    // vp1 must close without prompting and the shared dirty buffer must remain registered for vp0.
+    h.state.borrow_mut().pending_close.insert(vp0);
+    h.queue_child_events(vp1, vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    h.frame(vec![]);
+    assert!(h.app.detached.is_empty());
+    assert!(h.app.tabs.iter().any(|t| t.kind.has_unsaved()));
+    assert!(
+        h.app.buffer_registry.get_by_path(&file_a).is_some(),
+        "shared buffer must remain registered while the reattached tab still owns it"
+    );
+}
+
+#[test]
+fn detached_tab_close_skips_prompt_when_another_tab_holds_shared_dirty_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("a.txt");
+    let file_b = dir.path().join("b.txt");
+    let file_c = dir.path().join("c.txt");
+    std::fs::write(&file_a, "shared\n").unwrap();
+    std::fs::write(&file_b, "b\n").unwrap();
+    std::fs::write(&file_c, "c\n").unwrap();
+
+    let mut h = ImmediateViewportHarness::new(
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_b.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        1,
+        false,
+    );
+    h.wait_for_file_diff_loaded(0);
+
+    h.app.open_target_with_prefetch(
+        &h.ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_c.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    h.wait_for_file_diff_loaded(1);
+
+    // Edit shared file A, then detach Tab 1.
+    if let Tab::FileDiff(tab0) = &mut h.app.tabs[0].kind {
+        assert!(tab0.edit_pane_for_test(0, "shared dirty\n"));
+    }
+    h.app.detach_tab(&h.ctx, 1);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+    assert_eq!(h.app.detached.len(), 1);
+    assert!(h.app.detached[0].entry.kind.has_unsaved());
+
+    // Pressing Ctrl+W in the detached window must close it immediately without prompting
+    // because Tab 0 in the main window still holds the shared dirty buffer.
+    h.queue_child_events(vp_id, vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    h.frame(vec![]);
+    assert!(h.app.detached.is_empty());
+    assert!(h.app.tabs[0].kind.has_unsaved());
+    if let Tab::FileDiff(tab0) = &h.app.tabs[0].kind {
+        assert_eq!(tab0.pane_text_for_test(0).as_deref(), Some("shared dirty\n"));
+    }
+}
 
