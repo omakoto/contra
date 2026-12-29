@@ -43,6 +43,13 @@ pub struct GitLogOpenDiff {
     pub request: GitDiffRequest,
 }
 
+/// Action emitted by [`GitLogTab`] when the user activates a row that opens a
+/// diff tab or replaces the current tab with an Android `repo` workspace view.
+pub enum GitLogAction {
+    OpenDiff(GitLogOpenDiff),
+    OpenRepoTop(PathBuf),
+}
+
 
 enum RowTrigger {
     Select(usize),
@@ -410,6 +417,11 @@ impl GitLogTab {
                     *key = base.to_owned();
                 }
             }
+            if let Some(key) = &mut self.pending_restore_key {
+                if let Some(base) = strip_commit_occurrence_suffix(key) {
+                    *key = base.to_owned();
+                }
+            }
         }
         // Reset vertical scroll (and queue an explicit ScrollArea offset of 0)
         // so switching away from a commit absent in the target mode lands at the
@@ -451,7 +463,16 @@ impl GitLogTab {
 
     fn refresh(&mut self, ctx: &egui::Context) {
         self.load_handle = None;
-        self.pending_restore_key = self.selected_key.clone();
+        // Never promote a provisional `[Open repo]` fallback into a restore
+        // target across refreshes or mode switches; clear the provisional key
+        // and preserve any still-unresolved `pending_restore_key` so follow-up
+        // refreshes before rows arrive neither lock onto `[Open repo]` nor wipe
+        // an in-flight restore target.
+        if self.selected_is_provisional_android_repo() {
+            self.selected_key = self.pending_restore_key.clone();
+        } else if self.selected_row.is_some() {
+            self.pending_restore_key = self.selected_key.clone();
+        }
         let old_header_count = self.header_count;
         self.rows.clear();
         self.header_count = 0;
@@ -593,7 +614,7 @@ impl GitLogTab {
             }
         }
 
-        if prev_in_headers {
+        if prev_in_headers && !self.selected_is_provisional_android_repo() {
             return;
         }
 
@@ -613,11 +634,11 @@ impl GitLogTab {
             }
         }
 
-        // Before an explicit user selection, keep focus synced with the first
+        // Before an explicit user selection, keep focus synced with the default
         // selectable row so replacing a `HEAD` preview never leaves a stale index
         // or key pointing at a different row. If a previously user-selected row
         // vanished, scroll the fallback row into view as well.
-        let first = self.first_selectable_row();
+        let first = self.default_selectable_row();
         self.set_selected_row(first);
         if self.user_selected && first.is_some() && prev_selected_row != first {
             self.pending_scroll_to_selected = true;
@@ -626,6 +647,27 @@ impl GitLogTab {
 
     fn first_selectable_row(&self) -> Option<usize> {
         self.rows.iter().position(GitLogRow::is_selectable)
+    }
+
+    /// Returns the row selected by default before explicit user interaction:
+    /// skips `[Open repo]` when another selectable row exists so `Enter` right
+    /// after opening Git log still opens `[Local changes]` or the latest commit,
+    /// while pressing `Up` reaches `[Open repo]`.
+    fn default_selectable_row(&self) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|r| r.is_selectable() && !matches!(r, GitLogRow::AndroidRepo(_)))
+            .or_else(|| self.first_selectable_row())
+    }
+
+    /// Returns `true` when selection only landed on `[Open repo]` as an empty-list
+    /// fallback before any user interaction (e.g. `Meta` arrived ahead of commits).
+    fn selected_is_provisional_android_repo(&self) -> bool {
+        !self.user_selected
+            && self
+                .selected_row
+                .and_then(|i| self.rows.get(i))
+                .is_some_and(|r| matches!(r, GitLogRow::AndroidRepo(_)))
     }
 
     fn set_selected_row(&mut self, row: Option<usize>) {
@@ -648,12 +690,12 @@ impl GitLogTab {
                 self.user_selected = true;
                 self.set_selected_row(Some(start_idx + rel));
                 self.pending_scroll_to_selected = true;
-            } else if self.selected_row.is_none() {
-                let first = self.first_selectable_row();
+            } else if self.selected_row.is_none() || self.selected_is_provisional_android_repo() {
+                let first = self.default_selectable_row();
                 self.set_selected_row(first);
             }
-        } else if self.selected_row.is_none() {
-            let first = self.first_selectable_row();
+        } else if self.selected_row.is_none() || self.selected_is_provisional_android_repo() {
+            let first = self.default_selectable_row();
             self.set_selected_row(first);
         }
     }
@@ -800,11 +842,13 @@ impl GitLogTab {
                     self.commit_editability = editability;
                 }
                 GitLogEvent::Meta {
+                    android_repo,
                     main_dirty,
                     parent_repo,
                     submodules,
                 } => {
-                    let new_headers = build_header_rows(main_dirty, parent_repo, &submodules);
+                    let new_headers =
+                        build_header_rows(android_repo, main_dirty, parent_repo, &submodules);
                     let old_header_count = self.header_count;
                     let new_header_count = new_headers.len();
                     self.rows.splice(0..old_header_count, new_headers);
@@ -824,8 +868,9 @@ impl GitLogTab {
 
                     // Restore a pending post-refresh selection if it landed in the new headers;
                     // while pending_restore_key is still unresolved (or before any user selection),
-                    // keep provisional/initial focus on row 0 (e.g., [Local changes]); otherwise
-                    // keep the user's selected commit stable across header insertion.
+                    // keep provisional/initial focus on the default row (skipping [Open repo] when
+                    // another selectable row exists); otherwise keep the user's selected row stable
+                    // across header insertion.
                     if let Some(restore_key) = self.pending_restore_key.clone() {
                         if let Some(pos) = self.rows[..new_header_count]
                             .iter()
@@ -836,11 +881,11 @@ impl GitLogTab {
                             self.set_selected_row(Some(pos));
                             self.pending_scroll_to_selected = true;
                         } else {
-                            let first = self.first_selectable_row();
+                            let first = self.default_selectable_row();
                             self.set_selected_row(first);
                         }
                     } else if !self.user_selected {
-                        let first = self.first_selectable_row();
+                        let first = self.default_selectable_row();
                         self.set_selected_row(first);
                     } else if let Some(idx) = self.selected_row {
                         if idx >= old_header_count {
@@ -851,11 +896,11 @@ impl GitLogTab {
                                 .rows
                                 .iter()
                                 .position(|r| r.is_selectable() && r.stable_key() == key)
-                                .or_else(|| self.first_selectable_row());
+                                .or_else(|| self.default_selectable_row());
                             self.set_selected_row(restored);
                         }
                     } else {
-                        let first = self.first_selectable_row();
+                        let first = self.default_selectable_row();
                         self.set_selected_row(first);
                     }
                 }
@@ -1127,9 +1172,16 @@ impl GitLogTab {
         }
     }
 
-    fn activate_row(&mut self, ctx: &egui::Context, idx: usize) -> Option<GitLogOpenDiff> {
+    fn activate_row(&mut self, ctx: &egui::Context, idx: usize) -> Option<GitLogAction> {
         let row = self.rows.get(idx)?.clone();
         match row {
+            GitLogRow::AndroidRepo(repo_top) => {
+                if self.is_mutating() || self.has_modal_open() {
+                    return None;
+                }
+                self.clear_pending_tasks();
+                Some(GitLogAction::OpenRepoTop(repo_top))
+            }
             GitLogRow::SubmodulesMenu => {
                 if !self.submodules.is_empty() {
                     self.clear_pending_tasks();
@@ -1152,7 +1204,7 @@ impl GitLogTab {
                 self.clear_pending_tasks();
                 let request = build_all_submodules_diff_request(&self.repo_root);
                 self.clear_base_target();
-                Some(GitLogOpenDiff { request })
+                Some(GitLogAction::OpenDiff(GitLogOpenDiff { request }))
             }
             GitLogRow::GraphConnector { .. } | GitLogRow::Separator { .. } => None,
             GitLogRow::LocalChanges | GitLogRow::Commit(_) => {
@@ -1376,7 +1428,7 @@ impl GitLogTab {
         font_generation: u64,
         preview_height: &mut f32,
         shortcuts_enabled: bool,
-    ) -> Option<GitLogOpenDiff> {
+    ) -> Option<GitLogAction> {
         let toast_anchor_rect = ui.available_rect_before_wrap();
         self.poll_background(ui.ctx());
         self.ensure_preview_for_selection(ui.ctx());
@@ -1445,7 +1497,7 @@ impl GitLogTab {
 
         let trigger = self.show_commit_list(ui, palette, &metrics, shortcuts_enabled);
 
-        let mut open_diff = self.ready_open_diff.take();
+        let mut action = self.ready_open_diff.take().map(GitLogAction::OpenDiff);
         if let Some(trig) = trigger {
             self.pending_restore_key = None;
             self.pending_scroll_to_selected = false;
@@ -1454,7 +1506,7 @@ impl GitLogTab {
                 RowTrigger::Select(idx) => self.set_selected_row(Some(idx)),
                 RowTrigger::Activate(idx) => {
                     self.set_selected_row(Some(idx));
-                    open_diff = self.activate_row(ui.ctx(), idx);
+                    action = self.activate_row(ui.ctx(), idx);
                 }
                 RowTrigger::ToggleBase(idx) => {
                     self.set_selected_row(Some(idx));
@@ -1483,12 +1535,12 @@ impl GitLogTab {
                 }
                 RowTrigger::Inject(idx) => {
                     self.set_selected_row(Some(idx));
-                    open_diff = None;
+                    action = None;
                     self.start_inject_for_row(ui.ctx(), idx);
                 }
                 RowTrigger::AmendMessage(idx) => {
                     self.set_selected_row(Some(idx));
-                    open_diff = None;
+                    action = None;
                     self.start_amend_for_row(ui.ctx(), idx, palette.id);
                 }
             }
@@ -1498,7 +1550,7 @@ impl GitLogTab {
         self.ensure_preview_for_selection(ui.ctx());
         self.show_toast(ui, toast_anchor_rect, palette);
 
-        open_diff
+        action
     }
 
     fn show_toolbar(&mut self, ui: &mut Ui, palette: &Palette) {

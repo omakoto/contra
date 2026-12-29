@@ -10622,3 +10622,239 @@ fn stale_modals_dedup_save_conflict_and_closed_deferred_tabs_share_dirty_buffer(
     }
 }
 
+#[test]
+fn git_log_open_repo_replaces_same_tab_with_repo_top() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_canon = crate::git_vcs::normalize_canonical_path(
+        ws.path()
+            .canonicalize()
+            .unwrap_or_else(|_| ws.path().to_path_buf()),
+    );
+    std::fs::create_dir(ws.path().join(".repo")).unwrap();
+    let project = ws.path().join("frameworks").join("support");
+    std::fs::create_dir_all(&project).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .current_dir(&project)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    std::fs::write(project.join("a.txt"), "hello\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial commit"]);
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::GitLog {
+            repo_root: project.clone(),
+            subdir: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    let orig_tab_id = app.tabs[0].id;
+    let orig_tab_order = app.tab_order.clone();
+
+    let pump = |app: &mut ContraApp, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.update_ui(ctx),
+        )
+    };
+
+    // Wait until both `[Open repo]` (Meta) and `initial commit` (CommitsBatch) have
+    // loaded so default selection is settled on row 1 (commit) before ArrowUp.
+    let expected_row = format!("[Open repo]  {}", ws_canon.display());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut loaded = false;
+    while Instant::now() < deadline {
+        let out = pump(&mut app, Vec::new());
+        let texts = crate::status_ui::collect_rendered_text_rects(&out.shapes);
+        let has_open_repo = texts.iter().any(|(t, _)| t == &expected_row);
+        let has_commit = texts.iter().any(|(t, _)| t.contains("initial commit"));
+        if has_open_repo && has_commit {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(loaded, "expected {expected_row:?} and initial commit in GitLog tab");
+    assert!(matches!(app.tabs[0].kind, Tab::GitLog(_)));
+
+    // Settle focus lock, then ArrowUp moves from the default-selected commit row to
+    // row 0 ([Open repo]), and Enter replaces the same tab in-place with RepoTop.
+    let _ = pump(&mut app, Vec::new());
+    let _ = pump(
+        &mut app,
+        vec![egui::Event::Key {
+            key: Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let _ = pump(
+        &mut app,
+        vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.active, 0);
+    assert_eq!(app.tabs[0].id, orig_tab_id);
+    assert_eq!(app.tab_order, orig_tab_order);
+    app.debug_assert_tab_order_invariant();
+    assert_eq!(app.tabs[0].window_title, window_title_for_dir(&ws_canon));
+    assert!(app.tabs[0].fixed_window_title);
+    match &app.tabs[0].kind {
+        Tab::RepoTop(repo_tab) => assert_eq!(repo_tab.repo_top(), ws_canon.as_path()),
+        other => panic!("expected Tab::RepoTop after activating [Open repo], got {}", other.title()),
+    }
+    // Opening the repo records it at the front of recent git/repo dirs.
+    assert_eq!(
+        app.settings.recent_git_repo_dirs.first().map(String::as_str),
+        Some(ws_canon.to_string_lossy().as_ref())
+    );
+    // Subsequent frame renders cleanly as RepoTop without panicking.
+    let _ = pump(&mut app, Vec::new());
+}
+
+#[test]
+fn detached_git_log_open_repo_replaces_same_detached_tab_even_with_same_window_title() {
+    // Co-locate `.git` and `.repo` in the same directory so `window_title` stays
+    // identical before and after switching from GitLog to RepoTop, verifying that
+    // detached windows detect the tab-kind title change and update cleanly.
+    let ws = tempfile::tempdir().unwrap();
+    let ws_canon = crate::git_vcs::normalize_canonical_path(
+        ws.path()
+            .canonicalize()
+            .unwrap_or_else(|_| ws.path().to_path_buf()),
+    );
+    std::fs::create_dir(ws.path().join(".repo")).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .current_dir(ws.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    std::fs::write(ws.path().join("a.txt"), "hello\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial commit"]);
+
+    let mut h = ImmediateViewportHarness::new(
+        LaunchTarget::GitLog {
+            repo_root: ws_canon.clone(),
+            subdir: None,
+        },
+        2,
+        false,
+    );
+    let detached_tab_id = h.app.tabs[0].id;
+    h.app.detach_tab(&h.ctx, 0);
+    assert_eq!(h.app.detached.len(), 1);
+    let vp_id = h.app.detached[0].viewport_id;
+    let title_before = h.app.detached[0].entry.window_title.clone();
+    let tab_title_before = h.app.detached[0].entry.kind.title();
+    assert!(tab_title_before.starts_with("log: "));
+
+    // Wait until both `[Open repo]` (Meta) and `initial commit` (CommitsBatch) have
+    // loaded inside the detached viewport so default selection is settled on row 1.
+    let expected_row = format!("[Open repo]  {}", ws_canon.display());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut loaded = false;
+    while Instant::now() < deadline {
+        h.frame(vec![]);
+        let found = h
+            .state
+            .borrow()
+            .outputs
+            .get(&vp_id)
+            .is_some_and(|child_out| {
+                let texts = crate::status_ui::collect_rendered_text_rects(&child_out.shapes);
+                texts.iter().any(|(t, _)| t == &expected_row)
+                    && texts.iter().any(|(t, _)| t.contains("initial commit"))
+            });
+        if found {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        loaded,
+        "expected {expected_row:?} and initial commit in detached GitLog viewport"
+    );
+
+    // Settle focus lock, press ArrowUp to select [Open repo], then Enter to switch in-place.
+    h.frame(vec![]);
+    h.queue_child_events(vp_id, vec![key_press_event(Key::ArrowUp, Modifiers::NONE)]);
+    h.frame(vec![]);
+    // `ws_canon` is already at the front of `recent_git_repo_dirs` (recorded on launch),
+    // so the root repaint on Enter proves `show_detached_windows` noticed the tab-kind
+    // title change even when `window_title` remained identical.
+    assert_eq!(
+        h.app.settings.recent_git_repo_dirs.first().map(String::as_str),
+        Some(ws_canon.to_string_lossy().as_ref())
+    );
+    h.queue_child_events(vp_id, vec![key_press_event(Key::Enter, Modifiers::NONE)]);
+    let enter_out = h.frame(vec![]);
+    assert_eq!(
+        enter_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::ZERO,
+        "detached tab kind change must schedule an immediate root repaint even with identical window_title"
+    );
+
+    assert_eq!(h.app.detached.len(), 1);
+    assert_eq!(h.app.detached[0].entry.id, detached_tab_id);
+    assert_eq!(h.app.detached[0].entry.window_title, title_before);
+    assert!(h.app.detached[0].entry.kind.title().starts_with("repo: "));
+    assert_ne!(h.app.detached[0].entry.kind.title(), tab_title_before);
+    match &h.app.detached[0].entry.kind {
+        Tab::RepoTop(repo_tab) => assert_eq!(repo_tab.repo_top(), ws_canon.as_path()),
+        other => panic!("expected detached Tab::RepoTop, got {}", other.title()),
+    }
+    h.app.debug_assert_tab_order_invariant();
+    // Subsequent frame renders cleanly as RepoTop inside the detached viewport.
+    h.frame(vec![]);
+}
+
+
+

@@ -375,6 +375,7 @@ impl ContraApp {
             let viewport_id = detached.viewport_id;
             let tab_id = detached.entry.id;
             let title_before = detached.entry.window_title.clone();
+            let tab_title_before = detached.entry.kind.title();
             let initial_mask = ctx.input_for(viewport_id, |i| non_primary_buttons_mask(&i.pointer));
             let other_editable_docs = Self::collect_editable_doc_ids(
                 self.tabs
@@ -407,7 +408,9 @@ impl ContraApp {
                 )
             });
 
-            if detached.entry.window_title != title_before {
+            if detached.entry.window_title != title_before
+                || detached.entry.kind.title() != tab_title_before
+            {
                 summary.state_changed = true;
             }
             if actions.file_filters_changed {

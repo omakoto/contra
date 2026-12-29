@@ -465,6 +465,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
     // Meta arrives with main_dirty == true -> [Local changes] becomes row 0, and
     // because the user hasn't interacted yet, focus moves to row 0 ([Local changes]).
     tx.send(GitLogEvent::Meta {
+        android_repo: None,
         main_dirty: true,
         parent_repo: None,
         submodules: Vec::new(),
@@ -479,6 +480,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
     tab.set_selected_row(Some(1));
     tab.user_selected = true;
     tx.send(GitLogEvent::Meta {
+        android_repo: None,
         main_dirty: true,
         parent_repo: Some(dir.path().to_path_buf()),
         submodules: Vec::new(),
@@ -507,6 +509,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
     assert_eq!(tab2.selected_row, Some(1));
     assert!(tab2.user_selected);
     tx2.send(GitLogEvent::Meta {
+        android_repo: None,
         main_dirty: true,
         parent_repo: None,
         submodules: Vec::new(),
@@ -534,6 +537,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
     tab3.poll_background(&ctx);
     assert_eq!(tab3.selected_row, Some(0));
     tx3.send(GitLogEvent::Meta {
+        android_repo: None,
         main_dirty: true,
         parent_repo: None,
         submodules: Vec::new(),
@@ -558,6 +562,7 @@ fn initial_focus_stays_on_first_row_when_meta_arrives_after_commits() {
     tab4.toggle_base_on_selected();
     assert!(tab4.user_selected);
     tx4.send(GitLogEvent::Meta {
+        android_repo: None,
         main_dirty: true,
         parent_repo: None,
         submodules: Vec::new(),
@@ -1644,6 +1649,7 @@ fn context_menu_copies_full_and_short_commit_hashes_and_escape_preserves_base() 
         GitLogStreamHandle::from_receiver(rx),
     );
     tx.send(GitLogEvent::Meta {
+        android_repo: None,
         main_dirty: true,
         parent_repo: None,
         submodules: Vec::new(),
@@ -1948,6 +1954,7 @@ fn space_toggles_base_and_tab_moves_focus_freely_in_git_log_view() {
     );
     tx.send(GitLogEvent::CommitsBatch(commits)).unwrap();
     tx.send(GitLogEvent::Meta {
+        android_repo: None,
         main_dirty: false,
         parent_repo: None,
         submodules: Vec::new(),
@@ -2151,6 +2158,7 @@ fn preview_splitter_is_draggable_when_commit_list_scrolls_horizontally() {
         GitLogStreamHandle::from_receiver(rx),
     );
     tx.send(GitLogEvent::Meta {
+        android_repo: None,
         main_dirty: false,
         parent_repo: None,
         submodules: Vec::new(),
@@ -2450,7 +2458,11 @@ fn activate_row_builds_diff_request_asynchronously() {
             opened = tab.show(ui, &palette, 13.0, 0, &mut preview_h, true);
         });
     });
-    let diff = opened.expect("completed background diff request should be emitted by show()");
+    let GitLogAction::OpenDiff(diff) =
+        opened.expect("completed background diff request should be emitted by show()")
+    else {
+        panic!("expected OpenDiff action from show()");
+    };
     assert_eq!(
         std::fs::canonicalize(diff.request.repo_root).unwrap(),
         std::fs::canonicalize(root).unwrap()
@@ -3285,6 +3297,7 @@ fn local_branches_replace_preserves_selection_and_disambiguates_duplicate_bases(
     };
 
     tx.send(GitLogEvent::Meta {
+        android_repo: None,
         main_dirty: true,
         parent_repo: None,
         submodules: Vec::new(),
@@ -3629,4 +3642,435 @@ fn context_menu_copy_branch_name_appears_before_hash_in_local_and_graph_modes() 
         find_rect(&menu_frame, "… (2 more)").is_some(),
         "overflow indicator should appear when > 8 branches point to one commit"
     );
+}
+
+#[test]
+fn android_repo_row_renders_first_skips_initial_selection_and_emits_open_repo_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_top = PathBuf::from("/workspace/androidx");
+    let ctx = egui::Context::default();
+    crate::fonts::FontState::default().install(&ctx);
+    let palette = Palette::dark();
+
+    // 1. Clean repo where Meta arrives BEFORE CommitsBatch:
+    // provisional selection falls back to row 0 (AndroidRepo), then advances to row 1 (commit)
+    // once commits arrive because the user hasn't explicitly interacted.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut tab = GitLogTab::new_with_stream(
+        401,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx),
+    );
+    tx.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: false,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tab.poll_background(&ctx);
+    assert_eq!(tab.rows, vec![GitLogRow::AndroidRepo(repo_top.clone())]);
+    assert_eq!(tab.selected_row, Some(0));
+    assert!(!tab.user_selected);
+
+    tx.send(GitLogEvent::CommitsBatch(vec![sample_commit()])).unwrap();
+    tab.poll_background(&ctx);
+    assert_eq!(tab.selected_row, Some(1));
+    assert!(matches!(tab.rows[0], GitLogRow::AndroidRepo(_)));
+    assert!(matches!(tab.rows[1], GitLogRow::Commit(_)));
+
+    // 2. Dirty repo where CommitsBatch arrives BEFORE Meta:
+    // [Open repo] is inserted at row 0 and initial selection lands on row 1 ([Local changes]).
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let mut tab2 = GitLogTab::new_with_stream(
+        402,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx2),
+    );
+    tx2.send(GitLogEvent::CommitsBatch(vec![sample_commit()])).unwrap();
+    tab2.poll_background(&ctx);
+    assert_eq!(tab2.selected_row, Some(0));
+    tx2.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: true,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tab2.poll_background(&ctx);
+    assert_eq!(tab2.selected_row, Some(1));
+    assert!(matches!(tab2.rows[0], GitLogRow::AndroidRepo(_)));
+    assert!(matches!(tab2.rows[1], GitLogRow::LocalChanges));
+
+    // 3. Explicit user selection of [Open repo] before CommitsBatch arrives is preserved.
+    let (tx3, rx3) = std::sync::mpsc::channel();
+    let mut tab3 = GitLogTab::new_with_stream(
+        403,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx3),
+    );
+    tx3.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: false,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tab3.poll_background(&ctx);
+    tab3.user_selected = true;
+    tx3.send(GitLogEvent::CommitsBatch(vec![sample_commit()])).unwrap();
+    tab3.poll_background(&ctx);
+    assert_eq!(tab3.selected_row, Some(0));
+    assert!(matches!(tab3.rows[0], GitLogRow::AndroidRepo(_)));
+
+    // 4. LocalBranchesReplace after Meta (clean repo) advances off provisional AndroidRepo.
+    let (tx4, rx4) = std::sync::mpsc::channel();
+    let mut tab4 = GitLogTab::new_with_stream(
+        404,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx4),
+    );
+    tab4.mode = GitLogMode::LocalBranches;
+    tx4.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: false,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tab4.poll_background(&ctx);
+    assert_eq!(tab4.selected_row, Some(0));
+    tx4.send(GitLogEvent::LocalBranchesReplace {
+        items: vec![crate::git_log::GitLogLocalBranchesItem::Commit(sample_commit())],
+        is_final: true,
+    })
+    .unwrap();
+    tab4.poll_background(&ctx);
+    assert_eq!(tab4.selected_row, Some(1));
+    assert!(matches!(tab4.rows[1], GitLogRow::Commit(_)));
+
+    // 5. Render text format (`[Open repo]  <path>`), Space rejects base, Up + Enter emits OpenRepoTop.
+    let mut preview_h = 200.0;
+    let pump = |tab: &mut GitLogTab, preview_h: &mut f32, events: Vec<egui::Event>| {
+        let mut action = None;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(a) = tab.show(ui, &palette, 13.0, 0, preview_h, true) {
+                        action = Some(a);
+                    }
+                });
+            },
+        );
+        (out, action)
+    };
+
+    let (first_frame, first_action) = pump(&mut tab, &mut preview_h, Vec::new());
+    assert!(first_action.is_none());
+    // Second frame lets `list_focus_id` gain focus and install its arrow-key lock filter.
+    let (_, settle_action) = pump(&mut tab, &mut preview_h, Vec::new());
+    assert!(settle_action.is_none());
+    let expected_row_text = format!("[Open repo]  {}", repo_top.display());
+    let rendered_texts: Vec<String> =
+        crate::status_ui::collect_rendered_text_rects(&first_frame.shapes)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+    assert!(
+        rendered_texts.iter().any(|t| t == &expected_row_text),
+        "expected {expected_row_text:?} in rendered rows, got {rendered_texts:?}"
+    );
+    assert_eq!(tab.selected_row, Some(1));
+
+    // Press ArrowUp to move selection to row 0 ([Open repo]).
+    let (_, nav_action) = pump(
+        &mut tab,
+        &mut preview_h,
+        vec![egui::Event::Key {
+            key: Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(nav_action.is_none());
+    assert_eq!(tab.selected_row, Some(0));
+
+    // Pressing Space via keyboard on [Open repo] must not set a base target.
+    let (_, space_action) = pump(
+        &mut tab,
+        &mut preview_h,
+        vec![egui::Event::Key {
+            key: Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(space_action.is_none());
+    assert!(tab.base_target.is_none());
+
+    // Pressing F10 on [Open repo] must not open a commit context menu.
+    let (_, f10_action) = pump(
+        &mut tab,
+        &mut preview_h,
+        vec![egui::Event::Key {
+            key: Key::F10,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(f10_action.is_none());
+    assert!(!tab.is_context_menu_open());
+
+    // Pressing Enter on [Open repo] emits GitLogAction::OpenRepoTop(repo_top).
+    let (enter_frame, enter_action) = pump(
+        &mut tab,
+        &mut preview_h,
+        vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(
+        matches!(enter_action, Some(GitLogAction::OpenRepoTop(ref p)) if p == &repo_top),
+        "expected OpenRepoTop({repo_top:?}), got something else"
+    );
+
+    // Double-clicking the rendered `[Open repo]  <path>` row also emits OpenRepoTop.
+    let row_center = crate::status_ui::collect_rendered_text_rects(&enter_frame.shapes)
+        .into_iter()
+        .find(|(t, _)| t == &expected_row_text)
+        .map(|(_, rect)| rect.center())
+        .expect("expected rendered [Open repo] row rect");
+    let click_events = || {
+        vec![
+            egui::Event::PointerMoved(row_center),
+            egui::Event::PointerButton {
+                pos: row_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: row_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    let mut dbl_action = None;
+    for t in [1.0, 1.05] {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                time: Some(t),
+                events: click_events(),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(a) = tab.show(ui, &palette, 13.0, 0, &mut preview_h, true) {
+                        dbl_action = Some(a);
+                    }
+                });
+            },
+        );
+    }
+    assert!(
+        matches!(dbl_action, Some(GitLogAction::OpenRepoTop(ref p)) if p == &repo_top),
+        "expected double-click on [Open repo] to emit OpenRepoTop"
+    );
+
+    // 6. Refresh preserves explicit selection on [Open repo].
+    let (tx5, rx5) = std::sync::mpsc::channel();
+    let mut tab5 = GitLogTab::new_with_stream(
+        405,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx5),
+    );
+    tab5.pending_restore_key = Some(GitLogRow::AndroidRepo(repo_top.clone()).stable_key());
+    tx5.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: true,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tx5.send(GitLogEvent::CommitsBatch(vec![sample_commit()])).unwrap();
+    tab5.poll_background(&ctx);
+    assert_eq!(tab5.selected_row, Some(0));
+    assert!(tab5.user_selected);
+
+    // 7. Provisional [Open repo] fallback must NOT be promoted to user_selected across
+    // refresh / mode round-trips (e.g. Ctrl+B on a clean synced project with 0 local commits).
+    let (tx6, rx6) = std::sync::mpsc::channel();
+    let mut tab6 = GitLogTab::new_with_stream(
+        406,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx6),
+    );
+    tab6.mode = GitLogMode::LocalBranches;
+    tx6.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: false,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tx6.send(GitLogEvent::LocalBranchesReplace {
+        items: Vec::new(),
+        is_final: true,
+    })
+    .unwrap();
+    tx6.send(GitLogEvent::Done { elapsed_ms: 1.0 }).unwrap();
+    tab6.poll_background(&ctx);
+    assert_eq!(tab6.selected_row, Some(0));
+    assert!(!tab6.user_selected);
+
+    // Switching back to Standard mode (and even a follow-up refresh before rows arrive)
+    // must NOT lock onto [Open repo] via stale `selected_key`.
+    tab6.switch_mode(&ctx, GitLogMode::Standard);
+    assert_eq!(tab6.pending_restore_key, None);
+    assert_eq!(tab6.selected_key, None);
+    tab6.refresh(&ctx);
+    assert_eq!(tab6.pending_restore_key, None);
+    assert_eq!(tab6.selected_key, None);
+    let (tx6b, rx6b) = std::sync::mpsc::channel();
+    tab6.load_handle = Some(GitLogStreamHandle::from_receiver(rx6b));
+    tx6b.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: false,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tx6b.send(GitLogEvent::CommitsBatch(vec![sample_commit()])).unwrap();
+    tab6.poll_background(&ctx);
+    assert_eq!(tab6.selected_row, Some(1));
+    assert!(matches!(tab6.rows[1], GitLogRow::Commit(_)));
+    assert!(!tab6.user_selected);
+
+    // Unresolved `commit:<hash>#1` restore key in LocalBranches with provisional [Open repo]
+    // survives switch_mode(Standard) + immediate refresh() with `#1` stripped.
+    let (tx6c, rx6c) = std::sync::mpsc::channel();
+    let mut tab6c = GitLogTab::new_with_stream(
+        410,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx6c),
+    );
+    let base_commit = sample_commit();
+    tab6c.mode = GitLogMode::LocalBranches;
+    tab6c.pending_restore_key = Some(format!("commit:{}#1", base_commit.full_hash));
+    tx6c.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: false,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tab6c.poll_background(&ctx);
+    assert_eq!(tab6c.selected_row, Some(0));
+    assert!(!tab6c.user_selected);
+    tab6c.switch_mode(&ctx, GitLogMode::Standard);
+    let expected_commit_key = format!("commit:{}", base_commit.full_hash);
+    assert_eq!(tab6c.pending_restore_key.as_deref(), Some(expected_commit_key.as_str()));
+    assert_eq!(tab6c.selected_key.as_deref(), Some(expected_commit_key.as_str()));
+    tab6c.refresh(&ctx);
+    assert_eq!(tab6c.pending_restore_key.as_deref(), Some(expected_commit_key.as_str()));
+
+    // 8. GraphBatch arriving after Meta advances past both [Open repo] and GraphConnector.
+    let (tx7, rx7) = std::sync::mpsc::channel();
+    let mut tab7 = GitLogTab::new_with_stream(
+        407,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx7),
+    );
+    tab7.mode = GitLogMode::Graph;
+    tx7.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: false,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tab7.poll_background(&ctx);
+    assert_eq!(tab7.selected_row, Some(0));
+    tx7.send(GitLogEvent::GraphBatch(vec![
+        crate::git_log::GitLogGraphLine::Connector("|\\".into()),
+        crate::git_log::GitLogGraphLine::Commit(sample_commit()),
+    ]))
+    .unwrap();
+    tab7.poll_background(&ctx);
+    assert_eq!(tab7.selected_row, Some(2));
+    assert!(matches!(tab7.rows[2], GitLogRow::Commit(_)));
+
+    // 9. Empty/unborn clean repo keeps [Open repo] selected as fallback and activates on Enter;
+    // when [Parent] is also present, default selection skips [Open repo] and lands on [Parent].
+    let (tx8, rx8) = std::sync::mpsc::channel();
+    let mut tab8 = GitLogTab::new_with_stream(
+        408,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx8),
+    );
+    tx8.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: false,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tx8.send(GitLogEvent::Done { elapsed_ms: 1.0 }).unwrap();
+    tab8.poll_background(&ctx);
+    assert_eq!(tab8.selected_row, Some(0));
+    assert!(matches!(
+        tab8.activate_row(&ctx, 0),
+        Some(GitLogAction::OpenRepoTop(ref p)) if p == &repo_top
+    ));
+
+    let (tx9, rx9) = std::sync::mpsc::channel();
+    let mut tab9 = GitLogTab::new_with_stream(
+        409,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx9),
+    );
+    tx9.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: false,
+        parent_repo: Some(PathBuf::from("/workspace/androidx/parent")),
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tab9.poll_background(&ctx);
+    assert_eq!(tab9.selected_row, Some(1));
+    assert!(matches!(tab9.rows[1], GitLogRow::ParentRepo(_)));
 }

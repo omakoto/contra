@@ -141,6 +141,7 @@ pub struct SubmoduleInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitLogRow {
+    AndroidRepo(PathBuf),
     AllSubmodules,
     LocalChanges,
     ParentRepo(PathBuf),
@@ -197,6 +198,7 @@ impl GitLogRow {
     /// Stable key used to preserve selection across log refreshes.
     pub fn stable_key(&self) -> String {
         match self {
+            Self::AndroidRepo(p) => format!("android_repo:{}", p.display()),
             Self::AllSubmodules => "all_submodules".into(),
             Self::LocalChanges => "local_changes".into(),
             Self::ParentRepo(p) => format!("parent:{}", p.display()),
@@ -322,6 +324,7 @@ pub enum GitLogEvent {
     UpstreamBases(HashSet<String>),
     Editability(CommitEditability),
     Meta {
+        android_repo: Option<PathBuf>,
         main_dirty: bool,
         parent_repo: Option<PathBuf>,
         submodules: Vec<SubmoduleInfo>,
@@ -701,13 +704,17 @@ fn resolve_head_hash(repo_root: &Path, cancel: Option<&LfsCancelToken>) -> Optio
 }
 
 pub fn build_header_rows(
+    android_repo: Option<PathBuf>,
     main_dirty: bool,
     parent_repo: Option<PathBuf>,
     submodules: &[SubmoduleInfo],
 ) -> Vec<GitLogRow> {
     let dirty_submodules: Vec<SubmoduleInfo> =
         submodules.iter().filter(|s| s.dirty).cloned().collect();
-    let mut rows = Vec::with_capacity(dirty_submodules.len() + 4);
+    let mut rows = Vec::with_capacity(dirty_submodules.len() + 5);
+    if let Some(repo_top) = android_repo {
+        rows.push(GitLogRow::AndroidRepo(repo_top));
+    }
     if !submodules.is_empty() && (!dirty_submodules.is_empty() || main_dirty) {
         rows.push(GitLogRow::AllSubmodules);
     }
@@ -829,10 +836,12 @@ pub fn spawn_git_log_stream_with_mode(
             }
             thread::scope(|scope| {
                 let sub_handle = scope.spawn(|| load_submodules(&meta_root, &meta_cancel));
+                let android_repo = crate::repo_top::find_android_repo_top(&meta_root).ok();
                 let parent_repo = get_parent_repo(&meta_root, Some(meta_cancel.as_ref()));
                 let main_dirty = is_repo_dirty(&meta_root, has_head, &meta_cancel);
                 if !meta_cancel.is_cancelled() {
                     let _ = meta_tx.send(GitLogEvent::Meta {
+                        android_repo: android_repo.clone(),
                         main_dirty,
                         parent_repo: parent_repo.clone(),
                         submodules: Vec::new(),
@@ -842,6 +851,7 @@ pub fn spawn_git_log_stream_with_mode(
                 let submodules = sub_handle.join().unwrap_or_default();
                 if !submodules.is_empty() && !meta_cancel.is_cancelled() {
                     let _ = meta_tx.send(GitLogEvent::Meta {
+                        android_repo,
                         main_dirty,
                         parent_repo,
                         submodules,
@@ -2100,6 +2110,7 @@ pub fn load_git_log(repo_root: &Path, subdir: Option<&Path>) -> Result<GitLogDat
     let cancel = LfsCancelToken::new();
     let has_head = has_head_commit_with_cancel(repo_root, Some(&cancel));
 
+    let android_repo = crate::repo_top::find_android_repo_top(repo_root).ok();
     let main_dirty = is_repo_dirty(repo_root, has_head, &cancel);
     let parent_repo = get_parent_repo(repo_root, Some(&cancel));
     let submodules = load_submodules(repo_root, &cancel);
@@ -2114,7 +2125,7 @@ pub fn load_git_log(repo_root: &Path, subdir: Option<&Path>) -> Result<GitLogDat
         Vec::new()
     };
 
-    let mut rows = build_header_rows(main_dirty, parent_repo, &submodules);
+    let mut rows = build_header_rows(android_repo, main_dirty, parent_repo, &submodules);
     let commit_count = commits.len();
     for commit in commits {
         rows.push(GitLogRow::Commit(Box::new(commit)));
@@ -5773,6 +5784,10 @@ fn load_row_preview(
                 truncate_preview_string(out, MAX_PREVIEW_BYTES)
             }
         }
+        GitLogRow::AndroidRepo(repo_top) => format!(
+            "\x1b[36mAndroid Repo Workspace: {}\x1b[m\n\nPress Enter or double-click to open the repo workspace in this tab.",
+            repo_top.display()
+        ),
         GitLogRow::ParentRepo(parent_dir) => truncate_preview_string(
             format_repo_summary_preview(
                 &format!("Parent Repository: {}", parent_dir.display()),
@@ -8659,5 +8674,124 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
         assert_eq!(detached_tips[0].short_name, "HEAD");
         assert!(detached_tips[0].is_head);
         assert_eq!(detached_tips[0].sha, t1);
+    }
+
+    #[test]
+    fn build_header_rows_places_android_repo_first_and_detects_ancestor_dot_repo() {
+        let repo_top = PathBuf::from("/ws/android");
+        let parent = PathBuf::from("/ws/parent");
+        let sub = SubmoduleInfo {
+            rel_path: PathBuf::from("ext/foo"),
+            abs_path: PathBuf::from("/ws/proj/ext/foo"),
+            dirty: true,
+        };
+        let rows = build_header_rows(Some(repo_top.clone()), true, Some(parent.clone()), &[sub.clone()]);
+        assert_eq!(
+            rows,
+            vec![
+                GitLogRow::AndroidRepo(repo_top.clone()),
+                GitLogRow::AllSubmodules,
+                GitLogRow::LocalChanges,
+                GitLogRow::ParentRepo(parent),
+                GitLogRow::DirtySubmodule(sub),
+                GitLogRow::SubmodulesMenu,
+            ]
+        );
+        assert_eq!(
+            rows[0].stable_key(),
+            format!("android_repo:{}", repo_top.display())
+        );
+        assert!(rows[0].is_selectable());
+        assert_eq!(rows[0].diff_target(), None);
+
+        // Preview for AndroidRepo does not invoke git and describes the workspace.
+        let cancel = LfsCancelToken::new();
+        let preview = load_row_preview(Path::new("/nonexistent"), &rows[0], &[], &cancel);
+        assert!(preview.contains(&repo_top.display().to_string()));
+        assert!(preview.contains("Enter"));
+
+        // End-to-end detection: `.repo/` in an ancestor directory adds AndroidRepo first.
+        let ws = tempfile::tempdir().unwrap();
+        let ws_canon = crate::git_vcs::normalize_canonical_path(
+            ws.path().canonicalize().unwrap_or_else(|_| ws.path().to_path_buf()),
+        );
+        fs::create_dir(ws.path().join(".repo")).unwrap();
+        let project = ws.path().join("frameworks").join("support");
+        fs::create_dir_all(&project).unwrap();
+        run_git(&project, &["init", "-q"]);
+        fs::write(project.join("a.txt"), "hello\n").unwrap();
+        run_git(&project, &["add", "."]);
+        run_git(&project, &["commit", "-q", "-m", "initial"]);
+
+        let clean = load_git_log(&project, None).unwrap();
+        assert_eq!(clean.rows.first(), Some(&GitLogRow::AndroidRepo(ws_canon.clone())));
+        assert!(matches!(clean.rows.get(1), Some(GitLogRow::Commit(_))));
+
+        // Dirty project still keeps AndroidRepo as row 0 ahead of LocalChanges.
+        fs::write(project.join("a.txt"), "modified\n").unwrap();
+        let dirty = load_git_log(&project, None).unwrap();
+        assert_eq!(dirty.rows.first(), Some(&GitLogRow::AndroidRepo(ws_canon.clone())));
+        assert_eq!(dirty.rows.get(1), Some(&GitLogRow::LocalChanges));
+
+        // Streaming loader emits AndroidRepo in Meta (including when scoped to a subdir).
+        let sub_dir = project.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let handle = spawn_git_log_stream_with_mode(
+            crate::RepaintNotifier::new(),
+            project.clone(),
+            Some(PathBuf::from("sub")),
+            GitLogMode::Standard,
+        );
+        let mut saw_android_repo = None;
+        while let Ok(ev) = handle.rx.recv() {
+            match ev {
+                GitLogEvent::Meta { android_repo, .. } => saw_android_repo = android_repo,
+                GitLogEvent::Done { .. } | GitLogEvent::Error(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(saw_android_repo, Some(ws_canon.clone()));
+
+        // Android repo checkouts where `.git` is a symlink into `.repo/projects/...`
+        // (matching real `repo` workspaces such as androidx/frameworks/support) still
+        // resolve the enclosing workspace root.
+        #[cfg(unix)]
+        {
+            let linked_proj = ws.path().join("packages").join("linked");
+            let git_store = ws
+                .path()
+                .join(".repo")
+                .join("projects")
+                .join("packages")
+                .join("linked.git");
+            fs::create_dir_all(&linked_proj).unwrap();
+            fs::create_dir_all(git_store.parent().unwrap()).unwrap();
+            run_git(&linked_proj, &["init", "-q"]);
+            fs::rename(linked_proj.join(".git"), &git_store).unwrap();
+            std::os::unix::fs::symlink(
+                Path::new("../../.repo/projects/packages/linked.git"),
+                linked_proj.join(".git"),
+            )
+            .unwrap();
+            fs::write(linked_proj.join("x.txt"), "x\n").unwrap();
+            run_git(&linked_proj, &["add", "."]);
+            run_git(&linked_proj, &["commit", "-q", "-m", "linked init"]);
+
+            let linked_log = load_git_log(&linked_proj, None).unwrap();
+            assert_eq!(
+                linked_log.rows.first(),
+                Some(&GitLogRow::AndroidRepo(ws_canon.clone()))
+            );
+            assert!(matches!(linked_log.rows.get(1), Some(GitLogRow::Commit(_))));
+        }
+
+        // Standalone git repo without `.repo/` in ancestors omits AndroidRepo.
+        let standalone = tempfile::tempdir().unwrap();
+        run_git(standalone.path(), &["init", "-q"]);
+        fs::write(standalone.path().join("b.txt"), "hi\n").unwrap();
+        run_git(standalone.path(), &["add", "."]);
+        run_git(standalone.path(), &["commit", "-q", "-m", "init"]);
+        let plain = load_git_log(standalone.path(), None).unwrap();
+        assert!(!plain.rows.iter().any(|r| matches!(r, GitLogRow::AndroidRepo(_))));
     }
 }

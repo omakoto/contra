@@ -15,7 +15,7 @@ use crate::filters::{
 use crate::fonts::{
     apply_ui_font_size, FontCatalogState, FontSlot, FontSlotLoadResult, FontState, StartupFontEvent,
 };
-use crate::git_log_view::{AmendEditorConfig, GitLogOpenDiff, GitLogTab};
+use crate::git_log_view::{AmendEditorConfig, GitLogAction, GitLogOpenDiff, GitLogTab};
 use crate::git_vcs::{spawn_deferred_git_diff_scan, GitDiffCliSpec, GitDiffRequest};
 use crate::markdown_view::{MarkdownCache, MarkdownViewTab};
 use crate::repo_view::{RepoTopOpenAction, RepoTopTab};
@@ -407,16 +407,36 @@ fn render_tab_entry(
             actions.open_markdown = vcs_tab.take_open_markdown();
         }
         Tab::GitLog(log_tab) => {
-            actions.git_log_action = log_tab.show(
+            match log_tab.show(
                 ui,
                 render.palette,
                 render.settings.tree_font_size,
                 render.font_generation,
                 &mut render.settings.git_log_preview_height,
                 shortcuts_enabled,
-            );
-            if log_tab.take_repo_changed() {
-                entry.window_title = window_title_for_dir(log_tab.repo_root());
+            ) {
+                Some(GitLogAction::OpenDiff(diff)) => {
+                    actions.git_log_action = Some(diff);
+                }
+                Some(GitLogAction::OpenRepoTop(repo_top)) => {
+                    render.settings.record_recent_git_repo_dir(&repo_top);
+                    let tab = RepoTopTab::new(
+                        ui.ctx(),
+                        entry.id,
+                        repo_top.clone(),
+                        render.settings.repo_frequently_modified_dirs.clone(),
+                    );
+                    entry.kind = Tab::RepoTop(Box::new(tab));
+                    entry.window_title = window_title_for_dir(&repo_top);
+                    entry.fixed_window_title = true;
+                    surrender_focus_and_popups(ui.ctx());
+                    ui.ctx().request_repaint();
+                }
+                None => {
+                    if log_tab.take_repo_changed() {
+                        entry.window_title = window_title_for_dir(log_tab.repo_root());
+                    }
+                }
             }
         }
         Tab::RepoTop(repo_tab) => {

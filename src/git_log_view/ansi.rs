@@ -26,6 +26,7 @@ pub(super) struct RowPaintOutcome {
 
 fn row_widget_id(ui: &Ui, row: &GitLogRow) -> egui::Id {
     match row {
+        GitLogRow::AndroidRepo(p) => ui.id().with(("android_repo", p)),
         GitLogRow::AllSubmodules => ui.id().with("all_submodules"),
         GitLogRow::LocalChanges => ui.id().with("local_changes"),
         GitLogRow::ParentRepo(p) => ui.id().with(("parent", p)),
@@ -271,6 +272,16 @@ pub(super) fn build_row_layout_job(
         }
     };
     match row {
+        GitLogRow::AndroidRepo(repo_top) => {
+            emit_leading_base(&mut job);
+            append_span(&mut job, "[Open repo]", &metrics.primary, palette.status_modified);
+            append_span(
+                &mut job,
+                &format!("  {}", repo_top.display()),
+                &metrics.secondary,
+                palette.muted,
+            );
+        }
         GitLogRow::AllSubmodules => {
             emit_leading_base(&mut job);
             append_span(&mut job, "[All submodules]", &metrics.primary, palette.status_modified);
