@@ -423,8 +423,9 @@ fn undo_respects_find_focus_settings_modal_swap_and_interleaved_typing() {
     let opts = EditorViewOptions::default();
 
     // Interleaved edits across panes break coalescing so each pane step undoes separately.
-    let edit_pane = |tab: &mut FileDiffTab, pane_idx: usize, ch: &str| {
-        if tab.last_edited_pane != Some(pane_idx) {
+    let mut last_pane: Option<usize> = None;
+    let mut edit_pane = |tab: &mut FileDiffTab, pane_idx: usize, ch: &str| {
+        if last_pane != Some(pane_idx) {
             tab.panes[pane_idx].buf.break_undo_coalescing();
         }
         let pos = tab.panes[pane_idx].cursor;
@@ -437,6 +438,7 @@ fn undo_respects_find_focus_settings_modal_swap_and_interleaved_typing() {
             crate::text_buf::EditGroup::InsertWord,
         );
         tab.record_pane_edit(pane_idx);
+        last_pane = Some(pane_idx);
     };
 
     edit_pane(&mut tab, 0, "A");
@@ -2219,6 +2221,7 @@ fn loader_reports_permission_error_instead_of_treating_inaccessible_file_as_miss
             source: PaneSource::File(secret.clone()),
             lfs_mode: LfsLoadMode::DetectOnly,
             is_reload: false,
+            confirmed_discard: false,
         }],
     );
     let loaded = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2671,6 +2674,7 @@ fn lfs_git_blob_and_worktree_pointers_toggle_independently_and_handle_missing_bi
             source: PaneSource::File(outside_file),
             lfs_mode: LfsLoadMode::DetectOnly,
             is_reload: false,
+            confirmed_discard: false,
         }],
     );
     let loaded = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3014,24 +3018,28 @@ fn lfs_edge_cases_worktree_match_output_save_size_mismatch_invalid_utf8_and_over
                 source: PaneSource::File(root.join("mismatch.txt")),
                 lfs_mode: LfsLoadMode::ResolveCache,
                 is_reload: false,
+                confirmed_discard: false,
             },
             LoadJob {
                 index: 1,
                 source: PaneSource::File(root.join("bin_mismatch.dat")),
                 lfs_mode: LfsLoadMode::ResolveCache,
                 is_reload: false,
+                confirmed_discard: false,
             },
             LoadJob {
                 index: 2,
                 source: PaneSource::File(root.join("bad_utf8.txt")),
                 lfs_mode: LfsLoadMode::ResolveCache,
                 is_reload: false,
+                confirmed_discard: false,
             },
             LoadJob {
                 index: 3,
                 source: PaneSource::File(root.join("missing.txt")),
                 lfs_mode: LfsLoadMode::ResolveCache,
                 is_reload: false,
+                confirmed_discard: false,
             },
         ],
     );
@@ -5087,5 +5095,112 @@ fn markdown_diff_preview_pane_scrolls_with_keyboard_only_for_focused_pane() {
         tab.pane_markdown_scroll_states[tab.focused_pane].scroll_y(),
         0.0,
         "scroll keys must be suppressed while a modal is open"
+    );
+}
+
+#[test]
+fn shared_lfs_pointer_refreshes_across_tabs_on_save_and_isolates_cache_miss_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run_git_test(root, &["init", "-q"]);
+    run_git_test(root, &["config", "user.name", "Test"]);
+    run_git_test(root, &["config", "user.email", "test@example.com"]);
+
+    let oid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let ptr_text = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 12\n"
+    );
+    let obj_dir = root
+        .join(".git/lfs/objects")
+        .join(&oid[0..2])
+        .join(&oid[2..4]);
+    fs::create_dir_all(&obj_dir).unwrap();
+    let obj_path = obj_dir.join(oid);
+    fs::write(&obj_path, "lfs content\n").unwrap();
+
+    let asset = root.join("asset.bin");
+    let other_b = root.join("b.txt");
+    let other_c = root.join("c.txt");
+    fs::write(&asset, &ptr_text).unwrap();
+    fs::write(&other_b, "b\n").unwrap();
+    fs::write(&other_c, "c\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let prefs = FileDiffSettings::default();
+    let registry = BufferRegistry::new();
+    let make_tab = |id: u64, other: &Path| {
+        FileDiffTab::new_with_prefetched(
+            &ctx,
+            id,
+            "asset | other".into(),
+            vec![
+                PaneSpec {
+                    label: "asset.bin".into(),
+                    path: Some(asset.clone()),
+                    save_path: Some(asset.clone()),
+                    source: PaneSource::File(asset.clone()),
+                    reload_source: None,
+                },
+                PaneSpec {
+                    label: "other".into(),
+                    path: Some(other.to_path_buf()),
+                    save_path: Some(other.to_path_buf()),
+                    source: PaneSource::File(other.to_path_buf()),
+                    reload_source: None,
+                },
+            ],
+            None,
+            FileDiffConfig {
+                prefs: &prefs,
+                trim_blank_lines: false,
+                text_filters: Vec::new(),
+                filetype_mappings: &[],
+                theme_id: ThemeId::Dark,
+                buffer_registry: registry.clone(),
+            },
+        )
+    };
+
+    let mut tab0 = make_tab(9001, &other_b);
+    wait_for_tab_load(&mut tab0);
+    let mut tab1 = make_tab(9002, &other_c);
+    wait_for_tab_load(&mut tab1);
+    assert!(tab0.lfs_states[0].info.is_some());
+    assert!(tab1.lfs_states[0].info.is_some());
+
+    // Toggle LFS content on Tab 0 (detaches into standalone content buffer), then remove
+    // the local cache object and reload Tab 0: Tab 0 gets the fallback/missing notice while
+    // Tab 1's shared pointer buffer stays clean with no leaked notice.
+    tab0.toggle_pane_lfs_content(&ctx, 0, true);
+    wait_for_tab_load(&mut tab0);
+    assert!(tab0.lfs_states[0].showing_content);
+    assert_eq!(tab0.panes[0].buf.rope().to_string(), "lfs content\n");
+    assert_eq!(tab1.panes[0].buf.rope().to_string(), ptr_text);
+
+    fs::remove_file(&obj_path).unwrap();
+    tab0.reload_files(&ctx);
+    wait_for_tab_load(&mut tab0);
+    assert!(tab0.panes[0]
+        .notice
+        .as_deref()
+        .is_some_and(|n| n.contains("LFS object not in local cache")));
+    tab1.sync_shared_panes();
+    assert_eq!(tab1.panes[0].notice, None);
+
+    // Switch Tab 0 back to LFS pointer view (re-adopts shared buffer), then edit asset.bin
+    // into plain text in Tab 0 and save: Tab 1 must refresh its LFS info to `None` on sync.
+    tab0.toggle_pane_lfs_content(&ctx, 0, false);
+    wait_for_tab_load(&mut tab0);
+    assert!(!tab0.lfs_states[0].showing_content);
+    assert!(tab0.panes[0].buf.ptr_eq(&tab1.panes[0].buf));
+
+    assert!(tab0.panes[0].replace_content("plain text now\n"));
+    assert!(tab0.save_all());
+    assert!(tab0.lfs_states[0].info.is_none());
+
+    tab1.sync_shared_panes();
+    assert!(
+        tab1.lfs_states[0].info.is_none(),
+        "sibling tab must clear stale LFS pointer info after another tab saves plain text"
     );
 }

@@ -77,6 +77,10 @@ enum FileDiffModal {
     SaveConflict {
         entries: Vec<SaveConflictEntry>,
     },
+    SaveAsOverwriteDirty {
+        pane_idx: usize,
+        target: PathBuf,
+    },
     FetchLfs {
         pane_idx: usize,
         pane_label: String,
@@ -154,6 +158,9 @@ pub struct FileDiffTab {
     panes: Vec<EditorPane>,
     sources: Vec<Option<PaneSource>>,
     has_loaded: Vec<bool>,
+    /// Per-pane `(is_reload, confirmed_discard)` flags for in-flight loader
+    /// jobs so overlapping `reload_jobs` batches preserve exact reload semantics.
+    in_flight_loads: Vec<Option<(bool, bool)>>,
     lfs_states: Vec<PaneLfsState>,
     loader_rx: Option<Receiver<Vec<LoadedPane>>>,
     loader_cancel: Option<Arc<LfsCancelToken>>,
@@ -179,7 +186,6 @@ pub struct FileDiffTab {
     /// raised after a fresh edit in this tab so sibling panes' older undone
     /// entries are not redone without destructively clearing shared redo stacks.
     redo_floor_order: u64,
-    last_edited_pane: Option<usize>,
     focused_pane: usize,
     needs_focus: bool,
     last_scroll_y: Vec<f32>,
@@ -346,6 +352,7 @@ impl FileDiffTab {
                             source: src.clone(),
                             lfs_mode: LfsLoadMode::DetectOnly,
                             is_reload: false,
+                            confirmed_discard: false,
                         });
                     }
                     sources.push(Some(src));
@@ -362,6 +369,7 @@ impl FileDiffTab {
                             source: src.clone(),
                             lfs_mode: LfsLoadMode::DetectOnly,
                             is_reload: false,
+                            confirmed_discard: false,
                         });
                     }
                     sources.push(Some(src));
@@ -424,6 +432,10 @@ impl FileDiffTab {
             trim_blank_lines,
             text_filters,
         };
+        let in_flight_loads = panes
+            .iter()
+            .map(|p| p.loading.then_some((false, false)))
+            .collect();
         let focused_pane = default_focused_pane(&panes);
         let mut tab = Self {
             id: Id::new(("file_diff_tab", id_seed)),
@@ -432,6 +444,7 @@ impl FileDiffTab {
             panes,
             sources,
             has_loaded,
+            in_flight_loads,
             lfs_states,
             loader_rx,
             loader_cancel,
@@ -463,7 +476,6 @@ impl FileDiffTab {
             diff_pending: false,
             diffmap_cache: [CachedDiffMap::default(), CachedDiffMap::default()],
             redo_floor_order: 0,
-            last_edited_pane: None,
             focused_pane,
             needs_focus: true,
             last_scroll_y: vec![0.0; pane_count],
@@ -583,7 +595,7 @@ impl FileDiffTab {
     pub fn editable_doc_ids(&self) -> Vec<u64> {
         let mut ids = Vec::new();
         for pane in &self.panes {
-            if !pane.read_only && pane.save_path.is_some() {
+            if !pane.is_read_only() && pane.save_path.is_some() {
                 let id = pane.buf.doc_id();
                 if !ids.contains(&id) {
                     ids.push(id);
@@ -655,19 +667,19 @@ impl FileDiffTab {
             }
             if sync.doc_replaced {
                 self.pane_markdown_text_cache[idx] = (u64::MAX, String::new());
-                if !self.lfs_states[idx].showing_content {
-                    self.lfs_states[idx].info = match self.sources.get(idx) {
-                        Some(Some(PaneSource::File(source_path)))
-                            if !self.panes[idx].read_only
-                                && self.panes[idx].save_path.as_deref()
-                                    == Some(source_path.as_path())
-                                && matches!(self.panes[idx].disk_stamp(), DiskStamp::Present(_)) =>
-                        {
-                            detect_buffer_lfs_info(source_path, &self.panes[idx].buf.borrow())
-                        }
-                        _ => None,
-                    };
-                }
+            }
+            if (sync.doc_replaced || sync.meta_changed) && !self.lfs_states[idx].showing_content {
+                self.lfs_states[idx].info = match self.sources.get(idx) {
+                    Some(Some(PaneSource::File(source_path)))
+                        if !self.panes[idx].is_read_only()
+                            && self.panes[idx].save_path.as_deref()
+                                == Some(source_path.as_path())
+                            && matches!(self.panes[idx].disk_stamp(), DiskStamp::Present(_)) =>
+                    {
+                        detect_buffer_lfs_info(source_path, &self.panes[idx].buf.borrow())
+                    }
+                    _ => None,
+                };
             }
         }
         any_content_changed
@@ -700,10 +712,14 @@ impl FileDiffTab {
             ctx.request_repaint();
             return;
         }
-        self.reload_files(ctx);
+        self.reload_files_with_confirm(ctx, false);
     }
 
     fn reload_files(&mut self, ctx: &egui::Context) {
+        self.reload_files_with_confirm(ctx, true);
+    }
+
+    fn reload_files_with_confirm(&mut self, ctx: &egui::Context, confirmed_discard: bool) {
         if self.has_any_markdown_pane() || self.any_markdown_preview() {
             ctx.forget_all_images();
         }
@@ -723,6 +739,7 @@ impl FileDiffTab {
                         LfsLoadMode::DetectOnly
                     },
                     is_reload: true,
+                    confirmed_discard,
                 })
             })
             .collect();
@@ -757,6 +774,7 @@ impl FileDiffTab {
                     source,
                     lfs_mode,
                     is_reload: true,
+                    confirmed_discard: true,
                 })
             })
             .collect();
@@ -797,6 +815,7 @@ impl FileDiffTab {
                     LfsLoadMode::DetectOnly
                 },
                 is_reload: false,
+                confirmed_discard: false,
             }],
             status,
         );
@@ -823,6 +842,7 @@ impl FileDiffTab {
                 source,
                 lfs_mode: LfsLoadMode::FetchAndResolve(pointer),
                 is_reload: false,
+                confirmed_discard: false,
             }],
             "",
         );
@@ -869,14 +889,18 @@ impl FileDiffTab {
                                 LfsLoadMode::DetectOnly
                             },
                         );
+                        let (is_reload, confirmed_discard) =
+                            self.in_flight_loads[i].unwrap_or((false, false));
                         jobs.push(LoadJob {
                             index: i,
                             source,
                             lfs_mode,
-                            is_reload: self.has_loaded[i],
+                            is_reload,
+                            confirmed_discard,
                         });
                     } else {
                         pane.loading = false;
+                        self.in_flight_loads[i] = None;
                         self.lfs_states[i].requested_content = self.lfs_states[i].showing_content;
                         self.lfs_states[i].in_flight_mode = None;
                     }
@@ -899,6 +923,7 @@ impl FileDiffTab {
         self.loader_fetching_lfs = active_fetch_size.is_some();
         for job in &jobs {
             self.panes[job.index].loading = true;
+            self.in_flight_loads[job.index] = Some((job.is_reload, job.confirmed_discard));
             self.lfs_states[job.index].requested_content = job.lfs_mode.resolves_lfs();
             self.lfs_states[job.index].in_flight_mode = Some(job.lfs_mode.clone());
         }
@@ -960,6 +985,9 @@ impl FileDiffTab {
             FileDiffModal::SaveConflict { entries } => {
                 self.show_save_conflict_modal(ctx, palette, entries, esc_pressed);
             }
+            FileDiffModal::SaveAsOverwriteDirty { pane_idx, target } => {
+                self.show_save_as_overwrite_dirty_modal(ctx, palette, pane_idx, target, esc_pressed);
+            }
             FileDiffModal::FetchLfs {
                 pane_idx,
                 pane_label,
@@ -976,6 +1004,11 @@ impl FileDiffTab {
         palette: &Palette,
         esc_pressed: bool,
     ) {
+        if !self.has_unsaved_changes() {
+            self.needs_focus = true;
+            ctx.request_repaint();
+            return;
+        }
         let dirty_names: Vec<&str> = self
             .panes
             .iter()
@@ -1025,9 +1058,24 @@ impl FileDiffTab {
         &mut self,
         ctx: &egui::Context,
         palette: &Palette,
-        entries: Vec<SaveConflictEntry>,
+        mut entries: Vec<SaveConflictEntry>,
         esc_pressed: bool,
     ) {
+        // Re-validate each conflicted entry so resolving the file in another
+        // viewport automatically dismisses this stale modal instead of
+        // overwriting or discarding newer edits. Keep clean panes eligible
+        // because `Ctrl+S` (`save_focused`) can open a conflict modal on a
+        // clean pane whose on-disk file changed externally.
+        entries.retain(|entry| {
+            self.panes
+                .get(entry.pane_idx)
+                .is_some_and(EditorPane::has_external_disk_change)
+        });
+        if entries.is_empty() {
+            self.needs_focus = true;
+            ctx.request_repaint();
+            return;
+        }
         let mut open = true;
         let mut overwrite = false;
         let mut reload = false;
@@ -1095,6 +1143,52 @@ impl FileDiffTab {
             ctx.request_repaint();
         } else {
             self.pending_modal = Some(FileDiffModal::SaveConflict { entries });
+        }
+    }
+
+    fn show_save_as_overwrite_dirty_modal(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        pane_idx: usize,
+        target: PathBuf,
+        esc_pressed: bool,
+    ) {
+        let mut open = true;
+        let mut overwrite = false;
+        let mut cancel = false;
+        let target_name = crate::path_display_name(&target);
+        let target_display = target.display().to_string();
+        Window::new("Overwrite Unsaved Open File?")
+            .id(self.id.with("confirm_save_as_dirty"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Another open tab has unsaved edits to \"{target_name}\"."
+                ));
+                ui.label("Overwriting it will discard those unsaved edits.");
+                ui.label(RichText::new(&target_display).small().color(palette.muted));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Overwrite").clicked() {
+                        overwrite = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if overwrite {
+            self.apply_save_as_confirmed(pane_idx, target);
+            self.needs_focus = true;
+            ctx.request_repaint();
+        } else if cancel || !open || esc_pressed {
+            self.needs_focus = true;
+            ctx.request_repaint();
+        } else {
+            self.pending_modal = Some(FileDiffModal::SaveAsOverwriteDirty { pane_idx, target });
         }
     }
 
@@ -1171,9 +1265,7 @@ impl FileDiffTab {
         let pane = &mut self.panes[idx];
         pane.loading = false;
         self.has_loaded[idx] = true;
-        if self.last_edited_pane == Some(idx) {
-            self.last_edited_pane = None;
-        }
+        self.in_flight_loads[idx] = None;
         if item.prompt_fetch_lfs {
             if fetch_prompt.is_none() {
                 if let Some(info) = &item.lfs_info {
@@ -1230,18 +1322,23 @@ impl FileDiffTab {
                 if let Some(file_path) = shareable_path {
                     // Preserve pane-local LFS fetch/cache failure notices on this
                     // pane without leaking them into other tabs sharing the pointer.
-                    let lfs_failure_notice = (self.lfs_states[idx].info.is_some()
-                        && !showing_lfs
-                        && !item.is_reload)
+                    let lfs_failure_notice = (self.lfs_states[idx].info.is_some() && !showing_lfs)
                         .then(|| outcome.notice.take())
                         .flatten();
                     let key = FileKey::from_path(&file_path);
                     // Only replace an existing shared buffer on reload when this pane was
-                    // already attached to that exact file key (so `request_reload` already
-                    // confirmed discarding any dirty edits). Newly bound worktree/absent
-                    // panes adopt an existing live buffer instead of clobbering it.
+                    // already attached to that exact file key AND either the user confirmed
+                    // discarding unsaved edits or the buffer is still clean (preventing a
+                    // race where another viewport dirtied the buffer while loading).
                     let already_attached = pane.buf.file_key().as_ref() == Some(&key);
-                    let shared = if item.is_reload && already_attached {
+                    let existing_is_dirty = self
+                        .buffer_registry
+                        .get(&key)
+                        .is_some_and(|buf| buf.is_dirty());
+                    let replace_shared = item.is_reload
+                        && already_attached
+                        && (item.confirmed_discard || !existing_is_dirty);
+                    let shared = if replace_shared {
                         self.buffer_registry.register_or_replace(key, outcome)
                     } else {
                         self.buffer_registry.register_or_adopt(key, outcome)
@@ -1249,7 +1346,7 @@ impl FileDiffTab {
                     pane.pane_read_only = false;
                     pane.pane_notice = lfs_failure_notice;
                     pane.attach_shared(shared, item.syntax_hint.as_ref(), &self.filetype_mappings);
-                    if !(item.is_reload && already_attached) {
+                    if !replace_shared {
                         self.lfs_states[idx].info = if !pane.read_only
                             && matches!(pane.disk_stamp(), DiskStamp::Present(_))
                         {
@@ -1331,9 +1428,11 @@ impl FileDiffTab {
                     }
                     if any_bound_worktree
                         && self.panes.len() == 2
-                        && self.panes[self.focused_pane].read_only
+                        && self.panes[self.focused_pane].is_read_only()
                     {
-                        if let Some(editable_idx) = self.panes.iter().rposition(|p| !p.read_only) {
+                        if let Some(editable_idx) =
+                            self.panes.iter().rposition(|p| !p.is_read_only())
+                        {
                             self.focused_pane = editable_idx;
                             self.needs_focus = true;
                         }
@@ -1360,9 +1459,11 @@ impl FileDiffTab {
                     self.loader_fetching_lfs = false;
                     for (i, (pane, lfs)) in self.panes.iter_mut().zip(&mut self.lfs_states).enumerate() {
                         pane.loading = false;
+                        self.in_flight_loads[i] = None;
                         lfs.requested_content = lfs.showing_content;
                         lfs.in_flight_mode = None;
                         if !self.has_loaded[i] {
+                            pane.pane_read_only = true;
                             pane.read_only = true;
                             pane.notice = Some(
                                 "Background file loader terminated unexpectedly; press Reload (Ctrl+R) to load."
@@ -1588,10 +1689,12 @@ impl FileDiffTab {
         let mut any_unloaded = false;
         for (i, (pane, lfs)) in self.panes.iter_mut().zip(&mut self.lfs_states).enumerate() {
             pane.loading = false;
+            self.in_flight_loads[i] = None;
             lfs.requested_content = lfs.showing_content;
             lfs.in_flight_mode = None;
             if !self.has_loaded[i] {
                 any_unloaded = true;
+                pane.pane_read_only = true;
                 pane.read_only = true;
                 pane.notice = Some("File load cancelled; press Reload (Ctrl+R) to load.".into());
             }
@@ -1682,6 +1785,7 @@ impl FileDiffTab {
         }
         self.sources.swap(0, right);
         self.has_loaded.swap(0, right);
+        self.in_flight_loads.swap(0, right);
         self.lfs_states.swap(0, right);
         self.last_scroll_y.swap(0, right);
         self.last_scroll_x.swap(0, right);
@@ -1691,9 +1795,6 @@ impl FileDiffTab {
         self.pane_markdown_text_cache.swap(0, right);
         if self.last_wrap_width.len() > right {
             self.last_wrap_width.swap(0, right);
-        }
-        if let Some(last) = &mut self.last_edited_pane {
-            *last = remap(*last);
         }
         self.focused_pane = remap(self.focused_pane);
         if let Some((pane_idx, _)) = &mut self.save_as_rx {
@@ -2036,6 +2137,33 @@ impl FileDiffTab {
     }
 
     fn apply_save_as(&mut self, pane_idx: usize, target: PathBuf) {
+        let Some(pane) = self.panes.get(pane_idx) else {
+            return;
+        };
+        if pane.loading {
+            self.set_status_message("Skipped Save As because the pane is reloading.");
+            return;
+        }
+        if !self.has_loaded[pane_idx] {
+            self.set_status_message("Skipped Save As because the pane has not loaded.");
+            return;
+        }
+        if !pane.is_read_only() {
+            let new_key = FileKey::from_path(&target);
+            if pane.buf.file_key().as_ref() != Some(&new_key)
+                && self
+                    .buffer_registry
+                    .get(&new_key)
+                    .is_some_and(|buf| buf.is_dirty())
+            {
+                self.pending_modal = Some(FileDiffModal::SaveAsOverwriteDirty { pane_idx, target });
+                return;
+            }
+        }
+        self.apply_save_as_confirmed(pane_idx, target);
+    }
+
+    fn apply_save_as_confirmed(&mut self, pane_idx: usize, target: PathBuf) {
         let Some(pane) = self.panes.get_mut(pane_idx) else {
             return;
         };
@@ -2085,6 +2213,7 @@ impl FileDiffTab {
     /// shared document only opens a `SaveConflict` modal on the first tab that
     /// encounters it rather than duplicating modals across tabs.
     pub fn save_all_skipping_docs(&mut self, conflicted_docs: &mut HashSet<u64>) -> bool {
+        self.sync_shared_panes();
         let mut saved_indices = Vec::new();
         let mut errors = Vec::new();
         let mut conflicted = Vec::new();
@@ -2195,7 +2324,6 @@ impl FileDiffTab {
     /// used in other tabs.
     fn record_pane_edit(&mut self, pane_idx: usize) {
         self.redo_floor_order = next_history_order();
-        self.last_edited_pane = Some(pane_idx);
         for (i, pane) in self.panes.iter().enumerate() {
             if i != pane_idx && !pane.buf.ptr_eq(&self.panes[pane_idx].buf) {
                 pane.buf.break_undo_coalescing();
@@ -2446,8 +2574,19 @@ impl FileDiffTab {
     }
 
     #[cfg(test)]
+    pub(crate) fn request_reload_for_test(&mut self, ctx: &egui::Context) {
+        self.request_reload(ctx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_save_as_for_test(&mut self, pane_idx: usize, target: PathBuf) {
         self.apply_save_as(pane_idx, target);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_focused_pane_for_test(&mut self, idx: usize) {
+        self.focused_pane = idx;
+        self.needs_focus = true;
     }
 
     #[cfg(test)]
@@ -2484,7 +2623,7 @@ impl FileDiffTab {
                     Some(PaneSource::File(path)) if pane.path.is_none() => (
                         PaneSource::Empty {
                             notice: pane.notice.clone(),
-                            read_only: pane.read_only,
+                            read_only: pane.is_read_only(),
                         },
                         Some(PaneSource::File(path)),
                     ),
@@ -2492,7 +2631,7 @@ impl FileDiffTab {
                     None => (
                         PaneSource::Empty {
                             notice: pane.notice.clone(),
-                            read_only: pane.read_only,
+                            read_only: pane.is_read_only(),
                         },
                         None,
                     ),

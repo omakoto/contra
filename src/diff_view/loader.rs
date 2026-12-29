@@ -111,6 +111,7 @@ pub(crate) fn prefetch_file_load(
                 source: spec.source.clone(),
                 lfs_mode: LfsLoadMode::DetectOnly,
                 is_reload: false,
+                confirmed_discard: false,
             });
         }
     }
@@ -129,11 +130,15 @@ pub(super) struct LoadJob {
     /// `true` for explicit user Reload (`Ctrl+R` / conflict reload), which
     /// replaces any existing shared buffer in place rather than adopting it.
     pub(super) is_reload: bool,
+    /// `true` when the user explicitly confirmed discarding unsaved edits
+    /// before starting this reload.
+    pub(super) confirmed_discard: bool,
 }
 
 pub(super) struct LoadedPane {
     pub(super) index: usize,
     pub(super) is_reload: bool,
+    pub(super) confirmed_discard: bool,
     pub(super) syntax_hint: Option<PathBuf>,
     pub(super) outcome: Result<LoadOutcome, String>,
     pub(super) force_read_only: bool,
@@ -411,6 +416,7 @@ fn load_file_pane(
     path: PathBuf,
     lfs_mode: &LfsLoadMode,
     is_reload: bool,
+    confirmed_discard: bool,
     cancel: &LfsCancelToken,
 ) -> LoadedPane {
     let mut force_read_only = false;
@@ -457,6 +463,7 @@ fn load_file_pane(
     LoadedPane {
         index,
         is_reload,
+        confirmed_discard,
         syntax_hint: Some(path),
         outcome,
         force_read_only,
@@ -478,6 +485,7 @@ fn load_git_blob_pane(
     worktree_match: Option<PathBuf>,
     lfs_mode: &LfsLoadMode,
     is_reload: bool,
+    confirmed_discard: bool,
     cancel: &LfsCancelToken,
 ) -> LoadedPane {
     let mut force_read_only = true;
@@ -537,6 +545,7 @@ fn load_git_blob_pane(
     LoadedPane {
         index,
         is_reload,
+        confirmed_discard,
         syntax_hint: Some(syntax_hint),
         outcome,
         force_read_only,
@@ -571,6 +580,7 @@ pub(super) fn spawn_file_loader_with_notifier(
                     path,
                     &job.lfs_mode,
                     job.is_reload,
+                    job.confirmed_discard,
                     &worker_cancel,
                 ),
                 PaneSource::GitBlob {
@@ -588,6 +598,7 @@ pub(super) fn spawn_file_loader_with_notifier(
                     worktree_match,
                     &job.lfs_mode,
                     job.is_reload,
+                    job.confirmed_discard,
                     &worker_cancel,
                 ),
                 PaneSource::Empty { .. } => {

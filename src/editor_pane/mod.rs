@@ -28,6 +28,7 @@ fn next_pane_uid() -> u64 {
 pub struct SharedSyncResult {
     pub content_changed: bool,
     pub doc_replaced: bool,
+    pub meta_changed: bool,
 }
 
 mod line_layout;
@@ -415,6 +416,7 @@ impl EditorPane {
         }
         let doc_replaced = cur.doc_id != prev.doc_id || cur.doc_epoch != prev.doc_epoch;
         let content_changed = cur.content_version != prev.content_version;
+        let meta_changed = cur.meta_epoch != prev.meta_epoch || doc_replaced;
         if doc_replaced {
             self.estimated_max_cols = 40;
             self.estimated_max_cols_tab_width = None;
@@ -455,6 +457,8 @@ impl EditorPane {
                 }
                 self.cursor = self.buf.clamp_pos(self.cursor);
                 self.anchor = self.anchor.map(|p| self.buf.clamp_pos(p));
+                self.desired_col = None;
+                self.ime_preedit = None;
                 self.search_match = None;
                 self.galley_cache.clear();
             }
@@ -463,6 +467,7 @@ impl EditorPane {
         SharedSyncResult {
             content_changed,
             doc_replaced,
+            meta_changed,
         }
     }
 
@@ -576,12 +581,28 @@ impl EditorPane {
             .visible_logical_lines(vis_range, self.buf.editor_line_count())
     }
 
+    /// Live read-only state that accounts for shared file-level read-only
+    /// transitions even on inactive tabs that have not rendered since another
+    /// tab reloaded the file.
+    pub fn is_read_only(&self) -> bool {
+        if self.buf.file_key().is_some() {
+            let cur = self.buf.version();
+            let meta_stale = cur.doc_id != self.synced_version.doc_id
+                || cur.doc_epoch != self.synced_version.doc_epoch
+                || cur.meta_epoch != self.synced_version.meta_epoch;
+            if meta_stale {
+                return self.pane_read_only || self.buf.file_read_only();
+            }
+        }
+        self.read_only
+    }
+
     pub fn is_editable(&self) -> bool {
-        !self.read_only && !self.loading
+        !self.is_read_only() && !self.loading
     }
 
     pub fn can_save(&self) -> bool {
-        !self.read_only && self.save_path.is_some()
+        !self.is_read_only() && self.save_path.is_some()
     }
 
     pub fn has_external_disk_change(&self) -> bool {
@@ -598,7 +619,7 @@ impl EditorPane {
         if self.loading {
             return Err("Pane is still loading".into());
         }
-        if self.read_only {
+        if self.is_read_only() {
             return Err("Pane is read-only".into());
         }
         let Some(target) = self.save_path.clone() else {
@@ -637,7 +658,7 @@ impl EditorPane {
         mappings: &CompiledFiletypeMappings,
         registry: &BufferRegistry,
     ) -> Result<bool, String> {
-        if self.read_only {
+        if self.is_read_only() {
             self.buf
                 .borrow()
                 .write_copy_to_path(&target)

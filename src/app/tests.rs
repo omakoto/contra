@@ -10120,7 +10120,8 @@ fn typing_coalesces_in_same_file_diff_panes_and_breaks_when_switching_panes() {
     );
     wait_tab_loaded_in_app(&ctx, &mut app, 0);
 
-    // Type three consecutive characters into the focused pane across separate frames.
+    // Default focus in a 2-way diff is pane 1; type "abc" into pane 1 across separate frames,
+    // then switch focus to pane 0 (sharing the same buffer, cursor still at 0:0) and type "xy".
     for ch in ["a", "b", "c"] {
         let _ = ctx.run(
             egui::RawInput {
@@ -10133,7 +10134,26 @@ fn typing_coalesces_in_same_file_diff_panes_and_breaks_when_switching_panes() {
     if let Tab::FileDiff(tab) = &mut app.tabs[0].kind {
         assert_eq!(tab.pane_text_for_test(0).as_deref(), Some("abcbase\n"));
         assert_eq!(tab.pane_text_for_test(1).as_deref(), Some("abcbase\n"));
-        // Coalesced typing must undo in a single step even though pane 1 shares the same buffer.
+        tab.set_focused_pane_for_test(0);
+    }
+    // Settle focus onto pane 0, then type "xy" at pane 0's cursor (line 0, col 0).
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    for ch in ["x", "y"] {
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Text(ch.into())],
+                ..Default::default()
+            },
+            |ctx| app.update_ui(ctx),
+        );
+    }
+    if let Tab::FileDiff(tab) = &mut app.tabs[0].kind {
+        assert_eq!(tab.pane_text_for_test(0).as_deref(), Some("xyabcbase\n"));
+        assert_eq!(tab.pane_text_for_test(1).as_deref(), Some("xyabcbase\n"));
+        // First undo reverts only pane 0's coalesced "xy" (coalescing broke across panes).
+        assert!(tab.undo_last_for_test());
+        assert_eq!(tab.pane_text_for_test(0).as_deref(), Some("abcbase\n"));
+        // Second undo reverts pane 1's coalesced "abc" in a single step.
         assert!(tab.undo_last_for_test());
         assert_eq!(tab.pane_text_for_test(0).as_deref(), Some("base\n"));
     } else {
@@ -10248,6 +10268,357 @@ fn detached_tab_close_skips_prompt_when_another_tab_holds_shared_dirty_buffer() 
     assert!(h.app.tabs[0].kind.has_unsaved());
     if let Tab::FileDiff(tab0) = &h.app.tabs[0].kind {
         assert_eq!(tab0.pane_text_for_test(0).as_deref(), Some("shared dirty\n"));
+    }
+}
+
+#[test]
+fn inactive_tab_read_only_to_writable_reload_handles_close_and_save_all_quit() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("a.txt");
+    let file_b = dir.path().join("b.txt");
+    let file_c = dir.path().join("c.txt");
+    // Start with invalid UTF-8 so both tabs load `a.txt` as `file_read_only = true`.
+    std::fs::write(&file_a, b"bad\xffutf8\n").unwrap();
+    std::fs::write(&file_b, "b\n").unwrap();
+    std::fs::write(&file_c, "c\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_b.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_c.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+
+    // Fix `a.txt` on disk to valid UTF-8 and reload ONLY in Tab 1 (leaving Tab 0 inactive).
+    std::fs::write(&file_a, "valid utf8\n").unwrap();
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        tab1.reload_files_for_test(&ctx);
+    }
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        assert!(tab1.edit_pane_for_test(0, "valid edited\n"));
+    }
+
+    // Closing Tab 1 must NOT prompt because inactive Tab 0 is now live-editable on `a.txt`.
+    app.request_close_tab(&ctx, 1);
+    assert!(app.pending_close_id.is_none());
+    assert_eq!(app.tabs.len(), 1);
+    assert!(
+        app.buffer_registry.get_by_path(&file_a).is_some(),
+        "shared buffer must remain registered while Tab 0 still holds it"
+    );
+
+    // Reopen Tab 1 (adopting dirty `a.txt`), keep Tab 0 inactive, and invoke Save All & Quit.
+    // Tab 0's `save_all_skipping_docs` must sync shared read-only state and save cleanly.
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_c.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+    let mut conflicted = std::collections::HashSet::new();
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(tab0.save_all_skipping_docs(&mut conflicted));
+    }
+    assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "valid edited\n");
+    assert!(!app.tabs[0].kind.has_unsaved());
+    assert!(!app.tabs[1].kind.has_unsaved());
+}
+
+#[test]
+fn unconfirmed_reload_preserves_edits_made_in_another_tab_while_loading() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("a.txt");
+    let file_b = dir.path().join("b.txt");
+    let file_c = dir.path().join("c.txt");
+    std::fs::write(&file_a, "v1\n").unwrap();
+    std::fs::write(&file_b, "b\n").unwrap();
+    std::fs::write(&file_c, "c\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_b.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_c.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+
+    // Start an unconfirmed reload in Tab 0 while clean, then edit `a.txt` in Tab 1
+    // before Tab 0 polls its loader result.
+    std::fs::write(&file_a, "disk v2\n").unwrap();
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        tab0.request_reload_for_test(&ctx);
+        assert!(tab0.is_loading());
+    }
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        assert!(tab1.edit_pane_for_test(0, "unsaved from tab1\n"));
+    }
+
+    // Completing Tab 0's unconfirmed reload must NOT clobber Tab 1's unsaved edit.
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+    if let Tab::FileDiff(tab0) = &app.tabs[0].kind {
+        assert_eq!(
+            tab0.pane_text_for_test(0).as_deref(),
+            Some("unsaved from tab1\n")
+        );
+    }
+    if let Tab::FileDiff(tab1) = &app.tabs[1].kind {
+        assert_eq!(
+            tab1.pane_text_for_test(0).as_deref(),
+            Some("unsaved from tab1\n")
+        );
+    }
+}
+
+#[test]
+fn save_as_over_dirty_open_file_prompts_and_protects_unsaved_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("a.txt");
+    let file_b = dir.path().join("b.txt");
+    let file_c = dir.path().join("c.txt");
+    std::fs::write(&file_a, "orig A\n").unwrap();
+    std::fs::write(&file_b, "orig B\n").unwrap();
+    std::fs::write(&file_c, "orig C\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_c.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_b.clone(), file_c.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+
+    // Dirty `b.txt` in Tab 1.
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        assert!(tab1.edit_pane_for_test(0, "unsaved B\n"));
+    }
+
+    // Save As `a.txt` -> `b.txt` in Tab 0 must open a confirmation modal instead of clobbering.
+    app.active = 0;
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        tab0.apply_save_as_for_test(0, file_b.clone());
+        assert!(tab0.has_modal_open());
+    }
+    assert_eq!(std::fs::read_to_string(&file_b).unwrap(), "orig B\n");
+
+    // Cancelling via Escape preserves Tab 1's unsaved edits.
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![key_press_event(Key::Escape, Modifiers::NONE)],
+            ..Default::default()
+        },
+        |ctx| app.update_ui(ctx),
+    );
+    assert!(!app.tabs[0].kind.has_modal_open());
+    if let Tab::FileDiff(tab1) = &app.tabs[1].kind {
+        assert_eq!(tab1.pane_text_for_test(0).as_deref(), Some("unsaved B\n"));
+        assert!(tab1.has_unsaved_changes());
+    }
+
+    // Re-trigger Save As and click Overwrite to confirm replacing `b.txt`.
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        tab0.apply_save_as_for_test(0, file_b.clone());
+    }
+    let out = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    let overwrite_pos = find_label_center(&out.shapes, "Overwrite")
+        .expect("SaveAsOverwriteDirty modal should render Overwrite button");
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(overwrite_pos),
+                egui::Event::PointerButton {
+                    pos: overwrite_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: overwrite_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ctx| app.update_ui(ctx),
+    );
+    assert_eq!(std::fs::read_to_string(&file_b).unwrap(), "orig A\n");
+    app.active = 1;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    if let Tab::FileDiff(tab1) = &app.tabs[1].kind {
+        assert_eq!(tab1.pane_text_for_test(0).as_deref(), Some("orig A\n"));
+        assert!(!tab1.has_unsaved_changes());
+    }
+}
+
+#[test]
+fn stale_modals_dedup_save_conflict_and_closed_deferred_tabs_share_dirty_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("a.txt");
+    let file_b = dir.path().join("b.txt");
+    let file_c = dir.path().join("c.txt");
+    std::fs::write(&file_a, "v1\n").unwrap();
+    std::fs::write(&file_b, "b\n").unwrap();
+    std::fs::write(&file_c, "c\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_b.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        test_loaded_settings(),
+        1.0,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 0);
+
+    app.open_target_with_prefetch(
+        &ctx,
+        LaunchTarget::Files {
+            paths: vec![file_a.clone(), file_c.clone()],
+            labels: Vec::new(),
+            output: None,
+        },
+        PrefetchedTargetWork::None,
+    );
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+
+    // Dirty shared file A and modify it externally on disk to create a SaveConflict.
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(tab0.edit_pane_for_test(0, "local edit\n"));
+    }
+    std::fs::write(&file_a, "external change on disk\n").unwrap();
+
+    // Multi-tab Save All must open SaveConflict ONLY on Tab 0, NOT duplicate on Tab 1.
+    let mut conflicted = std::collections::HashSet::new();
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(!tab0.save_all_skipping_docs(&mut conflicted));
+        assert!(tab0.has_modal_open());
+    }
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        assert!(!tab1.save_all_skipping_docs(&mut conflicted));
+        assert!(!tab1.has_modal_open());
+    }
+
+    // If Tab 1 resolves the conflict by reloading from disk, Tab 0's stale SaveConflict
+    // modal must auto-dismiss on its next frame without touching the buffer.
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        tab1.reload_files_for_test(&ctx);
+    }
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+    app.active = 0;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(!app.tabs[0].kind.has_modal_open());
+
+    // Dirty A again, open Reload confirmation modal on Tab 0, then save from Tab 1:
+    // Tab 0's stale Reload confirmation modal must auto-dismiss too.
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(tab0.edit_pane_for_test(0, "edit before reload modal\n"));
+        tab0.request_reload_for_test(&ctx);
+        assert!(tab0.has_modal_open());
+    }
+    if let Tab::FileDiff(tab1) = &mut app.tabs[1].kind {
+        assert!(tab1.save_all());
+    }
+    app.active = 0;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    assert!(!app.tabs[0].kind.has_modal_open());
+
+    // Dirty A again, close Tab 1 (no prompt), then restore Tab 1 (Shift+Ctrl+T) and
+    // materialize a DeferredFileDiff: both must adopt Tab 0's live dirty buffer.
+    if let Tab::FileDiff(tab0) = &mut app.tabs[0].kind {
+        assert!(tab0.edit_pane_for_test(0, "live before close-restore\n"));
+    }
+    app.request_close_tab(&ctx, 1);
+    assert_eq!(app.tabs.len(), 1);
+    app.restore_closed_tab(&ctx, true);
+    wait_tab_loaded_in_app(&ctx, &mut app, 1);
+    if let Tab::FileDiff(tab1) = &app.tabs[1].kind {
+        assert_eq!(
+            tab1.pane_text_for_test(0).as_deref(),
+            Some("live before close-restore\n")
+        );
+    }
+
+    // Background DeferredFileDiff materialized later also adopts the live dirty buffer.
+    app.open_dir_action_with_activation(
+        &ctx,
+        DirOpenAction {
+            rel_path: PathBuf::from("a.txt"),
+            left: Some(file_a.clone()),
+            right: Some(file_b.clone()),
+            left_root: Some(dir.path().to_path_buf()),
+            right_root: Some(dir.path().to_path_buf()),
+        },
+        false,
+    );
+    let deferred_idx = app.tabs.len() - 1;
+    assert!(matches!(app.tabs[deferred_idx].kind, Tab::DeferredFileDiff(_)));
+    app.active = deferred_idx;
+    wait_tab_loaded_in_app(&ctx, &mut app, deferred_idx);
+    if let Tab::FileDiff(tab_def) = &app.tabs[deferred_idx].kind {
+        assert_eq!(
+            tab_def.pane_text_for_test(0).as_deref(),
+            Some("live before close-restore\n")
+        );
+    } else {
+        panic!("expected materialized FileDiff tab");
     }
 }
 

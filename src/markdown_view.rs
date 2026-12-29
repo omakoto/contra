@@ -509,6 +509,16 @@ impl MarkdownViewTab {
         if !self.pending_reload_confirm {
             return;
         }
+        let still_dirty = self.shared_buf.as_ref().is_some_and(SharedBuffer::is_dirty)
+            || self
+                .buffer_registry
+                .get_by_path(&self.path)
+                .is_some_and(|buf| buf.is_dirty());
+        if !still_dirty {
+            self.pending_reload_confirm = false;
+            ctx.request_repaint();
+            return;
+        }
         let esc = ctx.input_mut(crate::escape_shortcut_pressed);
         let mut open = true;
         let mut reload = false;
@@ -576,6 +586,19 @@ impl MarkdownViewTab {
             self.error = Some(format!(
                 "Markdown file exceeds {} MiB preview limit: {}",
                 MAX_MARKDOWN_FILE_BYTES / (1024 * 1024),
+                self.path.display()
+            ));
+            return;
+        }
+        if shared
+            .borrow()
+            .rope()
+            .chunks()
+            .any(|chunk| chunk.as_bytes().contains(&0))
+        {
+            self.content.clear();
+            self.error = Some(format!(
+                "File appears to be binary and cannot be rendered as Markdown: {}",
                 self.path.display()
             ));
             return;

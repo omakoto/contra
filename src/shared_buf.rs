@@ -49,32 +49,34 @@ pub struct FileKey(PathBuf);
 
 impl FileKey {
     pub fn from_path(path: &Path) -> Self {
-        let cwd = if path.is_relative() {
-            std::env::current_dir().ok()
+        let raw_abs = if path.is_relative() {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(path),
+                Err(_) => path.to_path_buf(),
+            }
         } else {
-            None
+            path.to_path_buf()
         };
-        let norm = crate::normalize_path(path, cwd.as_deref());
-        if let Ok(canon) = fs::canonicalize(&norm) {
+        // Canonicalize the raw path first so `..` following a symlinked
+        // directory is resolved by the OS against the symlink target rather
+        // than collapsed lexically onto the symlink's parent.
+        if let Ok(canon) = fs::canonicalize(&raw_abs) {
             return Self(crate::git_vcs::normalize_canonical_path(canon));
         }
-        // When the leaf file does not exist yet, canonicalize the deepest
-        // existing ancestor so symlinked parent directories still match.
-        let mut ancestor = norm.as_path();
-        while let Some(parent) = ancestor.parent() {
-            if parent.as_os_str().is_empty() {
+        // When the leaf does not exist yet, canonicalize the deepest existing
+        // raw ancestor before lexically normalizing the remaining suffix.
+        for ancestor in raw_abs.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
                 break;
             }
-            if let Ok(canon_parent) = fs::canonicalize(parent) {
-                let mut resolved = crate::git_vcs::normalize_canonical_path(canon_parent);
-                if let Ok(tail) = norm.strip_prefix(parent) {
-                    resolved.push(tail);
-                }
-                return Self(resolved);
+            if let Ok(canon_anc) = fs::canonicalize(ancestor) {
+                let resolved_anc = crate::git_vcs::normalize_canonical_path(canon_anc);
+                let tail = raw_abs.strip_prefix(ancestor).unwrap_or(Path::new(""));
+                let joined = resolved_anc.join(tail);
+                return Self(crate::normalize_path(&joined, None));
             }
-            ancestor = parent;
         }
-        Self(norm)
+        Self(crate::normalize_path(&raw_abs, None))
     }
 }
 
@@ -134,6 +136,7 @@ impl Drop for SharedBufferMut<'_> {
             self.inner.content_version = next_content_version();
             bump_global_change_seq();
         } else if dirty != self.prev_dirty {
+            self.inner.meta_epoch = self.inner.meta_epoch.wrapping_add(1);
             bump_global_change_seq();
         }
     }
@@ -521,6 +524,35 @@ mod tests {
         assert_eq!(
             FileKey::from_path(&real_dir.join("new.txt")),
             FileKey::from_path(&link_dir.join("new.txt"))
+        );
+
+        // `..` after a symlinked directory must resolve via the symlink target,
+        // never colliding lexically with a sibling file next to the symlink.
+        let nested_dir = real_dir.join("sub");
+        fs::create_dir(&nested_dir).unwrap();
+        let nested_link = dir.path().join("nested_link");
+        symlink(&nested_dir, &nested_link).unwrap();
+        let outer_file = dir.path().join("a.txt");
+        fs::write(&outer_file, "outer\n").unwrap();
+
+        let via_symlink_dotdot = nested_link.join("..").join("a.txt");
+        assert_eq!(
+            FileKey::from_path(&via_symlink_dotdot),
+            FileKey::from_path(&real_file)
+        );
+        assert_ne!(
+            FileKey::from_path(&via_symlink_dotdot),
+            FileKey::from_path(&outer_file)
+        );
+
+        let new_via_symlink_dotdot = nested_link.join("..").join("brand_new.txt");
+        assert_eq!(
+            FileKey::from_path(&new_via_symlink_dotdot),
+            FileKey::from_path(&real_dir.join("brand_new.txt"))
+        );
+        assert_ne!(
+            FileKey::from_path(&new_via_symlink_dotdot),
+            FileKey::from_path(&dir.path().join("brand_new.txt"))
         );
     }
 
