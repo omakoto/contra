@@ -1100,6 +1100,13 @@ impl GitLogTab {
         let Some(row) = self.rows.get(idx) else {
             return;
         };
+        // Defer loading `[Open repo]` preview while the log is still streaming
+        // and `[Open repo]` is only provisionally selected, so arriving commits
+        // or `[Local changes]` load immediately without a flash or debounce.
+        if self.load_handle.is_some() && self.selected_is_provisional_android_repo() {
+            self.preview_debounce = None;
+            return;
+        }
         let key = row.stable_key();
         if self.preview_loaded_key.as_deref() == Some(key.as_str()) {
             self.preview_debounce = None;

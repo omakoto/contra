@@ -761,6 +761,20 @@ pub fn spawn_git_log_stream_with_mode(
         if cancel_worker.is_cancelled() {
             return;
         }
+        // Check for an enclosing `.repo/` directory immediately (pure ancestor
+        // `stat()` walk, no git subprocesses) and emit an early `Meta` event so
+        // `[Open repo]` appears before `git log` or dirty checks finish.
+        let android_repo = crate::repo_top::find_android_repo_top(&repo_root).ok();
+        let sent_early_meta = android_repo.is_some();
+        if sent_early_meta && !cancel_worker.is_cancelled() {
+            let _ = tx.send(GitLogEvent::Meta {
+                android_repo: android_repo.clone(),
+                main_dirty: false,
+                parent_repo: None,
+                submodules: Vec::new(),
+            });
+            notifier.request_repaint();
+        }
         let head_sha = resolve_head_hash(&repo_root, Some(&cancel_worker));
         let has_head = head_sha.is_some();
         if cancel_worker.is_cancelled() {
@@ -830,18 +844,20 @@ pub fn spawn_git_log_stream_with_mode(
         let meta_notifier = notifier.clone();
         let meta_root = repo_root.clone();
         let meta_cancel = Arc::clone(&cancel_worker);
+        let meta_android_repo = android_repo;
         let meta_handle = thread::spawn(move || {
             if meta_cancel.is_cancelled() {
                 return;
             }
             thread::scope(|scope| {
                 let sub_handle = scope.spawn(|| load_submodules(&meta_root, &meta_cancel));
-                let android_repo = crate::repo_top::find_android_repo_top(&meta_root).ok();
                 let parent_repo = get_parent_repo(&meta_root, Some(meta_cancel.as_ref()));
                 let main_dirty = is_repo_dirty(&meta_root, has_head, &meta_cancel);
-                if !meta_cancel.is_cancelled() {
+                if (!sent_early_meta || main_dirty || parent_repo.is_some())
+                    && !meta_cancel.is_cancelled()
+                {
                     let _ = meta_tx.send(GitLogEvent::Meta {
-                        android_repo: android_repo.clone(),
+                        android_repo: meta_android_repo.clone(),
                         main_dirty,
                         parent_repo: parent_repo.clone(),
                         submodules: Vec::new(),
@@ -851,7 +867,7 @@ pub fn spawn_git_log_stream_with_mode(
                 let submodules = sub_handle.join().unwrap_or_default();
                 if !submodules.is_empty() && !meta_cancel.is_cancelled() {
                     let _ = meta_tx.send(GitLogEvent::Meta {
-                        android_repo,
+                        android_repo: meta_android_repo,
                         main_dirty,
                         parent_repo,
                         submodules,
@@ -8733,7 +8749,9 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
         assert_eq!(dirty.rows.first(), Some(&GitLogRow::AndroidRepo(ws_canon.clone())));
         assert_eq!(dirty.rows.get(1), Some(&GitLogRow::LocalChanges));
 
-        // Streaming loader emits AndroidRepo in Meta (including when scoped to a subdir).
+        // Streaming loader emits an early Meta with AndroidRepo as its very first event
+        // (before git log commits or dirty status), including when scoped to a subdir,
+        // and follows up with dirty status once `is_repo_dirty` finishes.
         let sub_dir = project.join("sub");
         fs::create_dir_all(&sub_dir).unwrap();
         let handle = spawn_git_log_stream_with_mode(
@@ -8742,15 +8760,79 @@ bbbb2222\x1fbbbb222\x1f2026-12-17 09:00:00\x1fdev@example.com\x1frefs/remotes/or
             Some(PathBuf::from("sub")),
             GitLogMode::Standard,
         );
-        let mut saw_android_repo = None;
+        let mut first_event_was_android_meta = false;
+        let mut saw_first = false;
+        let mut saw_dirty_with_android_repo = false;
         while let Ok(ev) = handle.rx.recv() {
+            if !saw_first {
+                saw_first = true;
+                first_event_was_android_meta = matches!(
+                    &ev,
+                    GitLogEvent::Meta {
+                        android_repo: Some(top),
+                        main_dirty: false,
+                        parent_repo: None,
+                        submodules,
+                    } if top == &ws_canon && submodules.is_empty()
+                );
+            }
             match ev {
-                GitLogEvent::Meta { android_repo, .. } => saw_android_repo = android_repo,
+                GitLogEvent::Meta {
+                    android_repo,
+                    main_dirty: true,
+                    ..
+                } if android_repo.as_ref() == Some(&ws_canon) => {
+                    saw_dirty_with_android_repo = true;
+                }
                 GitLogEvent::Done { .. } | GitLogEvent::Error(_) => break,
                 _ => {}
             }
         }
-        assert_eq!(saw_android_repo, Some(ws_canon.clone()));
+        assert!(
+            first_event_was_android_meta,
+            "expected early AndroidRepo Meta before git log commits or dirty status"
+        );
+        assert!(
+            saw_dirty_with_android_repo,
+            "expected follow-up Meta with main_dirty == true and preserved android_repo"
+        );
+
+        // Clean Android repo without parent or submodules emits exactly one Meta event
+        // (early AndroidRepo Meta only, suppressing the redundant second Meta).
+        run_git(&project, &["checkout", "--", "a.txt"]);
+        let clean_handle = spawn_git_log_stream_with_mode(
+            crate::RepaintNotifier::new(),
+            project.clone(),
+            None,
+            GitLogMode::Standard,
+        );
+        let mut clean_meta_count = 0usize;
+        let mut clean_first_was_android_meta = false;
+        let mut clean_saw_first = false;
+        while let Ok(ev) = clean_handle.rx.recv() {
+            if !clean_saw_first {
+                clean_saw_first = true;
+                clean_first_was_android_meta = matches!(
+                    &ev,
+                    GitLogEvent::Meta {
+                        android_repo: Some(top),
+                        main_dirty: false,
+                        parent_repo: None,
+                        submodules,
+                    } if top == &ws_canon && submodules.is_empty()
+                );
+            }
+            match ev {
+                GitLogEvent::Meta { .. } => clean_meta_count += 1,
+                GitLogEvent::Done { .. } | GitLogEvent::Error(_) => break,
+                _ => {}
+            }
+        }
+        assert!(clean_first_was_android_meta);
+        assert_eq!(
+            clean_meta_count, 1,
+            "clean Android repo should not emit a duplicate no-op Meta event"
+        );
 
         // Android repo checkouts where `.git` is a symlink into `.repo/projects/...`
         // (matching real `repo` workspaces such as androidx/frameworks/support) still

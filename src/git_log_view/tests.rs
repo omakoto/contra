@@ -4073,4 +4073,51 @@ fn android_repo_row_renders_first_skips_initial_selection_and_emits_open_repo_ac
     tab9.poll_background(&ctx);
     assert_eq!(tab9.selected_row, Some(1));
     assert!(matches!(tab9.rows[1], GitLogRow::ParentRepo(_)));
+
+    // 10. Three-step streaming order (early Meta -> CommitsBatch -> dirty follow-up Meta):
+    // provisional [Open repo] skips preview load while streaming so the arriving commit
+    // preview starts immediately with no 75ms debounce, and follow-up dirty Meta moves
+    // initial selection to [Local changes].
+    let (tx10, rx10) = std::sync::mpsc::channel();
+    let mut tab10 = GitLogTab::new_with_stream(
+        411,
+        dir.path().to_path_buf(),
+        None,
+        GitLogStreamHandle::from_receiver(rx10),
+    );
+    tx10.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: false,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tab10.poll_background(&ctx);
+    tab10.ensure_preview_for_selection(&ctx);
+    assert_eq!(tab10.selected_row, Some(0));
+    assert_eq!(tab10.preview_loaded_key, None);
+    assert!(tab10.preview_debounce.is_none());
+
+    let c10 = sample_commit();
+    let c10_key = GitLogRow::Commit(Box::new(c10.clone())).stable_key();
+    tx10.send(GitLogEvent::CommitsBatch(vec![c10])).unwrap();
+    tab10.poll_background(&ctx);
+    tab10.ensure_preview_for_selection(&ctx);
+    assert_eq!(tab10.selected_row, Some(1));
+    assert_eq!(tab10.preview_loaded_key.as_deref(), Some(c10_key.as_str()));
+    assert!(tab10.preview_debounce.is_none());
+
+    tx10.send(GitLogEvent::Meta {
+        android_repo: Some(repo_top.clone()),
+        main_dirty: true,
+        parent_repo: None,
+        submodules: Vec::new(),
+    })
+    .unwrap();
+    tx10.send(GitLogEvent::Done { elapsed_ms: 1.0 }).unwrap();
+    tab10.poll_background(&ctx);
+    assert_eq!(tab10.selected_row, Some(1));
+    assert!(matches!(tab10.rows[0], GitLogRow::AndroidRepo(_)));
+    assert!(matches!(tab10.rows[1], GitLogRow::LocalChanges));
+    assert!(matches!(tab10.rows[2], GitLogRow::Commit(_)));
 }
