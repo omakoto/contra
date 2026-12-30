@@ -36,7 +36,16 @@ winit = { version = "0.30", default-features = false, features = ["wayland", "wa
 [dev-dependencies]
 tempfile = "3.15"
 
+# Optimize for fast incremental local release builds with full opt-level = 3
+# and line-table debug info for crash backtraces. Leave codegen-units unset so
+# Cargo defaults workspace crates to 256 CGUs while keeping dependencies at 16.
 [profile.release]
+incremental = true
+debug = "line-tables-only"
+
+# Maximum optimization and smaller binary size for distribution builds.
+[profile.dist]
+inherits = "release"
+incremental = false
 lto = "thin"
 codegen-units = 1
-debug = "line-tables-only"
