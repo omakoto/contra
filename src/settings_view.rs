@@ -184,6 +184,10 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 action: "Start comparison from launcher form",
             },
             ShortcutEntry {
+                keys: "Ctrl+1..Ctrl+9 (Launcher)",
+                action: "Open recent Git / Repo directory 1-9",
+            },
+            ShortcutEntry {
                 keys: "Ctrl+? (Shift+Ctrl+/)",
                 action: "Open keyboard shortcuts reference",
             },
@@ -5004,6 +5008,7 @@ mod tests {
         assert!(all_keys.contains(&"Shift+Enter"));
         assert!(all_keys.contains(&"Ctrl+F"));
         assert!(all_keys.contains(&"Ctrl+0"));
+        assert!(all_keys.contains(&"Ctrl+1..Ctrl+9 (Launcher)"));
 
         let ctx = egui::Context::default();
         let mut settings = Settings::default();

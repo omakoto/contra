@@ -8930,6 +8930,10 @@ fn launcher_shows_recent_git_repo_dirs_and_opens_or_removes_on_click() {
         find_label_center(&out.shapes, "Recent Git / Repo Directories").is_some(),
         "blank new tab should display Recent Git / Repo Directories section"
     );
+    assert!(
+        find_label_center(&out.shapes, "Ctrl+1..9 to open").is_some(),
+        "blank new tab should display Ctrl+1..9 to open hint"
+    );
 
     let find_text_containing = |shapes: &[egui::epaint::ClippedShape], needle: &str| {
         fn visit(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
@@ -9225,10 +9229,15 @@ fn abbreviate_home_path_and_recent_label_edge_cases() {
     let font = egui::FontId::proportional(13.0);
     let c1 = egui::Color32::WHITE;
     let c2 = egui::Color32::GRAY;
-    let root_job = super::launcher::build_recent_dir_label("/", Some(home), &font, c1, c2);
+    let root_job = super::launcher::build_recent_dir_label(None, "/", Some(home), &font, c1, c2);
     assert_eq!(root_job.text, "/");
 
+    let numbered_root =
+        super::launcher::build_recent_dir_label(Some(1), "/", Some(home), &font, c1, c2);
+    assert_eq!(numbered_root.text, "1: /");
+
     let nl_job = super::launcher::build_recent_dir_label(
+        Some(9),
         "/home/alice/my\nrepo\rdir",
         Some(home),
         &font,
@@ -9236,7 +9245,320 @@ fn abbreviate_home_path_and_recent_label_edge_cases() {
         c2,
     );
     assert!(!nl_job.text.contains('\n') && !nl_job.text.contains('\r'));
-    assert!(nl_job.text.starts_with("my repo dir  "));
+    assert!(nl_job.text.starts_with("9: my repo dir  "));
+}
+
+#[test]
+fn launcher_recent_dir_ctrl_digit_shortcuts_and_prefixes() {
+    let repos: Vec<tempfile::TempDir> = (0..9)
+        .map(|_| {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir(d.path().join(".repo")).unwrap();
+            d
+        })
+        .collect();
+    let canon_dir = |p: &Path| {
+        crate::git_vcs::normalize_canonical_path(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let paths: Vec<String> = repos.iter().map(|d| canon_dir(d.path())).collect();
+
+    let ctx = egui::Context::default();
+    let mut loaded = test_loaded_settings();
+    loaded.settings.recent_git_repo_dirs = paths.clone();
+    loaded.settings.ui_zoom = 1.3;
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, loaded, 1.0);
+
+    let out = run_app_frame(&ctx, &mut app, Vec::new(), false);
+    assert!(
+        find_label_center(&out.shapes, "Ctrl+1..9 to open").is_some(),
+        "launcher should render the Ctrl+1..9 to open hint"
+    );
+    fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(ts) => out.push(ts.galley.text().to_owned()),
+            egui::epaint::Shape::Vec(list) => {
+                for s in list {
+                    collect_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    for cs in &out.shapes {
+        collect_texts(&cs.shape, &mut texts);
+    }
+    for (idx, repo) in repos.iter().enumerate() {
+        let name = repo.path().file_name().unwrap().to_string_lossy();
+        let prefix = format!("{}: {name}  ", idx + 1);
+        assert!(
+            texts.iter().any(|t| t.starts_with(&prefix)),
+            "expected recent entry {} to start with {prefix:?}, got texts: {texts:?}",
+            idx + 1
+        );
+    }
+
+    // Ctrl+0 must still reset UI zoom instead of opening a recent directory.
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Num0, Modifiers::COMMAND)],
+        false,
+    );
+    assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
+    assert!((app.settings.ui_zoom - DEFAULT_UI_ZOOM).abs() < 1e-4);
+
+    // Extra modifiers (Ctrl+Shift+1, Ctrl+Alt+1) must not open a recent directory.
+    for mods in [
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        Modifiers::COMMAND.plus(Modifiers::ALT),
+    ] {
+        let _ = run_app_frame(&ctx, &mut app, vec![key_press_event(Key::Num1, mods)], false);
+        assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
+    }
+
+    // Blocked while Settings dialog is open.
+    app.settings_dialog.open = true;
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Num1, Modifiers::COMMAND)],
+        false,
+    );
+    assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
+    app.settings_dialog.open = false;
+
+    // Blocked while an IME preedit is active in the launcher.
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit("a".into())),
+            key_press_event(Key::Num1, Modifiers::COMMAND),
+        ],
+        false,
+    );
+    assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
+
+    // Ctrl+9 opens the 9th recent directory and promotes it to index 0.
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Num9, Modifiers::COMMAND)],
+        false,
+    );
+    assert_eq!(app.tabs.len(), 1);
+    match &app.tabs[0].kind {
+        Tab::RepoTop(repo_tab) => {
+            assert_eq!(
+                canon_dir(repo_tab.repo_top()),
+                paths[8],
+                "Ctrl+9 should open the 9th recent repo"
+            );
+        }
+        other => panic!("expected RepoTop tab after Ctrl+9, got {}", other.title()),
+    }
+    assert_eq!(app.settings.recent_git_repo_dirs[0], paths[8]);
+    assert_eq!(
+        app.settings.recent_git_repo_dirs.len(),
+        crate::settings::MAX_RECENT_GIT_REPO_DIRS
+    );
+
+    // Out-of-range Ctrl+digit (e.g. Ctrl+3 with only 2 entries) is a no-op,
+    // and Ctrl+2 opens entry 2 even while a launcher TextEdit has focus.
+    let ctx2 = egui::Context::default();
+    let mut loaded2 = test_loaded_settings();
+    loaded2.settings.recent_git_repo_dirs = vec![paths[0].clone(), paths[1].clone()];
+    let mut app2 = ContraApp::new(&ctx2, LaunchTarget::Empty, loaded2, 1.0);
+    let out2 = run_app_frame(&ctx2, &mut app2, Vec::new(), false);
+    // Click directly inside the "Left file:" TextEdit and verify it accepts text.
+    let left_label = find_label_center(&out2.shapes, "Left file:")
+        .expect("Left file: label should render");
+    let text_edit_pos = egui::pos2(left_label.x + 120.0, left_label.y);
+    let _ = run_app_frame(&ctx2, &mut app2, primary_click_events(text_edit_pos), false);
+    let out_typed = run_app_frame(
+        &ctx2,
+        &mut app2,
+        vec![egui::Event::Text("x".into())],
+        false,
+    );
+    assert!(
+        out_typed.platform_output.ime.is_some(),
+        "expected launcher TextEdit to hold keyboard focus"
+    );
+    assert!(matches!(
+        &app2.tabs[0].kind,
+        Tab::Launcher(state) if state.path_a == "x"
+    ));
+
+    // Multi-frame IME preedit must yield to IME on a subsequent bare Enter frame
+    // even though single-line TextEdit surrenders focus on Enter.
+    let _ = run_app_frame(
+        &ctx2,
+        &mut app2,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("a".into())),
+        ],
+        false,
+    );
+    let _ = run_app_frame(
+        &ctx2,
+        &mut app2,
+        vec![key_press_event(Key::Enter, Modifiers::NONE)],
+        false,
+    );
+    assert!(!app2.settings_dialog.open);
+    assert!(matches!(
+        &app2.tabs[0].kind,
+        Tab::Launcher(state) if state.error.is_none()
+    ));
+
+    // Finish the IME session and re-focus the TextEdit before testing Ctrl+digit.
+    let _ = run_app_frame(
+        &ctx2,
+        &mut app2,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+        ],
+        false,
+    );
+    let out_refocused =
+        run_app_frame(&ctx2, &mut app2, primary_click_events(text_edit_pos), false);
+    assert!(
+        out_refocused.platform_output.ime.is_some(),
+        "expected launcher TextEdit to be focused before Ctrl+digit checks"
+    );
+    let path_a_before_ctrl3 = match &app2.tabs[0].kind {
+        Tab::Launcher(state) => state.path_a.clone(),
+        other => panic!("expected Launcher tab, got {}", other.title()),
+    };
+
+    // Ctrl+3 is out of range for 2 recent entries -> stays on launcher without mutating input.
+    let _ = run_app_frame(
+        &ctx2,
+        &mut app2,
+        vec![key_press_event(Key::Num3, Modifiers::COMMAND)],
+        false,
+    );
+    assert!(matches!(
+        &app2.tabs[0].kind,
+        Tab::Launcher(state) if state.path_a == path_a_before_ctrl3 && state.path_b.is_empty()
+    ));
+
+    // Ctrl+2 opens entry 2 even with the TextEdit focused.
+    let _ = run_app_frame(
+        &ctx2,
+        &mut app2,
+        vec![key_press_event(Key::Num2, Modifiers::COMMAND)],
+        false,
+    );
+    match &app2.tabs[0].kind {
+        Tab::RepoTop(repo_tab) => assert_eq!(canon_dir(repo_tab.repo_top()), paths[1]),
+        other => panic!("expected RepoTop tab after Ctrl+2, got {}", other.title()),
+    }
+    assert_eq!(
+        app2.settings.recent_git_repo_dirs,
+        vec![paths[1].clone(), paths[0].clone()]
+    );
+
+    // Missing directory activated via Ctrl+1 surfaces an error on the launcher tab.
+    let ctx3 = egui::Context::default();
+    let mut loaded3 = test_loaded_settings();
+    let missing = repos[0].path().join("missing_recent_dir");
+    loaded3.settings.recent_git_repo_dirs = vec![missing.to_string_lossy().into_owned()];
+    let mut app3 = ContraApp::new(&ctx3, LaunchTarget::Empty, loaded3, 1.0);
+    let _ = run_app_frame(&ctx3, &mut app3, Vec::new(), false);
+    let _ = run_app_frame(
+        &ctx3,
+        &mut app3,
+        vec![key_press_event(Key::Num1, Modifiers::COMMAND)],
+        false,
+    );
+    assert!(matches!(
+        &app3.tabs[0].kind,
+        Tab::Launcher(state) if state.error.is_some()
+    ));
+}
+
+#[test]
+fn detached_launcher_ctrl_digit_opens_recent_dir() {
+    let repo_a = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo_a.path().join(".repo")).unwrap();
+    let repo_b = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo_b.path().join(".repo")).unwrap();
+    let canon_dir = |p: &Path| {
+        crate::git_vcs::normalize_canonical_path(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let path_a = canon_dir(repo_a.path());
+    let path_b = canon_dir(repo_b.path());
+
+    let mut h = ImmediateViewportHarness::new(LaunchTarget::Empty, 2, false);
+    h.app.settings.recent_git_repo_dirs = vec![path_a.clone(), path_b.clone()];
+    h.app.detach_tab(&h.ctx, 1);
+    let vp_id = h.app.detached[0].viewport_id;
+    h.frame(vec![]);
+    h.frame(vec![]);
+
+    h.queue_child_events(vp_id, vec![key_press_event(Key::Num2, Modifiers::COMMAND)]);
+    h.frame(vec![]);
+    assert!(h.app.detached.is_empty());
+    match &h.app.tabs[h.app.active].kind {
+        Tab::RepoTop(repo_tab) => assert_eq!(canon_dir(repo_tab.repo_top()), path_b),
+        other => panic!("expected RepoTop tab after Ctrl+2 in detached launcher, got {}", other.title()),
+    }
+    assert_eq!(h.app.settings.recent_git_repo_dirs, vec![path_b, path_a.clone()]);
+
+    // In embedded fallback mode (shared root Context), a detached launcher must not
+    // steal Ctrl+1 while Settings or a main-window modal is open, and must work once
+    // those blockers are closed and it is the topmost embedded window.
+    let mut embedded = TabBarHarness::with_first_tab(
+        LaunchTarget::RepoTop {
+            repo_top: repo_b.path().to_path_buf(),
+        },
+        2,
+        TabBarPosition::Top,
+    );
+    embedded.app.settings.recent_git_repo_dirs = vec![path_a.clone()];
+    embedded.app.detach_tab(&embedded.ctx, 1);
+    embedded.frame(vec![]);
+    embedded.frame(vec![]);
+
+    embedded.app.settings_dialog.open = true;
+    embedded.frame(vec![key_press_event(Key::Num1, Modifiers::COMMAND)]);
+    assert_eq!(
+        embedded.app.detached.len(),
+        1,
+        "embedded detached launcher must not steal Ctrl+1 while Settings is open"
+    );
+    embedded.app.settings_dialog.open = false;
+
+    embedded.app.pending_close_id = Some(embedded.app.tabs[0].id);
+    embedded.frame(vec![key_press_event(Key::Num1, Modifiers::COMMAND)]);
+    assert_eq!(
+        embedded.app.detached.len(),
+        1,
+        "embedded detached launcher must not steal Ctrl+1 while a main modal is open"
+    );
+    embedded.app.pending_close_id = None;
+
+    embedded.frame(vec![key_press_event(Key::Num1, Modifiers::COMMAND)]);
+    assert!(
+        embedded.app.detached.is_empty(),
+        "unblocked topmost embedded detached launcher should open Ctrl+1 and close"
+    );
+    match &embedded.app.tabs[embedded.app.active].kind {
+        Tab::RepoTop(repo_tab) => assert_eq!(canon_dir(repo_tab.repo_top()), path_a),
+        other => panic!(
+            "expected RepoTop tab after Ctrl+1 in embedded detached launcher, got {}",
+            other.title()
+        ),
+    }
 }
 
 #[test]

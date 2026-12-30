@@ -369,6 +369,25 @@ impl ContraApp {
         let mut to_reattach = Vec::new();
         let mut closed_dirty_docs = Vec::new();
 
+        let topmost_embedded_tab_id = ctx
+            .memory(|m| {
+                m.layer_ids()
+                    .filter_map(|layer| {
+                        detached_list
+                            .iter()
+                            .find(|d| {
+                                layer
+                                    == egui::LayerId::new(
+                                        egui::Order::Middle,
+                                        egui::Id::new(("detached_embedded", d.entry.id)),
+                                    )
+                            })
+                            .map(|d| d.entry.id)
+                    })
+                    .last()
+            })
+            .or_else(|| detached_list.back().map(|d| d.entry.id));
+
         let bar_height = titlebar_height(ctx);
         while let Some(mut detached) = detached_list.pop_front() {
             let builder = detached.viewport_builder(self.custom_titlebar);
@@ -402,6 +421,7 @@ impl ContraApp {
                     class,
                     &mut detached,
                     &other_editable_docs,
+                    topmost_embedded_tab_id,
                     palette,
                     editor_view_opts,
                     external_editor,
@@ -493,6 +513,7 @@ impl ContraApp {
         class: egui::ViewportClass,
         detached: &mut DetachedTab,
         other_editable_docs: &HashSet<u64>,
+        topmost_embedded_tab_id: Option<u64>,
         palette: &Palette,
         editor_view_opts: EditorViewOptions,
         external_editor: &ExternalEditorConfig,
@@ -501,6 +522,7 @@ impl ContraApp {
             egui::ViewportClass::Embedded => self.render_detached_embedded(
                 ctx,
                 detached,
+                topmost_embedded_tab_id == Some(detached.entry.id),
                 palette,
                 editor_view_opts,
                 external_editor,
@@ -822,10 +844,12 @@ impl ContraApp {
 
     /// Fallback for backends without native multi-viewport support (including
     /// headless unit tests that do not install an immediate viewport renderer).
+    #[allow(clippy::too_many_arguments)]
     fn render_detached_embedded(
         &mut self,
         ctx: &egui::Context,
         detached: &mut DetachedTab,
+        is_topmost_embedded: bool,
         palette: &Palette,
         editor_view_opts: EditorViewOptions,
         external_editor: &ExternalEditorConfig,
@@ -835,6 +859,13 @@ impl ContraApp {
         let tab_title = detached.entry.kind.title();
         let mut open = true;
         let filters_before = snapshot_file_filters(&self.settings.file_filters);
+
+        let root_shortcuts_blocked = self.has_modal_open()
+            || self.settings_dialog.open
+            || self.allow_close
+            || self.is_tab_menu_open(ctx)
+            || self.is_system_menu_open(ctx)
+            || self.tab_drag.is_some();
 
         Window::new(&detached.entry.window_title)
             .id(egui::Id::new(("detached_embedded", detached.entry.id)))
@@ -847,6 +878,8 @@ impl ContraApp {
                         actions.disposition = Some(DetachedDisposition::Reattach);
                     }
                     ui.separator();
+                    let embedded_shortcuts_enabled =
+                        !modal_open && !root_shortcuts_blocked && is_topmost_embedded;
                     let mut render_ctx = TabRenderContext {
                         settings: &mut self.settings,
                         font_catalog: &self.font_catalog,
@@ -860,7 +893,7 @@ impl ContraApp {
                         &mut detached.entry,
                         &mut render_ctx,
                         &mut self.markdown_cache,
-                        !modal_open && !self.allow_close,
+                        embedded_shortcuts_enabled,
                     );
                 });
             });

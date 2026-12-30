@@ -48,7 +48,7 @@ pub const MAX_VERTICAL_TAB_BAR_WIDTH: f32 = 420.0;
 pub const DEFAULT_WHEEL_SCROLL_SPEED: f32 = 3.0;
 pub const MIN_WHEEL_SCROLL_SPEED: f32 = 1.0;
 pub const MAX_WHEEL_SCROLL_SPEED: f32 = 10.0;
-pub const MAX_RECENT_GIT_REPO_DIRS: usize = 8;
+pub const MAX_RECENT_GIT_REPO_DIRS: usize = 9;
 
 /// Where the tab bar is docked in the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1406,19 +1406,19 @@ mod tests {
     }
 
     #[test]
-    fn recent_git_repo_dirs_sanitize_record_and_cap_at_eight() {
+    fn recent_git_repo_dirs_sanitize_record_and_cap_at_nine() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("recent.json");
         fs::write(
             &path,
-            r#"{"recent_git_repo_dirs": ["", "   ", "/r/1", "/r/2", "/r/1", "/r/3", "/r/4", "/r/5", "/r/6", "/r/7", "/r/8", "/r/9", "/r/10"]}"#,
+            r#"{"recent_git_repo_dirs": ["", "   ", "/r/1", "/r/2", "/r/1", "/r/3", "/r/4", "/r/5", "/r/6", "/r/7", "/r/8", "/r/9", "/r/10", "/r/11"]}"#,
         )
         .unwrap();
         let mut settings = Settings::load_from_path(&path).unwrap();
         assert_eq!(
             settings.recent_git_repo_dirs,
             vec![
-                "/r/1", "/r/2", "/r/3", "/r/4", "/r/5", "/r/6", "/r/7", "/r/8"
+                "/r/1", "/r/2", "/r/3", "/r/4", "/r/5", "/r/6", "/r/7", "/r/8", "/r/9"
             ]
         );
 
@@ -1429,14 +1429,14 @@ mod tests {
         assert_eq!(
             settings.recent_git_repo_dirs,
             vec![
-                "/r/5", "/r/1", "/r/2", "/r/3", "/r/4", "/r/6", "/r/7", "/r/8"
+                "/r/5", "/r/1", "/r/2", "/r/3", "/r/4", "/r/6", "/r/7", "/r/8", "/r/9"
             ]
         );
-        // Adding a 9th entry evicts the oldest entry and keeps length at 8.
-        assert!(settings.record_recent_git_repo_dir_with_cwd(Path::new("/r/9"), None));
+        // Adding a 10th entry evicts the oldest entry and keeps length at 9.
+        assert!(settings.record_recent_git_repo_dir_with_cwd(Path::new("/r/10"), None));
         assert_eq!(settings.recent_git_repo_dirs.len(), MAX_RECENT_GIT_REPO_DIRS);
-        assert_eq!(settings.recent_git_repo_dirs[0], "/r/9");
-        assert!(!settings.recent_git_repo_dirs.contains(&"/r/8".to_owned()));
+        assert_eq!(settings.recent_git_repo_dirs[0], "/r/10");
+        assert!(!settings.recent_git_repo_dirs.contains(&"/r/9".to_owned()));
 
         // Relative paths are resolved against cwd before storing.
         assert!(settings.record_recent_git_repo_dir_with_cwd(
@@ -1477,31 +1477,31 @@ mod tests {
             vec!["/r/e", "/r/d", "/r/a", "/r/c"]
         );
 
-        // Full 8-entry list: Instance C promotes /r/8 while Instance D opens /r/9
-        // (evicting /r/8 due to capacity rather than explicit removal).
+        // Full 9-entry list: Instance C promotes /r/9 while Instance D opens /r/10
+        // (evicting /r/9 due to capacity rather than explicit removal).
         let full = Settings {
-            recent_git_repo_dirs: (1..=8).map(|i| format!("/r/{i}")).collect(),
+            recent_git_repo_dirs: (1..=9).map(|i| format!("/r/{i}")).collect(),
             ..Settings::default()
         };
         full.save_to_path(&path).unwrap();
 
         let mut instance_c = full.clone();
-        assert!(instance_c.record_recent_git_repo_dir_with_cwd(Path::new("/r/8"), None));
+        assert!(instance_c.record_recent_git_repo_dir_with_cwd(Path::new("/r/9"), None));
         instance_c.save_merged_to_path(&path, &full).unwrap();
 
         let mut instance_d = full.clone();
-        assert!(instance_d.record_recent_git_repo_dir_with_cwd(Path::new("/r/9"), None));
+        assert!(instance_d.record_recent_git_repo_dir_with_cwd(Path::new("/r/10"), None));
         instance_d.save_merged_to_path(&path, &full).unwrap();
 
         let on_disk = Settings::load_from_path(&path).unwrap();
         assert_eq!(
             on_disk.recent_git_repo_dirs,
             vec![
-                "/r/9", "/r/8", "/r/1", "/r/2", "/r/3", "/r/4", "/r/5", "/r/6"
+                "/r/10", "/r/9", "/r/1", "/r/2", "/r/3", "/r/4", "/r/5", "/r/6", "/r/7"
             ]
         );
 
-        // Explicitly removing the 8th entry (with no new promotion) removes it on disk.
+        // Explicitly removing the 9th entry (with no new promotion) removes it on disk.
         let mut instance_e = full.clone();
         instance_e.recent_git_repo_dirs.pop();
         full.save_to_path(&path).unwrap();
@@ -1509,61 +1509,61 @@ mod tests {
         let on_disk = Settings::load_from_path(&path).unwrap();
         assert_eq!(
             on_disk.recent_git_repo_dirs,
-            vec!["/r/1", "/r/2", "/r/3", "/r/4", "/r/5", "/r/6", "/r/7"]
+            vec!["/r/1", "/r/2", "/r/3", "/r/4", "/r/5", "/r/6", "/r/7", "/r/8"]
         );
 
         // Full list: promoting an existing entry and deleting the tail must not
         // resurrect the deleted entry on save.
         full.save_to_path(&path).unwrap();
         let mut promote_and_delete = full.clone();
-        assert!(promote_and_delete.record_recent_git_repo_dir_with_cwd(Path::new("/r/8"), None));
+        assert!(promote_and_delete.record_recent_git_repo_dir_with_cwd(Path::new("/r/9"), None));
         promote_and_delete
             .recent_git_repo_dirs
-            .retain(|d| d != "/r/7");
+            .retain(|d| d != "/r/8");
         promote_and_delete.save_merged_to_path(&path, &full).unwrap();
         let on_disk = Settings::load_from_path(&path).unwrap();
         assert_eq!(
             on_disk.recent_git_repo_dirs,
-            vec!["/r/8", "/r/1", "/r/2", "/r/3", "/r/4", "/r/5", "/r/6"]
+            vec!["/r/9", "/r/1", "/r/2", "/r/3", "/r/4", "/r/5", "/r/6", "/r/7"]
         );
 
         // Full list: deleting all entries and opening a new one must not resurrect old entries.
         full.save_to_path(&path).unwrap();
         let mut clear_and_open = full.clone();
         clear_and_open.recent_git_repo_dirs.clear();
-        assert!(clear_and_open.record_recent_git_repo_dir_with_cwd(Path::new("/r/9"), None));
+        assert!(clear_and_open.record_recent_git_repo_dir_with_cwd(Path::new("/r/10"), None));
         clear_and_open.save_merged_to_path(&path, &full).unwrap();
         let on_disk = Settings::load_from_path(&path).unwrap();
-        assert_eq!(on_disk.recent_git_repo_dirs, vec!["/r/9"]);
+        assert_eq!(on_disk.recent_git_repo_dirs, vec!["/r/10"]);
 
-        // Full list: deleting entries 2..=8 and opening a new one must keep only [9, 1].
+        // Full list: deleting entries 2..=9 and opening a new one must keep only [10, 1].
         full.save_to_path(&path).unwrap();
         let mut keep_one_and_open = full.clone();
         keep_one_and_open.recent_git_repo_dirs.truncate(1);
-        assert!(keep_one_and_open.record_recent_git_repo_dir_with_cwd(Path::new("/r/9"), None));
+        assert!(keep_one_and_open.record_recent_git_repo_dir_with_cwd(Path::new("/r/10"), None));
         keep_one_and_open.save_merged_to_path(&path, &full).unwrap();
         let on_disk = Settings::load_from_path(&path).unwrap();
-        assert_eq!(on_disk.recent_git_repo_dirs, vec!["/r/9", "/r/1"]);
+        assert_eq!(on_disk.recent_git_repo_dirs, vec!["/r/10", "/r/1"]);
 
-        // Full list: Instance F promotes /r/8 while Instance G deletes interior /r/3
-        // and opens two new repos (/r/9, /r/10), so `max_evicted (2) > tail_absent (1)`.
-        // /r/3 stays removed while concurrent promotion of /r/8 is preserved.
+        // Full list: Instance F promotes /r/9 while Instance G deletes interior /r/3
+        // and opens two new repos (/r/10, /r/11), so `max_evicted (2) > tail_absent (1)`.
+        // /r/3 stays removed while concurrent promotion of /r/9 is preserved.
         full.save_to_path(&path).unwrap();
         let mut instance_f = full.clone();
-        assert!(instance_f.record_recent_git_repo_dir_with_cwd(Path::new("/r/8"), None));
+        assert!(instance_f.record_recent_git_repo_dir_with_cwd(Path::new("/r/9"), None));
         instance_f.save_merged_to_path(&path, &full).unwrap();
 
         let mut instance_g = full.clone();
         instance_g.recent_git_repo_dirs.retain(|d| d != "/r/3");
-        assert!(instance_g.record_recent_git_repo_dir_with_cwd(Path::new("/r/9"), None));
         assert!(instance_g.record_recent_git_repo_dir_with_cwd(Path::new("/r/10"), None));
+        assert!(instance_g.record_recent_git_repo_dir_with_cwd(Path::new("/r/11"), None));
         instance_g.save_merged_to_path(&path, &full).unwrap();
 
         let on_disk = Settings::load_from_path(&path).unwrap();
         assert_eq!(
             on_disk.recent_git_repo_dirs,
             vec![
-                "/r/10", "/r/9", "/r/8", "/r/1", "/r/2", "/r/4", "/r/5", "/r/6"
+                "/r/11", "/r/10", "/r/9", "/r/1", "/r/2", "/r/4", "/r/5", "/r/6", "/r/7"
             ]
         );
     }

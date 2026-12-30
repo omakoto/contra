@@ -18,13 +18,13 @@ pub(super) enum LauncherMode {
 }
 
 pub(super) struct LauncherState {
-
     pub(super) mode: LauncherMode,
     pub(super) path_a: String,
     pub(super) path_b: String,
     pub(super) path_c: String,
     pub(super) output: String,
     pub(super) error: Option<String>,
+    pub(super) ime_preedit_active: bool,
 }
 
 impl Default for LauncherState {
@@ -36,16 +36,55 @@ impl Default for LauncherState {
             path_c: String::new(),
             output: String::new(),
             error: None,
+            ime_preedit_active: false,
         }
     }
 }
+
+const RECENT_DIR_SHORTCUTS: &[(egui::Modifiers, Key, usize)] = &[
+    (egui::Modifiers::COMMAND, Key::Num1, 0),
+    (egui::Modifiers::COMMAND, Key::Num2, 1),
+    (egui::Modifiers::COMMAND, Key::Num3, 2),
+    (egui::Modifiers::COMMAND, Key::Num4, 3),
+    (egui::Modifiers::COMMAND, Key::Num5, 4),
+    (egui::Modifiers::COMMAND, Key::Num6, 5),
+    (egui::Modifiers::COMMAND, Key::Num7, 6),
+    (egui::Modifiers::COMMAND, Key::Num8, 7),
+    (egui::Modifiers::COMMAND, Key::Num9, 8),
+];
 
 pub(super) fn show_launcher(
     ui: &mut Ui,
     state: &mut LauncherState,
     recent_dirs: &mut Vec<String>,
-    allow_enter: bool,
+    allow_shortcuts: bool,
 ) -> Option<LaunchTarget> {
+    // Track IME composition state across frames so launcher shortcuts yield during
+    // multi-frame preedit and on the frame a single-line `TextEdit` surrenders focus
+    // on `Enter`.
+    let mut ime_active_this_frame = false;
+    ui.input(|i| {
+        for event in &i.events {
+            match event {
+                egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
+                    let non_empty = text.chars().any(|c| !c.is_control());
+                    state.ime_preedit_active = non_empty;
+                    if non_empty {
+                        ime_active_this_frame = true;
+                    }
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                    state.ime_preedit_active = false;
+                    ime_active_this_frame = true;
+                }
+                egui::Event::Ime(egui::ImeEvent::Disabled) => {
+                    state.ime_preedit_active = false;
+                }
+                _ => {}
+            }
+        }
+    });
+
     let mut launch = None;
     ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -87,36 +126,47 @@ pub(super) fn show_launcher(
                 ui.add_space(12.0);
 
                 let mut input_ids = Vec::with_capacity(4);
+                let mut any_input_lost_focus = false;
+                let mut add_path_row = |ui: &mut Ui, label: &str, value: &mut String| {
+                    let (id, lost_focus) = path_row(ui, label, value);
+                    input_ids.push(id);
+                    any_input_lost_focus |= lost_focus;
+                };
                 match state.mode {
                     LauncherMode::TwoWayFile => {
-                        input_ids.push(path_row(ui, "Left file:", &mut state.path_a));
-                        input_ids.push(path_row(ui, "Right file:", &mut state.path_b));
+                        add_path_row(ui, "Left file:", &mut state.path_a);
+                        add_path_row(ui, "Right file:", &mut state.path_b);
                     }
                     LauncherMode::ThreeWayFile => {
-                        input_ids.push(path_row(ui, "Left file:", &mut state.path_a));
-                        input_ids.push(path_row(ui, "Middle / Base:", &mut state.path_b));
-                        input_ids.push(path_row(ui, "Right file:", &mut state.path_c));
-                        input_ids.push(path_row(ui, "Output (optional):", &mut state.output));
+                        add_path_row(ui, "Left file:", &mut state.path_a);
+                        add_path_row(ui, "Middle / Base:", &mut state.path_b);
+                        add_path_row(ui, "Right file:", &mut state.path_c);
+                        add_path_row(ui, "Output (optional):", &mut state.output);
                     }
                     LauncherMode::TwoWayDir => {
-                        input_ids.push(path_row(ui, "Left folder:", &mut state.path_a));
-                        input_ids.push(path_row(ui, "Right folder:", &mut state.path_b));
+                        add_path_row(ui, "Left folder:", &mut state.path_a);
+                        add_path_row(ui, "Right folder:", &mut state.path_b);
                     }
                     LauncherMode::GitRepo => {
-                        input_ids.push(path_row(ui, "Repo path:", &mut state.path_a));
+                        add_path_row(ui, "Repo path:", &mut state.path_a);
                     }
                     LauncherMode::Markdown => {
-                        input_ids.push(path_row(ui, "Markdown file:", &mut state.path_a));
+                        add_path_row(ui, "Markdown file:", &mut state.path_a);
                     }
                 }
 
                 ui.add_space(12.0);
                 // Only submit on bare `Enter` when nothing outside the launcher's
                 // path inputs holds focus so focused chrome buttons cannot also submit.
-                let focus_allows_enter = ui
-                    .ctx()
-                    .memory(|m| m.focused())
-                    .is_none_or(|id| input_ids.contains(&id));
+                let focused_id = ui.ctx().memory(|m| m.focused());
+                let input_focused = focused_id.is_some_and(|id| input_ids.contains(&id));
+                let had_input_focus = input_focused || any_input_lost_focus;
+                let ime_active =
+                    ime_active_this_frame || (state.ime_preedit_active && had_input_focus);
+                if !input_focused {
+                    state.ime_preedit_active = false;
+                }
+                let focus_allows_enter = focused_id.is_none() || input_focused;
                 const ENTER: &[(egui::Modifiers, Key, ())] =
                     &[(egui::Modifiers::NONE, Key::Enter, ())];
                 let submit_label = if state.mode == LauncherMode::Markdown {
@@ -125,9 +175,11 @@ pub(super) fn show_launcher(
                     "Compare"
                 };
                 let submit = ui.button(submit_label).clicked()
-                    || (allow_enter
+                    || (allow_shortcuts
+                        && ui.is_enabled()
                         && !mode_clicked
                         && focus_allows_enter
+                        && !ime_active
                         && ui.input_mut(|i| crate::consume_exact_binding(i, ENTER).is_some()));
                 if submit {
                     let trimmed = |s: &str| PathBuf::from(s.trim());
@@ -184,9 +236,13 @@ pub(super) fn show_launcher(
                 }
 
                 if !recent_dirs.is_empty() {
-                    if let Some(recent_target) =
-                        show_recent_git_repo_dirs(ui, recent_dirs, &mut state.error)
-                    {
+                    let allow_recent_shortcuts = allow_shortcuts && !ime_active && launch.is_none();
+                    if let Some(recent_target) = show_recent_git_repo_dirs(
+                        ui,
+                        recent_dirs,
+                        &mut state.error,
+                        allow_recent_shortcuts,
+                    ) {
                         if launch.is_none() {
                             launch = Some(recent_target);
                         }
@@ -202,8 +258,9 @@ fn show_recent_git_repo_dirs(
     ui: &mut Ui,
     recent_dirs: &mut Vec<String>,
     error: &mut Option<String>,
+    allow_shortcuts: bool,
 ) -> Option<LaunchTarget> {
-    let mut clicked_dir: Option<String> = None;
+    let mut activated_dir: Option<String> = None;
     let mut remove_idx: Option<usize> = None;
     let home = home_dir();
 
@@ -211,7 +268,16 @@ fn show_recent_git_repo_dirs(
     ui.separator();
     ui.add_space(8.0);
     ui.with_layout(Layout::top_down(Align::Min), |ui| {
-        ui.label(RichText::new("Recent Git / Repo Directories").strong());
+        let primary_color = ui.visuals().strong_text_color();
+        let secondary_color = ui.visuals().weak_text_color();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Recent Git / Repo Directories").strong());
+            ui.label(
+                RichText::new("Ctrl+1..9 to open")
+                    .small()
+                    .color(secondary_color),
+            );
+        });
         ui.add_space(6.0);
         let row_height = (ui.text_style_height(&TextStyle::Button)
             + ui.spacing().button_padding.y * 2.0)
@@ -219,8 +285,6 @@ fn show_recent_git_repo_dirs(
         let remove_width = row_height.max(22.0);
         let item_spacing = ui.spacing().item_spacing.x;
         let button_font = TextStyle::Button.resolve(ui.style());
-        let primary_color = ui.visuals().strong_text_color();
-        let secondary_color = ui.visuals().weak_text_color();
 
         for (idx, dir) in recent_dirs.iter().enumerate() {
             ui.push_id(dir, |ui| {
@@ -232,7 +296,9 @@ fn show_recent_git_repo_dirs(
                     |ui| {
                         let entry_width =
                             (ui.available_width() - remove_width - item_spacing).max(0.0);
+                        let shortcut_num = (idx < RECENT_DIR_SHORTCUTS.len()).then_some(idx + 1);
                         let job = build_recent_dir_label(
+                            shortcut_num,
                             dir,
                             home.as_deref(),
                             &button_font,
@@ -250,7 +316,7 @@ fn show_recent_git_repo_dirs(
                             )
                             .inner;
                         if open_resp.clicked() {
-                            clicked_dir = Some(dir.clone());
+                            activated_dir = Some(dir.clone());
                         }
 
                         let remove_resp = ui
@@ -269,10 +335,22 @@ fn show_recent_git_repo_dirs(
         }
     });
 
+    if activated_dir.is_none()
+        && remove_idx.is_none()
+        && allow_shortcuts
+        && ui.is_enabled()
+    {
+        let active_shortcuts =
+            &RECENT_DIR_SHORTCUTS[..recent_dirs.len().min(RECENT_DIR_SHORTCUTS.len())];
+        if let Some(idx) = ui.input_mut(|i| crate::consume_exact_binding(i, active_shortcuts)) {
+            activated_dir = recent_dirs.get(idx).cloned();
+        }
+    }
+
     if let Some(idx) = remove_idx {
         recent_dirs.remove(idx);
     }
-    if let Some(dir) = clicked_dir {
+    if let Some(dir) = activated_dir {
         match LaunchTarget::git_or_repo_for_dir(Path::new(&dir), false) {
             Ok(target) => {
                 // If the stored entry was a symlink or unnormalized path whose
@@ -311,6 +389,7 @@ fn sanitize_single_line(text: &str) -> String {
 }
 
 pub(super) fn build_recent_dir_label(
+    shortcut_num: Option<usize>,
     raw_dir: &str,
     home: Option<&Path>,
     font_id: &egui::FontId,
@@ -325,6 +404,17 @@ pub(super) fn build_recent_dir_label(
         .filter(|n| !n.is_empty());
 
     let mut job = LayoutJob::default();
+    if let Some(num) = shortcut_num {
+        job.append(
+            &format!("{num}: "),
+            0.0,
+            TextFormat {
+                font_id: font_id.clone(),
+                color: secondary_color,
+                ..Default::default()
+            },
+        );
+    }
     match name {
         Some(name) if name != display_path => {
             job.append(
@@ -361,7 +451,7 @@ pub(super) fn build_recent_dir_label(
     job
 }
 
-fn path_row(ui: &mut Ui, label: &str, value: &mut String) -> egui::Id {
+fn path_row(ui: &mut Ui, label: &str, value: &mut String) -> (egui::Id, bool) {
     let resp = ui
         .horizontal(|ui| {
             ui.add_sized([120.0, 22.0], egui::Label::new(RichText::new(label)));
@@ -369,6 +459,6 @@ fn path_row(ui: &mut Ui, label: &str, value: &mut String) -> egui::Id {
         })
         .inner;
     ui.add_space(4.0);
-    resp.id
+    (resp.id, resp.lost_focus())
 }
 
