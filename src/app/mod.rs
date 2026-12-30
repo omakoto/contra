@@ -2833,30 +2833,20 @@ impl ContraApp {
         &mut self,
         ctx: &egui::Context,
         actions: TabFrameActions,
-        replace_active_launcher: bool,
+        from_main_window: bool,
     ) {
-        let allow_activate = replace_active_launcher || !self.has_modal_open();
+        let allow_activate = from_main_window || !self.has_modal_open();
         let active_before = self.active;
         let tabs_before_len = self.tabs.len();
         let active_id_before = self.tabs.get(self.active).map(|e| e.id);
         let mut focus_main = false;
         if let Some(target) = actions.launched {
-            let replace_idx = self.active;
             self.open_target_with_activation(
                 ctx,
                 target,
                 PrefetchedTargetWork::None,
                 allow_activate,
             );
-            if replace_active_launcher
-                && matches!(
-                    self.tabs.get(replace_idx).map(|e| &e.kind),
-                    Some(Tab::Launcher(_))
-                )
-            {
-                self.remove_closed_tab(replace_idx);
-                self.active = self.tabs.len() - 1;
-            }
             focus_main = true;
         }
         if let Some(batch) = actions.dir_action {
@@ -2902,12 +2892,11 @@ impl ContraApp {
         if self.active != active_before {
             surrender_focus_and_popups(ctx);
         }
-        if !replace_active_launcher && focus_main {
+        if !from_main_window && focus_main {
             focus_main_window(ctx);
         }
         // `show_tab_bar` and `CentralPanel` already ran this frame, so schedule a
-        // repaint whenever the tab strip or active tab identity changed (including
-        // replacing a sole launcher tab where length, index, and title stay equal).
+        // repaint whenever the tab strip or active tab identity changed.
         if self.tabs.len() != tabs_before_len
             || self.tabs.get(self.active).map(|e| e.id) != active_id_before
         {

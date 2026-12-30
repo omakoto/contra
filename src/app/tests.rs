@@ -6643,7 +6643,7 @@ fn detached_embedded_fallback_renders_unsaved_modal_instead_of_freezing() {
 }
 
 #[test]
-fn detached_launcher_opens_target_in_main_window_and_closes_detached_launcher() {
+fn detached_launcher_opens_target_in_main_window_and_keeps_detached_launcher() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.txt");
     let b = dir.path().join("b.txt");
@@ -6666,12 +6666,33 @@ fn detached_launcher_opens_target_in_main_window_and_closes_detached_launcher() 
         .expect("detached launcher should show Compare button");
     h.click_in_child(vp_id, compare_pos);
 
-    assert!(
-        h.app.detached.is_empty(),
-        "detached launcher should close after launching comparison"
+    assert_eq!(
+        h.app.detached.len(),
+        1,
+        "detached launcher should stay open after launching comparison"
     );
+    assert!(matches!(h.app.detached[0].entry.kind, Tab::Launcher(_)));
     assert_eq!(h.app.tabs.len(), 2);
-    assert!(matches!(h.app.tabs[h.app.active].kind, Tab::FileDiff(_)));
+    assert_eq!(h.app.active, 1);
+    assert!(matches!(h.app.tabs[0].kind, Tab::Launcher(_)));
+    assert!(matches!(h.app.tabs[1].kind, Tab::FileDiff(_)));
+
+    // Subsequent frame in the surviving detached launcher remains interactive:
+    // clicking Compare again opens a second tab, and Ctrl+W closes the detached launcher.
+    h.frame(vec![]);
+    let compare_pos_2 = h
+        .child_label_center(vp_id, "Compare")
+        .expect("surviving detached launcher should keep rendering Compare button");
+    h.click_in_child(vp_id, compare_pos_2);
+    assert_eq!(h.app.detached.len(), 1);
+    assert_eq!(h.app.tabs.len(), 3);
+    assert_eq!(h.app.active, 2);
+    assert!(matches!(h.app.tabs[2].kind, Tab::FileDiff(_)));
+
+    h.queue_child_events(vp_id, vec![key_press_event(Key::W, Modifiers::COMMAND)]);
+    h.frame(vec![]);
+    assert!(h.app.detached.is_empty());
+    assert_eq!(h.app.tabs.len(), 3);
 }
 
 #[test]
@@ -8185,8 +8206,9 @@ fn apply_tab_frame_actions_requests_repaint_when_window_title_is_unchanged() {
     app.apply_tab_frame_actions(&ctx, TabFrameActions::default(), true);
     assert_eq!(repaints.load(std::sync::atomic::Ordering::SeqCst), before);
 
-    // Replacing a sole launcher tab keeps len == 1, active == 0, and window_title
-    // unchanged, yet still schedules a repaint because the active tab id changed.
+    // Launching from the main window's launcher tab appends a new active tab while
+    // keeping the launcher tab open, and still schedules a repaint when window_title
+    // stays unchanged.
     let before = repaints.load(std::sync::atomic::Ordering::SeqCst);
     app.apply_tab_frame_actions(
         &ctx,
@@ -8196,9 +8218,10 @@ fn apply_tab_frame_actions_requests_repaint_when_window_title_is_unchanged() {
         },
         true,
     );
-    assert_eq!(app.tabs.len(), 1);
-    assert_eq!(app.active, 0);
-    assert_ne!(app.tabs[0].id, first_id);
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active, 1);
+    assert_eq!(app.tabs[0].id, first_id);
+    assert_ne!(app.tabs[1].id, first_id);
     assert_eq!(app.active_window_title(), title_before);
     assert!(repaints.load(std::sync::atomic::Ordering::SeqCst) > before);
 
@@ -8217,7 +8240,8 @@ fn apply_tab_frame_actions_requests_repaint_when_window_title_is_unchanged() {
     }
     assert!(settled);
 
-    // Appending a foreground tab with the same window title also schedules a repaint.
+    // Appending a foreground tab from a detached window with the same window title
+    // also schedules a repaint.
     let before = repaints.load(std::sync::atomic::Ordering::SeqCst);
     app.apply_tab_frame_actions(
         &ctx,
@@ -8227,8 +8251,8 @@ fn apply_tab_frame_actions_requests_repaint_when_window_title_is_unchanged() {
         },
         false,
     );
-    assert_eq!(app.tabs.len(), 2);
-    assert_eq!(app.active, 1);
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.active, 2);
     assert_eq!(app.active_window_title(), title_before);
     assert!(repaints.load(std::sync::atomic::Ordering::SeqCst) > before);
 }
@@ -8971,6 +8995,8 @@ fn launcher_shows_recent_git_repo_dirs_and_opens_or_removes_on_click() {
         ],
         false,
     );
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.active, 0);
     assert!(matches!(
         &app.tabs[0].kind,
         Tab::Launcher(state) if state.error.is_some()
@@ -9006,8 +9032,8 @@ fn launcher_shows_recent_git_repo_dirs_and_opens_or_removes_on_click() {
     assert_eq!(app.settings.recent_git_repo_dirs, vec![path_a.clone(), path_b.clone()]);
     assert!(app.prefs_dirty);
 
-    // Clicking the second valid entry opens it immediately, replaces the blank
-    // launcher tab, and promotes it to index 0 of recent_git_repo_dirs.
+    // Clicking the second valid entry opens it in a new active tab, keeps the
+    // launcher tab open, and promotes it to index 0 of recent_git_repo_dirs.
     let out_ready = run_app_frame(&ctx, &mut app, Vec::new(), false);
     let name_b = repo_b.path().file_name().unwrap().to_string_lossy().into_owned();
     let entry_b_pos = find_text_containing(&out_ready.shapes, &name_b)
@@ -9032,8 +9058,10 @@ fn launcher_shows_recent_git_repo_dirs_and_opens_or_removes_on_click() {
         ],
         false,
     );
-    assert_eq!(app.tabs.len(), 1);
-    assert!(matches!(&app.tabs[0].kind, Tab::RepoTop(_)));
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active, 1);
+    assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
+    assert!(matches!(&app.tabs[1].kind, Tab::RepoTop(_)));
     assert_eq!(app.settings.recent_git_repo_dirs, vec![path_b, path_a]);
 
     // On Unix, clicking a symlinked recent entry replaces the symlink spelling
@@ -9073,7 +9101,10 @@ fn launcher_shows_recent_git_repo_dirs_and_opens_or_removes_on_click() {
             ],
             false,
         );
-        assert!(matches!(&sym_app.tabs[0].kind, Tab::RepoTop(_)));
+        assert_eq!(sym_app.tabs.len(), 2);
+        assert_eq!(sym_app.active, 1);
+        assert!(matches!(&sym_app.tabs[0].kind, Tab::Launcher(_)));
+        assert!(matches!(&sym_app.tabs[1].kind, Tab::RepoTop(_)));
         assert_eq!(sym_app.settings.recent_git_repo_dirs, vec![canon_a]);
     }
 }
@@ -9179,7 +9210,8 @@ fn detached_launcher_recent_entry_opens_and_removes() {
     assert_eq!(h.app.settings.recent_git_repo_dirs, vec![path_b.clone()]);
     assert!(h.app.prefs_dirty);
 
-    // Click the remaining recent entry to open it in the main window and close the detached launcher.
+    // Click the remaining recent entry to open it in a new tab in the main window
+    // while keeping the detached launcher window open.
     h.frame(vec![]);
     let child_shapes = h
         .state
@@ -9205,8 +9237,10 @@ fn detached_launcher_recent_entry_opens_and_removes() {
         .expect("detached launcher should render remaining recent entry");
     h.click_in_child(vp_id, entry_b_pos);
 
-    assert!(h.app.detached.is_empty());
-    assert!(matches!(h.app.tabs[h.app.active].kind, Tab::RepoTop(_)));
+    assert_eq!(h.app.detached.len(), 1);
+    assert_eq!(h.app.tabs.len(), 2);
+    assert_eq!(h.app.active, 1);
+    assert!(matches!(h.app.tabs[1].kind, Tab::RepoTop(_)));
     assert_eq!(h.app.settings.recent_git_repo_dirs, vec![path_b]);
 }
 
@@ -9307,6 +9341,8 @@ fn launcher_recent_dir_ctrl_digit_shortcuts_and_prefixes() {
         vec![key_press_event(Key::Num0, Modifiers::COMMAND)],
         false,
     );
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.active, 0);
     assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
     assert!((app.settings.ui_zoom - DEFAULT_UI_ZOOM).abs() < 1e-4);
 
@@ -9316,6 +9352,8 @@ fn launcher_recent_dir_ctrl_digit_shortcuts_and_prefixes() {
         Modifiers::COMMAND.plus(Modifiers::ALT),
     ] {
         let _ = run_app_frame(&ctx, &mut app, vec![key_press_event(Key::Num1, mods)], false);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active, 0);
         assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
     }
 
@@ -9327,6 +9365,8 @@ fn launcher_recent_dir_ctrl_digit_shortcuts_and_prefixes() {
         vec![key_press_event(Key::Num1, Modifiers::COMMAND)],
         false,
     );
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.active, 0);
     assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
     app.settings_dialog.open = false;
 
@@ -9340,17 +9380,22 @@ fn launcher_recent_dir_ctrl_digit_shortcuts_and_prefixes() {
         ],
         false,
     );
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.active, 0);
     assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
 
-    // Ctrl+9 opens the 9th recent directory and promotes it to index 0.
+    // Ctrl+9 opens the 9th recent directory in a new active tab, keeps the launcher
+    // tab open, and promotes the repo to index 0.
     let _ = run_app_frame(
         &ctx,
         &mut app,
         vec![key_press_event(Key::Num9, Modifiers::COMMAND)],
         false,
     );
-    assert_eq!(app.tabs.len(), 1);
-    match &app.tabs[0].kind {
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active, 1);
+    assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
+    match &app.tabs[1].kind {
         Tab::RepoTop(repo_tab) => {
             assert_eq!(
                 canon_dir(repo_tab.repo_top()),
@@ -9411,6 +9456,8 @@ fn launcher_recent_dir_ctrl_digit_shortcuts_and_prefixes() {
         false,
     );
     assert!(!app2.settings_dialog.open);
+    assert_eq!(app2.tabs.len(), 1);
+    assert_eq!(app2.active, 0);
     assert!(matches!(
         &app2.tabs[0].kind,
         Tab::Launcher(state) if state.error.is_none()
@@ -9444,19 +9491,24 @@ fn launcher_recent_dir_ctrl_digit_shortcuts_and_prefixes() {
         vec![key_press_event(Key::Num3, Modifiers::COMMAND)],
         false,
     );
+    assert_eq!(app2.tabs.len(), 1);
+    assert_eq!(app2.active, 0);
     assert!(matches!(
         &app2.tabs[0].kind,
         Tab::Launcher(state) if state.path_a == path_a_before_ctrl3 && state.path_b.is_empty()
     ));
 
-    // Ctrl+2 opens entry 2 even with the TextEdit focused.
+    // Ctrl+2 opens entry 2 in a new active tab even with the TextEdit focused.
     let _ = run_app_frame(
         &ctx2,
         &mut app2,
         vec![key_press_event(Key::Num2, Modifiers::COMMAND)],
         false,
     );
-    match &app2.tabs[0].kind {
+    assert_eq!(app2.tabs.len(), 2);
+    assert_eq!(app2.active, 1);
+    assert!(matches!(&app2.tabs[0].kind, Tab::Launcher(_)));
+    match &app2.tabs[1].kind {
         Tab::RepoTop(repo_tab) => assert_eq!(canon_dir(repo_tab.repo_top()), paths[1]),
         other => panic!("expected RepoTop tab after Ctrl+2, got {}", other.title()),
     }
@@ -9478,6 +9530,8 @@ fn launcher_recent_dir_ctrl_digit_shortcuts_and_prefixes() {
         vec![key_press_event(Key::Num1, Modifiers::COMMAND)],
         false,
     );
+    assert_eq!(app3.tabs.len(), 1);
+    assert_eq!(app3.active, 0);
     assert!(matches!(
         &app3.tabs[0].kind,
         Tab::Launcher(state) if state.error.is_some()
@@ -9507,16 +9561,18 @@ fn detached_launcher_ctrl_digit_opens_recent_dir() {
 
     h.queue_child_events(vp_id, vec![key_press_event(Key::Num2, Modifiers::COMMAND)]);
     h.frame(vec![]);
-    assert!(h.app.detached.is_empty());
-    match &h.app.tabs[h.app.active].kind {
+    assert_eq!(h.app.detached.len(), 1);
+    assert_eq!(h.app.tabs.len(), 2);
+    assert_eq!(h.app.active, 1);
+    match &h.app.tabs[1].kind {
         Tab::RepoTop(repo_tab) => assert_eq!(canon_dir(repo_tab.repo_top()), path_b),
         other => panic!("expected RepoTop tab after Ctrl+2 in detached launcher, got {}", other.title()),
     }
     assert_eq!(h.app.settings.recent_git_repo_dirs, vec![path_b, path_a.clone()]);
 
     // In embedded fallback mode (shared root Context), a detached launcher must not
-    // steal Ctrl+1 while Settings or a main-window modal is open, and must work once
-    // those blockers are closed and it is the topmost embedded window.
+    // steal Ctrl+1 while Settings or a main-window modal is open, and must open a new
+    // tab once those blockers are closed while keeping the detached launcher open.
     let mut embedded = TabBarHarness::with_first_tab(
         LaunchTarget::RepoTop {
             repo_top: repo_b.path().to_path_buf(),
@@ -9532,7 +9588,7 @@ fn detached_launcher_ctrl_digit_opens_recent_dir() {
     embedded.app.settings_dialog.open = true;
     embedded.frame(vec![key_press_event(Key::Num1, Modifiers::COMMAND)]);
     assert_eq!(
-        embedded.app.detached.len(),
+        embedded.app.tabs.len(),
         1,
         "embedded detached launcher must not steal Ctrl+1 while Settings is open"
     );
@@ -9541,24 +9597,86 @@ fn detached_launcher_ctrl_digit_opens_recent_dir() {
     embedded.app.pending_close_id = Some(embedded.app.tabs[0].id);
     embedded.frame(vec![key_press_event(Key::Num1, Modifiers::COMMAND)]);
     assert_eq!(
-        embedded.app.detached.len(),
+        embedded.app.tabs.len(),
         1,
         "embedded detached launcher must not steal Ctrl+1 while a main modal is open"
     );
     embedded.app.pending_close_id = None;
 
     embedded.frame(vec![key_press_event(Key::Num1, Modifiers::COMMAND)]);
-    assert!(
-        embedded.app.detached.is_empty(),
-        "unblocked topmost embedded detached launcher should open Ctrl+1 and close"
+    assert_eq!(
+        embedded.app.detached.len(),
+        1,
+        "embedded detached launcher should stay open after launching Ctrl+1"
     );
-    match &embedded.app.tabs[embedded.app.active].kind {
+    assert_eq!(
+        embedded.app.tabs.len(),
+        2,
+        "unblocked topmost embedded detached launcher should open Ctrl+1 in a new tab"
+    );
+    assert_eq!(embedded.app.active, 1);
+    match &embedded.app.tabs[1].kind {
         Tab::RepoTop(repo_tab) => assert_eq!(canon_dir(repo_tab.repo_top()), path_a),
         other => panic!(
             "expected RepoTop tab after Ctrl+1 in embedded detached launcher, got {}",
             other.title()
         ),
     }
+}
+
+#[test]
+fn launcher_opens_regular_diffs_in_new_tab_and_keeps_launcher_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let f1 = dir.path().join("left.txt");
+    let f2 = dir.path().join("right.txt");
+    std::fs::write(&f1, "left\n").unwrap();
+    std::fs::write(&f2, "right\n").unwrap();
+    let d1 = dir.path().join("dir_left");
+    let d2 = dir.path().join("dir_right");
+    std::fs::create_dir(&d1).unwrap();
+    std::fs::create_dir(&d2).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
+    let launcher_id = app.tabs[0].id;
+    if let Tab::Launcher(state) = &mut app.tabs[0].kind {
+        state.mode = LauncherMode::TwoWayFile;
+        state.path_a = f1.display().to_string();
+        state.path_b = f2.display().to_string();
+    }
+
+    // Launching a 2-way file diff keeps the launcher at tab 0 and activates the new tab 1.
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Enter, Modifiers::NONE)],
+        false,
+    );
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active, 1);
+    assert_eq!(app.tabs[0].id, launcher_id);
+    assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
+    assert!(matches!(&app.tabs[1].kind, Tab::FileDiff(_)));
+
+    // Returning to the launcher tab allows launching a directory diff in tab 2.
+    app.active = 0;
+    if let Tab::Launcher(state) = &mut app.tabs[0].kind {
+        state.mode = LauncherMode::TwoWayDir;
+        state.path_a = d1.display().to_string();
+        state.path_b = d2.display().to_string();
+    }
+    let _ = run_app_frame(
+        &ctx,
+        &mut app,
+        vec![key_press_event(Key::Enter, Modifiers::NONE)],
+        false,
+    );
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.active, 2);
+    assert_eq!(app.tabs[0].id, launcher_id);
+    assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
+    assert!(matches!(&app.tabs[1].kind, Tab::FileDiff(_)));
+    assert!(matches!(&app.tabs[2].kind, Tab::DirDiff(_)));
 }
 
 #[test]
@@ -9588,7 +9706,8 @@ fn markdown_cli_fallback_launcher_and_tab_restore_work_end_to_end() {
     assert!(LaunchTarget::markdown_for_file(dir.path().to_path_buf()).is_err());
     assert!(LaunchTarget::markdown_for_file(dir.path().join("missing.md")).is_err());
 
-    // Launcher Markdown mode opens a `Tab::MarkdownView` replacing the blank tab.
+    // Launcher Markdown mode opens a `Tab::MarkdownView` in a new active tab while
+    // keeping the launcher tab open.
     let ctx = egui::Context::default();
     let mut app = ContraApp::new(&ctx, LaunchTarget::Empty, test_loaded_settings(), 1.0);
     if let Tab::Launcher(state) = &mut app.tabs[0].kind {
@@ -9601,17 +9720,17 @@ fn markdown_cli_fallback_launcher_and_tab_restore_work_end_to_end() {
         vec![key_press_event(Key::Enter, Modifiers::NONE)],
         false,
     );
-    assert_eq!(app.tabs.len(), 1);
-    assert!(matches!(&app.tabs[0].kind, Tab::MarkdownView(tab) if tab.path() == md_path));
-
-    // Close the Markdown tab (with another launcher tab present) and restore via Shift+Ctrl+T.
-    app.push_launcher_tab();
     assert_eq!(app.tabs.len(), 2);
-    app.force_close_tab(&ctx, 0);
+    assert_eq!(app.active, 1);
+    assert!(matches!(&app.tabs[0].kind, Tab::Launcher(_)));
+    assert!(matches!(&app.tabs[1].kind, Tab::MarkdownView(tab) if tab.path() == md_path));
+
+    // Close the Markdown tab (leaving the launcher tab) and restore via Shift+Ctrl+T.
+    app.force_close_tab(&ctx, 1);
     assert_eq!(app.tabs.len(), 1);
     assert!(app.restore_closed_tab(&ctx, true));
     assert_eq!(app.tabs.len(), 2);
-    assert!(matches!(&app.tabs[0].kind, Tab::MarkdownView(tab) if tab.path() == md_path));
+    assert!(matches!(&app.tabs[1].kind, Tab::MarkdownView(tab) if tab.path() == md_path));
 
     // Detach and reattach the Markdown viewer tab.
     let mut h = ImmediateViewportHarness::new(LaunchTarget::Markdown { path: md_path.clone() }, 2, false);

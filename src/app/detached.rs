@@ -447,19 +447,12 @@ impl ContraApp {
             summary.open_shortcuts |= actions.open_shortcuts;
             summary.request_quit |= actions.request_quit;
 
-            let launched_from_detached_launcher = actions.tab_actions.launched.is_some();
             if actions.tab_actions.has_any() {
                 summary.tab_actions.push(actions.tab_actions);
                 summary.state_changed = true;
             }
 
-            // Launching from a detached Launcher opens the target in the main
-            // window and closes the temporary launcher window.
-            let disposition = actions.disposition.unwrap_or(if launched_from_detached_launcher {
-                DetachedDisposition::Close
-            } else {
-                DetachedDisposition::Keep
-            });
+            let disposition = actions.disposition.unwrap_or(DetachedDisposition::Keep);
 
             match disposition {
                 DetachedDisposition::Keep => survivors.push(detached),
